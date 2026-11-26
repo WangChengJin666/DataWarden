@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -277,16 +278,16 @@ func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error 
 // 没必要每张都扫一遍批次索引。
 //
 // 进程内还按工单 id 占位（execBusy，FinishExecute 解除），有两个用途：
-//   - 占位的 UPDATE 报错时提交结果可能不确定（连接在 COMMIT 生效之后断开）。这时
+//   - COMMIT 阶段报错时提交结果可能不确定（连接在 COMMIT 生效之后断开）。这时
 //     重新读一次，已经是 executing 就按占到了继续——否则这张工单会卡在 executing
-//     直到重启 RecoverStuck。能这么判断是因为 execBusy 保证了同一进程里没有别人
-//     在占这张；与 rollbackBusy 一样依赖单实例部署。
+//     直到重启 RecoverStuck。能这么判断是因为 executing 只可能是占位 UPDATE 写出来的，
+//     且 execBusy 保证了同一进程里没有别人在占这张；与 rollbackBusy 一样依赖单实例部署。
 //   - 单张工单（没有 LockBatch）两个 DBA 同时点「执行」时，后到的在占位前就被挡住。
 func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, error) {
 	if !s.lockExec(id) {
 		return false, nil
 	}
-	n, err := s.execOrdered(ctx, id,
+	n, uncertain, err := s.execOrdered(ctx, id,
 		`UPDATE change_ticket SET status = 'executing'
 		 WHERE id = $1 AND status = 'approved'
 		   AND (change_ticket.batch_id = '' OR NOT EXISTS (
@@ -295,9 +296,11 @@ func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, e
 		          AND p.seq < change_ticket.seq
 		          AND p.status <> 'executed'))`, id)
 	if err != nil {
-		cur, gerr := s.Get(ctx, id)
-		if gerr == nil && cur.Status == model.TicketExecuting {
-			return true, nil
+		// 只有 COMMIT 阶段的错误才可能「已生效」；提交前出错的占位一定没生效，直接放锁。
+		if uncertain {
+			if cur, gerr := s.recheck(id); gerr == nil && cur.Status == model.TicketExecuting {
+				return true, nil
+			}
 		}
 		s.unlockExec(id)
 		return false, fmt.Errorf("begin execute: %w", err)
@@ -338,35 +341,48 @@ func (s *ChangeTicketStore) unlockExec(id int64) {
 // 的语句执行。整个执行期的互斥由 handler 调 LockBatch 负责。
 // 回滚用 context.Background()：请求 ctx 已取消时 pgconn 会直接关掉连接而不是
 // 发 ROLLBACK，每次取消都白丢一条池连接。
-func (s *ChangeTicketStore) execOrdered(ctx context.Context, id int64, sql string, args ...any) (int64, error) {
+// 第二个返回值 uncertain 表示错误发生在 COMMIT 阶段：占位可能在服务端已经生效、只是响应没回来。
+// 只有这种情况调用方才需要复核状态；提交之前出错的，占位一定没生效。
+func (s *ChangeTicketStore) execOrdered(ctx context.Context, id int64, sql string, args ...any) (n int64, uncertain bool, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("begin tx: %w", err)
+		return 0, false, fmt.Errorf("begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	var batchID string
 	err = tx.QueryRow(ctx, `SELECT batch_id FROM change_ticket WHERE id = $1`, id).Scan(&batchID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
+		return 0, false, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("load batch: %w", err)
+		return 0, false, fmt.Errorf("load batch: %w", err)
 	}
 	if batchID != "" {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('change_ticket_batch'), hashtext($1))`, batchID); err != nil {
-			return 0, fmt.Errorf("lock batch: %w", err)
+			return 0, false, fmt.Errorf("lock batch: %w", err)
 		}
 	}
 
 	tag, err := tx.Exec(ctx, sql, args...)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit: %w", err)
+		return 0, true, fmt.Errorf("commit: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	return tag.RowsAffected(), false, nil
+}
+
+// recheckTimeout 是占位提交结果不确定后、复核状态用的预算。
+const recheckTimeout = 5 * time.Second
+
+// recheck 占位报错后重新读一次工单。用全新的 Background ctx：最常见的原因就是
+// 原 ctx 在等 COMMIT 响应时到期，拿它去复核必然在触库前就失败，复核等于没做。
+func (s *ChangeTicketStore) recheck(id int64) (*model.ChangeTicket, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), recheckTimeout)
+	defer cancel()
+	return s.Get(ctx, id)
 }
 
 // FinishExecute 记录执行结果：executing → executed / failed。
@@ -383,20 +399,48 @@ func (s *ChangeTicketStore) FinishExecute(ctx context.Context, id int64, affecte
 		// 没有报错却说结果未定，不成立；以报错文本为准。
 		unknown = false
 	}
-	tag, err := s.pool.Exec(ctx,
-		`UPDATE change_ticket
-		 SET status = $1, executed_at = now(), exec_elapsed_ms = $2, affected_rows = $3, exec_error = $4,
-		     exec_unknown = $5
-		 WHERE id = $6 AND status = 'executing'`,
-		status, elapsedMs, affected, execErr, unknown, id)
-	if err != nil {
-		return fmt.Errorf("finish execute: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return s.stateErr(ctx, id)
-	}
-	return nil
+	return persistRetry(ctx, func(ctx context.Context) error {
+		tag, err := s.pool.Exec(ctx,
+			`UPDATE change_ticket
+			 SET status = $1, executed_at = now(), exec_elapsed_ms = $2, affected_rows = $3, exec_error = $4,
+			     exec_unknown = $5
+			 WHERE id = $6 AND status = 'executing'`,
+			status, elapsedMs, affected, execErr, unknown, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return s.stateErr(ctx, id)
+		}
+		return nil
+	})
 }
+
+// persistRetry 把落结果再试一次。
+//
+// 语句已经在目标库跑过，落结果是这条路径上唯一还能挽回的一步：记不上时工单停在
+// executing / 已占位，直到有人 RecoverOne 或重启才动得了。所以存储层故障（连接抖动、
+// 池里一时取不到连接）值得用全新的 Background ctx 再试一次——原 ctx 很可能已经
+// 在等第一条语句时到期，拿它重试必然在触库前就失败。
+// 不重试的情况：已经成功；请求被取消（调用方不想要结果了）；状态不符 / 工单不存在
+// （重试也是同样的结果）。重试仍在进程内占位（execBusy / rollbackBusy）的保护之下，
+// 两次尝试之间不会被别人插进来占位。
+func persistRetry(ctx context.Context, fn func(ctx context.Context) error) error {
+	err := fn(ctx)
+	if err == nil || errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrTicketState) || errors.Is(err, ErrTicketNotFound) {
+		return err
+	}
+	rctx, rcancel := context.WithTimeout(context.Background(), changePersistRetryTimeout)
+	defer rcancel()
+	if rerr := fn(rctx); rerr == nil {
+		return nil
+	}
+	return fmt.Errorf("finish (retried): %w", err)
+}
+
+// changePersistRetryTimeout 是落结果重试一次的预算。
+const changePersistRetryTimeout = 15 * time.Second
 
 // BeginRollback 占住回滚权，返回是否抢占成功。
 //
@@ -432,7 +476,7 @@ func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bo
 		return false, nil
 	}
 	release := func() { s.unlockRollback(id) }
-	n, err := s.execOrdered(ctx, id,
+	n, uncertain, err := s.execOrdered(ctx, id,
 		`UPDATE change_ticket SET rollback_by = $1
 		 WHERE id = $2
 		   AND ((status = 'executed' AND rollback_at IS NULL) OR status = 'rollback_failed'
@@ -441,13 +485,19 @@ func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bo
 		       SELECT 1 FROM change_ticket n
 		        WHERE n.batch_id = change_ticket.batch_id
 		          AND n.seq > change_ticket.seq
-		          AND n.status IN ('executing', 'executed', 'rollback_failed')))`,
+		          AND (n.status IN ('executing', 'executed', 'rollback_failed')
+		               OR (n.status = 'failed' AND n.exec_unknown))))`,
 		by, id)
 	if err != nil {
-		// 占位的提交结果不确定（见 BeginExecute）：已经是可回滚的占位状态就按占到了继续，
-		// 否则这张会卡在「已占位、未完成」上。rollbackBusy 保证同进程没有别人在回滚这张。
-		if cur, gerr := s.Get(ctx, id); gerr == nil && rollbackClaimable(cur) {
-			return true, nil
+		// 占位的提交结果不确定（见 BeginExecute）。回滚占位不改变 status，光看状态分不出
+		// 「占位前」和「占位后」——所以必须同时满足：错误来自 COMMIT 阶段、工单可回滚、
+		// rollback_by 是本次操作人（占位 UPDATE 写的就是它）。少任何一条都按没占到处理：
+		// 误判成占到的后果是回滚语句跑了两遍。
+		if uncertain {
+			if cur, gerr := s.recheck(id); gerr == nil && rollbackClaimable(cur) &&
+				cur.RollbackBy != nil && *cur.RollbackBy == by {
+				return true, nil
+			}
 		}
 		release()
 		return false, fmt.Errorf("begin rollback: %w", err)
@@ -530,14 +580,70 @@ func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id int64, affect
 	if rollbackErr != "" {
 		status = string(model.TicketRollbackFailed)
 	}
+	return persistRetry(ctx, func(ctx context.Context) error {
+		tag, err := s.pool.Exec(ctx,
+			`UPDATE change_ticket
+			 SET status = $1, rollback_at = now(), rollback_affected_rows = $2, rollback_error = $3
+			 WHERE id = $4 AND rollback_by IS NOT NULL
+			   AND (status IN ('executed', 'rollback_failed') OR (status = 'failed' AND exec_unknown))`,
+			status, affected, rollbackErr, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return s.stateErr(ctx, id)
+		}
+		return nil
+	})
+}
+
+// RecoverOne 把**一张**停在 executing 的工单推回 approved，是 RecoverStuck 的运行期出口。
+//
+// 停在 executing 的运行期成因只有一个：语句跑完了，FinishExecute 连重试都没能落库
+// （见 persistRetry）。此前只能等重启，这期间执行、回滚、整批操作全部停在它这里，
+// 而提示只会说「正在执行中」。单实例部署 + 本进程没有它的占位（execBusy），
+// 就能确定没有人在执行它——FinishExecute 返回时占位一定已经解除。
+// 与 RecoverStuck 一样在 exec_error 里留言：语句其实已经生效的工单，推回后和
+// 「一条都没跑」的长得一样。
+// 返回 false 表示工单不在 executing，或本进程正有人在执行它。
+func (s *ChangeTicketStore) RecoverOne(ctx context.Context, id int64) (bool, error) {
+	s.execMu.Lock()
+	_, busy := s.execBusy[id]
+	s.execMu.Unlock()
+	if busy {
+		return false, nil
+	}
+	n, _, err := s.execOrdered(ctx, id,
+		`UPDATE change_ticket
+		 SET status = 'approved',
+		     exec_error = CASE WHEN exec_error = '' THEN $1 ELSE exec_error END
+		 WHERE id = $2 AND status = 'executing'`, recoveredNote, id)
+	if err != nil {
+		return false, fmt.Errorf("recover change ticket: %w", err)
+	}
+	return n > 0, nil
+}
+
+// skipRollbackNote 是 SkipRollback 写进 rollback_error 的说明。
+const skipRollbackNote = "[无需回滚] DBA 已到目标库核实：前向语句没有生效，没有需要撤回的改动。"
+
+// SkipRollback 由 DBA 把一张「前向结果未定」的工单直接标成 rolled_back：
+// 到目标库核实过，前向语句其实没有生效，回滚语句自然也跑不通。
+//
+// 只认 failed / rollback_failed 且 exec_unknown 的工单——这两类的共同点是前向语句
+// **可能**生效，所以才会进回滚流程；核实没生效之后，它们在批次里卡住的是逆序回滚
+// （后序检查把它们当成「可能仍生效」）。标成 rolled_back 之后，前序的工单才能回滚。
+// 不碰目标库，所以没有顺序约束。
+// 普通的 executed 不在此列：那一定是生效了的，要撤只能真的跑回滚语句。
+func (s *ChangeTicketStore) SkipRollback(ctx context.Context, id, by int64, note string) error {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket
-		 SET status = $1, rollback_at = now(), rollback_affected_rows = $2, rollback_error = $3
-		 WHERE id = $4 AND rollback_by IS NOT NULL
-		   AND (status IN ('executed', 'rollback_failed') OR (status = 'failed' AND exec_unknown))`,
-		status, affected, rollbackErr, id)
+		 SET status = 'rolled_back', rollback_at = now(), rollback_by = $1, rollback_affected_rows = 0,
+		     rollback_error = $2
+		 WHERE id = $3 AND exec_unknown AND status IN ('failed', 'rollback_failed')`,
+		by, skipRollbackNote+" "+note, id)
 	if err != nil {
-		return fmt.Errorf("finish rollback: %w", err)
+		return fmt.Errorf("skip rollback: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return s.stateErr(ctx, id)
@@ -554,9 +660,18 @@ func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id int64, affect
 // 推回 approved 而不是直接标 failed：语句可能一条都没执行就崩了，
 // 也可能（MySQL 的 DDL 隐式提交）执行了一半，后端无法分辨，
 // 交给 DBA 看着工单决定要不要重试。
+// recoveredNote 是 RecoverStuck 写进 exec_error 的提示（见函数注释）。
+const recoveredNote = "[结果未定] 上次执行途中服务重启，这条语句可能已经在目标库生效，只是结果没有记上。" +
+	"执行之前请先到目标库核实；重新执行会让语句再跑一遍。"
+
 func (s *ChangeTicketStore) RecoverStuck(ctx context.Context) (int64, error) {
+	// 推回的同时在 exec_error 里留一句：这张可能已经执行过。语句其实已经生效、只是结果没记上
+	// （FinishExecute 落库失败）时，推回后它与「一条都没跑」的工单长得一样，DBA 点执行就是第二次生效。
 	tag, err := s.pool.Exec(ctx,
-		`UPDATE change_ticket SET status = 'approved' WHERE status = 'executing'`)
+		`UPDATE change_ticket
+		 SET status = 'approved',
+		     exec_error = CASE WHEN exec_error = '' THEN $1 ELSE exec_error END
+		 WHERE status = 'executing'`, recoveredNote)
 	if err != nil {
 		return 0, fmt.Errorf("recover stuck change tickets: %w", err)
 	}
