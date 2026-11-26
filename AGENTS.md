@@ -5,7 +5,8 @@
 **DataWarden** —— 面向研发团队的数据审计工单平台，为开发人员提供生产数据库的受控只读查询能力。
 Go + Gin 单体后端（`cmd/server`）+ React SPA 前端（`web/`），元数据库为 PostgreSQL。
 
-当前状态：阶段一（地基 + 只读查询 + Redis 通道）已交付；变更工单、回滚、临时账号属于阶段二，**尚未开始**。
+当前状态：阶段一（地基 + 只读查询 + Redis 通道）已交付；阶段二的数据更新工单（审批通过自动执行、
+申请人填写回滚语句、DBA 可回滚）已交付；临时账号**尚未开始**。
 
 不显然的依赖：
 
@@ -53,18 +54,19 @@ internal/
   config/                 # 环境变量加载
   db/                     # pgxpool + migrations/*.sql（编号递增，只增不改）
   model/                  # 领域模型；Role.IsPrivileged() 是角色判定唯一入口
-  store/                  # 元数据库读写：user / datasource / grant / grant_request
+  store/                  # 元数据库读写：user / datasource / grant / grant_request / change_ticket
   auth/                   # JWT 签发
   authz/                  # Casbin 封装、内置策略、授权 scope 解析
   adapter/                # 业务库连接层：mysql / postgres / mongo / probe，不含权限判定
   querysvc/               # 查询编排：鉴权 → 只读校验 → 限行 → 执行 → 脱敏 → 审计
+  changesvc/              # 工单语句校验（一条语句、禁止 DROP TABLE 等）与变更语句的执行编排
   redisq/                 # Redis 查询与 SCAN 安全护栏
   audit/                  # 审计落库
   httpapi/                # Gin handler + middleware + router，每类 handler 配同名 _test.go
   testutil/
 web/src/
   api/client.ts           # axios 实例、token 存取、全部接口封装
-  pages/                  # Login / Query / Apply / Review / Datasource / Grants 六个页面
+  pages/                  # Login / Query / Apply / Changes / Review / Datasource / Grants / Groups / Users
   AppLayout.tsx           # 侧边栏，菜单按角色渲染
 scripts/init.sql          # 手工初始化脚本（迁移之外的辅助）
 docs/superpowers/         # plans / specs，内部设计资料
@@ -132,6 +134,24 @@ docs/superpowers/         # plans / specs，内部设计资料
   通过解析源码强制"不使用 `KEYS`"，有人写了会直接测试失败。
 - **MongoDB 用白名单而非黑名单**校验命令，`$out`/`$merge` 在解析阶段拒绝。
 - 本地诊断可用临时 Go 程序走 pgxpool，用完删除临时目录，不要留在仓库里。
+
+## 数据更新工单
+
+- **一张工单一条语句**，含改表结构；禁止 `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`
+  （回滚语句恢复不了数据）。回滚语句由申请人填写，放宽允许 `DROP TABLE`，仍禁止 `DROP DATABASE`。
+  前后端各有一份词法实现（`web/src/sql/parse.ts` 的 `countStatements` / `startsWithKeyword`、
+  `internal/changesvc`），改规则时两边都要改。
+- **复用数据源账号，不新增写账号**：提交时用 `adapter.WriteProber` 探测（MySQL 解析 `SHOW GRANTS`，
+  PG 查 `pg_roles` / `role_table_grants`），只读账号直接 400。探测是尽力而为，执行失败才是最终裁决。
+- **变更语句走 `adapter.Executer`，永远不走 `Query`**：Query 会加 LIMIT / 包子查询，会改写语句语义。
+  权限判定在 handler，不在 adapter。
+- **防双执行靠 store 的条件更新**：`BeginExecute` 只认 `approved → executing`，`BeginRollback`
+  用 `rollback_by IS NULL` 占位。不要在运行期把 `executing` 改回 `approved`——
+  只有启动时的 `RecoverStuck` 可以（单实例下进程起来了就说明没有执行者在跑）。
+- **执行失败返回 200 + 工单最终状态**，不是 500：语句已经在目标库跑过，
+  500 会让人以为没执行而再点一次。
+- **无授权 / 自审不用 403**：前端把 403 当成「权限被改」会强制重新登录，分别用 400 / 409。
+- 审批请求会同步等语句执行完（`CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒），前端执行类请求超时放宽到 10 分钟。
 
 ## 自检清单
 
