@@ -56,6 +56,15 @@ const CHANGE_SUPPORTED: DatasourceType[] = ['mysql', 'postgresql']
 // 一次最多提交的语句数（与后端 maxChangeBatch 一致）。
 const MAX_BATCH = 20
 
+// 工单表格每页行数。整批按钮按「当前页」挂入口行，所以要受控分页、知道当前在第几页。
+const PAGE_SIZE = 20
+
+/** 改动可能仍在目标库生效、因而可整批回滚的工单。 */
+function inEffect(t: ChangeTicket) {
+  // 回滚失败的可重试；执行超时、结果未定的可能已经生效
+  return t.status === 'executed' || t.status === 'rollback_failed' || (t.status === 'failed' && !!t.exec_unknown)
+}
+
 const statusMeta: Record<ChangeTicketStatus, { color: string; label: string }> = {
   pending: { color: 'processing', label: '待审批' },
   approved: { color: 'cyan', label: '待执行' },
@@ -68,8 +77,15 @@ const statusMeta: Record<ChangeTicketStatus, { color: string; label: string }> =
   canceled: { color: 'default', label: '已撤销' },
 }
 
-function statusTag(status: ChangeTicketStatus) {
-  return <Tag color={statusMeta[status].color}>{statusMeta[status].label}</Tag>
+// 与后端 changesvc.rollbackDenied 一致：回滚语句比前向语句少禁一个 DROP TABLE
+// （建表类工单的回滚只能是它），多禁的只有后端也在拦的这三个。
+const ROLLBACK_DENIED_KEYWORDS = ['DROP DATABASE', 'DROP SCHEMA', 'TRUNCATE']
+
+function statusTag(status: ChangeTicketStatus, unknown?: boolean) {
+  // 执行超时、结果未定的 failed：语句可能已经生效，不能只显示成「执行失败」
+  if (status === 'failed' && unknown) return <Tag color="warning">结果未定</Tag>
+  const meta = statusMeta[status] ?? { color: 'default', label: status }
+  return <Tag color={meta.color}>{meta.label}</Tag>
 }
 
 // 后端禁止的语句：它们的回滚语句恢复不了数据。
@@ -90,8 +106,8 @@ function localIssues(sqlText: string, rollbackSql: string): { level: 'warning' |
   if (denied) {
     issues.push({ level: 'error', text: `工单不允许执行 ${denied}：这类语句的回滚语句无法恢复数据。` })
   }
-  if (startsWithKeyword(rollbackSql, 'DROP DATABASE') || startsWithKeyword(rollbackSql, 'DROP SCHEMA')) {
-    issues.push({ level: 'error', text: '回滚语句不允许 DROP DATABASE / DROP SCHEMA。' })
+  if (ROLLBACK_DENIED_KEYWORDS.find((kw) => startsWithKeyword(rollbackSql, kw))) {
+    issues.push({ level: 'error', text: `回滚语句不允许 ${ROLLBACK_DENIED_KEYWORDS.join(' / ')}：这类语句执行后无法恢复数据。` })
   }
   if (isUnconditionalWrite(sqlText)) {
     issues.push({
@@ -511,6 +527,8 @@ export default function ChangesPage() {
   const [mine, setMine] = useState<ChangeTicket[]>([])
   const [all, setAll] = useState<ChangeTicket[]>([])
   const [allStatus, setAllStatus] = useState<string>('pending')
+  // 「全部工单」表格的当前页；切换状态筛选后回到第 1 页
+  const [allPage, setAllPage] = useState(1)
   const [loading, setLoading] = useState(false)
 
   const [detail, setDetail] = useState<ChangeTicket | null>(null)
@@ -651,6 +669,19 @@ export default function ChangesPage() {
     })
   }
 
+/** 请求没有得到响应（超时 / 断网）：语句可能已经在目标库执行，不能提示成普通的失败。 */
+function isNoResponse(err: unknown) {
+  const code = (err as { code?: string } | null)?.code
+  return code === 'ECONNABORTED' || code === 'ETIMEDOUT' || code === 'ERR_NETWORK'
+}
+
+function noResponseWarning(label: string) {
+  Modal.warning({
+    title: `${label}没有得到执行结果`,
+    content: '等待后端响应超时或网络已断开，不代表没有执行。请刷新列表查看工单的当前状态，不要立即重复操作。',
+  })
+}
+
   const doReview = async () => {
     if (!review) return
     if (review.action === 'reject' && !comment.trim()) return
@@ -659,7 +690,9 @@ export default function ChangesPage() {
       if (review.action === 'approve') {
         // 通过即自动执行：请求会等到语句跑完，大表 DDL 可能要几分钟
         const res = await approveChangeTicket(review.ticket.id, comment)
-        if (res.error) {
+        if (res.deferred) {
+          Modal.warning({ title: '已审批通过，但本次没有执行', width: 720, content: <pre style={{ whiteSpace: 'pre-wrap' }}>{res.error}</pre> })
+        } else if (res.error) {
           showResult('执行', res.affected_rows ?? 0, res.error, res.persist_failed)
         } else {
           showResult('审批通过并执行', res.affected_rows ?? 0, undefined, res.persist_failed)
@@ -672,7 +705,15 @@ export default function ChangesPage() {
       setComment('')
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      if (isNoResponse(e)) {
+        // 关掉弹窗：留着「确定」按钮会让人再点一次；后端继续执行，结果看列表
+        setReview(null)
+        setComment('')
+        noResponseWarning(review.action === 'approve' ? '通过并执行' : '驳回')
+        void load()
+      } else {
+        message.error((e as Error).message)
+      }
     } finally {
       setBusy(false)
     }
@@ -685,7 +726,9 @@ export default function ChangesPage() {
       showResult('执行', res.affected_rows ?? 0, res.error, res.persist_failed)
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      if (isNoResponse(e)) noResponseWarning('执行')
+      else message.error((e as Error).message)
+      void load()
     } finally {
       setBusy(false)
     }
@@ -700,7 +743,14 @@ export default function ChangesPage() {
       setRollbackTarget(null)
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      if (isNoResponse(e)) {
+        // 回滚语句可能已经跑过：留着弹窗再点一次会重跑（对不幂等的回滚会改坏数据）
+        setRollbackTarget(null)
+        noResponseWarning('回滚')
+      } else {
+        message.error((e as Error).message)
+      }
+      void load()
     } finally {
       setBusy(false)
     }
@@ -741,8 +791,8 @@ export default function ChangesPage() {
   batchActionRef.current = batchAction
   const batchHasOwn = batchTickets.some((t) => t.username === me?.username)
   const batchPending = batchTickets.some((t) => t.status === 'pending' || t.status === 'approved')
-  // 回滚失败的可重试，所以也算「仍生效」
-  const batchInEffect = batchTickets.some((t) => t.status === 'executed' || t.status === 'rollback_failed')
+  // 回滚失败的可重试，所以也算「仍生效」；执行超时、结果未定的可能已经生效，同样算
+  const batchInEffect = batchTickets.some(inEffect)
 
   const doBatch = async () => {
     if (!batchAction) return
@@ -759,8 +809,7 @@ export default function ChangesPage() {
     } catch (e) {
       // 后端用的是独立 ctx，浏览器超时 / 断网时语句仍会继续执行。
       // 拦截器抛出的是普通 Error，只在「没有响应」时带 axios 的 code。
-      const err = e as Error & { code?: string }
-      if (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' || err.code === 'ERR_NETWORK') {
+      if (isNoResponse(e)) {
         // 关掉弹窗：里面的状态是打开时的旧值，留着 OK 按钮会让人再点一次
         setBatchAction(null)
         setComment('')
@@ -769,7 +818,7 @@ export default function ChangesPage() {
           content: '等待后端响应超时或网络已断开，不代表没有执行。请刷新列表查看各工单的状态，不要立即重复提交。',
         })
       } else {
-        message.error(err.message)
+        message.error((e as Error).message)
         // 后端拒绝了（多半是状态已变化）：重新拉取批次，让弹窗里的状态跟上。
         // 只在用户没有关掉 / 切换弹窗时才做——闭包里的 batchAction 是发起请求时的值。
         if (batchActionRef.current?.batchId === batchAction.batchId) setBatchAction({ ...batchAction })
@@ -781,9 +830,9 @@ export default function ChangesPage() {
   }
 
   /**
-   * 按批次汇总本页数据：entryId 是该批在本页 seq 最小的工单，整批按钮只挂在它上面
-   * （避免每行都出现一遍）。按钮显示与否看整批里有没有可处理的状态，
-   * 而不是只看入口那一行——整批通过中途失败时，入口行可能已 executed，后面的仍待执行。
+   * 按批次汇总**当前页**的数据：entryId 是该批在本页 seq 最小的工单，整批按钮只挂在它上面
+   * （避免每行都出现一遍）。按页而不是按整个筛选结果算：批次入口行落在别的页时，
+   * 本页该批次的其它行上一个按钮都没有。按钮显示与否看参与汇总的行里有没有可处理的状态。
    */
   const batchAgg = (rows: ChangeTicket[]) => {
     const m = new Map<string, { entryId: number; minSeq: number; pending: boolean; inEffect: boolean }>()
@@ -795,12 +844,18 @@ export default function ChangesPage() {
         cur.minSeq = r.seq
       }
       if (r.status === 'pending' || r.status === 'approved') cur.pending = true
-      if (r.status === 'executed' || r.status === 'rollback_failed') cur.inEffect = true
+      if (inEffect(r)) cur.inEffect = true
       m.set(r.batch_id, cur)
     }
     return m
   }
-  const batchEntries = batchAgg(tab === 'review' && isDBA ? all : mine)
+  const reviewRows = tab === 'review' && isDBA ? all : mine
+  const reviewPageRows = reviewRows.slice((allPage - 1) * PAGE_SIZE, allPage * PAGE_SIZE)
+  const batchEntries = batchAgg(reviewPageRows)
+  // 详情弹窗里的整批按钮看的是整批（不受状态筛选影响）：筛选「待审批」时已执行的入口行不在列表里，
+  // 「整批回滚」在表格上完全不出现，只能靠这里。
+  const detailBatchPending = batchItems.some((t) => t.status === 'pending' || t.status === 'approved')
+  const detailBatchInEffect = batchItems.some(inEffect)
 
   const columns = (mode: 'mine' | 'review'): ColumnsType<ChangeTicket> => [
     { title: 'ID', dataIndex: 'id', width: 60 },
@@ -824,7 +879,7 @@ export default function ChangesPage() {
       title: '状态',
       dataIndex: 'status',
       width: 100,
-      render: (v: ChangeTicketStatus) => statusTag(v),
+      render: (v: ChangeTicketStatus, r) => statusTag(v, r.exec_unknown),
     },
     {
       title: '影响行数',
@@ -896,9 +951,15 @@ export default function ChangesPage() {
               执行
             </Button>
           )}
-          {mode === 'review' && !r.batch_id && r.status === 'executed' && (
-            <Button size="small" danger loading={busy} onClick={() => setRollbackTarget(r)}>
-              回滚
+          {mode === 'review' && !r.batch_id && (r.status === 'executed' || r.status === 'rollback_failed' || (r.status === 'failed' && !!r.exec_unknown)) && (
+            <Button
+              size="small"
+              danger
+              loading={busy}
+              onClick={() => setRollbackTarget(r)}
+              // 回滚失败的是「重试」；结果未定的先到目标库核实再回滚——按钮文案要让人知道点的不是同一个东西
+            >
+              {r.status === 'rollback_failed' ? '重试回滚' : '回滚'}
             </Button>
           )}
         </Space>
@@ -910,7 +971,7 @@ export default function ChangesPage() {
   const batchCols: ColumnsType<ChangeTicket> = [
     { title: '序号', dataIndex: 'seq', width: 60 },
     { title: '工单', dataIndex: 'id', width: 70 },
-    { title: '状态', dataIndex: 'status', width: 110, render: (v: ChangeTicketStatus) => statusTag(v) },
+    { title: '状态', dataIndex: 'status', width: 110, render: (v: ChangeTicketStatus, r) => statusTag(v, r.exec_unknown) },
     { title: '变更语句', dataIndex: 'sql_text', render: (v: string) => <pre style={{ ...preStyle, maxHeight: 100, padding: 6 }}>{v}</pre> },
     { title: '回滚语句', dataIndex: 'rollback_sql', render: (v: string) => <pre style={{ ...preStyle, maxHeight: 100, padding: 6 }}>{v}</pre> },
   ]
@@ -953,7 +1014,10 @@ export default function ChangesPage() {
             <Select
               value={allStatus}
               style={{ width: 160 }}
-              onChange={setAllStatus}
+              onChange={(v) => {
+                setAllStatus(v)
+                setAllPage(1)
+              }}
               options={[
                 { value: 'pending', label: '待审批' },
                 { value: 'approved', label: '待执行' },
@@ -972,7 +1036,7 @@ export default function ChangesPage() {
             dataSource={all}
             loading={loading}
             scroll={{ x: 1230 }}
-            pagination={{ pageSize: 20 }}
+            pagination={{ pageSize: PAGE_SIZE, current: allPage, onChange: setAllPage }}
           />
         </>
       )}
@@ -994,9 +1058,13 @@ export default function ChangesPage() {
             {detail.review_comment ? <p>审批意见：{detail.review_comment}</p> : null}
             {detail.executed_at ? (
               <Alert
-                type={detail.exec_error ? 'error' : 'success'}
+                type={detail.exec_unknown ? 'warning' : detail.exec_error ? 'error' : 'success'}
                 showIcon
-                message={`执行${detail.exec_error ? '失败' : '成功'}：影响 ${detail.affected_rows} 行，耗时 ${detail.exec_elapsed_ms} ms`}
+                message={
+                  detail.exec_unknown
+                    ? '执行结果未定：语句执行超时，改动可能已经在目标库生效，请核实'
+                    : `执行${detail.exec_error ? '失败' : '成功'}：影响 ${detail.affected_rows} 行，耗时 ${detail.exec_elapsed_ms} ms`
+                }
                 description={detail.exec_error ? <pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{detail.exec_error}</pre> : undefined}
               />
             ) : null}
@@ -1013,6 +1081,31 @@ export default function ChangesPage() {
               <>
                 <div style={{ marginTop: 16 }}>
                   <Text strong>同批工单（按执行顺序）</Text>
+                  {/* 整批按钮在这里也放一份：表格上的入口行会被状态筛选 / 分页藏起来 */}
+                  {isDBA && batchItems.length > 0 && (detailBatchPending || detailBatchInEffect) && (
+                    <Space style={{ marginLeft: 12 }}>
+                      {detailBatchPending && (
+                        <Button
+                          size="small"
+                          type="primary"
+                          loading={busy}
+                          onClick={() => { setBatchAction({ batchId: detail.batch_id!, mode: 'approve' }); setComment('') }}
+                        >
+                          整批通过
+                        </Button>
+                      )}
+                      {detailBatchInEffect && (
+                        <Button
+                          size="small"
+                          danger
+                          loading={busy}
+                          onClick={() => setBatchAction({ batchId: detail.batch_id!, mode: 'rollback' })}
+                        >
+                          整批回滚
+                        </Button>
+                      )}
+                    </Space>
+                  )}
                   <Table
                     style={{ marginTop: 8 }}
                     rowKey="id"
@@ -1166,6 +1259,15 @@ export default function ChangesPage() {
       >
         {rollbackTarget && (
           <>
+            {rollbackTarget.status === 'failed' && rollbackTarget.exec_unknown ? (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message="这张工单的语句执行超时，没有拿到目标库的结果：改动可能已经生效，也可能没有。"
+                description="请先到目标库核实。只有确认改动已经生效、并且确实需要撤回时才回滚——变更语句没生效的话，回滚语句可能改坏原有的数据。"
+              />
+            ) : null}
             <Alert
               type="warning"
               showIcon

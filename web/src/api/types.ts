@@ -201,6 +201,8 @@ export interface ChangeTicket {
   affected_rows: number
   /** 执行失败的原文。后端保留目标库的报错信息，便于排错。 */
   exec_error?: string
+  /** 执行超时 / 被取消，没拿到目标库的结果：状态是 failed，但语句可能已生效，这类工单可以回滚。 */
+  exec_unknown?: boolean
   rollback_at?: string
   rollback_by?: number
   rollback_affected_rows: number
@@ -223,6 +225,10 @@ export interface ChangeTicketResult {
   error?: string
   /** 语句已在目标库执行，但工单状态没写进去：刷新确认，不要立即重试（重试会再执行一次）。 */
   persist_failed?: boolean
+  /** 结果未定且已落库（status 为 failed）：可以回滚，见 ChangeTicket.exec_unknown。 */
+  exec_unknown?: boolean
+  /** 审批已生效但本次没有执行（批次顺序 / 批次被占）：status 为 approved，原因在 error 里。 */
+  deferred?: boolean
   /** 批次操作里表示这一张被跳过（已执行 / 已回滚 / 未生效过），没有实际处理。 */
   skipped?: boolean
 }
