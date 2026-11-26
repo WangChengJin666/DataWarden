@@ -113,7 +113,9 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		}
 		obj := fmt.Sprintf("ds:%d:%s:*", req.DatasourceID, req.Database)
 		if !h.Enforcer.Enforce(SubjectOf(uid), obj, "read") {
-			c.JSON(http.StatusForbidden, gin.H{"error": "你对目标库没有查询授权，无法提交该库的变更工单"})
+			// 用 400 而不是 403：前端把 403 统一当成「权限被改了」并强制重新登录，
+			// 而这里只是选了一个没授权的库，重新登录解决不了问题。
+			c.JSON(http.StatusBadRequest, gin.H{"error": "你对目标库没有查询授权，无法提交该库的变更工单"})
 			return
 		}
 	}
@@ -214,7 +216,8 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		return
 	}
 	if existing.UserID == uid {
-		c.JSON(http.StatusForbidden, gin.H{"error": "cannot approve your own change ticket"})
+		// 409 而不是 403：前端的 403 拦截会强制重新登录，而自审是请求与工单状态的冲突
+		c.JSON(http.StatusConflict, gin.H{"error": "不能审批自己提交的工单"})
 		return
 	}
 
@@ -259,7 +262,7 @@ func (h *ChangeTicketHandler) Reject(c *gin.Context) {
 		return
 	}
 	if existing.UserID == uid {
-		c.JSON(http.StatusForbidden, gin.H{"error": "cannot reject your own change ticket"})
+		c.JSON(http.StatusConflict, gin.H{"error": "不能审批自己提交的工单"})
 		return
 	}
 	if err := h.Tickets.Reject(c.Request.Context(), id, uid, req.Comment); err != nil {

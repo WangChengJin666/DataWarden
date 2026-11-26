@@ -288,7 +288,7 @@ func TestChangeTicket_Create_Permission(t *testing.T) {
 	f := newChangeFixture(t, "developer", false)
 	f.enf.allowed = false
 	code, body := f.do(t, loginAndGetToken(t, f.engine, "alice", "correct"), http.MethodPost, "/api/v1/change-tickets", validTicket)
-	if code != http.StatusForbidden {
+	if code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %v", code, body)
 	}
 	if f.enf.lastObj != "ds:1:shop:*" {
@@ -322,11 +322,11 @@ func TestChangeTicket_ReviewAndAutoExecute(t *testing.T) {
 	})
 	// 自审拦截（通过 / 驳回都拦）
 	code, _ := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(mine))+"/approve", `{}`)
-	if code != http.StatusForbidden {
+	if code != http.StatusConflict {
 		t.Fatalf("self approve status = %d", code)
 	}
 	code, _ = f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(mine))+"/reject", `{"comment":"x"}`)
-	if code != http.StatusForbidden {
+	if code != http.StatusConflict {
 		t.Fatalf("self reject status = %d", code)
 	}
 
