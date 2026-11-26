@@ -5,6 +5,7 @@ import type {
   ChangeBatch,
   ChangeBatchResult,
   ChangeTicket,
+  ChangeTicketStatus,
   ChangeTicketResult,
   Datasource,
   DatasourceBrief,
@@ -635,6 +636,25 @@ export async function rollbackChangeBatch(batchId: string, count: number): Promi
   const { data } = await http.post<ChangeBatchResult>(`/change-batches/${batchId}/rollback`, undefined, {
     timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS * Math.max(1, count),
   })
+  return data
+}
+
+/**
+ * 把停在「执行中」的工单放回待执行。仅 DBA / 超管。
+ * 场景只有一个：语句跑完了、结果没能写进工单表——此时执行、回滚、整批操作都停在它这里。
+ * 推回时后端会在 exec_error 里留言：这条语句可能已经生效，重新执行就是再跑一遍。
+ */
+export async function recoverChangeTicket(id: number): Promise<{ ticket_id: number; status: ChangeTicketStatus }> {
+  const { data } = await http.post(`/change-tickets/${id}/recover`)
+  return data
+}
+
+/**
+ * 标记「前向语句核实未生效、无需回滚」：仅限前向结果未定的 failed / rollback_failed。
+ * 用于回滚语句本来就不适用、卡住整批逆序回滚的工单；note 是 DBA 的核实说明（必填）。
+ */
+export async function skipChangeRollback(id: number, note: string): Promise<{ ticket_id: number; status: ChangeTicketStatus }> {
+  const { data } = await http.post(`/change-tickets/${id}/skip-rollback`, { comment: note })
   return data
 }
 

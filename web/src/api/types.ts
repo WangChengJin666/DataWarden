@@ -225,8 +225,13 @@ export interface ChangeTicketResult {
   error?: string
   /** 语句已在目标库执行，但工单状态没写进去：刷新确认，不要立即重试（重试会再执行一次）。 */
   persist_failed?: boolean
-  /** 结果未定且已落库（status 为 failed）：可以回滚，见 ChangeTicket.exec_unknown。 */
+  /** 前向执行结果未定且已落库（status 为 failed）：可以回滚，见 ChangeTicket.exec_unknown。回滚接口不返回它。 */
   exec_unknown?: boolean
+  /**
+   * 回滚语句超时 / 被取消（status 为 rollback_failed）：撤回可能已生效也可能没有。
+   * 与 exec_unknown 分开——它不是「给回滚入口」，而是「再次回滚前先到目标库核实」。
+   */
+  rollback_unknown?: boolean
   /** 审批已生效但本次没有执行（批次顺序 / 批次被占）：status 为 approved，原因在 error 里。 */
   deferred?: boolean
   /** 批次操作里表示这一张被跳过（已执行 / 已回滚 / 未生效过），没有实际处理。 */

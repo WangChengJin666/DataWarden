@@ -59,7 +59,13 @@ function unquote(raw: string): string {
  * `identifiers` 为 true 时连 `"…"` 与 `` `…` `` 也遮掉（见 maskStrings）；
  * 默认保留它们，因为补全要把 `FROM "AppUser" u` 当成表引用来解析。
  */
-export function maskLiterals(sql: string, opts: { identifiers?: boolean } = {}): string {
+export interface MaskOptions {
+  identifiers?: boolean
+  /** 认 MySQL 的 `#` 行注释（仅工单链路、且目标库是 MySQL 时为 true）。 */
+  mysqlHash?: boolean
+}
+
+export function maskLiterals(sql: string, opts: MaskOptions = {}): string {
   let out = ''
   let i = 0
   const n = sql.length
@@ -80,11 +86,13 @@ export function maskLiterals(sql: string, opts: { identifiers?: boolean } = {}):
       i = end
       continue
     }
-    // MySQL 的 `#` 行注释：只在 identifiers 模式（工单的条数 / 拆分）下认，补全路径行为不变。
+    // MySQL 的 `#` 行注释：只在工单的条数 / 拆分下、且目标库是 MySQL 时才认
+    // （mysqlHash，与后端 changesvc.maskLiterals 的 hashComment 同口径），补全路径行为不变。
     // 不认的话 `UPDATE user SET status = 1 # active\nWHERE ...` 会被按分号拆成两条，
     // 第 1 条在 MySQL 上是不带 WHERE 的全表更新——预览与实际执行不一致。
-    // PG 的 `#>` / `#>>` JSON 操作符不是注释，排除掉。
-    if (opts.identifiers && c === '#' && next !== '>') {
+    // 反过来，PostgreSQL 里 `#` 是操作符（异或、几何、jsonb 的 #-），不能当注释：
+    // 当成注释会把 `SET a = 1 # 2; WHERE` 的后半截吞掉。`#>` / `#>>` 两边都不算注释。
+    if (opts.mysqlHash && c === '#' && next !== '>') {
       let end = sql.indexOf('\n', i)
       if (end < 0) end = n
       out += blank(sql.slice(i, end))
@@ -137,6 +145,11 @@ export function maskLiterals(sql: string, opts: { identifiers?: boolean } = {}):
 }
 
 /**
+ * 工单链路的方言：`#` 到行尾是否算注释只对 MySQL 成立（后端 changesvc.Dialect 同口径）。
+ */
+export type SqlDialect = 'mysql' | 'postgresql'
+
+/**
  * 在 maskLiterals 的基础上，把 `"…"` 与 `` `…` `` 也遮掉。
  *
  * maskLiterals 默认保留这两段：补全要把 `FROM "AppUser" u` 当成表引用来解析。
@@ -147,8 +160,8 @@ export function maskLiterals(sql: string, opts: { identifiers?: boolean } = {}):
  * 走同一个扫描器而不是另写正则：引号成对、双写转义、`\'` 的判定只能有一份，
  * 正则版会把 `"a"";"` 这类切错。
  */
-function maskStrings(sql: string): string {
-  return maskLiterals(sql, { identifiers: true })
+function maskStrings(sql: string, dialect?: SqlDialect): string {
+  return maskLiterals(sql, { identifiers: true, mysqlHash: dialect === 'mysql' })
 }
 
 /**
@@ -157,8 +170,8 @@ function maskStrings(sql: string): string {
  * 工单提交前用它实时提示；多条时提交页会进入「拆分预览」。后端会用同一套规则
  * 再判每一条（changesvc.CountStatements），这里是展示层的提前提醒。
  */
-export function countStatements(sql: string): number {
-  return maskStrings(sql)
+export function countStatements(sql: string, dialect?: SqlDialect): number {
+  return maskStrings(sql, dialect)
     .split(';')
     .filter((part) => part.trim() !== '').length
 }
@@ -172,9 +185,13 @@ export function countStatements(sql: string): number {
  *
  * 工单页用它做「多条语句自动拆成多张工单」的预览，拆分顺序就是用户填写的顺序，
  * 用户可以在预览里调整后再提交。后端不拆分（每张工单仍只能有一条语句）。
+ *
+ * dialect 决定 `#` 是否算行注释。调用方知道目标库类型时必须传：
+ * 按 PG 规则拆 MySQL 语句，注释里 `;` 后面的半截会被当成一条独立语句建出一张工单。
+ * 不传按 PG 规则处理（不把 `#` 当注释）。
  */
-export function splitStatements(sql: string): string[] {
-  const masked = maskStrings(sql)
+export function splitStatements(sql: string, dialect?: SqlDialect): string[] {
+  const masked = maskStrings(sql, dialect)
   const parts: string[] = []
   let start = 0
   for (let i = 0; i < masked.length; i++) {
@@ -184,7 +201,7 @@ export function splitStatements(sql: string): string[] {
     }
   }
   parts.push(sql.slice(start))
-  return parts.map((p) => p.trim()).filter((p) => p !== '' && maskStrings(p).trim() !== '')
+  return parts.map((p) => p.trim()).filter((p) => p !== '' && maskStrings(p, dialect).trim() !== '')
 }
 
 /**
@@ -193,8 +210,8 @@ export function splitStatements(sql: string): string[] {
  * 只看代码部分（已遮掉字符串、注释与引号标识符），避免 `SET note = 'no where'` 被误判。
  * 工单页用它给出红字提醒：没有 WHERE 的更新会作用于整张表。
  */
-export function isUnconditionalWrite(sql: string): boolean {
-  const masked = maskStrings(sql).trim()
+export function isUnconditionalWrite(sql: string, dialect?: SqlDialect): boolean {
+  const masked = maskStrings(sql, dialect).trim()
   if (!/^(UPDATE|DELETE)\b/i.test(masked)) return false
   return !/\bWHERE\b/i.test(masked)
 }
@@ -204,8 +221,8 @@ export function isUnconditionalWrite(sql: string): boolean {
  *
  * `DROP\n  TABLE` 与 `DROP TABLE` 同等对待；表名 `DROP_TABLES` 与 `"DROP TABLE"` 都不会命中。
  */
-export function startsWithKeyword(sql: string, keyword: string): boolean {
-  const masked = maskStrings(sql).trim()
+export function startsWithKeyword(sql: string, keyword: string, dialect?: SqlDialect): boolean {
+  const masked = maskStrings(sql, dialect).trim()
   const re = new RegExp('^' + keyword.replace(/\s+/g, '\\s+') + '(?![A-Za-z0-9_])', 'i')
   return re.test(masked)
 }

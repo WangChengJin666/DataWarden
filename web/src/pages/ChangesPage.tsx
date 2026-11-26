@@ -36,8 +36,10 @@ import {
   listMyChangeTickets,
   listMyDatasources,
   rejectChangeTicket,
+  recoverChangeTicket,
   rollbackChangeBatch,
   rollbackChangeTicket,
+  skipChangeRollback,
 } from '@/api/client'
 import type {
   ChangeBatchResult,
@@ -47,6 +49,7 @@ import type {
   DatasourceType,
 } from '@/api/types'
 import { countStatements, isUnconditionalWrite, splitStatements, startsWithKeyword } from '@/sql/parse'
+import type { SqlDialect } from '@/sql/parse'
 
 const { Text } = Typography
 
@@ -63,6 +66,11 @@ const PAGE_SIZE = 20
 function inEffect(t: ChangeTicket) {
   // 回滚失败的可重试；执行超时、结果未定的可能已经生效
   return t.status === 'executed' || t.status === 'rollback_failed' || (t.status === 'failed' && !!t.exec_unknown)
+}
+
+/** 前向结果未定的失败：回滚语句可能本来就不适用，DBA 核实后可标记「无需回滚」。 */
+function canSkipRollback(t: ChangeTicket) {
+  return !!t.exec_unknown && (t.status === 'failed' || t.status === 'rollback_failed')
 }
 
 const statusMeta: Record<ChangeTicketStatus, { color: string; label: string }> = {
@@ -92,24 +100,24 @@ function statusTag(status: ChangeTicketStatus, unknown?: boolean) {
 const DENIED_KEYWORDS = ['DROP TABLE', 'DROP DATABASE', 'DROP SCHEMA', 'TRUNCATE']
 
 /** 提交前的本地校验，返回给用户看的问题列表；为空表示可以提交。 */
-function localIssues(sqlText: string, rollbackSql: string): { level: 'warning' | 'error'; text: string }[] {
+function localIssues(sqlText: string, rollbackSql: string, dialect?: SqlDialect): { level: 'warning' | 'error'; text: string }[] {
   const issues: { level: 'warning' | 'error'; text: string }[] = []
-  const n = countStatements(sqlText)
+  const n = countStatements(sqlText, dialect)
   if (n > 1) {
     issues.push({ level: 'error', text: `这一格里有 ${n} 条语句，每张工单只能提交一条，请用分号后换行拆开。` })
   }
-  const m = countStatements(rollbackSql)
+  const m = countStatements(rollbackSql, dialect)
   if (m > 1) {
     issues.push({ level: 'error', text: `回滚语句当前包含 ${m} 条，只能填写一条。` })
   }
-  const denied = DENIED_KEYWORDS.find((kw) => startsWithKeyword(sqlText, kw))
+  const denied = DENIED_KEYWORDS.find((kw) => startsWithKeyword(sqlText, kw, dialect))
   if (denied) {
     issues.push({ level: 'error', text: `工单不允许执行 ${denied}：这类语句的回滚语句无法恢复数据。` })
   }
-  if (ROLLBACK_DENIED_KEYWORDS.find((kw) => startsWithKeyword(rollbackSql, kw))) {
+  if (ROLLBACK_DENIED_KEYWORDS.find((kw) => startsWithKeyword(rollbackSql, kw, dialect))) {
     issues.push({ level: 'error', text: `回滚语句不允许 ${ROLLBACK_DENIED_KEYWORDS.join(' / ')}：这类语句执行后无法恢复数据。` })
   }
-  if (isUnconditionalWrite(sqlText)) {
+  if (isUnconditionalWrite(sqlText, dialect)) {
     issues.push({
       level: 'warning',
       text: '这条 UPDATE / DELETE 没有 WHERE 条件，会作用于整张表。确认这确实是想要的结果再提交。',
@@ -216,9 +224,17 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
 
   const sqlText: string = Form.useWatch('sql_text', form) ?? ''
   const rollbackSql: string = Form.useWatch('rollback_sql', form) ?? ''
+  // `#` 到行尾是否算注释取决于目标库（仅 MySQL），拆分与校验都要按所选数据源的方言来
+  const datasourceId: number | undefined = Form.useWatch('datasource_id', form)
+  const dialect: SqlDialect | undefined = CHANGE_SUPPORTED.includes(
+    datasources.find((d) => d.id === datasourceId)?.type as DatasourceType,
+  )
+    ? (datasources.find((d) => d.id === datasourceId)?.type as SqlDialect)
+    : undefined
 
   // 多条语句：拆分预览。拆分只认代码部分的分号（字符串 / 注释里的不算）。
-  const stmts = useMemo(() => splitStatements(sqlText ?? ''), [sqlText])
+  // dialect 换了（改选数据源）要重算：`#` 在 MySQL 里是注释、在 PostgreSQL 里是操作符。
+  const stmts = useMemo(() => splitStatements(sqlText ?? '', dialect), [sqlText, dialect])
   const multi = stmts.length > 1
   const tooMany = stmts.length > MAX_BATCH
 
@@ -243,19 +259,19 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
 
   // 单条模式：直接校验两段 SQL。多条模式：每行各自校验，另外每行必须有回滚语句。
   const singleIssues: Issue[] = useMemo(
-    () => (multi ? [] : localIssues(sqlText ?? '', rollbackSql ?? '')),
-    [multi, sqlText, rollbackSql],
+    () => (multi ? [] : localIssues(sqlText ?? '', rollbackSql ?? '', dialect)),
+    [multi, sqlText, rollbackSql, dialect],
   )
   const rowIssues = useMemo(
     () =>
       rows.map((r) => {
-        const list = localIssues(r.sql, r.rollback)
+        const list = localIssues(r.sql, r.rollback, dialect)
         if (!r.rollback.trim()) {
           list.unshift({ level: 'error', text: '缺少回滚语句：请为这一条配对一条能撤销它的回滚语句。' })
         }
         return list
       }),
-    [rows],
+    [rows, dialect],
   )
   const hasError =
     tooMany ||
@@ -535,27 +551,43 @@ export default function ChangesPage() {
   // 详情属于某个批次时，顺带拉出同批工单
   const [batchItems, setBatchItems] = useState<ChangeTicket[]>([])
   const [batchItemsFailed, setBatchItemsFailed] = useState(false)
+  // 整批操作之后加一：让详情里的同批工单重拉（详情行本身由 load 刷新，同批的不在当前列表里）
+  const [batchItemsRefresh, setBatchItemsRefresh] = useState(0)
   const [review, setReview] = useState<{ ticket: ChangeTicket; action: 'approve' | 'reject' } | null>(null)
   const [comment, setComment] = useState('')
   const [rollbackTarget, setRollbackTarget] = useState<ChangeTicket | null>(null)
+  // 「无需回滚」的确认弹窗：目标工单 + 必填的核实说明
+  const [skipTarget, setSkipTarget] = useState<ChangeTicket | null>(null)
+  const [skipNote, setSkipNote] = useState('')
   // 批次操作：整批通过 / 整批回滚
   const [batchAction, setBatchAction] = useState<{ batchId: string; mode: 'approve' | 'rollback' } | null>(null)
   const [batchBusy, setBatchBusy] = useState(false)
   const [busy, setBusy] = useState(false)
 
+  // 列表请求的序号：切换筛选后先发的请求可能后到，过期响应直接丢弃
+  const loadSeq = useRef(0)
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current
     setLoading(true)
     try {
       const [m, a] = await Promise.all([
         listMyChangeTickets(),
         isDBA ? listChangeTickets(allStatus) : Promise.resolve([] as ChangeTicket[]),
       ])
+      if (seq !== loadSeq.current) return
       setMine(m)
       setAll(a)
+      // 开着详情时用新数据替换：整批操作之后详情里的状态、结果与按钮不能还是打开时的快照。
+      // 内容没变就保留原对象，详情的 effect（拉同批工单）不会白跑一遍。
+      setDetail((cur) => {
+        if (!cur) return cur
+        const row = a.find((t) => t.id === cur.id) ?? m.find((t) => t.id === cur.id)
+        return !row || JSON.stringify(row) === JSON.stringify(cur) ? cur : row
+      })
     } catch (e) {
-      message.error((e as Error).message)
+      if (seq === loadSeq.current) message.error((e as Error).message)
     } finally {
-      setLoading(false)
+      if (seq === loadSeq.current) setLoading(false)
     }
   }, [isDBA, allStatus])
 
@@ -569,6 +601,7 @@ export default function ChangesPage() {
       setBatchItemsFailed(false)
       return
     }
+    void batchItemsRefresh
     // 快速切换详情时，过期响应不能覆盖当前批次的列表
     let stale = false
     setBatchItems([])
@@ -583,13 +616,13 @@ export default function ChangesPage() {
     return () => {
       stale = true
     }
-  }, [detail])
+  }, [detail, batchItemsRefresh])
 
   /**
    * 单张执行 / 回滚的结果提示。persistFailed 表示语句跑了、但状态没记上：
    * 这时后端给的是「按语句结果推出来的状态」，不能当成功报，要用警告样式并原文展示说明。
    */
-  const showResult = (label: string, affected: number, error?: string, persistFailed?: boolean) => {
+  const showResult = (label: string, affected: number, error?: string, persistFailed?: boolean, unknown?: boolean) => {
     if (persistFailed) {
       Modal.warning({
         title: `${label}的结果未记上，请刷新确认`,
@@ -598,6 +631,22 @@ export default function ChangesPage() {
           <pre style={{ whiteSpace: 'pre-wrap' }}>
             {error || '语句已在目标库执行，但工单状态写入失败。请刷新确认工单的当前状态；确认之前不要重试，重试会让语句再执行一次。'}
           </pre>
+        ),
+      })
+    } else if (unknown) {
+      // 回滚语句超时：撤回可能已生效也可能没有，不能当普通失败提示「再点一次回滚」
+      Modal.warning({
+        title: `${label}结果未定，请先到目标库核实`,
+        width: 720,
+        content: (
+          <>
+            <Alert
+              type="warning"
+              showIcon
+              message="没有得到目标库的结果，撤回可能已经生效，也可能没有。核实之前不要再次回滚——再次回滚会让回滚语句再执行一遍。"
+            />
+            <pre style={{ whiteSpace: 'pre-wrap', marginTop: 8 }}>{error}</pre>
+          </>
         ),
       })
     } else if (error) {
@@ -622,8 +671,10 @@ export default function ChangesPage() {
             <Tag color="warning">结果未记上</Tag>
           ) : r.skipped ? (
             <Tag>跳过</Tag>
+          ) : r.status === 'rollback_failed' && r.rollback_unknown ? (
+            <Tag color="warning">回滚结果未定</Tag>
           ) : r.status ? (
-            statusTag(r.status)
+            statusTag(r.status, r.exec_unknown)
           ) : (
             <Tag color="error">未处理</Tag>
           ),
@@ -739,7 +790,7 @@ function noResponseWarning(label: string) {
     setBusy(true)
     try {
       const res = await rollbackChangeTicket(rollbackTarget.id)
-      showResult('回滚', res.affected_rows ?? 0, res.error, res.persist_failed)
+      showResult('回滚', res.affected_rows ?? 0, res.error, res.persist_failed, res.rollback_unknown)
       setRollbackTarget(null)
       void load()
     } catch (e) {
@@ -751,6 +802,38 @@ function noResponseWarning(label: string) {
         message.error((e as Error).message)
       }
       void load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 把停在「执行中」的工单放回待执行：仅用于「语句跑完了、结果没记上」且没人在执行的情况。 */
+  const doRecover = async (t: ChangeTicket) => {
+    setBusy(true)
+    try {
+      await recoverChangeTicket(t.id)
+      message.success(`工单 #${t.id} 已放回待执行；重新执行之前请先到目标库核实`)
+      void load()
+    } catch (e) {
+      message.error((e as Error).message)
+      void load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const doSkipRollback = async () => {
+    if (!skipTarget) return
+    setBusy(true)
+    try {
+      await skipChangeRollback(skipTarget.id, skipNote.trim())
+      message.success(`工单 #${skipTarget.id} 已标记为无需回滚`)
+      setSkipTarget(null)
+      setSkipNote('')
+      if (detail?.batch_id && detail.batch_id === skipTarget.batch_id) setBatchItemsRefresh((n) => n + 1)
+      void load()
+    } catch (e) {
+      message.error((e as Error).message)
     } finally {
       setBusy(false)
     }
@@ -805,6 +888,8 @@ function noResponseWarning(label: string) {
       setBatchAction(null)
       setComment('')
       showBatchResult(batchAction.mode === 'approve' ? '整批通过' : '整批回滚', res)
+      // 开着的详情来自同批时：重拉它里面的同批工单（它们不在当前列表里，load 刷不到）
+      if (detail?.batch_id === batchAction.batchId) setBatchItemsRefresh((n) => n + 1)
       void load()
     } catch (e) {
       // 后端用的是独立 ctx，浏览器超时 / 断网时语句仍会继续执行。
@@ -817,13 +902,16 @@ function noResponseWarning(label: string) {
           title: '没有得到执行结果',
           content: '等待后端响应超时或网络已断开，不代表没有执行。请刷新列表查看各工单的状态，不要立即重复提交。',
         })
+        void load()
       } else {
         message.error((e as Error).message)
         // 后端拒绝了（多半是状态已变化）：重新拉取批次，让弹窗里的状态跟上。
         // 只在用户没有关掉 / 切换弹窗时才做——闭包里的 batchAction 是发起请求时的值。
         if (batchActionRef.current?.batchId === batchAction.batchId) setBatchAction({ ...batchAction })
+        void load()
       }
-      void load()
+      // 语句可能已经在目标库跑过：开着的详情（含同批工单）要跟上
+      if (detail?.batch_id === batchAction.batchId) setBatchItemsRefresh((n) => n + 1)
     } finally {
       setBatchBusy(false)
     }
@@ -850,7 +938,11 @@ function noResponseWarning(label: string) {
     return m
   }
   const reviewRows = tab === 'review' && isDBA ? all : mine
-  const reviewPageRows = reviewRows.slice((allPage - 1) * PAGE_SIZE, allPage * PAGE_SIZE)
+  // 列表变短（整批通过后离开「待审批」）时 antd 会把显示页夹到最后一页但不回调 onChange，
+  // allPage 仍停在旧值；这里按同样的规则夹一次，切片与 pagination.current 用同一个页码
+  const maxPage = Math.max(1, Math.ceil(reviewRows.length / PAGE_SIZE))
+  const effectivePage = Math.min(allPage, maxPage)
+  const reviewPageRows = reviewRows.slice((effectivePage - 1) * PAGE_SIZE, effectivePage * PAGE_SIZE)
   const batchEntries = batchAgg(reviewPageRows)
   // 详情弹窗里的整批按钮看的是整批（不受状态筛选影响）：筛选「待审批」时已执行的入口行不在列表里，
   // 「整批回滚」在表格上完全不出现，只能靠这里。
@@ -951,6 +1043,22 @@ function noResponseWarning(label: string) {
               执行
             </Button>
           )}
+          {mode === 'review' && r.status === 'executing' && (
+            <Popconfirm
+              title="重置为待执行？"
+              description="仅在确认没有人在执行它时使用（语句跑完了、结果没记上）。它会回到「待执行」并带上「可能已经生效」的提示。"
+              onConfirm={() => void doRecover(r)}
+            >
+              <Button size="small" loading={busy}>
+                重置为待执行
+              </Button>
+            </Popconfirm>
+          )}
+          {mode === 'review' && canSkipRollback(r) && (
+            <Button size="small" onClick={() => { setSkipTarget(r); setSkipNote('') }}>
+              无需回滚
+            </Button>
+          )}
           {mode === 'review' && !r.batch_id && (r.status === 'executed' || r.status === 'rollback_failed' || (r.status === 'failed' && !!r.exec_unknown)) && (
             <Button
               size="small"
@@ -971,7 +1079,18 @@ function noResponseWarning(label: string) {
   const batchCols: ColumnsType<ChangeTicket> = [
     { title: '序号', dataIndex: 'seq', width: 60 },
     { title: '工单', dataIndex: 'id', width: 70 },
-    { title: '状态', dataIndex: 'status', width: 110, render: (v: ChangeTicketStatus, r) => statusTag(v, r.exec_unknown) },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: 150,
+      // 回滚失败 + 前向结果未定：多半是回滚语句本来就不适用，整批回滚会停在它这里
+      render: (v: ChangeTicketStatus, r) => (
+        <Space size={4}>
+          {statusTag(v, r.exec_unknown)}
+          {v === 'rollback_failed' && r.exec_unknown ? <Text type="secondary">前向结果未定</Text> : null}
+        </Space>
+      ),
+    },
     { title: '变更语句', dataIndex: 'sql_text', render: (v: string) => <pre style={{ ...preStyle, maxHeight: 100, padding: 6 }}>{v}</pre> },
     { title: '回滚语句', dataIndex: 'rollback_sql', render: (v: string) => <pre style={{ ...preStyle, maxHeight: 100, padding: 6 }}>{v}</pre> },
   ]
@@ -1021,6 +1140,7 @@ function noResponseWarning(label: string) {
               options={[
                 { value: 'pending', label: '待审批' },
                 { value: 'approved', label: '待执行' },
+                { value: 'executing', label: '执行中' },
                 { value: 'executed', label: '已执行' },
                 { value: 'failed', label: '执行失败' },
                 { value: 'rolled_back', label: '已回滚' },
@@ -1036,7 +1156,7 @@ function noResponseWarning(label: string) {
             dataSource={all}
             loading={loading}
             scroll={{ x: 1230 }}
-            pagination={{ pageSize: PAGE_SIZE, current: allPage, onChange: setAllPage }}
+            pagination={{ pageSize: PAGE_SIZE, current: effectivePage, onChange: setAllPage }}
           />
         </>
       )}
@@ -1056,6 +1176,59 @@ function noResponseWarning(label: string) {
             <SqlBlock title="变更语句" value={detail.sql_text} />
             <SqlBlock title="回滚语句" value={detail.rollback_sql} />
             {detail.review_comment ? <p>审批意见：{detail.review_comment}</p> : null}
+            {/* 没有 executed_at 却有 exec_error：重置 / 重启恢复时后端留的话——这条可能已经执行过 */}
+            {!detail.executed_at && detail.exec_error ? (
+              <Alert
+                style={{ marginTop: 8 }}
+                type="warning"
+                showIcon
+                message="这张工单可能已经执行过"
+                description={<pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{detail.exec_error}</pre>}
+              />
+            ) : null}
+            {isDBA && detail.status === 'executing' ? (
+              <Alert
+                style={{ marginTop: 8 }}
+                type="warning"
+                showIcon
+                message="停在「执行中」：执行、回滚与整批操作都会停在它这里。"
+                description="如果确认没有人在执行它（语句跑完了、结果没记上），可以把它重置为待执行，再先到目标库核实。"
+                action={
+                  <Popconfirm
+                    title="重置为待执行？"
+                    description="它会回到「待执行」并带上「可能已经生效」的提示。"
+                    onConfirm={() => void doRecover(detail)}
+                  >
+                    <Button size="small" loading={busy}>
+                      重置为待执行
+                    </Button>
+                  </Popconfirm>
+                }
+              />
+            ) : null}
+            {isDBA && canSkipRollback(detail) ? (
+              <Alert
+                style={{ marginTop: 8 }}
+                type="info"
+                showIcon
+                message="前向执行结果未定，回滚语句可能本来就不适用"
+                description="到目标库核实过、确认变更没有生效时，可以把它标记为「无需回滚」：工单记为已回滚，同批里排在前面的工单才能继续回滚。"
+                action={
+                  <Button size="small" onClick={() => { setSkipTarget(detail); setSkipNote('') }}>
+                    无需回滚
+                  </Button>
+                }
+              />
+            ) : null}
+            {detail.rollback_error?.startsWith('[无需回滚]') ? (
+              <Alert
+                style={{ marginTop: 8 }}
+                type="info"
+                showIcon
+                message="已由 DBA 核实：变更没有生效，无需回滚"
+                description={detail.rollback_error}
+              />
+            ) : null}
             {detail.executed_at ? (
               <Alert
                 type={detail.exec_unknown ? 'warning' : detail.exec_error ? 'error' : 'success'}
@@ -1068,7 +1241,7 @@ function noResponseWarning(label: string) {
                 description={detail.exec_error ? <pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{detail.exec_error}</pre> : undefined}
               />
             ) : null}
-            {detail.rollback_at ? (
+            {detail.rollback_at && !detail.rollback_error?.startsWith('[无需回滚]') ? (
               <Alert
                 style={{ marginTop: 8 }}
                 type={detail.rollback_error ? 'error' : 'success'}
@@ -1241,6 +1414,46 @@ function noResponseWarning(label: string) {
               placeholder={review.action === 'reject' ? '驳回原因（必填）' : '审批意见（可选）'}
               value={comment}
               onChange={(e) => setComment(e.target.value)}
+            />
+          </>
+        )}
+      </Modal>
+
+      {/* 无需回滚：不碰目标库，只改工单状态，用来解开「回滚语句不适用」卡住的批次 */}
+      <Modal
+        title={`标记无需回滚 · 工单 #${skipTarget?.id ?? ''}`}
+        open={!!skipTarget}
+        onCancel={() => setSkipTarget(null)}
+        onOk={doSkipRollback}
+        confirmLoading={busy}
+        okText="确认无需回滚"
+        okButtonProps={{ disabled: !skipNote.trim() }}
+        width={760}
+      >
+        {skipTarget && (
+          <>
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="这张工单的变更语句执行结果未定。只有在到目标库核实过、确认变更没有生效时才标记：工单会记为「已回滚」，但不会执行回滚语句。"
+            />
+            <SqlBlock title="变更语句（可能没有生效）" value={skipTarget.sql_text} />
+            <SqlBlock title="回滚语句（不会执行）" value={skipTarget.rollback_sql} />
+            {skipTarget.rollback_error ? (
+              <Alert
+                type="error"
+                style={{ marginBottom: 12 }}
+                showIcon
+                message="上次回滚失败"
+                description={<pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{skipTarget.rollback_error}</pre>}
+              />
+            ) : null}
+            <Input.TextArea
+              rows={3}
+              placeholder="核实说明（必填）：到目标库查了什么、为什么确认变更没有生效"
+              value={skipNote}
+              onChange={(e) => setSkipNote(e.target.value)}
             />
           </>
         )}
