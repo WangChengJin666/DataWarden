@@ -72,15 +72,18 @@ type ChangeTicketHandler struct {
 	ExecTimeout time.Duration
 }
 
-// changeStatementReq 是批次里的一条语句及其配对的回滚语句。
+// changeStatementReq 是批次里的一条变更语句。
+//
+// 回滚语句**不再由任何人填写**：平台按执行前采集的原值自动生成。
+// 接收端刻意保留 `rollback_sql` 字段并忽略它（不报错），是因为旧前端 / 脚本
+// 还会带这个字段——直接报「未知字段」会让那些调用方以为整个接口坏了。
 //
 // 刻意不加 binding tag：嵌套结构的校验错误只能退化成「请求参数不合法」
-// （见 publicFieldName），而「第 2 条缺少回滚语句」这种提示对用户才有用，
+// （见 publicFieldName），而「第 2 条语句为空」这种提示对用户才有用，
 // 所以逐条校验放在 Create 里手写。
 type changeStatementReq struct {
 	SQLText string `json:"sql_text"`
-	// RollbackSQL 选填：不传时由平台按执行前采集的原值自动生成。
-	// 传了就作为「申请人指定」的回滚语句——自动生成失败时（DDL / 无主键）用户必须传。
+	// Deprecated: 已忽略，回滚语句由平台生成。
 	RollbackSQL string `json:"rollback_sql"`
 }
 
@@ -89,8 +92,9 @@ type createChangeTicketReq struct {
 	Database     string `json:"database" binding:"required"`
 	Title        string `json:"title" binding:"required"`
 	Reason       string `json:"reason"`
-	// 单条写法（兼容旧前端）：sql_text / rollback_sql 直接给。
-	SQLText     string `json:"sql_text"`
+	// 单条写法（兼容旧前端）：sql_text 直接给。
+	SQLText string `json:"sql_text"`
+	// Deprecated: 已忽略，回滚语句由平台生成。
 	RollbackSQL string `json:"rollback_sql"`
 	// 批量写法：按执行顺序给出，每条配对自己的回滚语句。
 	// 拆分与排序在提交前由用户确认（前端完成），服务端不再拆分语句，
@@ -118,12 +122,9 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	// 归一成语句列表：单条写法等价于只有一个元素的批次。
 	// 两种写法同时给时直接拒：静默丢掉其中一半，会让申请人以为另一半天提交了。
 	if len(req.Statements) == 0 {
-		req.Statements = []changeStatementReq{{
-			SQLText:     strings.TrimSpace(req.SQLText),
-			RollbackSQL: strings.TrimSpace(req.RollbackSQL),
-		}}
-	} else if strings.TrimSpace(req.SQLText) != "" || strings.TrimSpace(req.RollbackSQL) != "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "sql_text / rollback_sql 与 statements 只能用一种写法"})
+		req.Statements = []changeStatementReq{{SQLText: strings.TrimSpace(req.SQLText)}}
+	} else if strings.TrimSpace(req.SQLText) != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "sql_text 与 statements 只能用一种写法"})
 		return
 	}
 	n := len(req.Statements)
@@ -152,7 +153,9 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 
 	for i, s := range req.Statements {
 		s.SQLText = strings.TrimSpace(s.SQLText)
-		s.RollbackSQL = strings.TrimSpace(s.RollbackSQL)
+		// 旧调用方带过来的回滚语句一律丢弃：回滚只能由平台按原值生成，
+		// 接受了它就会出现「平台以为能回滚、实际是别人随手写的一句话」。
+		s.RollbackSQL = ""
 		req.Statements[i] = s
 		// 逐条校验（放在取到数据源之后：`#` 是否算注释取决于方言）。第几条要报清楚：
 	// 审批人按条看，申请人也得知道改哪一条。
@@ -180,13 +183,6 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 			}
 			s.SQLText = normalized
 			req.Statements[i] = s
-		}
-		// 申请人填了回滚语句就一并校验；没填由下面自动生成（生成不了会要求补）。
-		if s.RollbackSQL != "" {
-			if err := changesvc.ValidateRollbackSQL(s.RollbackSQL, dialectOf(ds.Type)); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "回滚语句不合法：" + changeSQLErrorText(err, true)})
-				return
-			}
 		}
 	}
 
@@ -219,9 +215,12 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		return
 	}
 
-	// 逐条采集前置状态并生成回滚语句。生成不了（DDL / 无主键 / 命中行超限）时
-	// 必须由申请人手写：这里直接拒绝并说明原因，而不是等他提交上来一张
-	// 「点了回滚什么都不会发生」的工单。
+	// 逐条采集前置状态并生成回滚语句。生成不了就直接拒绝提交：
+	// 平台上每一张工单都必须能回滚，不允许存在「点回滚什么都不会发生」的工单。
+	// 拒绝的原因要具体——用户能改的是自己的语句，不是去补一句回滚。
+	//
+	// 每条都先验证「回滚能不能生成」，再落库：先建后补的话，
+	// 中途某条生成失败会留下半批工单。
 	target := changesvc.Target{DatasourceID: ds.ID, Type: ds.Type, Database: req.Database}
 	tickets := make([]model.ChangeTicket, 0, n)
 	for i, st := range req.Statements {
@@ -229,34 +228,29 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		if n > 1 {
 			prefix = fmt.Sprintf("第 %d 条：", i+1)
 		}
-		rollbackSQL, source, snap, warn := st.RollbackSQL, model.RollbackManual, (*changesvc.Snapshot)(nil), ""
-		if rollbackSQL == "" {
-			var gen string
-			snap, gen = h.Service.SnapshotChange(c.Request.Context(), target, &backend, st.SQLText)
-			if snap != nil {
-				warn = snap.Warning
-			}
-			rollbackSQL, source = gen, model.RollbackAuto
-			if gen == "" {
-				source = model.RollbackNone
-			}
-			// 「执行后才知道主键」的插入类变更允许先空着：执行成功会补上。
-			pending := source == model.RollbackNone && insertPendingRollback(ds.Type, st.SQLText)
-			if rollbackSQL == "" && !pending {
-				msg := prefix + "无法自动生成回滚语句，请手工填写 rollback_sql"
-				if warn != "" {
-					msg = prefix + warn + "。请手工填写后重试"
-				}
-				c.JSON(http.StatusBadRequest, gin.H{"error": msg})
-				return
-			}
+		snap, gen := h.Service.SnapshotChange(c.Request.Context(), target, &backend, st.SQLText)
+		source := model.RollbackAuto
+		if gen == "" {
+			source = model.RollbackNone
 		}
-		// 申请人自己写的回滚语句同样要过禁止关键字：DROP DATABASE / TRUNCATE 撤不回来
-		if source == model.RollbackManual {
-			if err := changesvc.ValidateRollbackSQL(rollbackSQL, dialectOf(ds.Type)); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "回滚语句不合法：" + changeSQLErrorText(err, true)})
-				return
+		// 「执行后才知道主键」的插入类变更允许先空着：执行成功会补上。
+		pending := source == model.RollbackNone && insertPendingRollback(ds.Type, st.SQLText)
+		if gen == "" && !pending {
+			msg := prefix + "这条变更无法生成回滚语句，不能提交"
+			if snap != nil && snap.Warning != "" {
+				msg = prefix + snap.Warning
 			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+			return
+		}
+		if pending && snap != nil && snap.Warning != "" {
+			// 能补回滚，但提交时看不到内容：把原因带到工单上，审批人要知道
+			// 「执行后才有回滚语句」而不是「这张工单回滚不了」。
+			snap.Warning = ""
+		}
+		rollbackSQL, warn := gen, ""
+		if snap != nil {
+			warn = snap.Warning
 		}
 		// 多张时标题带序号：列表里每张是独立一行，不带序号审批人分不清先后。
 		title := req.Title
@@ -360,13 +354,15 @@ func probeBackend(ctx context.Context, b changesvc.Backend) error {
 
 // insertPendingRollback 判断这条变更的回滚是否「要等执行后才能生成」。
 //
-//   - MySQL 的 INSERT：主键由 AUTO_INCREMENT 生成，执行后用会话变量能读回来；
-//   - MongoDB 的 insertOne / insertMany 且文档没自带 _id：同理；
-//   - 其余情况（PostgreSQL 的 INSERT 没有等价的会话变量）不在此列，
-//     自动生成不了就必须手写。
+// 只有 INSERT 会这样：撤回要做的事是「删掉这次插进去的行」，而主键由数据库生成，
+// 只有执行后才知道插了哪些。三种数据源都用各自的机制在提交时先记下起点：
+//
+//	MySQL      —— information_schema 的自增计数器（执行前）→ LAST_INSERT_ID（执行后）
+//	PostgreSQL —— pg_sequences 的序列值（执行前）→ currval / 区间（执行后）
+//	MongoDB    —— 文档自带 _id（提交时就已知，见 ParseMongoChange 的强制校验）
 func insertPendingRollback(t model.DatasourceType, sqlText string) bool {
 	switch t {
-	case model.TypeMySQL:
+	case model.TypeMySQL, model.TypePostgreSQL:
 		return changesvc.IsInsertStatement(sqlText)
 	case model.TypeMongoDB:
 		ch, err := adapter.ParseMongoChange(sqlText)
@@ -376,7 +372,8 @@ func insertPendingRollback(t model.DatasourceType, sqlText string) bool {
 		if ch.Op != adapter.MongoInsertOne && ch.Op != adapter.MongoInsertMany {
 			return false
 		}
-		return len(adapter.InsertedIDs(ch)) == 0
+		// 解析阶段已强制要求带 _id，但回滚语句仍要到执行后才有意义
+		return len(adapter.InsertedIDs(ch)) > 0
 	}
 	return false
 }
@@ -941,12 +938,12 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 				errText = fmt.Sprintf("[结果未定] 回滚语句执行超时或被取消，没有拿到目标库的结果，撤回可能已经生效，也可能没有。"+
 					"请先到目标库核实，再决定是否再次回滚；再次回滚会让回滚语句再执行一遍。\n%s", errText)
 			} else {
-				// 有自动回滚时引导「点回滚」；没有回滚语句（DDL / 需要手工补）时
+				// 有自动回滚时引导「点回滚」；没有回滚语句（例如执行前就失败的工单）时
 				// 不能让人去点一个不存在的东西，改成「到目标库核实后手工处理」。
 				hasRollback := strings.TrimSpace(t.RollbackSQL) != ""
 				hint := "如已生效且需要撤回，可对这张工单点「回滚」。"
 				if !hasRollback {
-					hint = "这张工单没有可执行的回滚语句（结构变更需手工处理），核实后请直接在目标库处理。"
+					hint = "这张工单没有可执行的回滚语句，核实后请直接在目标库处理。"
 				}
 				errText = fmt.Sprintf("[结果未定] 语句执行超时或被取消，没有拿到目标库的结果，改动可能已经生效"+
 					"（例如 MySQL 的 DDL 会隐式提交）。请到目标库核实；%s\n%s", hint, errText)

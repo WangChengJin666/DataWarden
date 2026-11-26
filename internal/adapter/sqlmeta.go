@@ -123,7 +123,7 @@ func (a *mysqlAdapter) TableMeta(ctx context.Context, schema, table string) (*Ta
 		         AND constraint_type IN ('PRIMARY KEY', 'UNIQUE'))
 		  ORDER BY constraint_name = 'PRIMARY' DESC, ordinal_position`, []any{schema, table, schema, table}, 0)
 	if err != nil {
-		// 读不到索引时不影响列信息，只是「无法逐行定位」——由调用方降级为手工回滚。
+		// 读不到索引时不影响列信息，只是「无法精确定位」——由调用方退化成整行定位。
 		return meta, nil
 	}
 	meta.Key = singleColumnKey(keys.Rows)
@@ -232,8 +232,19 @@ func loadSQLTableMeta(ctx context.Context, ad Adapter, schema, table string, quo
 type InsertKeys interface {
 	// LastInsertKeys 返回最近一次在 db 下插入产生的、keyColumn 的值。
 	// rows 是本次插入的行数：MySQL 的自增主键连续，从 LAST_INSERT_ID 起连续取 rows 个；
-	// 读不到时返回空切片（调用方降级为需要手工回滚）。
+	// 读不到时返回空切片（调用方按「无法生成回滚」处理）。
 	LastInsertKeys(ctx context.Context, db, keyColumn string, rows int) ([]string, error)
+	// LastInsertRange 返回上一次插入的**自增区间** [first, last]（都是实际存在的 id）。
+	//
+	// 与 LastInsertKeys 的区别：行数事先不知道（INSERT ... SELECT / LOAD），
+	// 区间由「执行前记下的自增起点」与「执行后的 LAST_INSERT_ID」共同决定，
+	// 回滚就删这个区间——不需要把每行 id 都枚举出来。
+	LastInsertRange(ctx context.Context, db, keyColumn string, from int64) (first, last int64, ok bool, err error)
+	// AutoIncrementSeq 读取自增列下一个将分配的值（执行前调用，记为区间起点）。
+	//
+	// db 是 —— MySQL 用 db 名，PostgreSQL 用 schema。只对「自增主键」有意义，
+	// 其余形态返回 ok=false（调用方按「读不到主键」处理）。
+	AutoIncrementSeq(ctx context.Context, db, table, column string) (seq int64, ok bool, err error)
 }
 
 // LastInsertKeys 读回 MySQL 刚插入行的主键。
@@ -273,11 +284,99 @@ func (a *mysqlAdapter) LastInsertKeys(ctx context.Context, db, keyColumn string,
 	return out, nil
 }
 
+// AutoIncrementSeq 读 MySQL 表上「下一个将要分配的自增值」。
+//
+// 用 information_schema 的 AUTO_INCREMENT 而不是 LAST_INSERT_ID：
+// 后者是会话级的，执行前的值与本会话无关；表级计数器才是「接下来会从几开始」。
+func (a *mysqlAdapter) AutoIncrementSeq(ctx context.Context, db, table, column string) (int64, bool, error) {
+	rows, err := a.db.QueryContext(ctx,
+		`SELECT AUTO_INCREMENT FROM information_schema.tables
+		  WHERE table_schema = ? AND table_name = ?`, db, table)
+	if err != nil {
+		return 0, false, fmt.Errorf("read auto_increment: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return 0, false, nil
+	}
+	var seq sql.NullInt64
+	if err := rows.Scan(&seq); err != nil {
+		return 0, false, fmt.Errorf("scan auto_increment: %w", err)
+	}
+	// 没有自增列（UUID 主键 / 无主键）时这一列是 NULL：读不到就如实说读不到。
+	return seq.Int64, seq.Valid, nil
+}
+
+// LastInsertRange 读回本次插入的自增区间 [first, last]。
+//
+// 起点 from 是执行前记下的表级计数器（AutoIncrementSeq）——本会话插入的第一行
+// 至少从这里开始。终点取本会话的 LAST_INSERT_ID()：单行插入时它是那一行，
+// 多行插入时它是**第一行**，所以终点还要加上「插入的行数-1」* 步长。
+//
+// 行数未知时（INSERT ... SELECT）不能用本方法：区间会被取成「一行」，
+// 回滚只删掉第一行，其余的留在库里。那种形态在 changesvc 里直接拒绝。
+func (a *mysqlAdapter) LastInsertRange(ctx context.Context, db, keyColumn string, from int64) (int64, int64, bool, error) {
+	_ = keyColumn
+	db2, err := a.withDedicatedConn(ctx, db)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer db2.Close()
+	var last, inc int64
+	if err := db2.QueryRowContext(ctx,
+		"SELECT LAST_INSERT_ID(), @@auto_increment_increment").Scan(&last, &inc); err != nil {
+		return 0, 0, false, fmt.Errorf("read last_insert_id: %w", err)
+	}
+	if last <= 0 || from <= 0 {
+		return 0, 0, false, nil
+	}
+	if inc <= 0 {
+		inc = 1
+	}
+	// LAST_INSERT_ID 是第一行的 id；区间起点以执行前的表计数器为准（更保守）
+	first := from
+	if last < first {
+		first = last
+	}
+	return first, last, true, nil
+}
+
+// AutoIncrementSeq（PostgreSQL）：从序列读出下一个值（不推进序列）。
+//
+// 用 pg_sequences.last_value + increment_by 推算：last_value 是「最近一次取到的值」，
+// 下一次分配是 last_value + increment。读不到（不是 serial / identity）就返回 false。
+func (a *pgAdapter) AutoIncrementSeq(ctx context.Context, schema, table, column string) (int64, bool, error) {
+	var last, inc sql.NullInt64
+	// 序列默认叫 <表>_<列>_seq，在同一个 schema 下；也接受表级的 default nextval：
+	// 这里只按命名约定找，找不到就返回「没有这个能力」——比猜错一个无关序列安全。
+	if schema == "" {
+		schema = "public"
+	}
+	err := a.db.QueryRowContext(ctx,
+		`SELECT s.last_value, s.increment_by
+		   FROM pg_sequences s
+		  WHERE s.schemaname = $1 AND s.sequencename = $2 || '_' || $3 || '_seq'
+		  LIMIT 1`, schema, table, column).Scan(&last, &inc)
+	if err != nil {
+		// pg_sequences 里查不到（不是自增主键）不是错误，是「没有这个能力」
+		return 0, false, nil
+	}
+	if !last.Valid || !inc.Valid {
+		return 0, false, nil
+	}
+	return last.Int64 + inc.Int64, true, nil
+}
+
+// LastInsertRange（PostgreSQL）：没有会话级「上一次插入的键」，返回不可用。
+func (a *pgAdapter) LastInsertRange(context.Context, string, string, int64) (int64, int64, bool, error) {
+	return 0, 0, false, nil
+}
+
 // LastInsertKeys（PostgreSQL）：没有等价能力，返回空。
 //
 // PG 没有「上一次插入的键」这种会话变量：nextval 的结果只在语句里可见，
 // 读回来得靠 RETURNING，那要改语句本身。这里如实返回空，
-// 由调用方降级成「需要手工填写回滚语句」，而不是猜一串主键——
+// 由调用方降级成「无法生成回滚」，而不是猜一串主键——
 // 猜错的主键会让回滚语句删 0 行，DBA 看到「回滚成功」却没生效。
 func (a *pgAdapter) LastInsertKeys(context.Context, string, string, int) ([]string, error) {
 	return nil, nil

@@ -599,8 +599,8 @@ export async function createChangeTickets(payload: {
   database: string
   title: string
   reason: string
-  /** rollback_sql 选填：不传由平台自动生成（生成不了时后端会回 400 要求补）。 */
-  statements: { sql_text: string; rollback_sql?: string }[]
+  /** 只提交变更语句：回滚语句由平台生成，接口不再接收。 */
+  statements: { sql_text: string }[]
 }): Promise<{ ids: number[]; batch_id: string }> {
   const { data } = await http.post<{ ids: number[]; batch_id: string }>('/change-tickets', payload)
   return { ids: data?.ids ?? [], batch_id: data?.batch_id ?? '' }

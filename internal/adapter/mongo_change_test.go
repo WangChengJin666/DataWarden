@@ -46,8 +46,11 @@ func TestParseMongoChange_Rejects(t *testing.T) {
 		{"db.users.aggregate([{\"$match\": {}}])", "只支持"},
 		{"db.users.bulkWrite([])", "只支持"},
 		{"db.users.dropDatabase()", "只支持"},
-		{"db.users.deleteMany({})", "缺少查询条件"},
-		{"db.users.updateMany()", "缺少查询条件"},
+		{"db.users.deleteMany({})", "必须带查询条件"},
+		{"db.users.updateMany()", "必须带查询条件"},
+		// 插入不带 _id：平台读不回本次插入的 id，回滚无从定位
+		{"db.users.insertOne({\"a\": 1})", "必须显式写 _id"},
+		{"db.users.insertMany([{\"_id\": 1}, {\"a\": 2}])", "必须显式写 _id"},
 		{"db.users.updateOne({\"_id\": 1})", "第二个参数"},
 		{"db.users.updateOne({\"_id\": 1}, {\"$set\": })", "不合法"},
 		{"db.users.insertMany([])", "不能为空"},
@@ -73,12 +76,9 @@ func TestInsertedIDs(t *testing.T) {
 		t.Fatalf("ids = %v", ids)
 	}
 
-	ch, err = ParseMongoChange(`db.users.insertMany([{"_id": 1}, {"a": 2}])`)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if ids := InsertedIDs(ch); len(ids) != 0 {
-		t.Fatalf("缺 _id 时不能拿一半的 id 去生成回滚，got %v", ids)
+	// 缺 _id 的写法在解析阶段就会被拒（见 TestParseMongoChange_Rejects）
+	if _, err := ParseMongoChange(`db.users.insertMany([{"_id": 1}, {"a": 2}])`); err == nil {
+		t.Fatal("insertMany 里有文档缺 _id 必须被拒绝")
 	}
 }
 

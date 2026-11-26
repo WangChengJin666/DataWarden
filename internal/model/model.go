@@ -395,7 +395,8 @@ const (
 const (
 	// RollbackAuto 表示由平台按执行前采集的原值自动生成。
 	RollbackAuto = "auto"
-	// RollbackManual 表示由申请人或 DBA 手工填写。
+	// RollbackManual 表示手工填写——**仅历史数据**：回滚语句现在一律由平台生成，
+	// 接口已不再接收用户输入，保留这个取值是为了正确展示旧工单。
 	RollbackManual = "manual"
 	// RollbackNone 表示当前没有回滚语句（DDL，或 INSERT 要等执行后才知道主键）。
 	RollbackNone = "none"
@@ -414,7 +415,7 @@ func (s ChangeTicketStatus) Valid() bool {
 // ChangeTicket 是一张数据更新工单：审批通过后自动执行的变更语句。
 //
 // 一张工单**一条语句**。回滚语句由平台在执行前采集原值后自动生成
-// （申请人可以覆盖），生成不了时（DDL / 无主键的表）才要求手工填写。
+// 一律由平台生成，不接受人工输入；生成不了的语句在提交时被拒绝。
 // 一次提交多条语句时拆成一个批次（BatchID 相同、Seq 递增）：
 // 每张各自审批与执行，但执行必须按序——前一张没执行成功，后一张不能执行。
 // 执行结果与回滚结果直接落在各自的列上：一个工单最多执行一次、回滚一次，
@@ -436,8 +437,8 @@ type ChangeTicket struct {
 	Reason       string             `json:"reason"`
 	SQLText      string             `json:"sql_text"`
 	RollbackSQL  string             `json:"rollback_sql"`
-	// RollbackSource 说明回滚语句从哪来：auto（平台自动生成）/ manual（手工填写）/
-	// none（暂无，例如 DDL 或 INSERT 要等执行后才知道主键）。
+	// RollbackSource 说明回滚语句从哪来：auto（平台自动生成）/ none（暂无，
+	// 例如 INSERT 要等执行后才知道主键）/ manual（历史数据）。
 	RollbackSource string `json:"rollback_source"`
 	// RollbackWarning 说明为什么没有自动生成回滚（DDL / 无主键 / 命中行超限）。
 	// 前端在提交页与详情里展示，告诉用户「这条需要你手写」。

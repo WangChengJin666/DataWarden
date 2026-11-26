@@ -209,7 +209,7 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 		if len(ids) == 0 {
 			// 文档没自带 _id：本次插入的 id 读不回来（驱动不回给后续查询），
 			// 如实告警而不是拿「最近插入的文档」去猜。
-			out.RollbackWarning = "插入的文档由数据库生成 _id，平台无法逐条确认本次插入了哪些，需要手工编写回滚语句"
+			out.RollbackWarning = "插入的文档没有显式 _id，平台无法确认本次插入了哪几条（提交时应显式写 _id）"
 			return out
 		}
 		if snap == nil || snap.Mongo == nil {
@@ -232,37 +232,79 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 			meta = snap.MetaFor()
 		}
 		p, perr := parseChangeSQL(sqlText)
-		if perr == nil && p.Action == actInsert && meta != nil {
-			if keys, err := readInsertedKeys(ctx, b.SQL, meta.Schema, meta, out.Affected); err == nil && len(keys) > 0 {
-				// 快照可能在提交时不存在（读不到表结构）：这里补一个最小可用结构。
+		if perr == nil && p.Action == actInsert {
+			if meta == nil && snap != nil {
+				return out
+			}
+			hint := "这条 INSERT 的主键不是自增列（无法在执行后推出插入了哪些行），请改成先 SELECT 出主键再按主键插入"
+			if keys, err := readInsertedKeys(ctx, b.SQL, meta, snap, out.Affected); err == nil && len(keys) > 0 {
 				if snap == nil {
 					snap = &Snapshot{Kind: "sql"}
 				}
 				snap.StoredMeta = storeMeta(meta, dialectOfTable(meta))
+				snap.Locator = p.locate(meta)
 				snap.InsertedKeys = keys
 				if rb := BuildSQLRollback(p, snap); rb != "" {
 					out.RollbackSQL = rb
 					out.RollbackWarning = ""
+					return out
 				}
-			} else {
-				// 读不回主键（表的键由数据库生成且无法回读，或这张表根本没有主键）：
-				// 如实说「没有自动回滚」，而不是留一句「等等就有」。
-				if out.RollbackWarning == "" {
-					out.RollbackWarning = "这条 INSERT 的主键由数据库生成，平台读不回具体的行，需要手工填写回滚语句"
-				}
+			} else if err != nil && errors.Is(err, errSeqUnavailable) {
+				hint = "这条 INSERT 影响的行数无法预先确定（INSERT ... SELECT）且主键不是自增列，" +
+					"平台无法确定插入了哪些行，请拆成「先查出主键，再按主键插入」两条工单"
 			}
+			out.RollbackWarning = hint
 		}
 	}
 	return out
 }
 
-// readInsertedKeys 读回 INSERT 生成的主键（目前只有 MySQL 支持）。
-func readInsertedKeys(ctx context.Context, ad adapter.Adapter, schema string, meta *adapter.TableMeta, rows int64) ([]string, error) {
-	ik, ok := ad.(adapter.InsertKeys)
-	if !ok || rows <= 0 || len(meta.Key) != 1 {
-		return nil, errors.New("inserted keys are not readable on this datasource")
+// errSeqUnavailable 表示读不到自增序列（主键不是自增列，或数据源不支持）。
+var errSeqUnavailable = errors.New("auto increment sequence is not available")
+
+// readInsertedKeys 读回 INSERT 插进来的主键。
+//
+// 两条路径：
+//   - 行数已知（普通 INSERT ... VALUES）：LAST_INSERT_ID 起连续 rows 个；
+//   - 行数未知（INSERT ... SELECT）：执行前记下的自增起点 → 执行后的 LAST_INSERT_ID，
+//     这个区间就是本次插入的 id（区间法，不需要枚举）。
+func readInsertedKeys(ctx context.Context, ad adapter.Adapter, meta *adapter.TableMeta, snap *Snapshot, rows int64) ([]string, error) {
+	if meta == nil || len(meta.Key) != 1 {
+		return nil, errSeqUnavailable
 	}
-	return ik.LastInsertKeys(ctx, schema, meta.Key[0], int(rows))
+	ik, ok := ad.(adapter.InsertKeys)
+	if !ok {
+		return nil, errSeqUnavailable
+	}
+	if rows >= 0 && snap != nil && snap.SeqFrom == 0 {
+		// 没有执行前的起点：只能退化成「从 LAST_INSERT_ID 起数 rows 个」
+		if rows > 0 {
+			return ik.LastInsertKeys(ctx, meta.Schema, meta.Key[0], int(rows))
+		}
+		return nil, errSeqUnavailable
+	}
+	from := int64(0)
+	if snap != nil {
+		from = snap.SeqFrom
+	}
+	if from == 0 {
+		return nil, errSeqUnavailable
+	}
+	first, last, ok2, err := ik.LastInsertRange(ctx, meta.Schema, meta.Key[0], from)
+	if err != nil {
+		return nil, err
+	}
+	if !ok2 {
+		return nil, errSeqUnavailable
+	}
+	if snap != nil {
+		snap.SeqFrom, snap.SeqTo = first, last
+	}
+	out := make([]string, 0, last-first+1)
+	for id := first; id <= last; id++ {
+		out = append(out, fmt.Sprint(id))
+	}
+	return out, nil
 }
 
 // ExecuteRaw 只把语句发到目标库，不做任何回滚推导。

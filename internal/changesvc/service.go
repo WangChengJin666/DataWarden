@@ -43,15 +43,15 @@ func (e *MultiStatementError) Error() string {
 // DROP SCHEMA / TRUNCATE 一旦执行，行级快照再全也补不回来（表已经没了），
 // 「可回滚」对它们就是空话。
 //
-// 注意：其他 DDL（ALTER TABLE ... / CREATE INDEX 等）仍然放行。它们的回滚
-// 不自动生成（结构变更无法从语句推导撤销语句），提交时要求申请人手写，
-// 但至少是「人审过、写得出来」的——这与 DROP TABLE 的「根本不可恢复」不同。
+// 结构变更（ALTER TABLE / CREATE INDEX 等）不在此列：它们没有 DROP TABLE 那种
+// 「删了就没了」的后果，但平台生成不了撤销语句（结构无法从语句反推），
+// 所以在提交阶段另有一道闸——见 SnapshotSQL 对 DDL 的处理。
 var forwardDenied = []string{"DROP TABLE", "DROP DATABASE", "DROP SCHEMA", "TRUNCATE"}
 
 // rollbackDenied 是回滚语句禁止出现的起始关键字。
 //
-// 比前向语句少一个 DROP TABLE：CREATE TABLE 的回滚只能是 DROP TABLE，
-// 禁了它，建表类工单就没有合法的回滚语句可写。
+// 比前向语句少一个 DROP TABLE：建表类工单的回滚在语义上可能就是 DROP TABLE
+// （虽然现在不自动生成 DDL 的回滚，这条规则留给历史数据与手工排查时复用）。
 var rollbackDenied = []string{"DROP DATABASE", "DROP SCHEMA", "TRUNCATE"}
 
 // Dialect 是语句所属的方言，决定哪些语法被识别。目前只有一处差异：`#` 行注释。
@@ -76,7 +76,12 @@ func ValidateChangeSQL(sql string, d Dialect) error {
 	return nil
 }
 
-// ValidateRollbackSQL 校验申请人填写的回滚语句。
+// ValidateRollbackSQL 校验一条回滚语句的形态。
+//
+// 回滚语句已不再由用户填写（一律由平台生成），所以**生产代码里没有调用方**：
+// 平台自己生成的语句天然满足规则。保留它是为了两件事——
+// 历史工单里存着人工写的回滚语句，排查时需要同一套判据；
+// 以及将来若要放开「DBA 在执行前补写回滚」，闸门已经在这里。
 func ValidateRollbackSQL(sql string, d Dialect) error {
 	return validate(sql, rollbackDenied, d)
 }

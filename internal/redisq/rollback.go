@@ -78,6 +78,9 @@ func (c *Client) SnapshotKeys(ctx context.Context, keys []string) ([]RedisSnapsh
 
 // Snapshot 采集单个 key 的前置状态。
 func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error) {
+	if c == nil || c.rdb == nil {
+		return RedisSnapshot{}, fmt.Errorf("redis connection is not configured")
+	}
 	s := RedisSnapshot{Key: key, Type: "none"}
 	typ, err := c.Read(ctx, "TYPE", key)
 	if err != nil {
@@ -278,7 +281,8 @@ func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
 	}
 	plan := RollbackPlan{Commands: cmds}
 	if len(warn) > 0 {
-		plan.Warning = "以下内容无法自动生成回滚：" + strings.Join(warn, "、") + "。请手工编写回滚命令"
+		plan.Warning = "以下内容无法自动生成回滚：" + strings.Join(warn, "、") +
+			"。请把这几条命令拆到单独的工单，或改用能还原的类型/命令"
 	}
 	return plan
 }

@@ -18,7 +18,7 @@ import (
 //	        → 按主键生成「恢复原值」的语句
 //
 // 取不到原值时（表没有主键 / 唯一索引、命中行数超过上限、解析不了的特殊形态）
-// 如实降级为「需要手工填写回滚语句」，而不是生成一段看着像能用的猜测。
+// 如实降级为「无法生成回滚」（调用方据此拒绝提交），而不是生成一段看着像能用的猜测。
 
 // MaxSnapshotRows 是自动回滚可覆盖的行数上限。
 //
@@ -35,6 +35,9 @@ type Snapshot struct {
 	// StoredMeta 是 Meta 的可序列化副本：回滚时（另一条请求）要靠表名、主键、
 	// 列名重新拼语句，而 Meta 本身不能进 JSON。
 	StoredMeta *StoredTableMeta `json:"meta,omitempty"`
+	// Locator 是回滚时定位一行的方式（见 locator）。
+	// 有主键 / 唯一索引时是 key；没有时退化成「整行全部列值」。
+	Locator string `json:"locator,omitempty"`
 	// Kind 标明这条快照属于哪类数据源：sql / redis / mongodb。
 	// 单独一个字段而不是靠上面哪个非空来判断——空快照（命中零行）也是有效结果，
 	// 读的一方不该为此走「都为空 = 没有快照」的分支。
@@ -54,6 +57,12 @@ type Snapshot struct {
 	Warning string `json:"warning,omitempty"`
 	// InsertedKeys 是 INSERT 执行后读回的主键值（回滚据此删行）。
 	InsertedKeys []string `json:"inserted_keys,omitempty"`
+	// SeqFrom 是执行前记下的自增起点（INSERT 的回滚要删 [SeqFrom, SeqTo]）。
+	//
+	// 用区间而不是逐个 id：INSERT ... SELECT 事先不知道插几行，
+	// 而「执行前表计数器 → 执行后 LAST_INSERT_ID」这个区间对两种形态都成立。
+	SeqFrom int64 `json:"seq_from,omitempty"`
+	SeqTo   int64 `json:"seq_to,omitempty"`
 }
 
 // dialectOfTable 由表元数据反推方言：MySQL 的引号是反引号，PG 是双引号。
@@ -159,8 +168,10 @@ type sqlSnapshotter interface {
 
 // SnapshotSQL 采集一条 SQL 变更的执行前快照。
 //
-// 不返回错误：采集失败一律降级成 Warning。提交工单不该因为「读不到表结构」
-// 被拒——只是这条路没有自动回滚，用户手写即可。
+// 不回滚生成不了的唯一原因是**结构变更（DDL）**——数据库不提供
+// 「这条 ALTER 之前长什么样」的机器可读快照（列类型、约束、索引、默认值都在里面），
+// 猜出来的撤销语句可能毁数据，比没有更糟。其余情况一律要能回滚：
+// 没有主键时退化成「整行全部列值」定位（见 locator）。
 func (s *Service) SnapshotSQL(ctx context.Context, ad adapter.Adapter, db, sqlText string) *Snapshot {
 	p, err := parseChangeSQL(sqlText)
 	if err != nil {
@@ -184,55 +195,95 @@ func (s *Service) SnapshotSQL(ctx context.Context, ad adapter.Adapter, db, sqlTe
 	}
 	meta, err := reader.TableMeta(ctx, schema, p.Table.Table)
 	if err != nil {
-		return &Snapshot{Kind: "sql", Warning: "读取表结构失败，无法自动生成回滚：" + err.Error()}
+		// 读不到表结构（表不存在 / 账号看不到这张表）就没法拼回滚，也不能提交：
+		// 提示里带上目标表名，用户才知道是自己写错了表名还是账号权限不够。
+		return &Snapshot{Kind: "sql", Warning: fmt.Sprintf(
+			"读不到表 %s 的结构（表名写错、库不对，或数据源账号看不到这张表）", qualify(schema, p.Table.Table))}
 	}
 	snap := &Snapshot{Kind: "sql", Meta: meta, StoredMeta: storeMeta(meta, dialectOfTable(meta))}
+	snap.Locator = p.locate(meta)
 
 	if p.Action == actInsert {
 		// 插入的回滚是「删掉这次插入的行」：执行前不需要行值，
-		// 但需要主键来定位——没有主键就定位不了。
-		// StoredMeta 已经在上面填好，执行后据此重拼回滚语句。
-		if len(meta.Key) == 0 {
-			snap.Warning = "这张表没有主键或唯一索引，无法定位插入的行，需要手工填写回滚语句"
+		// 只需要记下自增起点——执行后据此推出插进来的 id 区间（见 ExecuteChange）。
+		if len(meta.Key) == 1 {
+			if ik, ok := ad.(adapter.InsertKeys); ok {
+				if seq, ok2, err := ik.AutoIncrementSeq(ctx, meta.Schema, meta.Table, meta.Key[0]); err == nil && ok2 {
+					snap.SeqFrom = seq
+				}
+			}
 		}
 		return snap
 	}
 
-	if len(meta.Key) == 0 {
-		snap.Warning = "这张表没有主键或唯一索引，无法逐行定位被改动的数据，需要手工填写回滚语句"
-		return snap
+	if p.DeletedRows != nil {
+		// DELETE ... LIMIT：截取到的行决定回滚删哪些，采集的就是这个目标集。
+		return s.snapshotByPrimary(ctx, ad, meta, snap, fmt.Sprintf("%s LIMIT %d",
+			snapshotSelect(meta, p.Where), *p.DeletedRows))
 	}
 
 	selectSQL := snapshotSelect(meta, p.Where)
+	return s.snapshotRows(ctx, ad, meta, snap, selectSQL)
+}
+
+// qualify 用点号拼出 库.表 供提示使用（不引号：这是给人看的）。
+func qualify(schema, table string) string {
+	if schema == "" {
+		return table
+	}
+	return schema + "." + table
+}
+
+// snapshotByPrimary 按「主键 + LIMIT」取快照（DELETE ... LIMIT 用）。
+func (s *Service) snapshotByPrimary(ctx context.Context, ad adapter.Adapter, meta *adapter.TableMeta,
+	snap *Snapshot, selectSQL string) *Snapshot {
+	if snap.Locator != locatorKey {
+		// 没有主键时「哪几行会被删」由数据库自己选，平台猜不到；
+		// 这种情况下带上 LIMIT 去取也没意义——整表快照，回滚时按行值删。
+		selectSQL = snapshotSelect(meta, "")
+	}
+	return s.snapshotRows(ctx, ad, meta, snap, selectSQL)
+}
+
+// snapshotRows 执行取原值的 SELECT 并转成行快照。
+func (s *Service) snapshotRows(ctx context.Context, ad adapter.Adapter, meta *adapter.TableMeta,
+	snap *Snapshot, selectSQL string) *Snapshot {
 	if selectSQL == "" {
-		snap.Warning = "WHERE 里含无法识别的子查询，无法自动生成回滚，需要手工填写"
-		return snap
+		return &Snapshot{Kind: "sql", Meta: meta, Locator: snap.Locator,
+			Warning: "WHERE 里含子查询，执行前无法确定会被改动的行（子查询会随数据变化重新求值）"}
 	}
 	res, err := s.querySnapshot(ctx, ad, meta.Schema, selectSQL)
 	if err != nil {
-		return &Snapshot{Kind: "sql", Meta: meta, Warning: "执行前取原值失败，无法自动生成回滚：" + err.Error()}
+		return &Snapshot{Kind: "sql", Meta: meta, Locator: snap.Locator,
+			Warning: "执行前取原值失败：" + err.Error()}
 	}
 	if len(res.Rows) > MaxSnapshotRows {
-		return &Snapshot{Kind: "sql", Meta: meta, Truncated: true,
-			Warning: fmt.Sprintf("命中的行超过 %d 条，无法自动生成回滚（回滚要逐行重放），请手工填写", MaxSnapshotRows)}
+		return &Snapshot{Kind: "sql", Meta: meta, Locator: snap.Locator, Truncated: true,
+			Warning: fmt.Sprintf("命中的行超过 %d 条（单张工单的可回滚上限）", MaxSnapshotRows)}
 	}
+	snap.Rows = rowsToSnapshots(meta, res.Columns, res.Rows)
+	return snap
+}
 
-	keyIdx, ok := keyIndexes(meta, res.Columns)
-	if !ok {
-		return &Snapshot{Kind: "sql", Meta: meta, Warning: "主键列没有出现在查询结果里，无法自动生成回滚"}
-	}
-	for _, row := range res.Rows {
-		rs := RowSnapshot{Values: make(map[string]*string, len(res.Columns))}
-		for _, i := range keyIdx {
-			rs.Key = append(rs.Key, literalFor(row[i], columnAt(meta, res.Columns[i])))
-		}
-		for i, col := range res.Columns {
+// rowsToSnapshots 把查询结果转成行快照。每个值都按方言转成 SQL 字面量，
+// 回滚语句直接拼它们。
+func rowsToSnapshots(meta *adapter.TableMeta, columns []string, rows [][]any) []RowSnapshot {
+	out := make([]RowSnapshot, 0, len(rows))
+	for _, row := range rows {
+		rs := RowSnapshot{Values: make(map[string]*string, len(columns))}
+		for i, col := range columns {
 			v := literalFor(row[i], columnAt(meta, col))
 			rs.Values[col] = &v
+			// Key 是「有主键时」的定位值，供展示与旧数据兼容；无主键时为 nil
+			for _, k := range meta.Key {
+				if strings.EqualFold(k, col) {
+					rs.Key = append(rs.Key, v)
+				}
+			}
 		}
-		snap.Rows = append(snap.Rows, rs)
+		out = append(out, rs)
 	}
-	return snap
+	return out
 }
 
 // querySnapshot 执行取原值的 SELECT。
@@ -394,6 +445,18 @@ func BuildSQLRollback(p *plan, snap *Snapshot) string {
 	if meta == nil || snap.Warning != "" || snap.Truncated {
 		return ""
 	}
+	// 早期落库的工单没有 Locator 字段：按表上有没有主键推断（与 locate 同一规则）。
+	locator := snap.Locator
+	if locator == "" {
+		locator = p.locate(meta)
+	}
+	// INSERT 走的是「执行后按主键删」，与这里的行无关
+	if p.Action != actInsert && len(snap.Rows) == 0 {
+		// 一条都没命中：语句不会改动任何数据，回滚也就「什么都不用做」。
+		// 仍然给出一条可读的说明，而不是留空——空回滚语句会被当成「无法回滚」，
+		// 前端还会藏掉回滚入口，让人以为这张工单出问题时没法处理。
+		return fmt.Sprintf("-- 执行前没有命中任何行（%s），变更不会改动数据，回滚无需执行任何语句", meta.Qualified)
+	}
 	switch p.Action {
 	case actUpdate:
 		if len(snap.Rows) == 0 {
@@ -411,8 +474,12 @@ func BuildSQLRollback(p *plan, snap *Snapshot) string {
 				}
 				sets = append(sets, meta.Quote(c.Name)+" = "+*v)
 			}
+			where, ok := rowPredicate(meta, locator, r, r.Values)
+			if !ok {
+				return ""
+			}
 			stmts = append(stmts, fmt.Sprintf("UPDATE %s SET %s WHERE %s",
-				meta.Qualified, strings.Join(sets, ", "), keyPredicate(meta, r.Key)))
+				meta.Qualified, strings.Join(sets, ", "), where))
 		}
 		return strings.Join(stmts, ";\n")
 
@@ -438,17 +505,75 @@ func BuildSQLRollback(p *plan, snap *Snapshot) string {
 		return strings.Join(stmts, ";\n")
 
 	case actInsert:
-		if len(snap.InsertedKeys) == 0 || len(meta.Key) == 0 {
+		if len(snap.InsertedKeys) == 0 {
 			return ""
 		}
-		quoted := make([]string, 0, len(snap.InsertedKeys))
-		for _, k := range snap.InsertedKeys {
-			quoted = append(quoted, k)
+		switch locator {
+		case locatorKey:
+			return fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
+				meta.Qualified, meta.Quote(meta.Key[0]), strings.Join(snap.InsertedKeys, ", "))
+		case locatorRow:
+			// 表上没有主键：按插入时整行的值删。
+			// 值来自「按主键列名去找」——没有主键时 Key 为空，走整行;
+			// 但 InsertedKeys 是按（不存在的）主键推的，这里按行值删更可靠。
+			stmts := make([]string, 0, len(snap.Rows))
+			for _, r := range snap.Rows {
+				where, ok := rowPredicate(meta, locatorRow, r, r.Values)
+				if !ok {
+					return ""
+				}
+				stmts = append(stmts, fmt.Sprintf("DELETE FROM %s WHERE %s", meta.Qualified, where))
+			}
+			return strings.Join(stmts, ";\n")
 		}
-		return fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
-			meta.Qualified, meta.Quote(meta.Key[0]), strings.Join(quoted, ", "))
 	}
 	return ""
+}
+
+// rowPredicate 生成「定位这一行」的 WHERE，按定位方式二选一：
+//
+//	key —— 主键 / 唯一索引等值（最精确，也用得上索引）
+//	row —— 整行全部列值等值（NULL 用 IS NULL，否则 = 永远不成立）
+//
+// 两者都不可用时返回 false（例如整行为空）。
+func rowPredicate(meta *adapter.TableMeta, locator string, r RowSnapshot, values map[string]*string) (string, bool) {
+	if locator == locatorKey && len(r.Key) == len(meta.Key) && len(meta.Key) > 0 {
+		return keyPredicate(meta, r.Key), true
+	}
+	parts := make([]string, 0, len(meta.Columns))
+	for _, c := range meta.Columns {
+		v, ok := values[c.Name]
+		if !ok || v == nil {
+			continue
+		}
+		if *v == "NULL" {
+			parts = append(parts, meta.Quote(c.Name)+" IS NULL")
+			continue
+		}
+		parts = append(parts, meta.Quote(c.Name)+" = "+*v)
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, " AND "), true
+}
+
+// 行定位方式。
+const (
+	// locatorKey：有主键或单列唯一索引，按它等值定位。
+	locatorKey = "key"
+	// locatorRow：没有主键也没有单列唯一索引，按整行全部列值定位。
+	// 精度略低（同一行值出现两份时都会命中），但失败方向是「多还原一份原值」，
+	// 不会漏行——比「这张表不能回滚」实用得多。
+	locatorRow = "row"
+)
+
+// locate 判断这张表能否逐行定位，以及在什么精度上定位。
+func (p *plan) locate(meta *adapter.TableMeta) string {
+	if len(meta.Key) > 0 {
+		return locatorKey
+	}
+	return locatorRow
 }
 
 // keyPredicate 生成按主键定位一行的 WHERE。

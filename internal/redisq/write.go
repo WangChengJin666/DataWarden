@@ -42,9 +42,11 @@ type RedisCommand struct {
 
 // redisWriteCommands 是变更工单允许执行的命令白名单。
 //
-// 只收「能确定改了什么」的命令：它们的回滚都能从执行前采集的前置状态推导出来
-// （见 redisRollback）。EXPIRE / RENAME / MOVE 这类改元信息或跨 key 搬动的命令
-// 不收：回滚需要额外记录原 TTL 或原 key，收益远小于风险。
+// 只收「改哪个 key 一眼可见」的命令：回滚靠执行前对**这些 key** 采集快照、
+// 执行后重建原值（见 rollback.go）。所以「一次改多个 key」的命令全部不收：
+// MSET 的 key 与值交错出现，容易只记到一半；SORT ... STORE 的目标 key 在选项里，
+// 解析错一位回滚就会漏掉一个 key——漏掉的表现是「回滚成功但那些 key 还是新值」，
+// 比直接拒绝危险得多。
 var redisWriteCommands = map[string]bool{
 	"SET":       true, // SET key value [EX/PX/SET]：恢复成原值 + 原 TTL
 	"SETEX":     true,
@@ -81,6 +83,20 @@ var redisWriteCommands = map[string]bool{
 	"EXPIREAT":  true,
 	"PEXPIRE":   true,
 	"PEXPIREAT": true,
+}
+
+// redisMultiKeyCommands 是「一次写多个 key」的命令：白名单里不收，
+// 这里单独列出来只为给出可读的提示（用户会想到用 MSET 批量写）。
+var redisMultiKeyCommands = map[string]string{
+	"MSET":     "MSET 一次写多个 key，回滚清单容易漏掉其中的 key。请拆成多条 SET",
+	"MSETNX":   "MSETNX 一次写多个 key，回滚清单容易漏掉其中的 key。请拆成多条 SETNX",
+	"BITOP":    "BITOP 会写入目标 key 且源 key 与目标 key 交错，回滚容易漏。请拆成 GET + SETBIT 类操作",
+	"PFMERGE":  "PFMERGE 会写入目标 key，且 HyperLogLog 不支持快照还原",
+	"PFADD":    "HyperLogLog 不支持快照还原（内部结构不可读回），无法回滚",
+	"SETBIT":   "位图不支持快照还原（整段二进制不可读回），请改用 SET 写入完整值",
+	"SETRANGE": "SETRANGE 只改一段字节，快照无法精确还原被改的范围",
+	"COPY":     "COPY 与目标 key 的交错无法从命令本身判定，请改用 SET 写目标",
+	"SORT":     "SORT 带 STORE 会写入目标 key，请直接写目标 key",
 }
 
 // redisForbiddenCommands 是即便在白名单里也一律拒绝的命令。
@@ -134,6 +150,9 @@ func ParseRedisScript(script string) ([]RedisCommand, error) {
 		name := strings.ToUpper(args[0])
 		if redisForbiddenCommands[name] {
 			return nil, fmt.Errorf("%w: %s 会清空数据或修改服务配置，不允许出现在变更工单里", ErrForbiddenCommand, name)
+		}
+		if reason, multi := redisMultiKeyCommands[name]; multi {
+			return nil, fmt.Errorf("%w: %s", ErrWriteUnsupported, reason)
 		}
 		if redisReadOnlyCommands[name] {
 			return nil, fmt.Errorf("%w: %s 是只读命令，变更工单只能写 SET / HSET / DEL 这类修改命令", ErrWriteUnsupported, name)
@@ -439,6 +458,11 @@ var queryCommands = map[string]bool{
 
 // Read 执行一条只读探测命令（仅供执行前采集前置状态，不接受用户输入的命令名）。
 func (c *Client) Read(ctx context.Context, name string, args ...string) (any, error) {
+	if c == nil || c.rdb == nil {
+		// 连接没装配（测试替身 / 配置缺失）：不能在这里 panic，
+		// 由调用方按「读不到原值」处理（见 redisq.Snapshot）。
+		return nil, fmt.Errorf("redis connection is not configured")
+	}
 	n := strings.ToUpper(name)
 	if !queryCommands[n] {
 		return nil, fmt.Errorf("read: command %s is not allowed", n)

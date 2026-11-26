@@ -26,9 +26,13 @@ import (
 // 每个文档的「原样」由执行前采集（见 mongochangesvc），回滚据此生成：
 // 更新 / 删除的文档按 _id 整套恢复，插入的按 _id 删除，drop 的按原内容重建。
 //
-// 不支持 aggregate 里带 $merge / $out、批量写命令（bulkWrite）、replaceOne：
-// 它们的回滚需要额外语义（$out 会清空目标集合、bulkWrite 是多操作混合），
-// 而收益远小于「回滚看似有、实际撤不干净」的风险。
+// 不支持 aggregate 里带 $merge / $out、批量写命令（bulkWrite）、空条件的
+// updateMany / deleteMany：它们的回滚要么无从谈起（$out 会清空目标集合、
+// bulkWrite 是多操作混合），要么需要逐条恢复上千条文档（超出快照上限）。
+// 这些形态在提交时就被拒绝，而不是留一张「回滚不了」的工单。
+//
+// 插入的文档**必须自带 _id**：MongoDB 的 _id 由驱动生成，插入后平台读不回来
+// （不像 SQL 的自增主键有会话变量），回滚就无从定位。提交时直接拒绝并提示。
 
 // 变更链路（MongoDB）的哨兵错误。
 var (
@@ -148,7 +152,9 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 		if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[0]) == "{}" {
 			// 无条件的 updateMany({}) / deleteMany({}) 会把整个集合改光 / 删光，
 			// 与 SQL 侧禁止 DROP TABLE 同一个口径：回滚无从谈起（快照装不下）。
-			return nil, fmt.Errorf("%w: 缺少查询条件。整集合级别的改动请改用 drop() 或 SQL 变更", ErrMongoUnsupported)
+			// 空条件的 updateMany / deleteMany 会改光 / 删光整个集合：回滚要逐条恢复，
+			// 几百条就超出快照上限了。整集合级别的改动请用 drop()（回滚是重建集合）。
+			return nil, fmt.Errorf("%w: updateMany / deleteMany 必须带查询条件，整集合级别的改动请用 drop()", ErrMongoUnsupported)
 		}
 		if !strings.HasPrefix(strings.TrimSpace(parts[0]), "{") {
 			return nil, fmt.Errorf("查询条件必须是 JSON 对象，例如 {\"_id\": ObjectId(\"...\")}")
@@ -165,6 +171,16 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 				return nil, fmt.Errorf("更新文档不合法：%w", err)
 			}
 			ch.Update = strings.TrimSpace(parts[1])
+		}
+	}
+	// 插入必须自带 _id：MongoDB 的 _id 由驱动生成，插入后平台读不回来，
+	// 回滚就无从定位「本次插了哪几条」。在提交时拦下，比事后给一张回滚不了的工单好。
+	if op == MongoInsertOne || op == MongoInsertMany {
+		for _, d := range ch.Docs {
+			if extractDocID(d) == "" {
+				return nil, fmt.Errorf("%w: 插入的文档必须显式写 _id（平台据此生成回滚语句），"+
+					"例如 insertOne({\"_id\": ObjectId(), ...})", ErrMongoUnsupported)
+			}
 		}
 	}
 	return ch, nil
@@ -516,7 +532,7 @@ type MongoInsertedIDs struct {
 // 与 SQL 侧同一思路：主键由数据库生成（MongoDB 的 _id 默认是 ObjectId），
 // 只能执行后读回来。这里靠插入时文档是否**自带 _id** 来判断：
 //   - 全部自带 → 直接用语句里写的 _id（最准确）
-//   - 没有自带 → 无法区分「本次插入的」与「别的进程刚插的」，返回空降级为手工回滚，
+//   - 没有自带 → 无法区分「本次插入的」与「别的进程刚插的」，返回空（提交时已强制要求自带），
 //     而不是按时间窗口猜（猜错会删掉别人的数据）
 func InsertedIDs(ch *MongoChange) []string {
 	var out []string
@@ -736,7 +752,8 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 		return nil, "没有采集到执行前状态，无法自动生成回滚"
 	}
 	if snap.Truncated {
-		return nil, fmt.Sprintf("命中的文档超过 %d 条，无法自动生成回滚。请手工编写（建议先用 find 导出受影响文档）", MaxMongoSnapshotDocs)
+		return nil, fmt.Sprintf("命中的文档超过 %d 条，超出平台可回滚的上限。请缩小查询条件，让一次工单只改 %d 条以内",
+			MaxMongoSnapshotDocs, MaxMongoSnapshotDocs)
 	}
 	// 回滚语句里的集合写法取**变更命令**里的库前缀（快照里的 Database 只是记录用）。
 	coll := ch.Collection

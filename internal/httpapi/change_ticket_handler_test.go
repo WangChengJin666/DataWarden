@@ -393,8 +393,10 @@ func retryPersist(fn func() error) error {
 
 // changeStub 是可写的 adapter 替身：记录执行过的语句，返回预设结果。
 type changeStub struct {
-	// snapshotRows 是「执行前取原值」那条 SELECT 返回的行；nil 表示读不到表结构。
+	// snapshotRows 是「执行前取原值」那条 SELECT 返回的行；nil 表示命中了零行。
 	snapshotRows [][]any
+	// tableMissing 为 true 时模拟「读不到表结构」（表名写错 / 账号看不到这张表）。
+	tableMissing bool
 	// keyCount 是读回的主键个数（模拟 MySQL 的 LAST_INSERT_ID 推算）。
 	keyCount int
 	readOnly bool
@@ -420,7 +422,7 @@ func (s *changeStub) Close() error { return nil }
 
 // TableMeta 提供表结构：只有 snapshotRows 非空时才认为「读到了表」。
 func (s *changeStub) TableMeta(_ context.Context, schema, table string) (*adapter.TableMeta, error) {
-	if s.snapshotRows == nil {
+	if s.tableMissing {
 		return nil, fmt.Errorf("table not found in stub")
 	}
 	return &adapter.TableMeta{
@@ -450,6 +452,22 @@ func (s *changeStub) LastInsertKeys(context.Context, string, string, int) ([]str
 		out = append(out, strconv.Itoa(i))
 	}
 	return out, nil
+}
+
+// AutoIncrementSeq 模拟「执行前的自增起点」：替身里固定从 1 开始。
+func (s *changeStub) AutoIncrementSeq(context.Context, string, string, string) (int64, bool, error) {
+	if s.keyCount <= 0 {
+		return 0, false, nil
+	}
+	return 1, true, nil
+}
+
+// LastInsertRange 模拟「执行后的区间」：起点 1，终点 keyCount。
+func (s *changeStub) LastInsertRange(_ context.Context, _, _ string, from int64) (int64, int64, bool, error) {
+	if s.keyCount <= 0 || from <= 0 {
+		return 0, 0, false, nil
+	}
+	return from, int64(s.keyCount), true, nil
 }
 
 func (s *changeStub) ProbeWrite(context.Context) error {
@@ -550,19 +568,22 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 	}{
 		{"单条里塞多条语句", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1; UPDATE b SET y = 2;","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "当前包含 2 条"},
 		{"DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"DROP TABLE a","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "DROP TABLE"},
-		// 回滚语句不再必填：自动生成不了时（这里的数据源替身读不到表结构）才要求手写
-		{"自动生成失败时要手写", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1"}`, http.StatusBadRequest, "请手工填写"},
+		// 回滚语句不再由任何人填写：只校验变更语句本身
+		{"只给变更语句即可", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1"}`, http.StatusCreated, ""},
+		// 旧调用方带来的 rollback_sql 被忽略，不会覆盖平台自动生成的语句
+		{"旧的 rollback_sql 被忽略", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusCreated, ""},
+		{"旧的 rollback_sql 不合法也忽略", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"TRUNCATE TABLE a"}`, http.StatusCreated, ""},
 		// 「不支持的类型」现在不再存在：四种数据源都能提工单。这条改测「语句形态与类型不匹配」，
 		// Redis 上写 SQL 会被命令白名单拒掉。
 		{"Redis 上写 SQL", `{"datasource_id":2,"database":"0","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "Redis 变更命令不合法"},
 		{"缺原因", `{"datasource_id":1,"database":"shop","title":"t","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "变更原因"},
 		// statements 形式
-		{"第 2 条缺回滚", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"UPDATE b SET y = 2"}]}`, http.StatusBadRequest, "第 2 条"},
+		{"第 2 条语句为空", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1"},{"sql_text":"  "}]}`, http.StatusBadRequest, "第 2 条"},
 		{"第 2 条是 DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"DROP TABLE b","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "第 2 条"},
 		{"超过上限", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[` + strings.Repeat(`{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"},`, maxChangeBatch+1) + `{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "一次最多提交"},
 		{"未传 statements 时按单条处理", validTicket, http.StatusCreated, ""},
-		{"statements 为空数组时回退到单条", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[],"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusCreated, ""},
-		{"两种写法同时给", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1","statements":[{"sql_text":"UPDATE b SET y = 2","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "只能用一种写法"},
+		{"statements 为空数组时回退到单条", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[],"sql_text":"UPDATE a SET x = 1"}`, http.StatusCreated, ""},
+		{"两种写法同时给", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","statements":[{"sql_text":"UPDATE b SET y = 2"}]}`, http.StatusBadRequest, "只能用一种写法"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -698,9 +719,10 @@ func TestChangeTicket_Create_AutoRollback(t *testing.T) {
 func TestChangeTicket_CreateBatch(t *testing.T) {
 	f := newChangeFixture(t, "developer", false)
 	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	// 两条都能自动回滚（DDL 现在不允许提交：结构变更无法自动撤销）
 	body := `{"datasource_id":1,"database":"shop","title":"上线","reason":"r","statements":[` +
-		`{"sql_text":"CREATE TABLE a (id INT)","rollback_sql":"DROP TABLE a"},` +
-		`{"sql_text":"INSERT INTO a VALUES (1)","rollback_sql":"DELETE FROM a WHERE id = 1"}]}`
+		`{"sql_text":"UPDATE a SET v = 1 WHERE id = 1"},` +
+		`{"sql_text":"INSERT INTO a (v) VALUES (2)"}]}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
 	if code != http.StatusCreated {
 		t.Fatalf("status = %d, body = %v", code, resp)

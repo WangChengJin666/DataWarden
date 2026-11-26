@@ -89,7 +89,7 @@ function sqlInputHint(type?: DatasourceType) {
       return '写一条 mongosh 风格的命令：db.<集合>.insertOne / updateOne / updateMany / deleteOne / deleteMany / drop。多表改动请提交多张工单。'
     case 'mysql':
     case 'postgresql':
-      return '多条语句用分号分隔，会自动拆成多张工单按顺序执行；回滚语句留空时由平台自动生成。'
+      return '多条语句用分号分隔，会自动拆成多张工单按顺序执行；每张的回滚语句由平台自动生成。'
     default:
       return '先选择数据源。'
   }
@@ -115,19 +115,23 @@ function inEffect(t: ChangeTicket) {
   return t.status === 'executed' || t.status === 'rollback_failed' || (t.status === 'failed' && !!t.exec_unknown)
 }
 
-/** 有可执行的回滚语句。空串表示没有（结构变更 / 需要手工补的 INSERT）。 */
+/**
+ * 有可执行的回滚语句。
+ *
+ * 空串只可能出现在两种工单上：提交时无法生成、要等执行后才补的 INSERT，
+ * 以及执行前就失败（没走到生成那一步）的工单。
+ */
 function hasRollback(t: ChangeTicket) {
   return !!t.rollback_sql.trim()
 }
 
-/** 详情 / 审批弹窗里的回滚语句标题：说明它是平台生成的还是人写的。 */
+/** 详情 / 审批弹窗里的回滚语句标题：说明它是平台怎么得到的。 */
 function rollbackTitle(t: ChangeTicket) {
   switch (t.rollback_source) {
     case 'auto':
       return '回滚语句（平台按执行前的原值自动生成）'
-    case 'manual':
-      return '回滚语句（申请人填写）'
     default:
+      // 没有 auto / manual 之分了：回滚语句一律由平台生成，manual 只是历史数据
       return '回滚语句'
   }
 }
@@ -136,8 +140,8 @@ function rollbackTitle(t: ChangeTicket) {
 function rollbackText(t: ChangeTicket) {
   if (t.rollback_sql.trim()) return t.rollback_sql
   return t.rollback_warning
-    ? `（没有回滚语句）${t.rollback_warning}`
-    : '（没有回滚语句。结构变更或需要人工判断的改动，请到目标库核对后处理）'
+    ? `（暂时没有回滚语句）${t.rollback_warning}`
+    : '（还没有回滚语句：执行成功后平台会按插入结果补上）'
 }
 
 /** 前向结果未定的失败：回滚语句可能本来就不适用，DBA 核实后可标记「无需回滚」。 */
@@ -157,10 +161,6 @@ const statusMeta: Record<ChangeTicketStatus, { color: string; label: string }> =
   canceled: { color: 'default', label: '已撤销' },
 }
 
-// 与后端 changesvc.rollbackDenied 一致：回滚语句比前向语句少禁一个 DROP TABLE
-// （建表类工单的回滚只能是它），多禁的只有后端也在拦的这三个。
-const ROLLBACK_DENIED_KEYWORDS = ['DROP DATABASE', 'DROP SCHEMA', 'TRUNCATE']
-
 function statusTag(status: ChangeTicketStatus, unknown?: boolean) {
   // 执行超时、结果未定的 failed：语句可能已经生效，不能只显示成「执行失败」
   if (status === 'failed' && unknown) return <Tag color="warning">结果未定</Tag>
@@ -171,23 +171,20 @@ function statusTag(status: ChangeTicketStatus, unknown?: boolean) {
 // 后端禁止的语句：它们的回滚语句恢复不了数据。
 const DENIED_KEYWORDS = ['DROP TABLE', 'DROP DATABASE', 'DROP SCHEMA', 'TRUNCATE']
 
-/** 提交前的本地校验，返回给用户看的问题列表；为空表示可以提交。 */
-function localIssues(sqlText: string, rollbackSql: string, dialect?: SqlDialect): { level: 'warning' | 'error'; text: string }[] {
+/**
+ * 提交前的本地校验，返回给用户看的问题列表；为空表示可以提交。
+ *
+ * 只校验变更语句本身：回滚语句由平台生成，用户不需要（也无法）填写。
+ */
+function localIssues(sqlText: string, dialect?: SqlDialect): { level: 'warning' | 'error'; text: string }[] {
   const issues: { level: 'warning' | 'error'; text: string }[] = []
   const n = countStatements(sqlText, dialect)
   if (n > 1) {
     issues.push({ level: 'error', text: `这一格里有 ${n} 条语句，每张工单只能提交一条，请用分号后换行拆开。` })
   }
-  const m = countStatements(rollbackSql, dialect)
-  if (m > 1) {
-    issues.push({ level: 'error', text: `回滚语句当前包含 ${m} 条，只能填写一条。` })
-  }
   const denied = DENIED_KEYWORDS.find((kw) => startsWithKeyword(sqlText, kw, dialect))
   if (denied) {
-    issues.push({ level: 'error', text: `工单不允许执行 ${denied}：这类语句的回滚语句无法恢复数据。` })
-  }
-  if (ROLLBACK_DENIED_KEYWORDS.find((kw) => startsWithKeyword(rollbackSql, kw, dialect))) {
-    issues.push({ level: 'error', text: `回滚语句不允许 ${ROLLBACK_DENIED_KEYWORDS.join(' / ')}：这类语句执行后无法恢复数据。` })
+    issues.push({ level: 'error', text: `工单不允许执行 ${denied}：这类语句执行后无法恢复数据。` })
   }
   if (isUnconditionalWrite(sqlText, dialect)) {
     issues.push({
@@ -228,11 +225,15 @@ interface Issue {
   text: string
 }
 
-/** 拆分预览里的一行：一条变更语句 + 配对的回滚语句。 */
+/**
+ * 拆分预览里的一行：一条变更语句。
+ *
+ * 回滚语句不再出现在这里——它由平台在执行前采集原值后自动生成，
+ * 申请人不需要（也无法）填写。
+ */
 interface StatementRow {
   key: number
   sql: string
-  rollback: string
 }
 
 let rowKeySeed = 1
@@ -241,7 +242,7 @@ let rowKeySeed = 1
  * 把编辑器里拆出来的语句同步到预览行，尽量保住用户已经做过的事。
  *
  * - 按语句**内容**复用旧行（不按位置）：用户在预览里调过顺序，编辑器再改一个字符，
- *   不该把顺序打回去、把别的行的回滚清空；
+ *   不该把顺序打回去；
  * - 新出现的语句追加在末尾（没有位置信息可参考，放最后最安全，由用户自己挪）；
  * - 用户在预览里删掉的语句按**条数**记在 removed 里（同一条语句出现两次、只删一次时，
  *   另一次必须留着），编辑器再变也不会把它复活——想要回来就把它从编辑器里
@@ -264,7 +265,7 @@ function syncRows(prev: StatementRow[], stmts: string[], removed: Map<string, nu
     if (count === n) wanted.delete(sql)
     else wanted.set(sql, count - n)
   }
-  // 先按现有顺序保留还在编辑器里的行（保住用户调过的顺序与已填的回滚）
+  // 先按现有顺序保留还在编辑器里的行（保住用户调过的顺序）
   const used = new Map<string, number>()
   const next: StatementRow[] = []
   for (const r of prev) {
@@ -277,7 +278,7 @@ function syncRows(prev: StatementRow[], stmts: string[], removed: Map<string, nu
   // 编辑器里有、而现有行不够的，补在末尾
   for (const [sql, need] of wanted) {
     for (let i = used.get(sql) ?? 0; i < need; i++) {
-      next.push({ key: rowKeySeed++, sql, rollback: '' })
+      next.push({ key: rowKeySeed++, sql })
     }
   }
   return next
@@ -295,7 +296,6 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   const [submitting, setSubmitting] = useState(false)
 
   const sqlText: string = Form.useWatch('sql_text', form) ?? ''
-  const rollbackSql: string = Form.useWatch('rollback_sql', form) ?? ''
   // `#` 到行尾是否算注释取决于目标库（仅 MySQL），拆分与校验都要按所选数据源的方言来
   const datasourceId: number | undefined = Form.useWatch('datasource_id', form)
   const dsType = datasources.find((d) => d.id === datasourceId)?.type as DatasourceType | undefined
@@ -325,27 +325,16 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stmtKey])
 
-  // 进入多条模式时清掉单条模式的回滚语句：那个字段不渲染了，但值还在 Form 里，
-  // 切回单条时它会原样出现，容易让人误以为已经为当前语句填好了回滚。
-  useEffect(() => {
-    if (multi) form.setFieldValue('rollback_sql', undefined)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [multi])
-
   const [confirming, setConfirming] = useState(false)
 
-  // 单条模式：直接校验两段 SQL。多条模式：每行各自校验，另外每行必须有回滚语句。
+  // 单条模式：校验这一条语句。多条模式：每行各自校验。
   const singleIssues: Issue[] = useMemo(
-    () => (multi || !isSQL ? [] : localIssues(sqlText ?? '', rollbackSql ?? '', dialect)),
-    [multi, isSQL, sqlText, rollbackSql, dialect],
+    () => (multi || !isSQL ? [] : localIssues(sqlText ?? '', dialect)),
+    [multi, isSQL, sqlText, dialect],
   )
-  // 回滚语句不再是必填：平台会在提交时按执行前采集的原值自动生成。
-  // 前端不做「能不能自动生成」的判断（那要连目标库读表结构），
-  // 由后端在提交时判断并返回「这条生成不了，请手写」的明确提示。
-  const rowIssues = useMemo(
-    () => rows.map((r) => localIssues(r.sql, r.rollback, dialect)),
-    [rows, dialect],
-  )
+  // 回滚语句由平台生成，前端不做「能不能生成」的判断（那要连目标库读表结构）：
+  // 后端在提交时判断，生成不了会返回具体原因（表名 / 哪种形态），用户改语句即可。
+  const rowIssues = useMemo(() => rows.map((r) => localIssues(r.sql, dialect)), [rows, dialect])
   const tooMany = rows.length > MAX_BATCH
   const hasError =
     tooMany ||
@@ -385,7 +374,6 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   }
 
   const validatedFields = async () => {
-    // rollback_sql 不再强制：自动生成不了时后端会明确要求补
     return form.validateFields(['datasource_id', 'database', 'title', 'reason', 'sql_text'])
   }
 
@@ -396,15 +384,10 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
       setConfirming(false)
       return
     }
-    // rollback_sql 留空表示「交给平台自动生成」
+    // 只提交变更语句：回滚语句由平台在执行前采集原值后生成，不接受用户输入
     const statements = multi
-      ? rows.map((r) => ({ sql_text: r.sql, rollback_sql: r.rollback.trim() || undefined }))
-      : [
-          {
-            sql_text: (values.sql_text as string).trim(),
-            rollback_sql: (values.rollback_sql as string | undefined)?.trim() || undefined,
-          },
-        ]
+      ? rows.map((r) => ({ sql_text: r.sql }))
+      : [{ sql_text: (values.sql_text as string).trim() }]
     setSubmitting(true)
     try {
       const res = await createChangeTickets({
@@ -510,16 +493,13 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
         <CodeMirror height="200px" theme="light" extensions={editorExtensions} basicSetup={{ lineNumbers: true }} />
       </Form.Item>
       {!multi && (
-        <Form.Item
-          label="回滚语句（选填：留空由平台自动生成）"
-          name="rollback_sql"
-          extra={
-            '平台会在提交时读取将被改动的数据，自动生成撤销语句，并与变更语句一起给审批人看。' +
-            '结构变更（ALTER / CREATE 等）或表上没有主键时无法自动生成，提交会要求你在这里手写。'
-          }
-        >
-          <CodeMirror height="120px" theme="light" extensions={editorExtensions} basicSetup={{ lineNumbers: true }} />
-        </Form.Item>
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16, maxWidth: 960 }}
+          message="回滚语句由平台自动生成"
+          description="提交时平台会读取这次变更将要改动的数据，按主键生成撤销语句，并与变更语句一起交给审批人。你不需要填写回滚语句。"
+        />
       )}
 
       {tooMany && (
@@ -551,7 +531,7 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
             type="info"
             showIcon
             style={{ marginBottom: 12 }}
-            message="每张工单一条语句，DBA 会按这里的顺序逐张审批并执行；某一条失败则停止，后面的不会执行。回滚语句留空时由平台自动生成。"
+            message="每张工单一条语句，DBA 会按这里的顺序逐张审批并执行；某一条失败则停止，后面的不会执行。每张的回滚语句由平台自动生成。"
           />
           {rows.length < stmts.length && (
             <Alert
@@ -585,16 +565,6 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
                 </Popconfirm>
               </Space>
               <pre style={{ ...preStyle, margin: 0 }}>{r.sql}</pre>
-              <Input.TextArea
-                style={{ marginTop: 8 }}
-                rows={2}
-                placeholder={`第 ${i + 1} 条的回滚语句（选填，留空由平台自动生成）`}
-                value={r.rollback}
-                onChange={(e) => {
-                  const v = e.target.value
-                  setRows((p) => p.map((x) => (x.key === r.key ? { ...x, rollback: v } : x)))
-                }}
-              />
               {issueAlerts(rowIssues[i])}
             </div>
           ))}
@@ -1544,7 +1514,7 @@ function noResponseWarning(label: string) {
               <Text strong>{review.ticket.title}</Text>
             </p>
             <Text type="secondary">原因：{review.ticket.reason}</Text>
-            {review.action === 'approve' && localIssues(review.ticket.sql_text, review.ticket.rollback_sql).map((i, idx) => (
+            {review.action === 'approve' && localIssues(review.ticket.sql_text).map((i, idx) => (
               <Alert key={idx} type={i.level} showIcon message={i.text} style={{ marginTop: 8 }} />
             ))}
             <SqlBlock title="变更语句" value={review.ticket.sql_text} />

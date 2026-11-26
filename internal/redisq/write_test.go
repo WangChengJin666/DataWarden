@@ -164,3 +164,22 @@ func TestQuoteArg(t *testing.T) {
 		}
 	}
 }
+
+// 一次改多个 key 的命令：白名单不收，提示要说清怎么改。
+func TestParseRedisScript_RejectsMultiKey(t *testing.T) {
+	for _, in := range []string{
+		"MSET a 1 b 2",
+		"SETBIT k 3 1",
+		"PFADD hll a",
+		"SETRANGE k 0 xxx",
+		"BITOP AND dst a b",
+	} {
+		if _, err := ParseRedisScript(in); err == nil {
+			t.Errorf("%q must be rejected", in)
+		}
+	}
+	// 单个 key 的等价写法要放行
+	if _, err := ParseRedisScript("SET a 1\nSET b 2"); err != nil {
+		t.Fatalf("SET per key must be accepted: %v", err)
+	}
+}

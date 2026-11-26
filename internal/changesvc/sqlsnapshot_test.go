@@ -1,6 +1,7 @@
 package changesvc
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -85,7 +86,8 @@ func TestBuildSQLRollback_NoAutomatic(t *testing.T) {
 		sql  string
 		snap *Snapshot
 	}{
-		{"DDL", "ALTER TABLE cfg ADD COLUMN c INT", &Snapshot{Meta: testMeta()}},
+		{"DDL", "ALTER TABLE cfg ADD COLUMN c INT", &Snapshot{Kind: "sql", Meta: testMeta(),
+			Warning: "结构变更（DDL）的撤销语句无法从变更语句推导"}},
 		{"无主键", "UPDATE cfg SET v = 1", &Snapshot{
 			Meta: &adapter.TableMeta{Qualified: "`shop`.`cfg`", Quote: func(s string) string { return "`" + s + "`" }},
 			Warning: "这张表没有主键或唯一索引", Truncated: false,
@@ -106,15 +108,63 @@ func TestBuildSQLRollback_NoAutomatic(t *testing.T) {
 
 // INSERT ... SELECT / ON DUPLICATE KEY UPDATE 无法逐行定位，提交时就该被告知要手写。
 func TestParseChangeSQL_InsertSpecialForms(t *testing.T) {
+	// INSERT ... SELECT 现在可以回滚：执行前记下自增起点，回滚删掉这个区间
 	p, err := parseChangeSQL("INSERT INTO cfg (id) SELECT id FROM other")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
+	if p.Why != "" {
+		t.Fatalf("INSERT ... SELECT should be supported, why=%q", p.Why)
+	}
+	// ON DUPLICATE KEY UPDATE 会改写已存在的行，仍然不可回滚
+	p, err = parseChangeSQL("INSERT INTO cfg (id) VALUES (1) ON DUPLICATE KEY UPDATE id = 2")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
 	if p.Why == "" {
-		t.Fatal("INSERT ... SELECT must carry a reason")
+		t.Fatal("INSERT ... ON DUPLICATE KEY UPDATE must carry a reason")
 	}
 	if IsInsertStatement("INSERT INTO cfg (id) SELECT id FROM other") != true {
 		t.Fatal("still an insert statement")
+	}
+}
+
+// DELETE ... LIMIT：回滚只还原这次删掉的那几行，所以快照要按 LIMIT 截取。
+func TestParseChangeSQL_DeleteLimit(t *testing.T) {
+	p, err := parseChangeSQL("DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT 5")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if p.Action != actDelete || p.DeletedRows == nil || *p.DeletedRows != 5 {
+		t.Fatalf("plan = %+v", p)
+	}
+}
+
+// 整行定位：表上没有主键时按「全部列值」定位，NULL 用 IS NULL。
+func TestBuildSQLRollback_NoPrimaryKey(t *testing.T) {
+	meta := &adapter.TableMeta{
+		Schema: "shop", Table: "log", Qualified: "`shop`.`log`",
+		Quote: func(s string) string { return "`" + s + "`" },
+		Columns: []adapter.ColumnMeta{
+			{Name: "k", DataType: "varchar"},
+			{Name: "v", DataType: "varchar"},
+		},
+	}
+	p, err := parseChangeSQL("UPDATE log SET v = 'new' WHERE k = 'a'")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := p.locate(meta); got != locatorRow {
+		t.Fatalf("locate = %s", got)
+	}
+	snap := &Snapshot{
+		Kind: "sql", Meta: meta, Locator: locatorRow,
+		Rows: []RowSnapshot{{Values: map[string]*string{"k": ptr2("'a'"), "v": ptr2("NULL")}}},
+	}
+	got := BuildSQLRollback(p, snap)
+	want := "UPDATE `shop`.`log` SET `k` = 'a', `v` = NULL WHERE `k` = 'a' AND `v` IS NULL"
+	if got != want {
+		t.Fatalf("got://n%s//nwant://n%s", got, want)
 	}
 }
 
@@ -174,5 +224,83 @@ func TestPrepare(t *testing.T) {
 	// SQL：解析不了不拒绝（它可能只是本项目解析器不支持的语法）
 	if _, warn, err := Prepare("mysql", "UPDATE cfg SET v = 1 WHERE id = 1"); err != nil || warn != "" {
 		t.Fatalf("sql: err=%v warn=%q", err, warn)
+	}
+}
+
+// 结构变更（DDL）在提交阶段就判为不可回滚：它没有可推导的撤销语句。
+func TestSnapshotSQL_DDLIsNotSubmittable(t *testing.T) {
+	svc := &Service{}
+	// 不连库：DDL 在解析阶段就返回，不会走到读表结构
+	snap := svc.SnapshotSQL(nil, nil, "shop", "ALTER TABLE cfg ADD COLUMN c INT")
+	if snap.Warning == "" {
+		t.Fatal("DDL must carry a warning (no rollback can be generated)")
+	}
+	if !strings.Contains(snap.Warning, "结构变更") {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+}
+
+// 快照 → 回滚的端到端（无主键表）：用替身适配器提供表结构与行，
+// 验证「按整行所有列值定位」的回滚确实能生成出来。
+type snapshotStub struct {
+	adapter.Adapter
+	meta  *adapter.TableMeta
+	rows  [][]any
+	query string
+}
+
+func (s *snapshotStub) TableMeta(context.Context, string, string) (*adapter.TableMeta, error) {
+	return s.meta, nil
+}
+
+func (s *snapshotStub) QueryInDatabaseWithArgs(_ context.Context, _, sqlText string, _ []any, _ int) (*adapter.QueryResult, error) {
+	s.query = sqlText
+	res := &adapter.QueryResult{Columns: s.columnNames()}
+	res.Rows = append(res.Rows, s.rows...)
+	res.RowCount = len(res.Rows)
+	return res, nil
+}
+
+func (s *snapshotStub) columnNames() []string {
+	out := make([]string, 0, len(s.meta.Columns))
+	for _, c := range s.meta.Columns {
+		out = append(out, c.Name)
+	}
+	return out
+}
+
+func TestSnapshotSQL_NoPrimaryKeyUsesWholeRow(t *testing.T) {
+	meta := &adapter.TableMeta{
+		Schema: "shop", Table: "log", Qualified: "`shop`.`log`",
+		Quote: func(v string) string { return "`" + v + "`" },
+		Columns: []adapter.ColumnMeta{
+			{Name: "k", DataType: "varchar"}, {Name: "v", DataType: "varchar"},
+		},
+	}
+	stub := &snapshotStub{meta: meta, rows: [][]any{{[]byte("a"), []byte("old")}}}
+	svc := &Service{}
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE log SET v = 'new' WHERE k = 'a'")
+	if snap.Warning != "" {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	if snap.Locator != locatorRow || len(snap.Rows) != 1 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	if !strings.Contains(stub.query, "FROM `shop`.`log` WHERE k = 'a'") {
+		t.Fatalf("snapshot query = %q", stub.query)
+	}
+	// 落库形态要带上方言，回滚时重建引号才不会错
+	if snap.StoredMeta == nil || snap.StoredMeta.Dialect != "mysql" {
+		t.Fatalf("stored meta = %+v", snap.StoredMeta)
+	}
+	// 回滚：落库副本还原出来的表结构也能拼出正确语句
+	restored := &Snapshot{Kind: "sql", Locator: snap.Locator, Rows: snap.Rows, StoredMeta: snap.StoredMeta}
+	p, err := parseChangeSQL("UPDATE log SET v = 'new' WHERE k = 'a'")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	got := BuildSQLRollback(p, restored)
+	if !strings.Contains(got, "WHERE `k` = 'a' AND `v` = 'old'") {
+		t.Fatalf("rollback = %q", got)
 	}
 }
