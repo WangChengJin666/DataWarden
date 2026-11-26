@@ -154,9 +154,12 @@ NaN/Inf 也做了处理，否则 Excel 直接判文件损坏。
 | POST | `/grant/requests/:id/approve` | dba / superadmin | 审批通过 |
 | POST | `/grant/requests/:id/reject` | dba / superadmin | 驳回（必须填原因） |
 | POST | `/grant/requests/:id/cancel` | 申请人本人 | 撤销待审申请 |
-| POST | `/change-tickets` | 已登录（开发者需目标库授权） | 提交数据更新工单（一条语句 + 必填回滚语句） |
+| POST | `/change-tickets` | 已登录（开发者需目标库授权） | 提交数据更新工单：`statements` 数组按序每项一条语句 + 必填回滚语句（单条可直接传 `sql_text` / `rollback_sql`）；多条时返回 `{ids, batch_id}` |
 | GET | `/change-tickets/mine` | 已登录 | 我提交的工单 |
 | GET | `/change-tickets?status=` | dba / superadmin | 按状态列出工单（默认 pending） |
+| GET | `/change-batches/:batchId` | 申请人或 dba / superadmin | 一个批次的全部工单（按 `seq`） |
+| POST | `/change-batches/:batchId/approve` | dba / superadmin（批次内无本人） | 整批通过：按 `seq` 逐张审批并执行，遇失败即停，后面的保持 pending |
+| POST | `/change-batches/:batchId/rollback` | dba / superadmin | 整批逆序回滚，遇失败即停，已回滚的跳过 |
 | POST | `/change-tickets/:id/approve` | dba / superadmin（非本人） | 审批通过并**同步执行**，返回执行结果 |
 | POST | `/change-tickets/:id/reject` | dba / superadmin（非本人） | 驳回（必须填原因） |
 | POST | `/change-tickets/:id/cancel` | 申请人本人 | 撤销待审工单 |
@@ -454,6 +457,7 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 | 约束 | 说明 |
 |---|---|
 | 语句数量 | 一张工单**一条语句**。前端实时提示条数，后端拒绝并返回「当前包含 N 条」 |
+| 多条语句 | 一次提交里有多条时，前端拆成多张工单并绑成一个**批次**（`batch_id` + `seq`），提交前让用户确认执行顺序；后端上限 20 条。批次按序执行、可整批逆序回滚，见下文 |
 | 允许的语句 | 任意更新语句，含 `ALTER TABLE` 等改表结构 |
 | 禁止的语句 | `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`——回滚语句恢复不了数据 |
 | 回滚语句 | 申请人必填，审批时与变更语句一并审。放宽允许 `DROP TABLE`（建表的回滚只能是它），仍禁止 `DROP DATABASE` |
@@ -478,6 +482,10 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
   平台无法分辨，必须由 DBA 判断。
 - **执行失败不是 500**：语句已经在目标库跑过，接口返回 200 + 工单的最终状态与目标库报错原文。
   回 500 只会让人以为「没执行」而再点一次。
+- **批次不是事务**：一个批次里的多条语句各自是独立工单，第 3 条失败时前 2 条已经生效。
+  所以整批通过遇失败即停（后面的多半依赖前面的结果），由 DBA 决定「整批逆序回滚」
+  还是修正后继续。逆序是强制的：第 2 条引用了第 1 条建的表，先回滚第 1 条会让第 2 条的回滚报错，
+  因此 store 拒绝在后序仍生效时回滚前序。
 
 ## 技术栈
 

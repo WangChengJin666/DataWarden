@@ -120,13 +120,37 @@ export function maskLiterals(sql: string): string {
 /**
  * 统计 SQL 里的语句条数：字符串与注释里的分号不算，末尾多余的分号也不算。
  *
- * 数据更新工单只允许一条语句，提交前用它实时提示；后端会用同一套规则
- * 再判一次（changesvc.CountStatements），这里是展示层的提前提醒。
+ * 工单提交前用它实时提示；多条时提交页会进入「拆分预览」。后端会用同一套规则
+ * 再判每一条（changesvc.CountStatements），这里是展示层的提前提醒。
  */
 export function countStatements(sql: string): number {
   return maskLiterals(sql)
     .split(';')
     .filter((part) => part.trim() !== '').length
+}
+
+/**
+ * 把一段包含多条语句的 SQL 按分号拆开，返回每条语句的**原文**（trim 过）。
+ *
+ * 只切代码部分的分号：字符串与注释里的不切（靠 maskLiterals 遮掉后再找）。
+ * 语句前面的注释跟着那条语句走（它位于上一个分号与语句之间）；
+ * 只剩注释、没有代码的片段会被丢弃。末尾多一个分号不会多出一条空语句。
+ *
+ * 工单页用它做「多条语句自动拆成多张工单」的预览，拆分顺序就是用户填写的顺序，
+ * 用户可以在预览里调整后再提交。后端不拆分（每张工单仍只能有一条语句）。
+ */
+export function splitStatements(sql: string): string[] {
+  const masked = maskLiterals(sql)
+  const parts: string[] = []
+  let start = 0
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === ';') {
+      parts.push(sql.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(sql.slice(start))
+  return parts.map((p) => p.trim()).filter((p) => p !== '' && maskLiterals(p).trim() !== '')
 }
 
 /**

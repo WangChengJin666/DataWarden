@@ -2,6 +2,8 @@ import axios, { AxiosError } from 'axios'
 import { message } from 'antd'
 import type {
   ApplyableDatasource,
+  ChangeBatch,
+  ChangeBatchResult,
   ChangeTicket,
   ChangeTicketResult,
   Datasource,
@@ -578,9 +580,23 @@ const CHANGE_TICKET_HTTP_TIMEOUT_MS = 10 * 60 * 1000
 /**
  * 提交数据更新工单。
  *
- * 一张工单只能一条语句，回滚语句必填。后端会先校验语句形态、再确认
+ * 每张工单只能一条语句，回滚语句必填。传 `statements`（按执行顺序）时
+ * 会建成多张工单并绑成一个批次，由 DBA 整批按序审批执行；只传一对
+ * sql_text / rollback_sql 则是单张工单。后端会先逐条校验语句形态、再确认
  * 数据源账号有写权限，任何一步不过都会以 400 拒绝并把原因放在 error 里。
  */
+export async function createChangeTickets(payload: {
+  datasource_id: number
+  database: string
+  title: string
+  reason: string
+  statements: { sql_text: string; rollback_sql: string }[]
+}): Promise<{ ids: number[]; batch_id: string }> {
+  const { data } = await http.post<{ ids: number[]; batch_id: string }>('/change-tickets', payload)
+  return { ids: data.ids ?? [], batch_id: data.batch_id ?? '' }
+}
+
+/** 提交单张工单的简写。 */
 export async function createChangeTicket(payload: {
   datasource_id: number
   database: string
@@ -589,8 +605,36 @@ export async function createChangeTicket(payload: {
   sql_text: string
   rollback_sql: string
 }): Promise<number> {
-  const { data } = await http.post<{ id: number }>('/change-tickets', payload)
-  return data.id
+  const res = await createChangeTickets({
+    ...payload,
+    statements: [{ sql_text: payload.sql_text, rollback_sql: payload.rollback_sql }],
+  })
+  return res.ids[0]
+}
+
+/** 一个批次的全部工单（按执行顺序）。申请人自己或 DBA 可查。 */
+export async function listChangeBatch(batchId: string): Promise<ChangeBatch> {
+  const { data } = await http.get<ChangeBatch>(`/change-batches/${batchId}`)
+  return { batch_id: data.batch_id, items: data.items ?? [] }
+}
+
+/**
+ * 整批通过：后端按 seq 依次审批并执行，遇到失败即停（后面的保持 pending）。
+ * 请求会等到跑完为止，所以超时按整批给。
+ */
+export async function approveChangeBatch(batchId: string, comment: string): Promise<ChangeBatchResult> {
+  const { data } = await http.post<ChangeBatchResult>(`/change-batches/${batchId}/approve`, { comment }, {
+    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS,
+  })
+  return data
+}
+
+/** 整批逆序回滚：从最后一条生效的开始，遇到失败即停。已回滚的跳过。 */
+export async function rollbackChangeBatch(batchId: string): Promise<ChangeBatchResult> {
+  const { data } = await http.post<ChangeBatchResult>(`/change-batches/${batchId}/rollback`, undefined, {
+    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS,
+  })
+  return data
 }
 
 export async function listMyChangeTickets(): Promise<ChangeTicket[]> {

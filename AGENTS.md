@@ -139,8 +139,13 @@ docs/superpowers/         # plans / specs，内部设计资料
 
 - **一张工单一条语句**，含改表结构；禁止 `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`
   （回滚语句恢复不了数据）。回滚语句由申请人填写，放宽允许 `DROP TABLE`，仍禁止 `DROP DATABASE`。
-  前后端各有一份词法实现（`web/src/sql/parse.ts` 的 `countStatements` / `startsWithKeyword`、
+  前后端各有一份词法实现（`web/src/sql/parse.ts` 的 `countStatements` / `splitStatements` / `startsWithKeyword`、
   `internal/changesvc`），改规则时两边都要改。
+- **多条语句 = 批次，不是多语句工单**：前端 `splitStatements` 拆分并让用户确认顺序后，按
+  `statements` 数组提交；后端逐条校验、`CreateBatch` 单事务建出多张工单（`batch_id` / `seq`，
+  上限 20）。**后端不拆分语句**。顺序约束写在 store 的 `BeginExecute` / `BeginRollback` 的同一条
+  UPDATE 里（`NOT EXISTS` 前序未执行 / 后序仍生效），不要改成先查再改。
+  批次不是事务：某条失败即停，靠「整批逆序回滚」撤回已生效部分。
 - **复用数据源账号，不新增写账号**：提交时用 `adapter.WriteProber` 探测（MySQL 解析 `SHOW GRANTS`，
   PG 查 `pg_roles` / `role_table_grants`），只读账号直接 400。探测是尽力而为，执行失败才是最终裁决。
 - **变更语句走 `adapter.Executer`，永远不走 `Query`**：Query 会加 LIMIT / 包子查询，会改写语句语义。

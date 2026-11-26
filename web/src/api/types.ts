@@ -206,15 +206,38 @@ export interface ChangeTicket {
   rollback_affected_rows: number
   rollback_error?: string
   created_at: string
+  /** 批次 ID。多条语句一次提交时拆成的多张工单共享同一个批次；单张为空。 */
+  batch_id?: string
+  /** 批次内的执行顺序，从 1 起。单张工单为 1。 */
+  seq: number
 }
 
 /** 审批 / 执行 / 回滚接口的返回：操作之后工单的最终状态。 */
 export interface ChangeTicketResult {
   ticket_id: number
+  seq?: number
   status: ChangeTicketStatus
   affected_rows: number
   elapsed_ms: number
   error?: string
+  /** 批次操作里表示这一张被跳过（已执行 / 已回滚 / 未生效过），没有实际处理。 */
+  skipped?: boolean
+}
+
+/** 整批通过 / 整批回滚的返回：每张工单的结果 + 是否中途停止。 */
+export interface ChangeBatchResult {
+  batch_id: string
+  /** true 表示遇到失败停下来了，后面的工单没有处理。 */
+  stopped: boolean
+  message: string
+  /** 通过按 seq 升序，回滚按 seq 降序。 */
+  results: ChangeTicketResult[]
+}
+
+/** 一个批次的全部工单。 */
+export interface ChangeBatch {
+  batch_id: string
+  items: ChangeTicket[]
 }
 
 export interface QueryResult {
