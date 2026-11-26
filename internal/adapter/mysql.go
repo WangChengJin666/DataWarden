@@ -173,7 +173,13 @@ func (a *mysqlAdapter) QueryInDatabase(ctx context.Context, db, sqlText string, 
 // 调用方负责 Close：连接一旦回收进池，下一个人拿到的就是「库已经被切过」
 // 的连接，这正是要避免的状态。
 func (a *mysqlAdapter) withDedicatedConn(ctx context.Context, db string) (*sql.DB, error) {
-	cfg, err := a.connConfig(db)
+	return a.dedicatedConn(ctx, db, 30*time.Second)
+}
+
+// dedicatedConn 建一条已 USE 到 db 的专用连接，readTimeout 为 0 表示不设读超时
+// （变更语句用：长 DDL 只受 ctx 约束）。调用方负责 Close。
+func (a *mysqlAdapter) dedicatedConn(ctx context.Context, db string, readTimeout time.Duration) (*sql.DB, error) {
+	cfg, err := a.connConfigWithTimeout(db, readTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -196,6 +202,10 @@ func (a *mysqlAdapter) withDedicatedConn(ctx context.Context, db string) (*sql.D
 // 之前把 charset 塞进 Params 就是踩在这上面——本地不连库的测试全绿，
 // 一上线就 Error 1193。
 func (a *mysqlAdapter) connConfig(db string) (*mysql.Config, error) {
+	return a.connConfigWithTimeout(db, 30*time.Second)
+}
+
+func (a *mysqlAdapter) connConfigWithTimeout(db string, readTimeout time.Duration) (*mysql.Config, error) {
 	if !isSafeIdentifier(db) {
 		return nil, fmt.Errorf("invalid database name %q", db)
 	}
@@ -208,7 +218,7 @@ func (a *mysqlAdapter) connConfig(db string) (*mysql.Config, error) {
 	cfg.DBName = db
 	cfg.ParseTime = true
 	cfg.Timeout = 5 * time.Second
-	cfg.ReadTimeout = 30 * time.Second
+	cfg.ReadTimeout = readTimeout
 	// 字符集必须走 Charset 选项，不能塞进 Params。
 	//
 	// Params 会被驱动拼成 `SET <key> = <value>` 逐条下发（见
