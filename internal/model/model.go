@@ -433,6 +433,8 @@ type ChangeTicket struct {
 	ExecElapsedMs  int64      `json:"exec_elapsed_ms"`
 	AffectedRows   int64      `json:"affected_rows"`
 	ExecError      string     `json:"exec_error,omitempty"`
+	// ExecUnknown：执行超时 / 被取消，语句可能已在目标库生效（状态仍是 failed）。这类工单允许回滚。
+	ExecUnknown bool `json:"exec_unknown,omitempty"`
 	// 回滚结果
 	RollbackAt           *time.Time `json:"rollback_at,omitempty"`
 	RollbackBy           *int64     `json:"rollback_by,omitempty"`

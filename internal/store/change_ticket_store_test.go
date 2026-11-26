@@ -58,7 +58,7 @@ func TestChangeTicketStore_ExecuteOnce(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("second BeginExecute must fail, got %v, %v", ok, err)
 	}
-	if err := s.FinishExecute(ctx, id, 12, 34, ""); err != nil {
+	if err := s.FinishExecute(ctx, id, 12, 34, "", false); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
 	got, err := s.Get(ctx, id)
@@ -85,7 +85,7 @@ func TestChangeTicketStore_RollbackOnce(t *testing.T) {
 
 	_ = s.Approve(ctx, id, 7, "")
 	_, _ = s.BeginExecute(ctx, id)
-	_ = s.FinishExecute(ctx, id, 1, 1, "")
+	_ = s.FinishExecute(ctx, id, 1, 1, "", false)
 
 	ok, err = s.BeginRollback(ctx, id, 7)
 	if err != nil || !ok {
@@ -116,7 +116,7 @@ func TestChangeTicketStore_FailureAndStateErrors(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("BeginExecute on pending must fail, got %v, %v", ok, err)
 	}
-	if err := s.FinishExecute(ctx, id, 0, 5, "boom"); !errors.Is(err, ErrTicketState) {
+	if err := s.FinishExecute(ctx, id, 0, 5, "boom", false); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("want ErrTicketState, got %v", err)
 	}
 	if err := s.Cancel(ctx, id, 999); !errors.Is(err, ErrTicketState) {
@@ -130,7 +130,7 @@ func TestChangeTicketStore_FailureAndStateErrors(t *testing.T) {
 	id2 := seedTicket(t, pool, s, 1)
 	_ = s.Approve(ctx, id2, 7, "")
 	_, _ = s.BeginExecute(ctx, id2)
-	if err := s.FinishExecute(ctx, id2, 0, 5, "Error 1064: syntax"); err != nil {
+	if err := s.FinishExecute(ctx, id2, 0, 5, "Error 1064: syntax", false); err != nil {
 		t.Fatalf("finish failed: %v", err)
 	}
 	got, err := s.Get(ctx, id2)
@@ -206,7 +206,7 @@ func TestChangeTicketStore_BatchOrder(t *testing.T) {
 	if !ok {
 		t.Fatal("seq 1 must begin")
 	}
-	if err := s.FinishExecute(ctx, ids[0], 0, 1, ""); err != nil {
+	if err := s.FinishExecute(ctx, ids[0], 0, 1, "", false); err != nil {
 		t.Fatalf("finish seq 1: %v", err)
 	}
 	ok, _ = s.BeginExecute(ctx, ids[1])
@@ -214,7 +214,7 @@ func TestChangeTicketStore_BatchOrder(t *testing.T) {
 		t.Fatal("seq 2 must begin after seq 1 executed")
 	}
 	// 第 2 张仍生效时，第 1 张不能回滚（必须逆序）
-	_ = s.FinishExecute(ctx, ids[1], 1, 1, "")
+	_ = s.FinishExecute(ctx, ids[1], 1, 1, "", false)
 	ok, _ = s.BeginRollback(ctx, ids[0], 7)
 	if ok {
 		t.Fatal("seq 1 must not roll back while seq 2 is still in effect")
@@ -248,7 +248,7 @@ func TestChangeTicketStore_BatchOrder(t *testing.T) {
 	_ = s.Approve(ctx, ids2[0], 7, "")
 	_ = s.Approve(ctx, ids2[1], 7, "")
 	_, _ = s.BeginExecute(ctx, ids2[0])
-	_ = s.FinishExecute(ctx, ids2[0], 1, 1, "")
+	_ = s.FinishExecute(ctx, ids2[0], 1, 1, "", false)
 	_, _ = s.BeginExecute(ctx, ids2[1]) // 停在 executing
 	ok, _ = s.BeginRollback(ctx, ids2[0], 7)
 	if ok {
@@ -264,7 +264,7 @@ func TestChangeTicketStore_RollbackRetry(t *testing.T) {
 	id := seedTicket(t, pool, s, 0)
 	_ = s.Approve(ctx, id, 7, "")
 	_, _ = s.BeginExecute(ctx, id)
-	_ = s.FinishExecute(ctx, id, 1, 1, "")
+	_ = s.FinishExecute(ctx, id, 1, 1, "", false)
 
 	// 第一次回滚失败
 	ok, _ := s.BeginRollback(ctx, id, 7)
@@ -320,7 +320,7 @@ func TestChangeTicketStore_RollbackReclaimAfterPersistFailure(t *testing.T) {
 	id := seedTicket(t, pool, s, 0)
 	_ = s.Approve(ctx, id, 7, "")
 	_, _ = s.BeginExecute(ctx, id)
-	_ = s.FinishExecute(ctx, id, 1, 1, "")
+	_ = s.FinishExecute(ctx, id, 1, 1, "", false)
 
 	if ok, _ := s.BeginRollback(ctx, id, 7); !ok {
 		t.Fatal("first rollback must begin")
@@ -344,6 +344,51 @@ func TestChangeTicketStore_RollbackReclaimAfterPersistFailure(t *testing.T) {
 	got, _ = s.Get(ctx, id)
 	if got.Status != model.TicketRolledBack || got.RollbackBy == nil || *got.RollbackBy != 8 {
 		t.Fatalf("unexpected: %+v", got)
+	}
+}
+
+// 执行超时、结果未定的 failed（exec_unknown）可以回滚；普通 failed 不行。
+func TestChangeTicketStore_RollbackUnknownOutcome(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+
+	plain := seedTicket(t, pool, s, 0)
+	_ = s.Approve(ctx, plain, 7, "")
+	if ok, _ := s.BeginExecute(ctx, plain); !ok {
+		t.Fatal("begin execute")
+	}
+	if err := s.FinishExecute(ctx, plain, 0, 5, "Error 1064", false); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if got, _ := s.Get(ctx, plain); got.ExecUnknown {
+		t.Fatalf("plain failure must not be flagged unknown: %+v", got)
+	}
+	if ok, _ := s.BeginRollback(ctx, plain, 7); ok {
+		s.unlockRollback(plain)
+		t.Fatal("plain failed must not roll back")
+	}
+
+	unknown := seedTicket(t, pool, s, 1)
+	_ = s.Approve(ctx, unknown, 7, "")
+	if ok, _ := s.BeginExecute(ctx, unknown); !ok {
+		t.Fatal("begin execute")
+	}
+	if err := s.FinishExecute(ctx, unknown, 0, 5, "context deadline exceeded", true); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	got, _ := s.Get(ctx, unknown)
+	if got.Status != model.TicketFailed || !got.ExecUnknown {
+		t.Fatalf("want failed + exec_unknown, got %+v", got)
+	}
+	if ok, _ := s.BeginRollback(ctx, unknown, 7); !ok {
+		t.Fatal("unknown-outcome failure must be rollback-able")
+	}
+	if err := s.FinishRollback(ctx, unknown, 2, ""); err != nil {
+		t.Fatalf("finish rollback: %v", err)
+	}
+	if got, _ = s.Get(ctx, unknown); got.Status != model.TicketRolledBack {
+		t.Fatalf("want rolled_back, got %+v", got)
 	}
 }
 

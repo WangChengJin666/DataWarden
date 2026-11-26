@@ -248,6 +248,9 @@ func dollarTag(s string) string {
 type Result struct {
 	AffectedRows int64
 	ElapsedMs    int64
+	// OutcomeUnknown：没有拿到目标库的结果（超时 / 取消），语句可能已经生效。
+	// 调用方不能把它当成普通的「执行失败」——MySQL 的 DDL 会隐式提交。
+	OutcomeUnknown bool
 }
 
 // Service 编排变更语句的执行。不持有平台库连接，状态落库由 handler 负责。
@@ -278,6 +281,11 @@ func (s *Service) Execute(ctx context.Context, ad adapter.Adapter, db, sqlText s
 	n, err := adapter.ExecChange(execCtx, ad, db, sqlText)
 	res := Result{AffectedRows: n, ElapsedMs: time.Since(start).Milliseconds()}
 	if err != nil {
+		// 超时 / 取消的判定不只看 errors.Is：不同驱动包装方式不一样（MySQL 驱动在连接被
+		// 取消时可能回 invalid connection）。只要返回时预算已经用完，这条语句就没有
+		// 确定的结果——语法错、约束冲突这类错误都是立刻返回的，不会等到超时。
+		res.OutcomeUnknown = errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, context.Canceled) || execCtx.Err() != nil
 		return res, err
 	}
 	return res, nil

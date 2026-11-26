@@ -26,13 +26,21 @@ type ChangeTicketStore struct {
 	// rollbackMu 保护 rollbackBusy：正在回滚的工单 id 集合（见 BeginRollback）。
 	rollbackMu   sync.Mutex
 	rollbackBusy map[int64]struct{}
+	// execMu 保护 execBusy：正在执行的工单 id 集合（见 BeginExecute）。
+	execMu   sync.Mutex
+	execBusy map[int64]struct{}
 	// batchMu 保护 batchBusy：正在执行 / 回滚语句的批次 ID 集合（见 LockBatch）。
-	batchMu    sync.Mutex
-	batchBusy  map[string]struct{}
+	batchMu   sync.Mutex
+	batchBusy map[string]struct{}
 }
 
 func NewChangeTicketStore(pool *pgxpool.Pool) *ChangeTicketStore {
-	return &ChangeTicketStore{pool: pool, rollbackBusy: map[int64]struct{}{}, batchBusy: map[string]struct{}{}}
+	return &ChangeTicketStore{
+		pool:         pool,
+		rollbackBusy: map[int64]struct{}{},
+		execBusy:     map[int64]struct{}{},
+		batchBusy:    map[string]struct{}{},
+	}
 }
 
 // Create 插入单张工单，状态默认 pending。等价于只有一个元素的批次。
@@ -108,7 +116,7 @@ const changeTicketSelect = `
 	SELECT t.id, t.user_id, u.username, t.datasource_id, d.name, t.database,
 	       t.batch_id, t.seq, t.title, t.reason, t.sql_text, t.rollback_sql, t.status,
 	       t.reviewer_id, t.review_comment, t.reviewed_at,
-	       t.executed_at, COALESCE(t.exec_elapsed_ms, 0), COALESCE(t.affected_rows, 0), t.exec_error,
+	       t.executed_at, COALESCE(t.exec_elapsed_ms, 0), COALESCE(t.affected_rows, 0), t.exec_error, COALESCE(t.exec_unknown, false),
 	       t.rollback_at, t.rollback_by, COALESCE(t.rollback_affected_rows, 0), t.rollback_error,
 	       t.created_at
 	FROM change_ticket t
@@ -123,7 +131,7 @@ func scanChangeTicket(row interface {
 		&t.ID, &t.UserID, &t.Username, &t.DatasourceID, &t.DatasourceName, &t.Database,
 		&t.BatchID, &t.Seq, &t.Title, &t.Reason, &t.SQLText, &t.RollbackSQL, &t.Status,
 		&t.ReviewerID, &t.ReviewComment, &t.ReviewedAt,
-		&t.ExecutedAt, &t.ExecElapsedMs, &t.AffectedRows, &t.ExecError,
+		&t.ExecutedAt, &t.ExecElapsedMs, &t.AffectedRows, &t.ExecError, &t.ExecUnknown,
 		&t.RollbackAt, &t.RollbackBy, &t.RollbackAffectedRows, &t.RollbackError,
 		&t.CreatedAt,
 	)
@@ -267,7 +275,17 @@ func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error 
 //
 // 单张工单（batch_id 为空）不取咨询锁、也在 SQL 里短路掉子查询：它们占绝大多数，
 // 没必要每张都扫一遍批次索引。
+//
+// 进程内还按工单 id 占位（execBusy，FinishExecute 解除），有两个用途：
+//   - 占位的 UPDATE 报错时提交结果可能不确定（连接在 COMMIT 生效之后断开）。这时
+//     重新读一次，已经是 executing 就按占到了继续——否则这张工单会卡在 executing
+//     直到重启 RecoverStuck。能这么判断是因为 execBusy 保证了同一进程里没有别人
+//     在占这张；与 rollbackBusy 一样依赖单实例部署。
+//   - 单张工单（没有 LockBatch）两个 DBA 同时点「执行」时，后到的在占位前就被挡住。
 func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, error) {
+	if !s.lockExec(id) {
+		return false, nil
+	}
 	n, err := s.execOrdered(ctx, id,
 		`UPDATE change_ticket SET status = 'executing'
 		 WHERE id = $1 AND status = 'approved'
@@ -277,9 +295,35 @@ func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, e
 		          AND p.seq < change_ticket.seq
 		          AND p.status <> 'executed'))`, id)
 	if err != nil {
+		cur, gerr := s.Get(ctx, id)
+		if gerr == nil && cur.Status == model.TicketExecuting {
+			return true, nil
+		}
+		s.unlockExec(id)
 		return false, fmt.Errorf("begin execute: %w", err)
 	}
+	if n == 0 {
+		s.unlockExec(id)
+	}
 	return n > 0, nil
+}
+
+// lockExec 标记一张工单正在执行；已在执行中则返回 false。
+func (s *ChangeTicketStore) lockExec(id int64) bool {
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+	if _, busy := s.execBusy[id]; busy {
+		return false
+	}
+	s.execBusy[id] = struct{}{}
+	return true
+}
+
+// unlockExec 解除执行占位。FinishExecute 一定会调它；BeginExecute 没占到时也会调。
+func (s *ChangeTicketStore) unlockExec(id int64) {
+	s.execMu.Lock()
+	delete(s.execBusy, id)
+	s.execMu.Unlock()
 }
 
 // execOrdered 在批次锁下执行「占位」UPDATE，返回影响行数。
@@ -326,16 +370,25 @@ func (s *ChangeTicketStore) execOrdered(ctx context.Context, id int64, sql strin
 }
 
 // FinishExecute 记录执行结果：executing → executed / failed。
-func (s *ChangeTicketStore) FinishExecute(ctx context.Context, id int64, affected int64, elapsedMs int64, execErr string) error {
+//
+// unknown 表示没拿到目标库的结果（超时 / 取消）：状态仍是 failed，但打上 exec_unknown，
+// 让这张工单可以被回滚（见 BeginRollback）。与状态写在同一条 UPDATE 里，
+// 不会出现「标了 failed 却没打标」的中间态。
+func (s *ChangeTicketStore) FinishExecute(ctx context.Context, id int64, affected int64, elapsedMs int64, execErr string, unknown bool) error {
+	defer s.unlockExec(id)
 	status := string(model.TicketExecuted)
 	if execErr != "" {
 		status = string(model.TicketFailed)
+	} else if unknown {
+		// 没有报错却说结果未定，不成立；以报错文本为准。
+		unknown = false
 	}
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket
-		 SET status = $1, executed_at = now(), exec_elapsed_ms = $2, affected_rows = $3, exec_error = $4
-		 WHERE id = $5 AND status = 'executing'`,
-		status, elapsedMs, affected, execErr, id)
+		 SET status = $1, executed_at = now(), exec_elapsed_ms = $2, affected_rows = $3, exec_error = $4,
+		     exec_unknown = $5
+		 WHERE id = $6 AND status = 'executing'`,
+		status, elapsedMs, affected, execErr, unknown, id)
 	if err != nil {
 		return fmt.Errorf("finish execute: %w", err)
 	}
@@ -370,6 +423,10 @@ func (s *ChangeTicketStore) FinishExecute(ctx context.Context, id int64, affecte
 // （executing / executed / rollback_failed），本张不能回滚——先撤前一条会留下
 // 「后面的改动建立在不存在的数据上」的半截状态。批次必须逆序回滚，
 // 整批回滚入口（handler.RollbackBatch）也按此执行。
+//
+// 执行结果未定的 failed（exec_unknown，见迁移 0013）同样放行：语句可能已经在目标库生效，
+// 不给回滚入口的话，DBA 只能重新提交——那是双写。普通的 failed（语法错、约束冲突）
+// 一定没生效，仍然不许回滚。
 func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bool, error) {
 	if !s.lockRollback(id) {
 		return false, nil
@@ -378,7 +435,8 @@ func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bo
 	n, err := s.execOrdered(ctx, id,
 		`UPDATE change_ticket SET rollback_by = $1
 		 WHERE id = $2
-		   AND ((status = 'executed' AND rollback_at IS NULL) OR status = 'rollback_failed')
+		   AND ((status = 'executed' AND rollback_at IS NULL) OR status = 'rollback_failed'
+		        OR (status = 'failed' AND exec_unknown))
 		   AND (change_ticket.batch_id = '' OR NOT EXISTS (
 		       SELECT 1 FROM change_ticket n
 		        WHERE n.batch_id = change_ticket.batch_id
@@ -386,6 +444,11 @@ func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bo
 		          AND n.status IN ('executing', 'executed', 'rollback_failed')))`,
 		by, id)
 	if err != nil {
+		// 占位的提交结果不确定（见 BeginExecute）：已经是可回滚的占位状态就按占到了继续，
+		// 否则这张会卡在「已占位、未完成」上。rollbackBusy 保证同进程没有别人在回滚这张。
+		if cur, gerr := s.Get(ctx, id); gerr == nil && rollbackClaimable(cur) {
+			return true, nil
+		}
 		release()
 		return false, fmt.Errorf("begin rollback: %w", err)
 	}
@@ -394,6 +457,19 @@ func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bo
 		return false, nil
 	}
 	return true, nil
+}
+
+// rollbackClaimable 判断工单当前是否处在「回滚占位已生效」的状态。
+func rollbackClaimable(t *model.ChangeTicket) bool {
+	switch t.Status {
+	case model.TicketRollbackFailed:
+		return true
+	case model.TicketFailed:
+		return t.ExecUnknown
+	case model.TicketExecuted:
+		return t.RollbackAt == nil
+	}
+	return false
 }
 
 // lockRollback 标记一张工单正在回滚；已在回滚中则返回 false。
@@ -443,8 +519,8 @@ func (s *ChangeTicketStore) UnlockBatch(batchID string) {
 	s.batchMu.Unlock()
 }
 
-// FinishRollback 记录回滚结果：executed / rollback_failed → rolled_back / rollback_failed，
-// 并解除 BeginRollback 的占位。
+// FinishRollback 记录回滚结果：executed / rollback_failed / 结果未定的 failed
+// → rolled_back / rollback_failed，并解除 BeginRollback 的占位。
 //
 // 条件里用 status 而不是 rollback_at IS NULL：重试时 rollback_at 已经有值
 // （记录的是上次失败的时间），要允许覆盖。
@@ -457,7 +533,8 @@ func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id int64, affect
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket
 		 SET status = $1, rollback_at = now(), rollback_affected_rows = $2, rollback_error = $3
-		 WHERE id = $4 AND rollback_by IS NOT NULL AND status IN ('executed', 'rollback_failed')`,
+		 WHERE id = $4 AND rollback_by IS NOT NULL
+		   AND (status IN ('executed', 'rollback_failed') OR (status = 'failed' AND exec_unknown))`,
 		status, affected, rollbackErr, id)
 	if err != nil {
 		return fmt.Errorf("finish rollback: %w", err)
