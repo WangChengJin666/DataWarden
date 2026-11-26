@@ -145,6 +145,11 @@ docs/superpowers/         # plans / specs，内部设计资料
   （补全依赖它保持等长，不要改语义）；`{identifiers:true}` 模式额外遮 `"` / `` ` ``（供拆分 /
   `countStatements` 用，取别名 `maskStrings`）。PostgreSQL 美元引用 `$$…$$` / `$tag$…$tag$` 的
   tag 正则必须与后端 `dollarTag` 一致（**空 tag 合法**），否则前后端拆分结果不同、后端会拒。
+  **`#` 到行尾只对 MySQL 是注释**（后端 `changesvc.Dialect` / `maskLiterals(sql, hashComment)`，
+  `dialectOf(ds.Type)`；前端 `maskLiterals` 的 `mysqlHash`，由 `splitStatements` 等的 `dialect` 参数传入，
+  提交页按所选数据源类型给）。`#>` / `#>>` 是 PG 操作符，两边都不算；补全的默认模式不认 `#`。
+  不认的话 `UPDATE user SET status = 1 # x` 换行接 `WHERE` 会被拆成不带 WHERE 的全表更新；
+  反过来对 PG 认 `#` 会把 `SET a = 1 # 2; WHERE` 的后半截当注释吞掉。**前端调用这些函数、且知道目标库类型时必须传 `dialect`**。
 - **多条语句 = 批次，不是多语句工单**：前端 `splitStatements` 拆分并让用户确认顺序后，按
   `statements` 数组提交；后端逐条校验、`CreateBatch` 单事务建出多张工单（`batch_id` / `seq`，
   上限 20）。**后端不拆分语句**。顺序约束写在 store 的 `BeginExecute` / `BeginRollback` 的同一条
@@ -152,7 +157,10 @@ docs/superpowers/         # plans / specs，内部设计资料
   批次不是事务：某条失败即停，靠「整批逆序回滚」撤回已生效部分。
   `rollback_failed` 可重试（`BeginRollback` 放行它；无 DB 占位字段，用 store 内 `rollbackBusy`
   进程内占位，依赖单实例前提）；`Cancel` 放行 `pending / approved`，批次里轮不到执行的后序才有出口。
-  列表页的整批按钮只挂在该批在本页 `seq` 最小的工单上（`batchAgg`），别改回每行都渲染。
+  列表页的整批按钮只挂在该批在**当前页** `seq` 最小的工单上（`batchAgg`，分页受控 `allPage`），
+  别改回每行都渲染；详情弹窗的「同批工单」里另有一份——状态筛选会把入口行藏起来。
+  单张操作（通过 / 执行 / 回滚）遇到无响应（`isNoResponse`）要关弹窗 + 提示「不代表没有执行」+ 刷新，
+  回滚弹窗尤其必须关（再点一次回滚语句会重跑）。
 - **整批是单个 HTTP 请求串行执行**：前端超时按「单张上限 × 条数」给，超时只提示
   「不代表未执行，请刷新」，不要改成前端逐张循环（顺序由后端 store 保证）。
 - **复用数据源账号，不新增写账号**：提交时用 `adapter.WriteProber` 探测（MySQL 解析 `SHOW GRANTS`，
@@ -177,7 +185,42 @@ docs/superpowers/         # plans / specs，内部设计资料
   `executing / executed`，下一张必被顺序约束拦下并显示成「工单已被处理」——所以整批接口遇
   `persist_failed` 直接以 `batchPersistStopped` 收尾，前端用 warning 弹窗。
 - **他人的批次回 404，不是 403**（`ListBatch`，403 会被前端当掉线强制重登）；`requirePrivileged`
-  的 403 是刻意的。
+  的 403 是刻意的。**工单表操作的非哨兵错误走 `writeChangeStoreError`**（500 + 通用提示，原文只进日志），
+  不要经 `writeChangeError` 的 default——那条为了保留目标库排错信息会把原文以 400 回给前端。
+- **执行超时 / 取消 = 结果未定**（迁移 0013 `exec_unknown`）：`changesvc.Result.OutcomeUnknown`
+  （`errors.Is` ctx 错误，或返回时预算已用完）→ `failed` + `exec_unknown`，错误文本以「[结果未定]」开头。
+  这类 failed 允许回滚（`BeginRollback` / `FinishRollback` 放行，`RollbackBatch` 不跳过）；
+  普通 failed 一定没生效，仍然不许回滚。
+- **审批已落库但没执行要明说**：`run` 的 `runMode` 区分 `runExecute / runAfterApprove / runRollback`。
+  `runAfterApprove` 下没占到（批次顺序约束 / `LockBatch` 失败）回 200 + `approved` + `deferred` + 原因，
+  不能回 409「工单已被处理」（会让人以为没批上、再点通过永远 409）。整批遇 `deferred` 以
+  `batchApproveStopped` 收尾。
+- **占位用独立的短 ctx，报错后复核**：Begin* 走 `changePersistTimeout`；UPDATE 报错时 store 重新 `Get`，
+  已是占位状态就继续，否则释放并返回错误（handler 回 503「本次没有执行」，不是 500）。
+  **只有 COMMIT 阶段的错误才复核**（`execOrdered` 的 `uncertain`），复核用 `context.Background()` + `recheckTimeout`
+  （原 ctx 多半已到期）；回滚占位不改变 status，复核还要同时满足「可回滚状态」且 `rollback_by == 本次操作人`。
+  `BeginExecute` 另有进程内按工单占位 `execBusy`（`FinishExecute` 解除），单实例下保证复核到的
+  占位只可能是自己的。handler 侧的复读（`takenRun` / `freshGet`）同样用独立 ctx。
+- **落结果失败会重试一次**（`store.persistRetry`）：语句已经在目标库跑过，这是唯一还能挽回的一步，
+  用全新的 Background ctx 再写一次；取消、状态不符、不存在不重试，两次都失败才算 `persist_failed`。
+  重试发生在进程内占位的保护之下，中间插不进别人。
+- **停在 `executing` 有运行期出口**：`RecoverOne`（路由 `POST /change-tickets/:id/recover`，DBA）在
+  本进程没有它的 `execBusy` 时把它推回 `approved`，并在 `exec_error` 留 `recoveredNote`
+  （与 `RecoverStuck` 同一句话：可能已经生效，重新执行就是再跑一遍）。前端在 `executed_at` 为空却有
+  `exec_error` 时把这句话显示出来。`takenRun` 对 executing 的 409 文案要指向这个入口，批次里的
+  executing 行也一样——不能提示「可整批回滚」，照做只会得到「正在执行中」。
+- **批次的 `persist_failed` 判定先于「没成功」判定**：语句失败 + 状态没记上时表里是 executing，
+  按执行失败提示「可整批回滚」是误导。通过用 `batchPersistStopped`，回滚用 `batchRollbackPersistStopped`
+  （表里是 executed），文案说清「先落定、不要重试」。
+- **回滚超时用独立字段与文案**：`run` 在回滚路径返回 `rollback_unknown`（不是 `exec_unknown`），
+  错误文本是「撤回可能已生效也可能没有…再次回滚会让回滚语句再执行一遍」，不能沿用前向的「可点回滚」。
+  前端 `showResult(..., rollback_unknown)` 用 warning 弹窗。
+- **「无需回滚」解开卡死的批次**（`SkipRollback`，路由 `POST /change-tickets/:id/skip-rollback`，DBA，必填核实说明）：
+  仅 `exec_unknown` 且 status ∈ {failed, rollback_failed} → `rolled_back`，说明写进 `rollback_error`
+  （前缀 `[无需回滚]`，前端据此显示「由 DBA 核实」而不是回滚成功）。用于前向语句其实没生效、回滚语句
+  必然跑不通的工单：此前每次整批回滚都停在它这里，前序也撤不掉。`RollbackBatch` 遇「回滚失败 + 前向结果未定」
+  用 `batchRollbackNotApplicable`。它**不让批次继续往下执行**（rolled_back 的前序照样拦 `ApproveBatch`）。
+  普通 executed 不能标记；审计 `change.skip_rollback` / `change.recover`。
 
 ## 自检清单
 
