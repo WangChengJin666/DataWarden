@@ -146,6 +146,11 @@ docs/superpowers/         # plans / specs，内部设计资料
   上限 20）。**后端不拆分语句**。顺序约束写在 store 的 `BeginExecute` / `BeginRollback` 的同一条
   UPDATE 里（`NOT EXISTS` 前序未执行 / 后序仍生效），不要改成先查再改。
   批次不是事务：某条失败即停，靠「整批逆序回滚」撤回已生效部分。
+  `rollback_failed` 可重试（`BeginRollback` 放行它；无 DB 占位字段，用 store 内 `rollbackBusy`
+  进程内占位，依赖单实例前提）；`Cancel` 放行 `pending / approved`，批次里轮不到执行的后序才有出口。
+  列表页的整批按钮只挂在该批在本页 `seq` 最小的工单上（`batchAgg`），别改回每行都渲染。
+- **整批是单个 HTTP 请求串行执行**：前端超时按「单张上限 × 条数」给，超时只提示
+  「不代表未执行，请刷新」，不要改成前端逐张循环（顺序由后端 store 保证）。
 - **复用数据源账号，不新增写账号**：提交时用 `adapter.WriteProber` 探测（MySQL 解析 `SHOW GRANTS`，
   PG 查 `pg_roles` / `role_table_grants`），只读账号直接 400。探测是尽力而为，执行失败才是最终裁决。
 - **变更语句走 `adapter.Executer`，永远不走 `Query`**：Query 会加 LIMIT / 包子查询，会改写语句语义。

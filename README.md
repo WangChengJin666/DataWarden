@@ -159,7 +159,7 @@ NaN/Inf 也做了处理，否则 Excel 直接判文件损坏。
 | GET | `/change-tickets?status=` | dba / superadmin | 按状态列出工单（默认 pending） |
 | GET | `/change-batches/:batchId` | 申请人或 dba / superadmin | 一个批次的全部工单（按 `seq`） |
 | POST | `/change-batches/:batchId/approve` | dba / superadmin（批次内无本人） | 整批通过：按 `seq` 逐张审批并执行，遇失败即停，后面的保持 pending |
-| POST | `/change-batches/:batchId/rollback` | dba / superadmin | 整批逆序回滚，遇失败即停，已回滚的跳过 |
+| POST | `/change-batches/:batchId/rollback` | dba / superadmin | 整批逆序回滚，遇失败即停，已回滚的跳过，回滚失败的可重试 |
 | POST | `/change-tickets/:id/approve` | dba / superadmin（非本人） | 审批通过并**同步执行**，返回执行结果 |
 | POST | `/change-tickets/:id/reject` | dba / superadmin（非本人） | 驳回（必须填原因） |
 | POST | `/change-tickets/:id/cancel` | 申请人本人 | 撤销待审工单 |
@@ -485,7 +485,8 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 - **批次不是事务**：一个批次里的多条语句各自是独立工单，第 3 条失败时前 2 条已经生效。
   所以整批通过遇失败即停（后面的多半依赖前面的结果），由 DBA 决定「整批逆序回滚」
   还是修正后继续。逆序是强制的：第 2 条引用了第 1 条建的表，先回滚第 1 条会让第 2 条的回滚报错，
-  因此 store 拒绝在后序仍生效时回滚前序。
+  因此 store 拒绝在后序仍生效时回滚前序。回滚失败的工单可以再点「整批回滚」重试；
+  已通过但还没轮到执行的（例如前面失败后停在 pending 的）可以撤销后重新提交。
 
 ## 技术栈
 
