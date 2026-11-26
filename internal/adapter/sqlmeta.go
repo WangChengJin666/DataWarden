@@ -1,0 +1,351 @@
+package adapter
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// SQL 数据变更（MySQL / PostgreSQL）需要的两项额外能力：
+//
+//  1. 执行前采集表结构与「将被改动的行」——变更工单靠它自动生成回滚；
+//  2. 读回最近插入行的主键——INSERT 的回滚是「删掉刚插进去的行」，
+//     而主键由数据库生成（自增 / 序列 / 默认值），只能执行后读回来。
+//
+// 为什么做成可选接口而不是加进 Adapter：Redis 不需要（见 redis_change.go），
+// MongoDB 的快照逻辑与 SQL 完全不同（见 mongo_change.go），
+// 强行塞进 Adapter 会让所有适配器与测试替身都实现一堆用不上的方法。
+
+// TableMetaReader 读取表的列定义与定位行的键。
+type TableMetaReader interface {
+	// TableMeta 返回 schema.table 的列与主键（没有主键时回落唯一索引）。
+	// 键为空表示这张表无法逐行定位，自动回滚无从生成。
+	TableMeta(ctx context.Context, schema, table string) (*TableMeta, error)
+}
+
+// TableMeta 是快照与回滚需要的表结构。
+type TableMeta struct {
+	Schema string
+	Table  string
+	// Columns 按 ordinal_position 排序。
+	Columns []ColumnMeta
+	// Key 是定位行的列（主键优先，其次唯一索引）。为空表示无法逐行定位。
+	Key []string
+	// Qualified 是带库 / schema 前缀的表名原文（已按方言加引号）。
+	Qualified string
+	// Quote 给标识符加方言的引号。
+	Quote func(string) string
+	// Placeholder 返回第 n 个（从 1 起）绑定参数占位符。
+	Placeholder func(n int) string
+}
+
+// ColumnMeta 是一列的元数据。
+type ColumnMeta struct {
+	Name string
+	// DataType 是 information_schema 里的 data_type（小写）。
+	DataType string
+	Nullable bool
+}
+
+// Column 返回指定列（大小写不敏感）。
+func (m *TableMeta) Column(name string) (ColumnMeta, bool) {
+	for _, c := range m.Columns {
+		if strings.EqualFold(c.Name, name) {
+			return c, true
+		}
+	}
+	return ColumnMeta{}, false
+}
+
+// ColumnNames 返回全部列名（原始顺序）。
+func (m *TableMeta) ColumnNames() []string {
+	out := make([]string, 0, len(m.Columns))
+	for _, c := range m.Columns {
+		out = append(out, c.Name)
+	}
+	return out
+}
+
+// isNumericType 判断该类型能否按数字字面量写出。
+//
+// 只用于「MySQL 驱动把整数列也回 []byte」的还原：把 b"1" 写成 '1'
+// 在整数列上等价，但在严格模式下的比较与索引使用上有差别，所以数字列保持裸数字。
+func isNumericType(t string) bool {
+	switch strings.ToLower(t) {
+	case "tinyint", "smallint", "mediumint", "int", "integer", "bigint",
+		"int2", "int4", "int8", "serial", "bigserial", "smallserial",
+		"numeric", "decimal", "real", "double", "double precision", "float", "float4", "float8":
+		return true
+	}
+	return false
+}
+
+// PendingQuery 是「在指定库下执行一条带参数的只读查询」的能力。
+//
+// 与 DatabaseQuerier 的区别：那个接受整条 SQL（用户输入），这个只给平台自己的
+// 元数据 / 快照语句用（参数化，不接受用户拼进来的值），
+// 而且必须能指定库（MySQL 的会话级 schema）。
+type PendingQuery interface {
+	QueryInDatabaseWithArgs(ctx context.Context, db, sqlText string, args []any, rowLimit int) (*QueryResult, error)
+}
+
+// quoteMySQL / quotePG 是两套方言的标识符引号。
+func quoteMySQL(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
+func quotePG(s string) string    { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+
+// mysqlTableMeta 读 MySQL 的表列与主键 / 唯一索引。
+//
+// 主键列单独查一次 rather than 用 column_key：column_key 只标 PRI/MUL/UNI，
+// 不告诉「是不是唯一索引的第一列」，而唯一索引同样能定位行。
+// 两次查询共用一个专用连接（同一库），代价可以忽略。
+func (a *mysqlAdapter) TableMeta(ctx context.Context, schema, table string) (*TableMeta, error) {
+	meta, err := loadSQLTableMeta(ctx, a, schema, table, quoteMySQL,
+		func(n int) string { return "?" },
+		`SELECT column_name, data_type
+		   FROM information_schema.columns
+		  WHERE table_schema = ? AND table_name = ?
+		  ORDER BY ordinal_position`,
+		[]any{schema, table})
+	if err != nil {
+		return nil, err
+	}
+	// 唯一索引（含主键）：取 constraint 名，按序数排好第一列做主键
+	// ——MySQL 的 PRIMARY 也算唯一约束。
+	keys, err := queryWithArgs(ctx, a, "", a.db,
+		`SELECT constraint_name, column_name
+		   FROM information_schema.key_column_usage
+		  WHERE table_schema = ? AND table_name = ?
+		    AND constraint_name IN (
+		      SELECT constraint_name FROM information_schema.table_constraints
+		       WHERE table_schema = ? AND table_name = ?
+		         AND constraint_type IN ('PRIMARY KEY', 'UNIQUE'))
+		  ORDER BY constraint_name = 'PRIMARY' DESC, ordinal_position`, []any{schema, table, schema, table}, 0)
+	if err != nil {
+		// 读不到索引时不影响列信息，只是「无法逐行定位」——由调用方降级为手工回滚。
+		return meta, nil
+	}
+	meta.Key = singleColumnKey(keys.Rows)
+	return meta, nil
+}
+
+// pgTableMeta 读 PostgreSQL 的表列与主键 / 唯一索引。
+//
+// 同样分两次查询：pg_index 能精确给出「单列唯一索引」，比 information_schema
+// 的约束表更直接（后者对裸唯一索引同样给出 UNIQUE 约束，但列序要自己排）。
+func (a *pgAdapter) TableMeta(ctx context.Context, schema, table string) (*TableMeta, error) {
+	meta, err := loadSQLTableMeta(ctx, a, schema, table, quotePG,
+		func(n int) string { return fmt.Sprintf("$%d", n) },
+		`SELECT column_name, data_type
+		   FROM information_schema.columns
+		  WHERE table_schema = $1 AND table_name = $2
+		  ORDER BY ordinal_position`,
+		[]any{schema, table})
+	if err != nil {
+		return nil, err
+	}
+	keys, err := queryWithArgs(ctx, a, "", a.db,
+		`SELECT a.attname::text AS column_name
+		   FROM pg_index i
+		   JOIN pg_class c ON c.oid = i.indrelid
+		   JOIN pg_namespace n ON n.oid = c.relnamespace
+		   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+		  WHERE n.nspname = $1 AND c.relname = $2
+		    AND i.indisunique AND i.indnkeyatts = 1
+		    AND i.indpred IS NULL
+		  ORDER BY i.indisprimary DESC
+		  LIMIT 1`, []any{schema, table}, 0)
+	if err != nil {
+		return meta, nil
+	}
+	for _, row := range keys.Rows {
+		if col := cellString(row, 0); col != "" {
+			meta.Key = []string{col}
+			break
+		}
+	}
+	return meta, nil
+}
+
+// singleColumnKey 从 (constraint_name, column_name) 结果里取第一个单列唯一键。
+//
+// 多列唯一索引不能单独定位一行（复合键要全部列一起比），所以只收「该约束下只有一列」的。
+func singleColumnKey(rows [][]interface{}) []string {
+	type entry struct{ col []string }
+	order := []string{}
+	byName := map[string]*entry{}
+	for _, row := range rows {
+		name, col := cellString(row, 0), cellString(row, 1)
+		if name == "" || col == "" {
+			continue
+		}
+		e, ok := byName[name]
+		if !ok {
+			e = &entry{}
+			byName[name] = e
+			order = append(order, name)
+		}
+		e.col = append(e.col, col)
+	}
+	for _, name := range order {
+		if e := byName[name]; len(e.col) == 1 {
+			return []string{e.col[0]}
+		}
+	}
+	return nil
+}
+
+// loadSQLTableMeta 读取列定义（两库共用的查询形态）。
+//
+// 没有主键时回落唯一索引：唯一索引同样能定位行。（MySQL 的 column_key 会给 MUL，
+// 那是普通索引；这里只认 PRI，唯一索引走第二次查询补。）
+func loadSQLTableMeta(ctx context.Context, ad Adapter, schema, table string, quote func(string) string, ph func(int) string, sqlText string, args []any) (*TableMeta, error) {
+	meta := &TableMeta{Schema: schema, Table: table, Quote: quote, Placeholder: ph}
+	if schema != "" {
+		meta.Qualified = quote(schema) + "." + quote(table)
+	} else {
+		meta.Qualified = quote(table)
+	}
+
+	// 参数化查询：MySQL 的 ? 走专用连接、PG 的 $n 走连接串定的库，各自的适配器负责。
+	res, err := queryWithArgs(ctx, ad, schema, nil, sqlText, args, 0)
+	if err != nil {
+		return nil, fmt.Errorf("read columns: %w", err)
+	}
+	if len(res.Rows) == 0 {
+		return nil, fmt.Errorf("表 %s 不存在或没有权限读取它的结构", meta.Qualified)
+	}
+	for _, row := range res.Rows {
+		name, dtype := cellString(row, 0), cellString(row, 1)
+		meta.Columns = append(meta.Columns, ColumnMeta{
+			Name: name, DataType: strings.ToLower(dtype), Nullable: true,
+		})
+	}
+	return meta, nil
+}
+
+// InsertKeys 是「读回刚插入行的主键」的能力。
+//
+// INSERT 的回滚是「删掉这次插进去的行」，而主键常常由数据库生成
+// （AUTO_INCREMENT / 序列），只能执行后读回来。
+type InsertKeys interface {
+	// LastInsertKeys 返回最近一次在 db 下插入产生的、keyColumn 的值。
+	// rows 是本次插入的行数：MySQL 的自增主键连续，从 LAST_INSERT_ID 起连续取 rows 个；
+	// 读不到时返回空切片（调用方降级为需要手工回滚）。
+	LastInsertKeys(ctx context.Context, db, keyColumn string, rows int) ([]string, error)
+}
+
+// LastInsertKeys 读回 MySQL 刚插入行的主键。
+//
+// 自增主键的取值规律：单行插入时 LAST_INSERT_ID() 就是它；多行插入时是**第一个**，
+// 之后连续（受 auto_increment_increment 影响，主从集群里它可能不是 1）。
+// 所以增量要按 @@auto_increment_increment 算，不能默认 +1——
+// 在双主部署上按 +1 推会生成一串根本不存在的主键，回滚语句全部删 0 行。
+//
+// 非自增主键（UUID / 业务主键）读不到值：LAST_INSERT_ID 是 0，
+// 这时退回「按列值删」，由调用方判断——见 sqlsnapshot.go 的 InsertedKeys 说明。
+func (a *mysqlAdapter) LastInsertKeys(ctx context.Context, db, keyColumn string, rows int) ([]string, error) {
+	if rows <= 0 {
+		return nil, nil
+	}
+	db2, err := a.withDedicatedConn(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	defer db2.Close()
+
+	var first, inc int64
+	if err := db2.QueryRowContext(ctx,
+		"SELECT LAST_INSERT_ID(), @@auto_increment_increment").Scan(&first, &inc); err != nil {
+		return nil, fmt.Errorf("read last_insert_id: %w", err)
+	}
+	if first <= 0 {
+		return nil, nil
+	}
+	if inc <= 0 {
+		inc = 1
+	}
+	out := make([]string, 0, rows)
+	for i := 0; i < rows; i++ {
+		out = append(out, fmt.Sprint(first+int64(i)*inc))
+	}
+	return out, nil
+}
+
+// LastInsertKeys（PostgreSQL）：没有等价能力，返回空。
+//
+// PG 没有「上一次插入的键」这种会话变量：nextval 的结果只在语句里可见，
+// 读回来得靠 RETURNING，那要改语句本身。这里如实返回空，
+// 由调用方降级成「需要手工填写回滚语句」，而不是猜一串主键——
+// 猜错的主键会让回滚语句删 0 行，DBA 看到「回滚成功」却没生效。
+func (a *pgAdapter) LastInsertKeys(context.Context, string, string, int) ([]string, error) {
+	return nil, nil
+}
+
+// queryWithArgs 执行一条带参数的只读元数据查询。
+//
+// fallback 非 nil 时表示「这条语句是平台自己拼的、可以直接在默认连接上跑」；
+// 否则优先走 PendingQuery（MySQL 需要专用连接切库）。
+func queryWithArgs(ctx context.Context, ad Adapter, db string, fallback *sql.DB, sqlText string, args []any, rowLimit int) (*QueryResult, error) {
+	if fallback != nil {
+		// 直接跑：information_schema 的文本列不需要限行包裹（元数据量本来就小）。
+		// **不能用 scanQuery**：它不追加限行、也不做 EnsureRowLimit，
+		// 看起来更干净，但元数据查询不会走那条路——两处细节别抄混。
+		return scanQuery(ctx, fallback, sqlText, args, rowLimit)
+	}
+	if q, ok := ad.(PendingQuery); ok {
+		return q.QueryInDatabaseWithArgs(ctx, db, sqlText, args, rowLimit)
+	}
+	return ad.QueryWithArgs(ctx, sqlText, args, rowLimit)
+}
+
+// cellString 取结果单元格的字符串形态。
+func cellString(row []interface{}, i int) string {
+	if i < 0 || i >= len(row) {
+		return ""
+	}
+	switch v := row[i].(type) {
+	case nil:
+		return ""
+	case []byte:
+		return string(v)
+	case string:
+		return v
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+// QueryInDatabaseWithArgs 在指定库下执行带参数的只读查询（MySQL）。
+//
+// 与 QueryInDatabase 共用专用连接的建法：元数据查询用了参数占位符，
+// 所以不能再走 EnsureRowLimit 的外层包裹（会打乱占位符位置）。
+func (a *mysqlAdapter) QueryInDatabaseWithArgs(ctx context.Context, db, sqlText string, args []any, rowLimit int) (*QueryResult, error) {
+	if db == "" {
+		return a.query(ctx, sqlText, args, rowLimit)
+	}
+	db2, err := a.withDedicatedConn(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	defer db2.Close()
+	return scanQuery(ctx, db2, sqlText, args, rowLimit)
+}
+
+// QueryInDatabaseWithArgs（PostgreSQL）：库由连接串决定，db 只用于拼 schema，
+// 因此与 QueryWithArgs 等价。
+func (a *pgAdapter) QueryInDatabaseWithArgs(ctx context.Context, _, sqlText string, args []any, rowLimit int) (*QueryResult, error) {
+	return a.query(ctx, sqlText, args, rowLimit)
+}
+
+// scanQuery 执行一条语句并扫描成 QueryResult（不追加限行，元数据量本来就小）。
+func scanQuery(ctx context.Context, db *sql.DB, sqlText string, args []any, rowLimit int) (*QueryResult, error) {
+	start := time.Now()
+	rows, err := db.QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query: %w", err)
+	}
+	defer rows.Close()
+	return scanRows(rows, rowLimit, start)
+}

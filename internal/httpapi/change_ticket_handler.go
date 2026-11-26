@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -43,6 +44,8 @@ type ChangeTicketStore interface {
 	// SkipRollback 由 DBA 标记「前向语句核实未生效、无需回滚」：仅限前向结果未定的
 	// failed / rollback_failed，落成 rolled_back 并把说明写进 rollback_error。
 	SkipRollback(ctx context.Context, id, by int64, note string) error
+	// UpdateRollback 执行成功后补齐回滚语句（INSERT 的主键只有执行后才知道）。
+	UpdateRollback(ctx context.Context, id int64, rollbackSQL, source string, snap []byte) error
 	// LockBatch / UnlockBatch 在整个语句执行期按批次占位（执行与回滚共用）。
 	// 占位 UPDATE 里的顺序约束只看得到已落库的状态：A 正在回滚第 1 张时，
 	// B 执行第 2 张会看到第 1 张仍是 executed 而被放行。见 store.ChangeTicketStore.LockBatch。
@@ -57,11 +60,13 @@ type ChangeTicketStore interface {
 //   - 审批 / 执行 / 回滚 / 重置卡住的工单 / 标记无需回滚：仅 dba / superadmin（model.Role.IsPrivileged）；
 //   - 不能审批自己的工单。
 type ChangeTicketHandler struct {
-	Tickets  ChangeTicketStore
-	Datasrc  DatasourceStore
-	Factory  AdapterFactory
-	Service  *changesvc.Service
-	Enforcer querysvc.Enforcer
+	Tickets ChangeTicketStore
+	Datasrc DatasourceStore
+	Factory AdapterFactory
+	// RedisFactory 构造 Redis 连接（变更链路复用查询的客户端）。
+	RedisFactory RedisTargetFactory
+	Service      *changesvc.Service
+	Enforcer     querysvc.Enforcer
 	// ExecTimeout 是执行（含回滚）的总超时，含落库时间。
 	// 0 表示取 Service.Timeout 再加 30 秒。
 	ExecTimeout time.Duration
@@ -73,7 +78,9 @@ type ChangeTicketHandler struct {
 // （见 publicFieldName），而「第 2 条缺少回滚语句」这种提示对用户才有用，
 // 所以逐条校验放在 Create 里手写。
 type changeStatementReq struct {
-	SQLText     string `json:"sql_text"`
+	SQLText string `json:"sql_text"`
+	// RollbackSQL 选填：不传时由平台按执行前采集的原值自动生成。
+	// 传了就作为「申请人指定」的回滚语句——自动生成失败时（DDL / 无主键）用户必须传。
 	RollbackSQL string `json:"rollback_sql"`
 }
 
@@ -131,16 +138,15 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 
 	uid, username, role := currentUser(c)
 
-	// 仅 MySQL / PostgreSQL 支持变更工单。
-	// 先查数据源再建 adapter：Redis 根本不走 adapter.New，让它在那里报
-	// 「unsupported type」不如在这里说清楚是产品上不支持。
+	// 四种数据源都支持变更工单。先查数据源再建连接：语句形态与目标库语义
+	// 都取决于类型（Redis 是 db 号、MongoDB 是库名、PostgreSQL 是 schema）。
 	ds, err := h.Datasrc.Get(c.Request.Context(), req.DatasourceID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "数据源不存在"})
 		return
 	}
-	if ds.Type != model.TypeMySQL && ds.Type != model.TypePostgreSQL {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "仅 MySQL / PostgreSQL 数据源支持数据更新工单"})
+	if !ChangeTypeSupported(ds.Type) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "该数据源类型不支持数据更新工单"})
 		return
 	}
 
@@ -158,17 +164,29 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "变更语句不能为空"})
 			return
 		}
-		if err := changesvc.ValidateChangeSQL(s.SQLText, dialectOf(ds.Type)); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + changeSQLErrorText(err, false)})
-			return
+		// SQL 走原有的通用校验（条数 / 禁止关键字 / 方言），Redis 与 MongoDB
+		// 走各自的命令或操作白名单——它们不是 SQL，不能塞进同一条词法规则里。
+		if dialectOK(ds.Type) {
+			if err := changesvc.ValidateChangeSQL(s.SQLText, dialectOf(ds.Type)); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": prefix + changeSQLErrorText(err, false)})
+				return
+			}
+			req.Statements[i] = s
+		} else {
+			normalized, _, err := changesvc.Prepare(ds.Type, s.SQLText)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": prefix + changeStatementErrorText(ds.Type, err)})
+				return
+			}
+			s.SQLText = normalized
+			req.Statements[i] = s
 		}
-		if s.RollbackSQL == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "缺少回滚语句（rollback_sql），请为每条变更语句配对一条回滚语句"})
-			return
-		}
-		if err := changesvc.ValidateRollbackSQL(s.RollbackSQL, dialectOf(ds.Type)); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "回滚语句不合法：" + changeSQLErrorText(err, true)})
-			return
+		// 申请人填了回滚语句就一并校验；没填由下面自动生成（生成不了会要求补）。
+		if s.RollbackSQL != "" {
+			if err := changesvc.ValidateRollbackSQL(s.RollbackSQL, dialectOf(ds.Type)); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "回滚语句不合法：" + changeSQLErrorText(err, true)})
+				return
+			}
 		}
 	}
 
@@ -188,27 +206,85 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		}
 	}
 
-	// 写权限探测：账号只有查询权限时在申请时就拦住，而不是等审批通过执行才失败。
-	if err := h.probeWrite(c.Request.Context(), req.DatasourceID); err != nil {
+	// 打开一次变更连接：写权限探测、前置状态采集、自动回滚生成都在它上面做。
+	// 先探测再建工单：账号只有查询权限时在申请时就拦住，而不是等审批通过执行才失败。
+	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds)
+	if err != nil {
+		writeChangeError(c, fmt.Errorf("无法连接数据源：%w", err))
+		return
+	}
+	defer closeBackend()
+	if err := probeBackend(c.Request.Context(), backend); err != nil {
 		writeChangeError(c, err)
 		return
 	}
 
+	// 逐条采集前置状态并生成回滚语句。生成不了（DDL / 无主键 / 命中行超限）时
+	// 必须由申请人手写：这里直接拒绝并说明原因，而不是等他提交上来一张
+	// 「点了回滚什么都不会发生」的工单。
+	target := changesvc.Target{DatasourceID: ds.ID, Type: ds.Type, Database: req.Database}
 	tickets := make([]model.ChangeTicket, 0, n)
-	for _, s := range req.Statements {
+	for i, st := range req.Statements {
+		prefix := ""
+		if n > 1 {
+			prefix = fmt.Sprintf("第 %d 条：", i+1)
+		}
+		rollbackSQL, source, snap, warn := st.RollbackSQL, model.RollbackManual, (*changesvc.Snapshot)(nil), ""
+		if rollbackSQL == "" {
+			var gen string
+			snap, gen = h.Service.SnapshotChange(c.Request.Context(), target, &backend, st.SQLText)
+			if snap != nil {
+				warn = snap.Warning
+			}
+			rollbackSQL, source = gen, model.RollbackAuto
+			if gen == "" {
+				source = model.RollbackNone
+			}
+			// 「执行后才知道主键」的插入类变更允许先空着：执行成功会补上。
+			pending := source == model.RollbackNone && insertPendingRollback(ds.Type, st.SQLText)
+			if rollbackSQL == "" && !pending {
+				msg := prefix + "无法自动生成回滚语句，请手工填写 rollback_sql"
+				if warn != "" {
+					msg = prefix + warn + "。请手工填写后重试"
+				}
+				c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+				return
+			}
+		}
+		// 申请人自己写的回滚语句同样要过禁止关键字：DROP DATABASE / TRUNCATE 撤不回来
+		if source == model.RollbackManual {
+			if err := changesvc.ValidateRollbackSQL(rollbackSQL, dialectOf(ds.Type)); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "回滚语句不合法：" + changeSQLErrorText(err, true)})
+				return
+			}
+		}
 		// 多张时标题带序号：列表里每张是独立一行，不带序号审批人分不清先后。
 		title := req.Title
 		if n > 1 {
 			title = fmt.Sprintf("%s（%d/%d）", req.Title, len(tickets)+1, n)
 		}
+		// 快照落库。序列化失败只记日志：它影响的是「以后能不能自动回滚」，
+		// 不该让工单提交失败（回滚语句此时已经生成好了，人是看得到的）。
+		var snapJSON []byte
+		if snap != nil {
+			b, jerr := json.Marshal(snap)
+			if jerr != nil {
+				log.Printf("marshal change snapshot (ds=%d): %v", ds.ID, jerr)
+			} else if string(b) != "null" {
+				snapJSON = b
+			}
+		}
 		tickets = append(tickets, model.ChangeTicket{
-			UserID:       uid,
-			DatasourceID: req.DatasourceID,
-			Database:     req.Database,
-			Title:        title,
-			Reason:       req.Reason,
-			SQLText:      s.SQLText,
-			RollbackSQL:  s.RollbackSQL,
+			UserID:         uid,
+			DatasourceID:   req.DatasourceID,
+			Database:       req.Database,
+			Title:          title,
+			Reason:         req.Reason,
+			SQLText:        st.SQLText,
+			RollbackSQL:    rollbackSQL,
+			RollbackSource: source,
+			RollbackWarning: warn,
+			Snapshot:       snapJSON,
 		})
 	}
 	ids, batchID, err := h.Tickets.CreateBatch(c.Request.Context(), tickets)
@@ -236,12 +312,73 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"id": ids[0], "ids": ids, "batch_id": batchID})
 }
 
-// dialectOf 把数据源类型映射成语句校验用的方言（工单只支持 MySQL / PostgreSQL）。
+// dialectOf 把数据源类型映射成语句校验用的方言。
+//
+// 只有 MySQL 的 `#` 是行注释，PostgreSQL 里它是操作符；Redis 与 MongoDB
+// 走各自的命令校验（不经过 SQL 词法），方言保持默认值即可。
 func dialectOf(t model.DatasourceType) changesvc.Dialect {
 	if t == model.TypeMySQL {
 		return changesvc.DialectMySQL
 	}
 	return changesvc.DialectGeneric
+}
+
+// dialectOK 表示该数据源的变更语句是 SQL（需要走 SQL 词法校验）。
+func dialectOK(t model.DatasourceType) bool {
+	return t == model.TypeMySQL || t == model.TypePostgreSQL
+}
+
+// changeStatementErrorText 把 Redis / MongoDB 的命令校验错误翻成给用户看的提示。
+//
+// changesvc.Prepare 返回的错误本身已经交代了「哪条命令不行、为什么」，
+// 这里只按类型补上前缀，让用户知道是「命令不在白名单」还是「语法不认识」。
+func changeStatementErrorText(t model.DatasourceType, err error) string {
+	what := "变更语句"
+	if t == model.TypeRedis {
+		what = "Redis 变更命令"
+	}
+	if t == model.TypeMongoDB {
+		what = "MongoDB 变更命令"
+	}
+	return what + "不合法：" + changeSQLErrorText(err, false)
+}
+
+// probeBackend 探测数据源账号是否有写权限。
+//
+// 三种连接形态各自的探测实现见 adapter.ProbeWrite：MySQL 解析 SHOW GRANTS、
+// PostgreSQL 查角色与授权、MongoDB 读 connectionStatus 的角色、
+// Redis 解析 ACL LIST。都是「申请时的提前拦截」，执行失败才是最终裁决。
+func probeBackend(ctx context.Context, b changesvc.Backend) error {
+	switch {
+	case b.SQL != nil:
+		return adapter.ProbeWrite(ctx, b.SQL)
+	case b.Redis != nil:
+		return adapter.ProbeWrite(ctx, b.Redis.AsAdapter())
+	}
+	return errors.New("变更执行未配置")
+}
+
+// insertPendingRollback 判断这条变更的回滚是否「要等执行后才能生成」。
+//
+//   - MySQL 的 INSERT：主键由 AUTO_INCREMENT 生成，执行后用会话变量能读回来；
+//   - MongoDB 的 insertOne / insertMany 且文档没自带 _id：同理；
+//   - 其余情况（PostgreSQL 的 INSERT 没有等价的会话变量）不在此列，
+//     自动生成不了就必须手写。
+func insertPendingRollback(t model.DatasourceType, sqlText string) bool {
+	switch t {
+	case model.TypeMySQL:
+		return changesvc.IsInsertStatement(sqlText)
+	case model.TypeMongoDB:
+		ch, err := adapter.ParseMongoChange(sqlText)
+		if err != nil {
+			return false
+		}
+		if ch.Op != adapter.MongoInsertOne && ch.Op != adapter.MongoInsertMany {
+			return false
+		}
+		return len(adapter.InsertedIDs(ch)) == 0
+	}
+	return false
 }
 
 // probeWrite 连目标库探测写权限，并负责关闭 adapter。
@@ -613,6 +750,45 @@ func (h *ChangeTicketHandler) takenRun(id int64) runOutcome {
 	return errRunTaken
 }
 
+// decodeSnapshot 把工单上的快照解出来；解析失败时按「没有快照」处理——
+// 快照只影响「能不能自动补回滚」，不该让本来就该跑完的语句执行失败。
+func decodeSnapshot(raw []byte) *changesvc.Snapshot {
+	if len(raw) == 0 {
+		return nil
+	}
+	var snap changesvc.Snapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		log.Printf("decode change ticket snapshot: %v", err)
+		return nil
+	}
+	return &snap
+}
+
+// saveGeneratedRollback 把执行后才生成的回滚语句写回工单（INSERT 的主键）。
+//
+// 写不进去只记日志：语句已经在目标库生效，这时候回 500 会让人以为没执行。
+// 后果是这张工单没有回滚语句可用，DBA 得手写——比「以为执行失败又点一次」轻。
+func (h *ChangeTicketHandler) saveGeneratedRollback(id int64, out changesvc.Outcome, snap *changesvc.Snapshot) {
+	if out.RollbackSQL == "" && out.RollbackWarning == "" {
+		return
+	}
+	var raw []byte
+	if snap != nil {
+		if b, err := json.Marshal(snap); err == nil {
+			raw = b
+		}
+	}
+	source := model.RollbackAuto
+	if out.RollbackSQL == "" {
+		source = model.RollbackNone
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), changePersistTimeout)
+	defer cancel()
+	if err := h.Tickets.UpdateRollback(ctx, id, out.RollbackSQL, source, raw); err != nil {
+		log.Printf("change ticket %d save generated rollback: %v", id, err)
+	}
+}
+
 // freshGet 用独立的 Background ctx 读一张工单：调用方的 ctx 预算可能已经用完。
 func (h *ChangeTicketHandler) freshGet(id int64) (*model.ChangeTicket, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), changePersistTimeout)
@@ -692,21 +868,59 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 		return h.takenRun(t.ID)
 	}
 
-	ad, adErr := h.Factory(t.DatasourceID)
+	// 按数据源类型打开连接（SQL / Redis / MongoDB 三种形态，见 change_backend.go）。
+	// 数据源类型与目标库都取自工单，而不是请求——执行阶段没有请求参数可用。
 	var res changesvc.Result
 	var execErr error
-	// notStarted：没能连上目标库（建 adapter 失败，或 MySQL 的 USE 目标库失败），
+	var execOut changesvc.Outcome
+	// notStarted：没能连上目标库（建连接失败，或 MySQL 的 USE 目标库失败），
 	// 语句一条都没发出去。它与「语句跑了但报错」对外必须说清楚——
 	// 后者才是批准人要去核实效果的那种。
-	notStarted := adErr != nil
-	if adErr != nil {
-		execErr = adErr
-	} else {
-		defer ad.Close()
-		res, execErr = h.Service.Execute(ctx, ad, t.Database, sqlText)
+	ds, dsErr := h.Datasrc.Get(ctx, t.DatasourceID)
+	notStarted := dsErr != nil
+	backend := changesvc.Backend{}
+	// closeBackend 初始为 nil 而不是空函数：defer nil() 会 panic，
+	// 而这段代码在「数据源读不到」时也必须能安全走完（它要回 500 给前端）。
+	var closeBackend func()
+	// execErr 可能已经被占位逻辑之外的错误占用（data source 读取失败），
+	// 只有成功打开连接时才覆盖它。
+	openErr := dsErr
+	snap := decodeSnapshot(t.Snapshot)
+	if dsErr == nil {
+		backend, closeBackend, openErr = (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds)
+		notStarted = openErr != nil
+		execErr = openErr
+	}
+	if closeBackend != nil {
+		defer closeBackend()
+	}
+	if execErr == nil {
+		target := changesvc.Target{DatasourceID: ds.ID, Type: ds.Type, Database: t.Database}
+		if rollback {
+			// 回滚语句原样执行：不再重新推导（重新推导会以「现在的状态」为原值，
+			// 回滚就变成了空操作）。这里也必须走执行路径的三条分派。
+			execOut = h.Service.ExecuteRaw(ctx, target, &backend, sqlText)
+		} else {
+			execOut = h.Service.ExecuteChange(ctx, target, &backend, sqlText, snap)
+		}
+		res = changesvc.Result{
+			AffectedRows:   execOut.Affected,
+			ElapsedMs:      execOut.ElapsedMs,
+			OutcomeUnknown: execOut.OutcomeUnknown,
+		}
+		execErr = execOut.Err
 		if execErr != nil && !res.OutcomeUnknown && errors.Is(execErr, adapter.ErrTargetDatabase) {
 			notStarted = true
 		}
+	}
+	if execErr == nil && !rollback {
+		// 必须在 FinishExecute 之后调用：UpdateRollback 的条件是 status = 'executed'，
+		// 占位阶段表里还是 executing，提前写一定落 0 行（并被当成「状态不符」）。
+		defer func(out changesvc.Outcome) {
+			if dsErr == nil {
+				h.saveGeneratedRollback(t.ID, out, snap)
+			}
+		}(execOut)
 	}
 
 	unknown := execErr != nil && res.OutcomeUnknown
@@ -727,8 +941,15 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 				errText = fmt.Sprintf("[结果未定] 回滚语句执行超时或被取消，没有拿到目标库的结果，撤回可能已经生效，也可能没有。"+
 					"请先到目标库核实，再决定是否再次回滚；再次回滚会让回滚语句再执行一遍。\n%s", errText)
 			} else {
+				// 有自动回滚时引导「点回滚」；没有回滚语句（DDL / 需要手工补）时
+				// 不能让人去点一个不存在的东西，改成「到目标库核实后手工处理」。
+				hasRollback := strings.TrimSpace(t.RollbackSQL) != ""
+				hint := "如已生效且需要撤回，可对这张工单点「回滚」。"
+				if !hasRollback {
+					hint = "这张工单没有可执行的回滚语句（结构变更需手工处理），核实后请直接在目标库处理。"
+				}
 				errText = fmt.Sprintf("[结果未定] 语句执行超时或被取消，没有拿到目标库的结果，改动可能已经生效"+
-					"（例如 MySQL 的 DDL 会隐式提交）。请到目标库核实；如已生效且需要撤回，可对这张工单点「回滚」。\n%s", errText)
+					"（例如 MySQL 的 DDL 会隐式提交）。请到目标库核实；%s\n%s", hint, errText)
 			}
 		}
 		log.Printf("change ticket %d %s failed: %v", t.ID, action, execErr)

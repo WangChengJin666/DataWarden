@@ -15,8 +15,9 @@
 | 阶段二 | 数据更新工单（审批通过自动执行、DBA 可回滚） | ✅ 已完成 |
 | 阶段二 | 临时账号 | ⬜ 未开始 |
 
-> 变更工单的回滚**不是行镜像**：申请人提交时必须填写回滚 SQL，审批时与变更语句一并审，
-> 执行成功后 DBA 可以直接执行回滚（不走审批，仅一次）。因此平台元数据库**不存储生产数据副本**。
+> 变更工单的回滚**不是行镜像**：平台在提交时采集「将被改动的那几行 / 文档 / key」的前置状态
+> （有上限，见下文），据此自动生成撤销语句，审批时与变更语句一并审；执行成功后 DBA 可以直接回滚
+> （不走审批，仅一次）。回滚生成不了的（DDL、无主键的表）才要求申请人手写。
 
 ## 已实现能力
 
@@ -30,7 +31,7 @@
 | 数据源管理 | ✅ | 增删改查，仅 DBA / superadmin 可访问（列表与详情同样限权） |
 | 可申请配置 | ✅ | 按数据源设置是否开放申请与最长天数（不再配置库表范围） |
 | 授权申请与审批 | ✅ | 提交 → DBA 审批 → 授权即时生效；禁止自审 |
-| 数据更新工单 | ✅ | 一张工单一条语句（含改表结构），审批通过自动执行；回滚语句由申请人填写，仅 DBA 可执行且仅一次；仅 MySQL / PostgreSQL（见下文「数据更新工单」） |
+| 数据更新工单 | ✅ | 一张工单一条语句（含改表结构），审批通过自动执行；回滚语句由平台按执行前采集的原值自动生成（生成不了才手写），仅 DBA 可执行且仅一次；支持 MySQL / PostgreSQL / MongoDB / Redis（见下文「数据更新工单」） |
 | PostgreSQL / MySQL 受控查询 | ✅ | 只读白名单、强制限行、超时中断 |
 | MongoDB 受控查询 | ✅ | 集合+过滤条件或原生命令，写操作与 `$out`/`$merge` 在解析阶段拒绝 |
 | Redis 查询通道 | ✅ | 精确 key + `SCAN` 模糊 key，绝不使用 `KEYS` |
@@ -154,7 +155,7 @@ NaN/Inf 也做了处理，否则 Excel 直接判文件损坏。
 | POST | `/grant/requests/:id/approve` | dba / superadmin | 审批通过 |
 | POST | `/grant/requests/:id/reject` | dba / superadmin | 驳回（必须填原因） |
 | POST | `/grant/requests/:id/cancel` | 申请人本人 | 撤销待审申请 |
-| POST | `/change-tickets` | 已登录（开发者需目标库授权） | 提交数据更新工单：`statements` 数组按序每项一条语句 + 必填回滚语句（单条可直接传 `sql_text` / `rollback_sql`）；多条时返回 `{ids, batch_id}` |
+| POST | `/change-tickets` | 已登录（开发者需目标库授权） | 提交数据更新工单：`statements` 数组按序每项一条语句，`rollback_sql` **选填**（不填由平台自动生成，生成不了时返回 400 要求补）；多条时返回 `{ids, batch_id}` |
 | GET | `/change-tickets/mine` | 已登录 | 我提交的工单 |
 | GET | `/change-tickets?status=` | dba / superadmin | 按状态列出工单（默认 pending） |
 | GET | `/change-batches/:batchId` | 申请人或 dba / superadmin | 一个批次的全部工单（按 `seq`） |
@@ -456,12 +457,12 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 
 | 约束 | 说明 |
 |---|---|
-| 语句数量 | 一张工单**一条语句**。前端实时提示条数，后端拒绝并返回「当前包含 N 条」 |
-| 多条语句 | 一次提交里有多条时，前端拆成多张工单并绑成一个**批次**（`batch_id` + `seq`），提交前让用户确认执行顺序；后端上限 20 条。批次按序执行、可整批逆序回滚，见下文 |
-| 允许的语句 | 任意更新语句，含 `ALTER TABLE` 等改表结构 |
-| 禁止的语句 | `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`——回滚语句恢复不了数据 |
-| 回滚语句 | 申请人必填，审批时与变更语句一并审。放宽允许 `DROP TABLE`（建表的回滚只能是它），仍禁止 `DROP DATABASE` |
-| 数据源类型 | 仅 MySQL / PostgreSQL |
+| 语句数量 | SQL 一张工单**一条语句**（前端实时提示条数，后端返回「当前包含 N 条」）；MongoDB 一条命令；Redis 一段命令清单（一行一条，逐条执行） |
+| 多条语句 | SQL 一次提交里有多条时，前端拆成多张工单并绑成一个**批次**（`batch_id` + `seq`），提交前让用户确认执行顺序；后端上限 20 条。批次按序执行、可整批逆序回滚，见下文 |
+| 允许的语句 | SQL：任意更新语句，含 `ALTER TABLE` 等改表结构。MongoDB：`insertOne` / `insertMany` / `updateOne` / `updateMany` / `deleteOne` / `deleteMany` / `drop`。Redis：`SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` 等白名单命令（见 `internal/redisq/write.go`） |
+| 禁止的语句 | SQL：`DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`。Redis：只读命令、`FLUSHALL` / `FLUSHDB` / `CONFIG` / `EVAL` 等。MongoDB：`aggregate`、`bulkWrite`、无条件 `deleteMany({})` / `updateMany({})` |
+| 回滚语句 | **平台自动生成**：SQL 按主键还原被改动的行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL。生成不了的（DDL、无主键的表、命中行超过上限、`INSERT ... SELECT`）在提交时直接要求手写；放宽允许 `DROP TABLE`（建表的回滚只能是它），仍禁止 `DROP DATABASE` |
+| 数据源类型 | MySQL / PostgreSQL / MongoDB / Redis |
 | 谁能提交 | 开发者需对目标库有查询授权；DBA / 超管免授权 |
 | 账号权限 | 复用数据源现有账号，**不新增写账号**。提交时探测：账号只有查询权限则直接拒绝并提示 |
 | 谁能审批 | 仅 DBA / 超管，不能审批自己提交的工单 |
@@ -473,6 +474,12 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 
 几个不显然的设计点：
 
+- **回滚是自动推导出来的**：提交工单时平台按语句解析出「要改哪些行」，把它们的原值整行取出来
+  （快照，`change_ticket.snapshot`），再用主键拼出撤销语句。所以：
+  `UPDATE` → 按主键写回原值；`DELETE` → 按原值 `INSERT`；`INSERT` → 执行后读回生成的主键再 `DELETE`；
+  MongoDB 按 `_id` `replaceOne` / `insertOne` / 重建集合；Redis 按 key 的 `SET` / `HSET` / `RPUSH` 重建 + 恢复 TTL。
+  快照上限 1000 行 / 文档 / 元素——超过就如实告警「无法自动回滚」，不生成半截恢复命令。
+  快照只在工单留存期间有意义，不是数据备份，也不改变「元数据库不存生产数据副本」的口径。
 - **执行是同步的**：审批请求会等到语句执行结束才返回，审批人当场看到结果。
   执行用独立的 ctx，审批人关掉页面不会中断一条正在跑的 DDL。
 - **防双执行靠条件更新**：`approved → executing` 是一条 `UPDATE ... WHERE status = 'approved'`，
@@ -501,6 +508,10 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 - **前向语句结果未定、回滚语句跑不通**：执行超时的工单其实没有生效时，回滚语句要撤的东西根本不存在，
   整批回滚会停在它这里，前面的工单也撤不掉。DBA 到目标库核实后可以点「无需回滚」（必须填写核实说明），
   工单记为已回滚并注明「由 DBA 核实未生效」，前面的工单才能继续回滚。
+- **没有回滚语句的工单**：结构变更（DDL）、无主键的表、命中行数超过上限时，平台生成不了撤销语句，
+  提交页会直接要求手写；`INSERT` 的主键由数据库生成时先空着，执行成功后自动补上
+  （`rollback_source` 标记为 `auto`）。这类工单不允许点「回滚」——`BeginRollback` 要求回滚语句非空，
+  前端也不会给出入口。
 - **看不到别人的批次**：批次接口对非申请人、非 dba / superadmin 返回 404，避免泄露工单内容。
 - **语句执行超时 / 被取消**：平台没有拿到目标库的结果，改动可能已经生效（MySQL 的 DDL 会隐式提交）。
   工单记为「结果未定」（状态仍是执行失败，但带 `exec_unknown` 标记），**可以回滚**；整批回滚不会跳过它。

@@ -156,11 +156,14 @@ func main() {
 			},
 		},
 		Change: &httpapi.ChangeTicketHandler{
-			Tickets:  ticketStore,
-			Datasrc:  dsStore,
-			Factory:  makeAdapterFactory(ctx, dsStore),
-			Service:  &changesvc.Service{Timeout: time.Duration(cfg.ChangeExecTimeoutSec) * time.Second},
-			Enforcer: enforcer,
+			Tickets: ticketStore,
+			Datasrc: dsStore,
+			Factory: makeAdapterFactory(ctx, dsStore),
+			// Redis 不走 adapter.New：它的「连接」是缓存复用的客户端，
+			// 变更链路拿同一个客户端建写执行器（见 httpapi/change_backend.go）。
+			RedisFactory: makeRedisTargetFactory(ctx, dsStore, cfg),
+			Service:      &changesvc.Service{Timeout: time.Duration(cfg.ChangeExecTimeoutSec) * time.Second},
+			Enforcer:     enforcer,
 			// 审批人在请求里等执行结果；上限略大于语句超时，给落库留余量
 			ExecTimeout: time.Duration(cfg.ChangeExecTimeoutSec)*time.Second + 30*time.Second,
 		},

@@ -22,11 +22,14 @@ var (
 	ErrReadOnlyAccount = errors.New("datasource account has no write privilege")
 )
 
-// WriteProber 是「探测当前账号能否写」的可选能力，由 MySQL / PostgreSQL 实现。
+// WriteProber 是「探测当前账号能否写」的可选能力。
 //
-// 做成可选接口而不是加进 Adapter：Redis 没有「写权限」这个概念
-// （ACL 是另一套），MongoDB 的写权限按库按集合算，两者都不该被
-// 强行实现一个对它们没意义的方法。
+// 四种数据源各有一套判定方式（MySQL 的 SHOW GRANTS、PostgreSQL 的角色与授权、
+// MongoDB 的 connectionStatus 角色、Redis 的 ACL 列表），但对外只有
+// 「能不能写」一个结论，所以做成同一个接口。
+//
+// 做成可选接口而不是加进 Adapter：Redis 根本不是 Adapter（没有 SQL 连接），
+// 强行塞进去会让 PG / MySQL / Mongo 的测试替身都实现一个用不上的方法。
 type WriteProber interface {
 	// ProbeWrite 在账号没有任何写权限时返回 ErrReadOnlyAccount。
 	ProbeWrite(ctx context.Context) error
@@ -46,6 +49,17 @@ type Executer interface {
 func ProbeWrite(ctx context.Context, ad Adapter) error {
 	p, ok := ad.(WriteProber)
 	if !ok {
+		return ErrWriteUnsupported
+	}
+	return p.ProbeWrite(ctx)
+}
+
+// ProbeWriteWith 对任意实现了 WriteProber 的对象探测写权限。
+//
+// 单独一个入口是因为变更链路里 Redis 不是一个 Adapter（它是 RedisExecutor），
+// 而「探测失败时给出同一句提示」这件事与具体类型无关。
+func ProbeWriteWith(ctx context.Context, p WriteProber) error {
+	if p == nil {
 		return ErrWriteUnsupported
 	}
 	return p.ProbeWrite(ctx)

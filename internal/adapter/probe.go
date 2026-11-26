@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -23,6 +24,30 @@ type ProbeConfig struct {
 	// Options 连接高级参数（MongoDB 的 replicaSet/tls/readPreference 等），
 	// 测试连接必须和正式查询用同一套参数，否则「测通了、用不了」。
 	Options map[string]string
+}
+
+// RedisConfig 从 ProbeConfig 转出 Redis 客户端所需的参数，供变更链路复用。
+//
+// 变更链路需要的是「能执行写命令的连接」，而不是一次探测结果，
+// 所以单独给一个转换，避免两处各自实现「host:port 怎么拼」「db 号怎么取」。
+func (c ProbeConfig) RedisConfig() (addr string, db int, err error) {
+	addr = fmt.Sprintf("%s:%d", c.Host, c.Port)
+	if c.Port == 0 {
+		addr = fmt.Sprintf("%s:6379", c.Host)
+	}
+	raw := strings.TrimSpace(c.Database)
+	if i := strings.LastIndex(raw, "/"); i >= 0 {
+		raw = raw[i+1:]
+	}
+	if raw == "" {
+		// 与 redisq.ParseDBIndex 一致：空值视为 db 0
+		return addr, 0, nil
+	}
+	db, err = strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid redis db index %q: %w", c.Database, err)
+	}
+	return addr, db, nil
 }
 
 // ProbeResult 是探测结果。

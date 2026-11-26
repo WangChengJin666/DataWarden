@@ -629,3 +629,64 @@ func TestChangeTicketStore_SkipRollback(t *testing.T) {
 		t.Fatalf("status = %s", got.Status)
 	}
 }
+
+// 快照与回滚来源能落库、能读回；执行成功后可以补写（INSERT 的主键只有执行后才知道）。
+func TestChangeTicketStore_SnapshotAndGeneratedRollback(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 6)
+
+	// 提交时带上快照（JSONB）与来源标记
+	snap := []byte(`{"kind":"sql","meta":{"table":"a","key":["id"]}}`)
+	var uid, dsID int64
+	if err := pool.QueryRow(ctx, `SELECT user_id, datasource_id FROM change_ticket WHERE id = $1`, id).Scan(&uid, &dsID); err != nil {
+		t.Fatalf("read ids: %v", err)
+	}
+	ids, _, err := s.CreateBatch(ctx, []model.ChangeTicket{{
+		UserID: uid, DatasourceID: dsID, Database: "shop", Title: "t2",
+		SQLText: "INSERT INTO a (v) VALUES (1)", RollbackSource: model.RollbackNone, Snapshot: snap,
+	}})
+	if err != nil {
+		t.Fatalf("create with snapshot: %v", err)
+	}
+	got, err := s.Get(ctx, ids[0])
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	// JSONB 会被规范化（键序、空格），只校验语义
+	if got.RollbackSource != model.RollbackNone || !strings.Contains(string(got.Snapshot), `"kind"`) ||
+		!strings.Contains(string(got.Snapshot), `"sql"`) {
+		t.Fatalf("ticket = %+v snapshot=%s", got, got.Snapshot)
+	}
+
+	// 未执行（pending）时不允许补写回滚：那时还没有主键可删
+	if err := s.UpdateRollback(ctx, ids[0], "DELETE FROM a WHERE id = 1", model.RollbackAuto, nil); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("pending must reject update rollback, got %v", err)
+	}
+
+	// 执行成功之后补写
+	if err := s.Approve(ctx, ids[0], 7, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if ok, err := s.BeginExecute(ctx, ids[0]); err != nil || !ok {
+		t.Fatalf("begin execute: %v %v", ok, err)
+	}
+	if err := s.FinishExecute(ctx, ids[0], 1, 5, "", false); err != nil {
+		t.Fatalf("finish execute: %v", err)
+	}
+	if err := s.UpdateRollback(ctx, ids[0], "DELETE FROM a WHERE id = 11", model.RollbackAuto, nil); err != nil {
+		t.Fatalf("update rollback: %v", err)
+	}
+	got, err = s.Get(ctx, ids[0])
+	if err != nil {
+		t.Fatalf("get after: %v", err)
+	}
+	if got.RollbackSource != model.RollbackAuto || got.RollbackSQL != "DELETE FROM a WHERE id = 11" {
+		t.Fatalf("after update: %+v", got)
+	}
+	// 快照不会被空值覆盖
+	if len(got.Snapshot) == 0 {
+		t.Fatal("snapshot must be kept")
+	}
+}

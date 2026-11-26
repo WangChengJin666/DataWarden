@@ -1,0 +1,326 @@
+package changesvc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/opensourceprj/datawarden/internal/adapter"
+	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/redisq"
+)
+
+// 变更链路对不同数据源的分派。
+//
+// 四种数据源共用一套「工单 → 审批 → 执行 → 回滚」的状态机，差异只在三件事上：
+//   - 语句是什么样（SQL / 命令清单 / 操作文档）
+//   - 怎么在执行前采集前置状态
+//   - 执行成功之后从返回值里能拿到什么（插入的主键）
+
+// Target 是一次变更的目标数据源与目标库。
+type Target struct {
+	DatasourceID int64
+	// Type 决定语句形态与执行路径。
+	Type model.DatasourceType
+	// Database 是目标库：MySQL 是库名、PostgreSQL 是 schema、MongoDB 是库名、
+	// Redis 是 db 号（空表示数据源配置的那个）。
+	Database string
+}
+
+// Backend 是变更链路需要的数据源能力。由 httpapi 的工厂按类型装配。
+//
+// 做成一个结构体而不是接口：四种数据源的实现差异太大，
+// 用接口会逼出「Mongo 也要实现 ExecInDatabase」这类空方法。
+type Backend struct {
+	// SQL 是 MySQL / PostgreSQL 的连接（复用查询那套适配器）。
+	SQL adapter.Adapter
+	// Redis 是 Redis 的写执行器。
+	Redis *adapter.RedisExecutor
+}
+
+// Outcome 是一次变更执行 + 回滚推导的结果。
+type Outcome struct {
+	Affected int64
+	ElapsedMs int64
+	// OutcomeUnknown 表示没拿到目标库的结果（超时 / 取消），语句可能已生效。
+	OutcomeUnknown bool
+	// RollbackSQL 是自动生成的撤销语句；空表示无法自动生成。
+	RollbackSQL string
+	// Snapshot 是执行前采集的前置状态（落库，供回滚时生成语句与审计）。
+	Snapshot *Snapshot
+	// RollbackWarning 非空说明为什么没有自动回滚。
+	RollbackWarning string
+	// Err 是执行错误（已翻译成给用户看的中文，含「没有执行」/「结果未定」前缀）。
+	Err error
+}
+
+// Prepare 校验一条变更语句并解释它（给提交时的预览与回滚提示用）。
+//
+// 只做「能不能执行」与「有没有自动回滚」的判断，不连目标库的结构——
+// 需要连库的部分在 Snapshot 阶段（提交工单时同步做，因为签名要当场生成）。
+func Prepare(t model.DatasourceType, sqlText string) (normalized string, warning string, err error) {
+	switch t {
+	case model.TypeRedis:
+		cmds, err := redisq.ParseRedisScript(sqlText)
+		if err != nil {
+			return "", "", err
+		}
+		lines := make([]string, 0, len(cmds))
+		for _, c := range cmds {
+			lines = append(lines, c.Line)
+		}
+		return strings.Join(lines, "\n"), "", nil
+	case model.TypeMongoDB:
+		if _, err := adapter.ParseMongoChange(sqlText); err != nil {
+			return "", "", err
+		}
+		return strings.TrimSpace(sqlText), "", nil
+	default:
+		if _, err := parseChangeSQL(sqlText); err != nil {
+			// 解析不了不等于不能执行：只说明没有自动回滚。
+			return strings.TrimSpace(sqlText), err.Error(), nil
+		}
+		return strings.TrimSpace(sqlText), "", nil
+	}
+}
+
+// RollbackForDiagnose 按语句与快照生成回滚语句（仅供诊断程序 / 测试使用）。
+func RollbackForDiagnose(sqlText string, snap *Snapshot) string {
+	p, err := parseChangeSQL(sqlText)
+	if err != nil {
+		return ""
+	}
+	return BuildSQLRollback(p, snap)
+}
+
+// IsInsertStatement 判断是不是 INSERT（回滚要等执行后读回主键的那类）。
+func IsInsertStatement(sqlText string) bool {
+	p, err := parseChangeSQL(sqlText)
+	return err == nil && p.Action == actInsert
+}
+
+// SnapshotChange 在提交工单时采集前置状态并生成回滚语句。
+//
+// 为什么在提交时做而不是执行时：回滚语句要跟变更语句一起给审批人看，
+// 而且执行阶段必须尽快结束（它跑在审批请求里）。代价是快照与执行之间
+// 有一个时间窗口——见 mergeSnapshots 的说明（执行时会再取一次并合并）。
+func (s *Service) SnapshotChange(ctx context.Context, t Target, b *Backend, sqlText string) (*Snapshot, string) {
+	snapCtx, cancel := context.WithTimeout(ctx, s.snapshotTimeout())
+	defer cancel()
+
+	switch t.Type {
+	case model.TypeRedis:
+		cmds, err := redisq.ParseRedisScript(sqlText)
+		if err != nil {
+			return &Snapshot{Kind: "redis", Warning: err.Error()}, err.Error()
+		}
+		keys := redisq.KeysTouched(cmds)
+		snaps, err := adapter.SnapshotRedis(snapCtx, b.Redis, keys)
+		snap := &Snapshot{Kind: "redis", Redis: snaps}
+		if err != nil {
+			snap.Warning = "执行前读取 Redis 原值失败，无法自动生成回滚：" + err.Error()
+			return snap, snap.Warning
+		}
+		plan := redisq.BuildRollback(snaps)
+		snap.Warning = plan.Warning
+		return snap, strings.Join(plan.Commands, "\n")
+
+	case model.TypeMongoDB:
+		ch, err := adapter.ParseMongoChange(sqlText)
+		if err != nil {
+			return &Snapshot{Kind: "mongodb", Warning: err.Error()}, err.Error()
+		}
+		if b.SQL == nil {
+			return &Snapshot{Kind: "mongodb", Warning: "数据源连接未配置"}, "数据源连接未配置"
+		}
+		snap, err := adapter.SnapshotMongoChange(snapCtx, b.SQL, ch)
+		if err != nil {
+			w := "执行前读取 MongoDB 原文档失败，无法自动生成回滚：" + err.Error()
+			return &Snapshot{Kind: "mongodb", Warning: w}, w
+		}
+		out := &Snapshot{Kind: "mongodb", Mongo: snap}
+		cmds, warn := adapter.BuildMongoRollback(ch, snap, nil)
+		// 插入类变更的回滚要等执行后拿到 _id；这里先按语句里自带的 _id 生成
+		if len(cmds) == 0 && (ch.Op == adapter.MongoInsertOne || ch.Op == adapter.MongoInsertMany) {
+			ids := adapter.InsertedIDs(ch)
+			cmds, warn = adapter.BuildMongoRollback(ch, snap, ids)
+			if len(ids) == 0 {
+				warn = "插入的文档没有自带 _id（由数据库生成），执行后才能读回，提交时无法预先生成回滚；" +
+					"执行成功后平台会自动补上回滚语句"
+			}
+		}
+		out.Warning = warn
+		return out, strings.Join(cmds, ";\n")
+
+	default:
+		if b.SQL == nil {
+			return &Snapshot{Kind: "sql", Warning: "数据源连接未配置"}, "数据源连接未配置"
+		}
+		snap := s.SnapshotSQL(snapCtx, b.SQL, t.Database, sqlText)
+		p, perr := parseChangeSQL(sqlText)
+		if perr != nil {
+			return snap, ""
+		}
+		rb := BuildSQLRollback(p, snap)
+		return snap, rb
+	}
+}
+
+// snapshotTimeout 是采集前置状态的时限。读几条行而已，不该等太久。
+func (s *Service) snapshotTimeout() time.Duration {
+	if s.Timeout > 0 {
+		return minDuration(s.Timeout, 30*time.Second)
+	}
+	return 30 * time.Second
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// ExecuteChange 执行一条变更语句（前向），并补齐「只有执行后才知道」的回滚信息
+// （INSERT 生成的主键）与执行前快照的差异。
+//
+// 返回值里的 RollbackSQL 覆盖了提交时生成的那份：插入类变更在提交时多半拿不到主键。
+func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlText string, snap *Snapshot) Outcome {
+	out := s.executeRaw(ctx, t, b, sqlText, snap)
+
+	// 执行成功才谈得上「补回滚」：失败时没有任何改动需要撤。
+	if out.Err != nil {
+		return out
+	}
+	switch t.Type {
+	case model.TypeRedis:
+		// 提交时已生成；这里不重算（重算会把「执行后的现状」当成原值，回滚就变成了空操作）
+	case model.TypeMongoDB:
+		ch, err := adapter.ParseMongoChange(sqlText)
+		if err != nil {
+			return out
+		}
+		if ch.Op != adapter.MongoInsertOne && ch.Op != adapter.MongoInsertMany {
+			return out
+		}
+		ids := adapter.InsertedIDs(ch)
+		if len(ids) == 0 {
+			// 文档没自带 _id：本次插入的 id 读不回来（驱动不回给后续查询），
+			// 如实告警而不是拿「最近插入的文档」去猜。
+			out.RollbackWarning = "插入的文档由数据库生成 _id，平台无法逐条确认本次插入了哪些，需要手工编写回滚语句"
+			return out
+		}
+		if snap == nil || snap.Mongo == nil {
+			snap = &Snapshot{}
+		}
+		om := snap.Mongo
+		cmds, warn := adapter.BuildMongoRollback(ch, om, ids)
+		if len(cmds) > 0 {
+			out.RollbackSQL = strings.Join(cmds, ";\n")
+			out.RollbackWarning = warn
+		}
+	default:
+		// 只有 INSERT 的回滚需要「执行后才能知道的东西」（生成的主键）；
+		// 其余 SQL 的回滚在提交时就已经生成好了，这里不再重算。
+		// 执行阶段拿到的快照来自库里（Meta 不落库），表结构从 StoredMeta 还原。
+		var meta *adapter.TableMeta
+		if sm := snap.StoredMetaFor(); sm != nil {
+			meta = sm.Restore()
+		} else if snap != nil {
+			meta = snap.MetaFor()
+		}
+		p, perr := parseChangeSQL(sqlText)
+		if perr == nil && p.Action == actInsert && meta != nil {
+			if keys, err := readInsertedKeys(ctx, b.SQL, meta.Schema, meta, out.Affected); err == nil && len(keys) > 0 {
+				// 快照可能在提交时不存在（读不到表结构）：这里补一个最小可用结构。
+				if snap == nil {
+					snap = &Snapshot{Kind: "sql"}
+				}
+				snap.StoredMeta = storeMeta(meta, dialectOfTable(meta))
+				snap.InsertedKeys = keys
+				if rb := BuildSQLRollback(p, snap); rb != "" {
+					out.RollbackSQL = rb
+					out.RollbackWarning = ""
+				}
+			} else {
+				// 读不回主键（表的键由数据库生成且无法回读，或这张表根本没有主键）：
+				// 如实说「没有自动回滚」，而不是留一句「等等就有」。
+				if out.RollbackWarning == "" {
+					out.RollbackWarning = "这条 INSERT 的主键由数据库生成，平台读不回具体的行，需要手工填写回滚语句"
+				}
+			}
+		}
+	}
+	return out
+}
+
+// readInsertedKeys 读回 INSERT 生成的主键（目前只有 MySQL 支持）。
+func readInsertedKeys(ctx context.Context, ad adapter.Adapter, schema string, meta *adapter.TableMeta, rows int64) ([]string, error) {
+	ik, ok := ad.(adapter.InsertKeys)
+	if !ok || rows <= 0 || len(meta.Key) != 1 {
+		return nil, errors.New("inserted keys are not readable on this datasource")
+	}
+	return ik.LastInsertKeys(ctx, schema, meta.Key[0], int(rows))
+}
+
+// ExecuteRaw 只把语句发到目标库，不做任何回滚推导。
+//
+// 回滚路径用它：回滚语句必须**原样执行**，不能重新推导——重新推导会
+// 以「现在的状态」为原值，生成的语句等于空操作，还会把原来的回滚语句覆盖掉。
+func (s *Service) ExecuteRaw(ctx context.Context, t Target, b *Backend, sqlText string) Outcome {
+	return s.executeRaw(ctx, t, b, sqlText, nil)
+}
+
+// executeRaw 真正把语句发到目标库。
+func (s *Service) executeRaw(ctx context.Context, t Target, b *Backend, sqlText string, snap *Snapshot) Outcome {
+	start := time.Now()
+	execCtx, cancel := context.WithTimeout(ctx, s.timeout())
+	defer cancel()
+
+	switch t.Type {
+	case model.TypeRedis:
+		cmds, err := redisq.ParseRedisScript(sqlText)
+		if err != nil {
+			return Outcome{Err: err}
+		}
+		n, err := adapter.ExecRedis(execCtx, b.Redis, cmds)
+		return finishOutcome(start, n, err, execCtx)
+
+	case model.TypeMongoDB:
+		ch, err := adapter.ParseMongoChange(sqlText)
+		if err != nil {
+			return Outcome{Err: err}
+		}
+		if b.SQL == nil {
+			return Outcome{Err: fmt.Errorf("%w: 数据源连接未配置", adapter.ErrTargetDatabase)}
+		}
+		n, err := adapter.ExecMongoChange(execCtx, b.SQL, ch)
+		return finishOutcome(start, n, err, execCtx)
+
+	default:
+		if b.SQL == nil {
+			return Outcome{Err: fmt.Errorf("%w: 数据源连接未配置", adapter.ErrTargetDatabase)}
+		}
+		n, err := adapter.ExecChange(execCtx, b.SQL, t.Database, sqlText)
+		return finishOutcome(start, n, err, execCtx)
+	}
+}
+
+// finishOutcome 按「是否拿到结果」判定执行结果。
+//
+// 超时 / 取消的判定不只看 errors.Is：不同驱动包装方式不一样（MySQL 驱动在连接被
+// 取消时可能回 invalid connection）。只要返回时预算已经用完，这条语句就没有
+// 确定的结果——语法错、约束冲突这类错误都是立刻返回的，不会等到超时。
+func finishOutcome(start time.Time, n int64, err error, execCtx context.Context) Outcome {
+	out := Outcome{Affected: n, ElapsedMs: time.Since(start).Milliseconds()}
+	if err != nil {
+		out.OutcomeUnknown = errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, context.Canceled) || execCtx.Err() != nil
+		// 连不上 / 选不到库是「一条都没发出去」，与「执行了但失败」是两回事：
+		// 调用方靠 errors.Is(ErrTargetDatabase) 区分，原文原样保留（用户排错要看）。
+		out.Err = err
+	}
+	return out
+}

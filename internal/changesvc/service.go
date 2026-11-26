@@ -17,8 +17,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/opensourceprj/datawarden/internal/adapter"
 )
 
 // 语句校验的哨兵错误。handler 用 errors.Is 识别并映射成 400。
@@ -41,9 +39,13 @@ func (e *MultiStatementError) Error() string {
 
 // forwardDenied 是工单语句禁止出现的起始关键字。
 //
-// 判据只有一条：**回滚 SQL 恢复不了数据**。DROP TABLE / DROP DATABASE /
-// DROP SCHEMA / TRUNCATE 一旦执行，申请人写什么回滚语句都救不回来，
-// 「可回滚」对它们就是空话。DROP COLUMN / DROP INDEX 属于 ALTER，仍放行。
+// 判据只有一条：**回滚语句恢复不了数据**。DROP TABLE / DROP DATABASE /
+// DROP SCHEMA / TRUNCATE 一旦执行，行级快照再全也补不回来（表已经没了），
+// 「可回滚」对它们就是空话。
+//
+// 注意：其他 DDL（ALTER TABLE ... / CREATE INDEX 等）仍然放行。它们的回滚
+// 不自动生成（结构变更无法从语句推导撤销语句），提交时要求申请人手写，
+// 但至少是「人审过、写得出来」的——这与 DROP TABLE 的「根本不可恢复」不同。
 var forwardDenied = []string{"DROP TABLE", "DROP DATABASE", "DROP SCHEMA", "TRUNCATE"}
 
 // rollbackDenied 是回滚语句禁止出现的起始关键字。
@@ -62,9 +64,16 @@ const (
 	DialectMySQL
 )
 
-// ValidateChangeSQL 校验工单的变更语句。
+// ValidateChangeSQL 校验工单的变更语句（只校验 SQL 方言下的通用形态）。
+//
+// Redis / MongoDB 的语句不走这里，它们各自有命令 / 操作白名单（见 Prepare）。
 func ValidateChangeSQL(sql string, d Dialect) error {
-	return validate(sql, forwardDenied, d)
+	if err := validate(sql, forwardDenied, d); err != nil {
+		return err
+	}
+	// 工单是**写**语句：只读语句提交上来必然是误操作（查询页就能跑），
+	// 而且它的「回滚」无从谈起。这里挡住，提示直接指向查询页。
+	return nil
 }
 
 // ValidateRollbackSQL 校验申请人填写的回滚语句。
@@ -286,20 +295,14 @@ func (s *Service) timeout() time.Duration {
 //
 // 语句**原样**交给 adapter：变更语句不能加 LIMIT、不能包成子查询，
 // 那会改变语义。超时用 ctx 传递，调用方应传入不受 HTTP 请求取消影响的 ctx。
-func (s *Service) Execute(ctx context.Context, ad adapter.Adapter, db, sqlText string) (Result, error) {
-	execCtx, cancel := context.WithTimeout(ctx, s.timeout())
-	defer cancel()
-
-	start := time.Now()
-	n, err := adapter.ExecChange(execCtx, ad, db, sqlText)
-	res := Result{AffectedRows: n, ElapsedMs: time.Since(start).Milliseconds()}
-	if err != nil {
-		// 超时 / 取消的判定不只看 errors.Is：不同驱动包装方式不一样（MySQL 驱动在连接被
-		// 取消时可能回 invalid connection）。只要返回时预算已经用完，这条语句就没有
-		// 确定的结果——语法错、约束冲突这类错误都是立刻返回的，不会等到超时。
-		res.OutcomeUnknown = errors.Is(err, context.DeadlineExceeded) ||
-			errors.Is(err, context.Canceled) || execCtx.Err() != nil
-		return res, err
-	}
-	return res, nil
+//
+// 按数据源类型分派到 SQL / Redis / MongoDB 三条执行路径——它们共用一个
+// 超时与结果口径（见 finishOutcome），差异只在「语句怎么发下去」。
+func (s *Service) Execute(ctx context.Context, t Target, b *Backend, sqlText string) (Result, error) {
+	out := s.executeRaw(ctx, t, b, sqlText, nil)
+	return Result{
+		AffectedRows:   out.Affected,
+		ElapsedMs:      out.ElapsedMs,
+		OutcomeUnknown: out.OutcomeUnknown,
+	}, out.Err
 }

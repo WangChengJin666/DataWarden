@@ -73,6 +73,7 @@ func NewClient(addr, username, password string, db, maxKeys int) (*Client, error
 // Addr 返回连接地址，便于日志与诊断。
 func (c *Client) Addr() string { return c.addr }
 
+
 func (c *Client) Close() error { return c.rdb.Close() }
 
 // Fetch 对精确 key 按类型取值。拒绝通配符模式。

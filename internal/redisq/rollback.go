@@ -1,0 +1,381 @@
+package redisq
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// 自动回滚：执行前采集命令涉及 key 的**前置状态**，执行成功后据此生成撤销命令。
+//
+// 为什么按 key 全量快照而不是命令级逆操作：Redis 的值类型可能被命令改变
+// （SET 覆盖一个 hash，INCR 把字符串变成另一个数字），命令级逆操作要处理
+// 类型漂移、元素顺序、TTL 丢失等一堆边界。快照 + 重建只有一条规则：
+// **把 key 恢复成我动它之前的样子**，对所有命令都成立。
+//
+// 代价是被删掉的 list / zset 整体进快照（上限 MaxSnapshotElements 个元素）：
+// 超出上限时如实告警「这一条无法自动回滚」，而不是生成一段不完整的恢复命令——
+// 那会让 DBA 误以为点一下就能撤回。
+
+// MaxSnapshotElements 是单个集合类型 key 快照的元素上限。
+//
+// 取 1000 与查询侧 maxItemsPerCollection 一致：变更多半是改几个字段或删小对象，
+// 几千个元素的 list 整体重建既慢又不安全（重建期间的写入会丢）。
+const MaxSnapshotElements = 1000
+
+// TTLKind 表示原 key 的过期语义。
+type TTLKind int
+
+const (
+	// TTLNone：key 不过期，或原本不存在（新建的 key 回滚时应删除）。
+	TTLNone TTLKind = iota
+	// TTLSeconds：带过期时间，值为剩余秒数。
+	TTLSeconds
+)
+
+// RedisSnapshot 是一个 key 的前置状态。
+type RedisSnapshot struct {
+	Key string `json:"key"`
+	// Type 是原来的类型：string / hash / list / set / zset / none（原本不存在）。
+	Type string `json:"type"`
+	// Value 是 string 的原值（Type=string）。base64，避免二进制与换行破坏落库。
+	Value string `json:"value,omitempty"`
+	// ValueEncoding 标明 Value 是否是二进制（binary 时前端只展示大小）。
+	ValueBinary bool `json:"value_binary,omitempty"`
+	// Fields 是 hash 的字段（Type=hash）。
+	Fields map[string]string `json:"fields,omitempty"`
+	// Items 是 list / set / zset 的元素（zset 为 "member:score"）。
+	Items []string `json:"items,omitempty"`
+	// Truncated 表示元素数超出上限，**这一条无法自动回滚**。
+	Truncated bool `json:"truncated,omitempty"`
+	// TTLKind / TTLSeconds 记录原过期时间。
+	TTLKind    TTLKind `json:"ttl_kind"`
+	TTLSeconds int64   `json:"ttl_seconds,omitempty"`
+}
+
+// Exists 表示 key 在执行前是存在的。
+func (s RedisSnapshot) Exists() bool { return s.Type != "" && s.Type != "none" }
+
+// SnapshotKeys 采集一组 key 的前置状态，按 key 排序去重以保证输出稳定。
+func (c *Client) SnapshotKeys(ctx context.Context, keys []string) ([]RedisSnapshot, error) {
+	seen := map[string]bool{}
+	out := make([]RedisSnapshot, 0, len(keys))
+	for _, k := range keys {
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		s, err := c.Snapshot(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// Snapshot 采集单个 key 的前置状态。
+func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error) {
+	s := RedisSnapshot{Key: key, Type: "none"}
+	typ, err := c.Read(ctx, "TYPE", key)
+	if err != nil {
+		return s, fmt.Errorf("type %s: %w", key, err)
+	}
+	s.Type, _ = typ.(string)
+	if !s.Exists() {
+		return s, nil
+	}
+
+	// 过期时间：-1 表示永不过期，-2 表示 key 不存在（刚被并发删掉）。
+	if v, err := c.Read(ctx, "TTL", key); err == nil {
+		if n, ok := v.(int64); ok && n > 0 {
+			s.TTLKind, s.TTLSeconds = TTLSeconds, n
+		}
+	}
+
+	switch s.Type {
+	case "string":
+		v, err := c.Read(ctx, "GET", key)
+		if err != nil {
+			return s, fmt.Errorf("get %s: %w", key, err)
+		}
+		raw, _ := v.(string)
+		s.Value = base64.StdEncoding.EncodeToString([]byte(raw))
+		s.ValueBinary = !isText([]byte(raw))
+	case "hash":
+		v, err := c.Read(ctx, "HGETALL", key)
+		if err != nil {
+			return s, fmt.Errorf("hgetall %s: %w", key, err)
+		}
+		s.Fields = toStringMap(v)
+		if len(s.Fields) > MaxSnapshotElements {
+			s.Truncated = true
+			s.Fields = nil
+		}
+	case "list":
+		v, err := c.Read(ctx, "LRANGE", key, "0", strconv.Itoa(MaxSnapshotElements))
+		if err != nil {
+			return s, fmt.Errorf("lrange %s: %w", key, err)
+		}
+		s.Items = toStringSlice(v)
+		s.Truncated = len(s.Items) >= MaxSnapshotElements
+	case "set":
+		v, err := c.Read(ctx, "SMEMBERS", key)
+		if err != nil {
+			return s, fmt.Errorf("smembers %s: %w", key, err)
+		}
+		s.Items = toStringSlice(v)
+		if len(s.Items) > MaxSnapshotElements {
+			s.Items = nil
+			s.Truncated = true
+		}
+	case "zset":
+		v, err := c.Read(ctx, "ZRANGE", key, "0", strconv.Itoa(MaxSnapshotElements), "WITHSCORES")
+		if err != nil {
+			return s, fmt.Errorf("zrange %s: %w", key, err)
+		}
+		flat := toStringSlice(v)
+		for i := 0; i+1 < len(flat); i += 2 {
+			s.Items = append(s.Items, flat[i]+":"+flat[i+1])
+		}
+		s.Truncated = len(flat) >= MaxSnapshotElements*2
+	default:
+		// stream / bitmap / HLL / geo 等：不做快照，标记为不可回滚。
+		s.Truncated = true
+	}
+	return s, nil
+}
+
+// KeysTouched 列出命令清单会涉及的 key（用于采集快照与鉴权）。
+//
+// 按命令逐个取「第一个参数」——Redis 的命令约定就是 key 在最前面。
+// 保守地多取几个（比如 RENAME 取两个、DEL 取全部）比漏取安全：
+// 漏取的 key 不会进快照，回滚就会把它落下。
+func KeysTouched(cmds []RedisCommand) []string {
+	var out []string
+	for _, c := range cmds {
+		switch c.Name {
+		case "DEL", "UNLINK":
+			out = append(out, c.Args...)
+		case "RENAME", "RENAMENX":
+			if len(c.Args) >= 2 {
+				out = append(out, c.Args[0], c.Args[1])
+			}
+		default:
+			if len(c.Args) > 0 {
+				out = append(out, c.Args[0])
+			}
+		}
+	}
+	return out
+}
+
+// RollbackPlan 是自动生成的回滚结果。
+type RollbackPlan struct {
+	// Commands 是撤销命令（按恢复顺序），空表示生成失败。
+	Commands []string
+	// Warning 非空表示无法完全自动回滚，内容为给用户看的原因。
+	Warning string
+}
+
+// BuildRollback 根据前置快照生成撤销命令。
+//
+// 规则只有一条：把每个 key 恢复成快照里的样子。
+//   - 原本不存在 → DEL（新建的 key 撤掉）
+//   - string → SET（原值）+ EXPIRE（原 TTL）
+//   - hash → DEL + HSET 全量
+//   - list / set / zset → DEL + RPUSH / SADD / ZADD 全量
+//
+// 顺序上先 DEL 再重建：原类型可能与现在不同（SET 覆盖了 hash），
+// 不先删掉会报 WRONGTYPE。
+//
+// 为什么不用 RESTORE 打 RDB：那要构造二进制 payload，出错时排查困难，
+// 而且 RESTORE 已被产品禁止出现在变更清单里——回滚自己用会形成例外，
+// 例外迟早会被误认为「用户也能用」。
+func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
+	var (
+		cmds []string
+		warn []string
+	)
+	// 删除类命令放前面：先清掉现存状态再重建，避免类型冲突
+	for _, s := range snaps {
+		if !s.Exists() {
+			continue
+		}
+		if s.Truncated {
+			warn = append(warn, fmt.Sprintf("%s（%s）内容过多或类型不支持快照", s.Key, s.Type))
+			continue
+		}
+		switch s.Type {
+		case "string", "hash", "list", "set", "zset":
+			cmds = append(cmds, "DEL "+quoteKey(s.Key))
+		}
+	}
+	for _, s := range snaps {
+		if !s.Exists() || s.Truncated {
+			// 原本不存在：上面没有 DEL，这里补一条——新建的 key 要删掉
+			if !s.Exists() {
+				cmds = append(cmds, "DEL "+quoteKey(s.Key))
+			}
+			continue
+		}
+		switch s.Type {
+		case "string":
+			raw, err := base64.StdEncoding.DecodeString(s.Value)
+			if err != nil {
+				warn = append(warn, s.Key+" 原值解码失败")
+				continue
+			}
+			cmds = append(cmds, "SET "+quoteKey(s.Key)+" "+quoteArg(string(raw)))
+		case "hash":
+			if len(s.Fields) == 0 {
+				continue
+			}
+			args := []string{"HSET", quoteKey(s.Key)}
+			for _, f := range sortedMapKeys(s.Fields) {
+				args = append(args, quoteArg(f), quoteArg(s.Fields[f]))
+			}
+			cmds = append(cmds, strings.Join(args, " "))
+		case "list":
+			if len(s.Items) > 0 {
+				parts := []string{"RPUSH", quoteKey(s.Key)}
+				for _, it := range s.Items {
+					parts = append(parts, quoteArg(it))
+				}
+				cmds = append(cmds, strings.Join(parts, " "))
+			}
+		case "set":
+			if len(s.Items) > 0 {
+				parts := []string{"SADD", quoteKey(s.Key)}
+				for _, it := range s.Items {
+					parts = append(parts, quoteArg(it))
+				}
+				cmds = append(cmds, strings.Join(parts, " "))
+			}
+		case "zset":
+			if len(s.Items) > 0 {
+				parts := []string{"ZADD", quoteKey(s.Key)}
+				for _, it := range s.Items {
+					// 元素形态 "member:score"，按最后一个冒号切（member 可能含冒号）
+					i := strings.LastIndex(it, ":")
+					if i < 0 {
+						continue
+					}
+					parts = append(parts, it[i+1:], quoteArg(it[:i]))
+				}
+				cmds = append(cmds, strings.Join(parts, " "))
+			}
+		}
+		// 恢复原 TTL：快照时是「剩余秒数」，回滚发生在几分钟后，误差在可接受范围。
+		// 用 PERSIST 处理「原来不过期、现在被 EXPIRE 设了过期」的情况。
+		if s.TTLKind == TTLSeconds {
+			cmds = append(cmds, fmt.Sprintf("EXPIRE %s %d", quoteKey(s.Key), s.TTLSeconds))
+		} else if s.Exists() {
+			cmds = append(cmds, "PERSIST "+quoteKey(s.Key))
+		}
+	}
+	plan := RollbackPlan{Commands: cmds}
+	if len(warn) > 0 {
+		plan.Warning = "以下内容无法自动生成回滚：" + strings.Join(warn, "、") + "。请手工编写回滚命令"
+	}
+	return plan
+}
+
+// quoteKey 给 key 加引号（只在必要时）。
+func quoteKey(k string) string { return quoteArg(k) }
+
+// quoteArg 在参数含空白、引号或为空时用双引号包裹并转义。
+//
+// 不加引号的简单参数保持原样：回滚清单是给人看的，
+// 每个 key 都包一层引号会让语句难读。
+func quoteArg(s string) string {
+	if s == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(s, " \t\r\n\"'\\") {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// sortedMapKeys 返回排序后的 map 键，保证回滚清单稳定（同样的快照生成同样的文本）。
+func sortedMapKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	// 小规模插入排序：hash 字段通常只有几个，避免为此引入 sort 的额外分支
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j] < out[j-1]; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+// toStringSlice 把 go-redis 返回的 []interface{} 转成 []string。
+func toStringSlice(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, e := range arr {
+		out = append(out, toStr(e))
+	}
+	return out
+}
+
+func toStringMap(v any) map[string]string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make(map[string]string, len(arr)/2)
+	for i := 0; i+1 < len(arr); i += 2 {
+		out[toStr(arr[i])] = toStr(arr[i+1])
+	}
+	return out
+}
+
+func toStr(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case []byte:
+		return string(t)
+	case int64:
+		return strconv.FormatInt(t, 10)
+	case nil:
+		return ""
+	default:
+		return fmt.Sprint(t)
+	}
+}
+
+// isText 判断字节串是否是可展示文本。复用 detectStringEncoding 的判定，
+// 避免「快照说能展示、查询页却显示十六进制」这种两套口径。
+func isText(b []byte) bool {
+	return detectStringEncoding(b) == EncodingText
+}

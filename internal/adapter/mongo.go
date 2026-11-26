@@ -24,6 +24,9 @@ import (
 // QueryMongo。这样既满足接口一致性（连接测试、列表都能复用），
 // 又不会让人误以为可以把 SQL 丢给 Mongo。
 type mongoAdapter struct {
+	// cfg 保留连接配置：变更链路需要另建一个「读写偏好 primary」的客户端
+	// （见 DirectClient），而正式客户端的构造依赖它。
+	cfg    ConnConfig
 	client *mongo.Client
 	// dbName 是默认库，Ping 时用它做一次权限校验
 	dbName string
@@ -149,7 +152,7 @@ func newMongo(cfg ConnConfig) (Adapter, error) {
 		return nil, fmt.Errorf("mongo ping: %w", err)
 	}
 
-	return &mongoAdapter{client: client, dbName: cfg.Database}, nil
+	return &mongoAdapter{cfg: cfg, client: client, dbName: cfg.Database}, nil
 }
 
 // parseMongoHosts 把 host 字段拆成驱动的 seed list。

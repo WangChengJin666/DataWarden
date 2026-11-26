@@ -296,7 +296,7 @@ func scanRows(rows *sql.Rows, rowLimit int, start time.Time) (*QueryResult, erro
 	// 前端对 null 调 .map 会直接白屏。空结果是最普通的正常情况。
 	res := &QueryResult{Columns: cols, Rows: make([][]interface{}, 0)}
 	for rows.Next() {
-		if len(res.Rows) >= rowLimit {
+		if rowLimit > 0 && len(res.Rows) >= rowLimit {
 			res.Truncated = true
 			break
 		}

@@ -83,12 +83,18 @@ func (s *ChangeTicketStore) CreateBatch(ctx context.Context, list []model.Change
 	for i := range list {
 		t := list[i]
 		var id int64
+		// snapshot 为空时写 NULL 而不是空 bytea：JSONB 列不接受零长输入
+		var snap any
+		if len(t.Snapshot) > 0 {
+			snap = []byte(t.Snapshot)
+		}
 		err = tx.QueryRow(ctx,
 			`INSERT INTO change_ticket
-				(user_id, datasource_id, database, batch_id, seq, title, reason, sql_text, rollback_sql, status)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending') RETURNING id`,
+				(user_id, datasource_id, database, batch_id, seq, title, reason, sql_text, rollback_sql,
+				 rollback_source, snapshot, status)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending') RETURNING id`,
 			t.UserID, t.DatasourceID, t.Database, batchID, i+1,
-			t.Title, t.Reason, t.SQLText, t.RollbackSQL,
+			t.Title, t.Reason, t.SQLText, t.RollbackSQL, rollbackSourceOrDefault(t.RollbackSource), snap,
 		).Scan(&id)
 		if err != nil {
 			return nil, "", fmt.Errorf("insert change ticket: %w", err)
@@ -116,7 +122,8 @@ func newBatchID() (string, error) {
 // 是否执行过由 status 与 executed_at 表达），扫描 NULL 会直接报错。
 const changeTicketSelect = `
 	SELECT t.id, t.user_id, u.username, t.datasource_id, d.name, t.database,
-	       t.batch_id, t.seq, t.title, t.reason, t.sql_text, t.rollback_sql, t.status,
+	       t.batch_id, t.seq, t.title, t.reason, t.sql_text, t.rollback_sql,
+	       t.rollback_source, COALESCE(t.snapshot::text, ''), t.status,
 	       t.reviewer_id, t.review_comment, t.reviewed_at,
 	       t.executed_at, COALESCE(t.exec_elapsed_ms, 0), COALESCE(t.affected_rows, 0), t.exec_error, COALESCE(t.exec_unknown, false),
 	       t.rollback_at, t.rollback_by, COALESCE(t.rollback_affected_rows, 0), t.rollback_error,
@@ -129,9 +136,11 @@ func scanChangeTicket(row interface {
 	Scan(dest ...any) error
 }) (*model.ChangeTicket, error) {
 	var t model.ChangeTicket
+	var snapshot string
 	err := row.Scan(
 		&t.ID, &t.UserID, &t.Username, &t.DatasourceID, &t.DatasourceName, &t.Database,
-		&t.BatchID, &t.Seq, &t.Title, &t.Reason, &t.SQLText, &t.RollbackSQL, &t.Status,
+		&t.BatchID, &t.Seq, &t.Title, &t.Reason, &t.SQLText, &t.RollbackSQL,
+		&t.RollbackSource, &snapshot, &t.Status,
 		&t.ReviewerID, &t.ReviewComment, &t.ReviewedAt,
 		&t.ExecutedAt, &t.ExecElapsedMs, &t.AffectedRows, &t.ExecError, &t.ExecUnknown,
 		&t.RollbackAt, &t.RollbackBy, &t.RollbackAffectedRows, &t.RollbackError,
@@ -140,7 +149,45 @@ func scanChangeTicket(row interface {
 	if err != nil {
 		return nil, err
 	}
+	if snapshot != "" {
+		t.Snapshot = []byte(snapshot)
+	}
 	return &t, nil
+}
+
+// rollbackSourceOrDefault 给空值兜默认值：老调用方（测试替身、早期前端）不带这个字段。
+func rollbackSourceOrDefault(src string) string {
+	switch src {
+	case model.RollbackAuto, model.RollbackManual, model.RollbackNone:
+		return src
+	}
+	return model.RollbackManual
+}
+
+// UpdateRollback 执行成功后补齐回滚语句与快照。
+//
+// 为什么执行后还要写一次：INSERT 的主键由数据库生成，只有执行后才知道
+// （MySQL 会话变量 / MongoDB 自带的 _id），提交时生成不了。补写只允许在
+// executed 状态下进行——失败 / 未执行的工单写它没有意义。
+func (s *ChangeTicketStore) UpdateRollback(ctx context.Context, id int64, rollbackSQL string, source string, snap []byte) error {
+	var raw any
+	if len(snap) > 0 {
+		raw = snap
+	}
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE change_ticket
+		 SET rollback_sql = CASE WHEN $1 = '' THEN rollback_sql ELSE $1 END,
+		     rollback_source = $2,
+		     snapshot = COALESCE($3, snapshot)
+		 WHERE id = $4 AND status = 'executed'`,
+		rollbackSQL, rollbackSourceOrDefault(source), raw, id)
+	if err != nil {
+		return fmt.Errorf("update rollback: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return s.stateErr(ctx, id)
+	}
+	return nil
 }
 
 func (s *ChangeTicketStore) Get(ctx context.Context, id int64) (*model.ChangeTicket, error) {
@@ -461,7 +508,9 @@ const changePersistRetryTimeout = 15 * time.Second
 
 // BeginRollback 占住回滚权，返回是否抢占成功。
 //
-// 首次回滚：仅 executed 且从未回滚过的工单，用 rollback_at IS NULL 作为占位标记
+// 首次回滚：仅 executed、从未回滚过、且**有回滚语句**的工单，
+// （rollback_sql 可能为空：结构变更 / 需要手工补的 INSERT 在提交时就允许空着，
+// 后者的语句会在执行成功后由 handler 补上）用 rollback_at IS NULL 作为占位标记
 // 而不是新增一个状态——回滚是同步执行的，不存在「回滚中」需要展示的阶段；
 // 两个 DBA 同时点回滚，只有一个能占到。
 //
@@ -496,7 +545,7 @@ func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bo
 	n, uncertain, err := s.execOrdered(ctx, id,
 		`UPDATE change_ticket SET rollback_by = $1
 		 WHERE id = $2
-		   AND ((status = 'executed' AND rollback_at IS NULL) OR status = 'rollback_failed'
+		   AND ((status = 'executed' AND rollback_at IS NULL AND rollback_sql <> '') OR status = 'rollback_failed'
 		        OR (status = 'failed' AND exec_unknown))
 		   AND (change_ticket.batch_id = '' OR NOT EXISTS (
 		       SELECT 1 FROM change_ticket n

@@ -182,7 +182,13 @@ func (a *pgAdapter) query(ctx context.Context, sqlText string, args []any, rowLi
 	// 带参数的语句不追加外层包裹：占位符绑定发生在最外层语句上，
 	// 包一层子查询后 pgx 的 $1 解析会错位。
 	if len(args) == 0 {
-		stmt = EnsureRowLimit(sqlText, rowLimit+1)
+		l := rowLimit
+		if l <= 0 {
+			// 元数据查询用的是 0（不设上限）：不加这里会变成 LIMIT 1，
+			// 表结构只剩第一列，主键列不在里面，自动回滚直接失效。
+			l = 1000
+		}
+		stmt = EnsureRowLimit(sqlText, l+1)
 	}
 
 	rows, err := a.db.QueryContext(ctx, stmt, args...)
@@ -204,7 +210,7 @@ func (a *pgAdapter) query(ctx context.Context, sqlText string, args []any, rowLi
 	// 零行是极常见的情况（条件不匹配、表为空），不能让它变成崩溃。
 	res := &QueryResult{Columns: cols, Rows: make([][]interface{}, 0)}
 	for rows.Next() {
-		if len(res.Rows) >= rowLimit {
+		if rowLimit > 0 && len(res.Rows) >= rowLimit {
 			res.Truncated = true
 			break
 		}

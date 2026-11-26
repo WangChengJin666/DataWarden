@@ -20,6 +20,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
+	"github.com/opensourceprj/datawarden/internal/redisq"
 	"github.com/opensourceprj/datawarden/internal/store"
 )
 
@@ -307,6 +308,27 @@ func (m *memTickets) SkipRollback(_ context.Context, id, by int64, note string) 
 	return nil
 }
 
+// UpdateRollback 与 store 同语义：只在 executed 状态补齐回滚语句。
+func (m *memTickets) UpdateRollback(_ context.Context, id int64, rollbackSQL, source string, snap []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.items[id]
+	if !ok {
+		return store.ErrTicketNotFound
+	}
+	if t.Status != model.TicketExecuted {
+		return store.ErrTicketState
+	}
+	if rollbackSQL != "" {
+		t.RollbackSQL = rollbackSQL
+	}
+	t.RollbackSource = source
+	if len(snap) > 0 {
+		t.Snapshot = snap
+	}
+	return nil
+}
+
 func (m *memTickets) FinishRollback(ctx context.Context, id, by int64, affected int64, rollbackErr string) error {
 	return retryPersist(func() error { return m.finishRollbackOnce(ctx, id, by, affected, rollbackErr) })
 }
@@ -371,6 +393,10 @@ func retryPersist(fn func() error) error {
 
 // changeStub 是可写的 adapter 替身：记录执行过的语句，返回预设结果。
 type changeStub struct {
+	// snapshotRows 是「执行前取原值」那条 SELECT 返回的行；nil 表示读不到表结构。
+	snapshotRows [][]any
+	// keyCount 是读回的主键个数（模拟 MySQL 的 LAST_INSERT_ID 推算）。
+	keyCount int
 	readOnly bool
 	execErr  error
 	affected int64
@@ -391,6 +417,40 @@ func (s *changeStub) QueryWithArgs(context.Context, string, []any, int) (*adapte
 	return nil, nil
 }
 func (s *changeStub) Close() error { return nil }
+
+// TableMeta 提供表结构：只有 snapshotRows 非空时才认为「读到了表」。
+func (s *changeStub) TableMeta(_ context.Context, schema, table string) (*adapter.TableMeta, error) {
+	if s.snapshotRows == nil {
+		return nil, fmt.Errorf("table not found in stub")
+	}
+	return &adapter.TableMeta{
+		Schema:    schema,
+		Table:     table,
+		Qualified: "`" + schema + "`.`" + table + "`",
+		Quote:     func(v string) string { return "`" + v + "`" },
+		Columns:   []adapter.ColumnMeta{{Name: "id", DataType: "int"}, {Name: "v", DataType: "varchar"}},
+		Key:       []string{"id"},
+	}, nil
+}
+
+// QueryInDatabaseWithArgs 只服务快照那条 SELECT：返回预置的行。
+func (s *changeStub) QueryInDatabaseWithArgs(context.Context, string, string, []any, int) (*adapter.QueryResult, error) {
+	res := &adapter.QueryResult{Columns: []string{"id", "v"}}
+	for _, r := range s.snapshotRows {
+		res.Rows = append(res.Rows, r)
+	}
+	res.RowCount = len(res.Rows)
+	return res, nil
+}
+
+// LastInsertKeys 模拟 MySQL 的自增主键：返回从 1 起的 keyCount 个。
+func (s *changeStub) LastInsertKeys(context.Context, string, string, int) ([]string, error) {
+	out := make([]string, 0, s.keyCount)
+	for i := 1; i <= s.keyCount; i++ {
+		out = append(out, strconv.Itoa(i))
+	}
+	return out, nil
+}
 
 func (s *changeStub) ProbeWrite(context.Context) error {
 	if s.readOnly {
@@ -490,8 +550,11 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 	}{
 		{"单条里塞多条语句", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1; UPDATE b SET y = 2;","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "当前包含 2 条"},
 		{"DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"DROP TABLE a","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "DROP TABLE"},
-		{"缺回滚", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1"}`, http.StatusBadRequest, "rollback_sql"},
-		{"Redis", `{"datasource_id":2,"database":"0","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "MySQL / PostgreSQL"},
+		// 回滚语句不再必填：自动生成不了时（这里的数据源替身读不到表结构）才要求手写
+		{"自动生成失败时要手写", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1"}`, http.StatusBadRequest, "请手工填写"},
+		// 「不支持的类型」现在不再存在：四种数据源都能提工单。这条改测「语句形态与类型不匹配」，
+		// Redis 上写 SQL 会被命令白名单拒掉。
+		{"Redis 上写 SQL", `{"datasource_id":2,"database":"0","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "Redis 变更命令不合法"},
 		{"缺原因", `{"datasource_id":1,"database":"shop","title":"t","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "变更原因"},
 		// statements 形式
 		{"第 2 条缺回滚", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"UPDATE b SET y = 2"}]}`, http.StatusBadRequest, "第 2 条"},
@@ -515,6 +578,119 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 				t.Fatal("invalid ticket must not be stored")
 			}
 		})
+	}
+}
+
+// 四种数据源都能提交工单：类型不再被拒，语句形态按类型分别校验（需要手写回滚）。
+func TestChangeTicket_Create_AllDatasourceTypes(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{
+		{ID: 1, Name: "pg", Type: model.TypePostgreSQL},
+		{ID: 2, Name: "redis", Type: model.TypeRedis},
+		{ID: 3, Name: "mongo", Type: model.TypeMongoDB},
+		{ID: 4, Name: "mysql", Type: model.TypeMySQL},
+	}}
+	f := newChangeFixture(t, "developer", false)
+	f.datasrc = ds
+	f.handler.Datasrc = ds
+	// Redis 的变更链路需要 RedisFactory（真实装配里是复用的客户端）；
+	// 这里给一个不会真的连库的执行器：提交阶段只用到写权限探测（替身返回可写），
+	// 真正执行 Redis 命令的行为在 changesvc / redisq 的测试里覆盖。
+	f.handler.RedisFactory = func(context.Context, int64) (*RedisTarget, error) {
+		// 生产环境这里是 redisq.QueryService（包着复用的客户端）；测试不连库，
+		// 给一个 nil 客户端的 QueryService —— 提交阶段只用到写权限探测（替身放行）。
+		return &RedisTarget{Query: redisq.NewQueryService(nil, 0)}, nil
+	}
+
+	cases := []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{"postgresql", `{"datasource_id":1,"database":"public","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated},
+		{"redis", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"SET a 1\nHSET h f v","rollback_sql":"DEL a"}`, http.StatusCreated},
+		{"mongodb", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 2}})","rollback_sql":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 1}})"}`, http.StatusCreated},
+		{"mysql", `{"datasource_id":4,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated},
+		// 命令不在白名单 / 操作不受支持
+		{"redis 只读命令", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"GET a","rollback_sql":"DEL a"}`, http.StatusBadRequest},
+		{"redis 清库", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"FLUSHALL","rollback_sql":"DEL a"}`, http.StatusBadRequest},
+		{"mongo aggregate", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.aggregate([])","rollback_sql":"SELECT 1"}`, http.StatusBadRequest},
+		{"mongo 无条件删除", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.deleteMany({})","rollback_sql":"SELECT 1"}`, http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			token := loginAndGetToken(t, f.engine, "alice", "correct")
+			code, body := f.do(t, token, http.MethodPost, "/api/v1/change-tickets", c.body)
+			if code != c.status {
+				t.Fatalf("status = %d, body = %v", code, body)
+			}
+		})
+	}
+}
+
+
+// 平台能自动生成回滚时，回滚语句可以不填：工单上会带上来源标记与采集到的快照，
+// 这条 INSERT 的主键要等执行后才读得到，所以先留空（rollback_source=none）。
+func TestChangeTicket_Create_AutoRollback(t *testing.T) {
+	// 用 dba 角色：后面的审批（= 执行）要过角色门禁
+	f := newChangeFixture(t, "dba", false)
+	f.datasrc.items = []model.Datasource{
+		{ID: 1, Name: "mysql主库", Type: model.TypeMySQL},
+		{ID: 5, Name: "pg", Type: model.TypePostgreSQL},
+	}
+	token := loginAndGetToken(t, f.engine, "alice", "correct")
+
+	// 表结构与「命中的行」都由替身提供：update 能自动生成回滚，insert 要等执行后补。
+	f.stub.snapshotRows = [][]any{{int64(1), "old"}}
+	body := `{"datasource_id":1,"database":"shop","title":"改配置","reason":"r",` +
+		`"sql_text":"UPDATE cfg SET v = 'new' WHERE id = 1"}`
+	code, resp := f.do(t, token, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %v", code, resp)
+	}
+	tk := f.tickets.items[int64(resp["id"].(float64))]
+	if tk.RollbackSource != model.RollbackAuto || tk.RollbackSQL == "" {
+		t.Fatalf("ticket = %+v", tk)
+	}
+	if !strings.Contains(tk.RollbackSQL, "WHERE `id` = 1") {
+		t.Fatalf("rollback = %q", tk.RollbackSQL)
+	}
+	// 快照落库：回滚要按它生成（含执行前取到的原值）
+	if len(tk.Snapshot) == 0 || !strings.Contains(string(tk.Snapshot), "'old'") {
+		t.Fatalf("snapshot = %s (warn %q)", tk.Snapshot, tk.RollbackWarning)
+	}
+
+	// INSERT：表结构读得到、主键由数据库生成 → 提交时先留空，执行后补
+	f.stub.keyCount = 2
+	// 之前那条 UPDATE 用的是 affected=5，这里改回 2 行让「读回几个主键」与它对上
+	f.stub.affected = 2
+	body = `{"datasource_id":1,"database":"shop","title":"插一行","reason":"r",` +
+		`"sql_text":"INSERT INTO cfg (v) VALUES ('a'), ('b')"}`
+	code, resp = f.do(t, token, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusCreated {
+		t.Fatalf("insert status = %d, body = %v", code, resp)
+	}
+	tk = f.tickets.items[int64(resp["id"].(float64))]
+	if tk.RollbackSource != model.RollbackNone || tk.RollbackSQL != "" {
+		t.Fatalf("insert ticket = %+v (回滚要等执行后读主键)", tk)
+	}
+
+	// 审批（= 执行）成功后补上回滚语句：DELETE ... WHERE id IN (读回的主键)
+	// 换个人提交最后一张：默认 fixture 里所有账号都是同一角色，但对「别人的工单」
+	// 才能审批——先以 alice 提交、再切 bob 审批会拿到不同的 user_id。
+	bob := loginAndGetToken(t, f.engine, "bob", "correct")
+	id := int64(resp["id"].(float64))
+	f.tickets.mu.Lock()
+	f.tickets.items[id].UserID = 99 // 装作别人提交的
+	f.tickets.mu.Unlock()
+	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK || resp["status"] != string(model.TicketExecuted) {
+		t.Fatalf("approve = %d %v", code, resp)
+	}
+	tk = f.tickets.items[id]
+	if tk.RollbackSource != model.RollbackAuto || !strings.HasPrefix(tk.RollbackSQL, "DELETE FROM `shop`.`cfg` WHERE `id` IN (") {
+		t.Logf("exec log: %v", f.stub.got)
+		t.Fatalf("after execute: source=%s rollback=%q status=%s err=%v snap=%s warn=%q",
+			tk.RollbackSource, tk.RollbackSQL, tk.Status, resp["error"], tk.Snapshot, tk.RollbackWarning)
 	}
 }
 

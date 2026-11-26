@@ -178,7 +178,9 @@ export type ChangeTicketStatus =
 /**
  * 数据更新工单：审批通过后自动执行的一条变更语句。
  *
- * 一张工单一条语句；回滚语句由申请人填写，执行成功后 DBA 可以直接回滚（不走审批，仅一次）。
+ * 一张工单一条语句。回滚语句**由平台自动生成**（执行前采集原值 + 按主键还原），
+ * 申请人可以在提交时覆盖成手写的；生成不了时（DDL / 无主键的表）才要求手写。
+ * 执行成功后 DBA 可以直接回滚（不走审批，仅一次）。
  */
 export interface ChangeTicket {
   id: number
@@ -186,12 +188,23 @@ export interface ChangeTicket {
   username?: string
   datasource_id: number
   datasource_name?: string
-  /** 目标库。MySQL 是库名；PostgreSQL 是 schema。 */
+  /**
+   * 目标库。MySQL 是库名；PostgreSQL 是 schema；MongoDB 是库名；Redis 是 db 号。
+   */
   database: string
   title: string
   reason: string
   sql_text: string
   rollback_sql: string
+  /**
+   * 回滚语句来源：
+   * - auto：平台按执行前采集的原值自动生成；
+   * - manual：申请人 / DBA 手写；
+   * - none：暂无（结构变更，或 INSERT 要等执行后才知道主键）。
+   */
+  rollback_source?: 'auto' | 'manual' | 'none'
+  /** 为什么没有自动生成回滚（结构变更 / 表没有主键 / 命中行超限）。 */
+  rollback_warning?: string
   status: ChangeTicketStatus
   reviewer_id?: number
   review_comment: string

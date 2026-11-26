@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
+	"github.com/opensourceprj/datawarden/internal/model"
 )
 
 func TestValidateChangeSQL(t *testing.T) {
@@ -164,7 +165,8 @@ func TestHashIsNotCommentForPostgreSQL(t *testing.T) {
 func TestService_Execute(t *testing.T) {
 	s := &Service{Timeout: 50 * time.Millisecond}
 	ad := &slowAdapter{}
-	_, err := s.Execute(context.Background(), ad, "shop", "ALTER TABLE t ADD c INT")
+	_, err := s.Execute(context.Background(),
+		Target{Type: model.TypeMySQL, Database: "shop"}, &Backend{SQL: ad}, "ALTER TABLE t ADD c INT")
 	if err == nil || !strings.Contains(err.Error(), "deadline") {
 		t.Fatalf("want timeout error, got %v", err)
 	}
