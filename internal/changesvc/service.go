@@ -52,19 +52,29 @@ var forwardDenied = []string{"DROP TABLE", "DROP DATABASE", "DROP SCHEMA", "TRUN
 // 禁了它，建表类工单就没有合法的回滚语句可写。
 var rollbackDenied = []string{"DROP DATABASE", "DROP SCHEMA", "TRUNCATE"}
 
+// Dialect 是语句所属的方言，决定哪些语法被识别。目前只有一处差异：`#` 行注释。
+type Dialect int
+
+const (
+	// DialectGeneric：PostgreSQL 及未指定。`#` 在 PG 里是操作符（异或、几何、jsonb 的 #-），不是注释。
+	DialectGeneric Dialect = iota
+	// DialectMySQL：`#` 到行尾是注释。
+	DialectMySQL
+)
+
 // ValidateChangeSQL 校验工单的变更语句。
-func ValidateChangeSQL(sql string) error {
-	return validate(sql, forwardDenied)
+func ValidateChangeSQL(sql string, d Dialect) error {
+	return validate(sql, forwardDenied, d)
 }
 
 // ValidateRollbackSQL 校验申请人填写的回滚语句。
-func ValidateRollbackSQL(sql string) error {
-	return validate(sql, rollbackDenied)
+func ValidateRollbackSQL(sql string, d Dialect) error {
+	return validate(sql, rollbackDenied, d)
 }
 
-func validate(sql string, denied []string) error {
-	masked := maskLiterals(sql)
-	n := CountStatements(sql)
+func validate(sql string, denied []string, d Dialect) error {
+	masked := maskLiterals(sql, d == DialectMySQL)
+	n := CountStatements(sql, d)
 	if n == 0 {
 		return ErrEmptySQL
 	}
@@ -85,8 +95,8 @@ func validate(sql string, denied []string) error {
 
 // CountStatements 统计 SQL 里的语句条数：字符串与注释里的分号不算，
 // 末尾多余的分号也不算。
-func CountStatements(sql string) int {
-	masked := maskLiterals(sql)
+func CountStatements(sql string, d Dialect) int {
+	masked := maskLiterals(sql, d == DialectMySQL)
 	n := 0
 	for _, part := range strings.Split(masked, ";") {
 		if strings.TrimSpace(part) != "" {
@@ -128,12 +138,15 @@ func collapseSpaces(s string) string {
 //
 // `#` 后面紧跟 `>` 的不算注释：PG 的 #> / #>> 是 JSON 操作符。PG 里独立的 `#`
 // 是几何操作符，极少见，按注释处理只会让同行后面的分号不被当作分隔——语句照样整条执行。
-// 前端 maskLiterals(sql, {identifiers:true}) 与这里同规则，改规则两边都要改。
+// 前端 maskLiterals(sql, {identifiers:true, mysql}) 与这里同规则，改规则两边都要改。
+//
+// hashComment 为 true（MySQL）才把 `#` 当行注释；PG 里 `#` 是操作符，当注释会把
+// `SELECT 1 # 2; DROP TABLE t` 的后半段吞掉，条数与禁止关键字的校验一起失效。
 //
 // 未闭合的字面量视为延伸到结尾：宁可把后面的分号吞掉判成一条，
 // 也不能把一段没写完的字符串当成代码去数分号——前者只是提交后被数据库
 // 报语法错，后者会把「字符串里的分号」误报成多语句。
-func maskLiterals(sql string) string {
+func maskLiterals(sql string, hashComment bool) string {
 	out := []byte(sql)
 	n := len(sql)
 	blank := func(from, to int) {
@@ -157,7 +170,7 @@ func maskLiterals(sql string) string {
 			}
 			blank(i, end)
 			i = end
-		case c == '#' && (i+1 >= n || sql[i+1] != '>'):
+		case hashComment && c == '#' && (i+1 >= n || sql[i+1] != '>'):
 			end := strings.IndexByte(sql[i:], '\n')
 			if end < 0 {
 				end = n

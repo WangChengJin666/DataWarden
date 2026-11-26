@@ -41,7 +41,7 @@ func TestValidateChangeSQL(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := ValidateChangeSQL(c.sql)
+			err := ValidateChangeSQL(c.sql, DialectGeneric)
 			if c.count > 0 {
 				var ms *MultiStatementError
 				if !errors.As(err, &ms) || ms.Count != c.count {
@@ -64,11 +64,11 @@ func TestValidateChangeSQL(t *testing.T) {
 
 // 回滚语句放宽 DROP TABLE（建表的回滚只能是它），其余与前向一致。
 func TestValidateRollbackSQL(t *testing.T) {
-	if err := ValidateRollbackSQL("DROP TABLE t"); err != nil {
+	if err := ValidateRollbackSQL("DROP TABLE t", DialectGeneric); err != nil {
 		t.Fatalf("rollback must allow DROP TABLE, got %v", err)
 	}
 	for _, sql := range []string{"DROP DATABASE shop", "DROP SCHEMA public", "TRUNCATE TABLE t", "UPDATE a; UPDATE b"} {
-		if err := ValidateRollbackSQL(sql); err == nil {
+		if err := ValidateRollbackSQL(sql, DialectMySQL); err == nil {
 			t.Fatalf("rollback %q must be rejected", sql)
 		}
 	}
@@ -84,15 +84,15 @@ func TestMaskLiterals_SameLength(t *testing.T) {
 		"UPDATE t SET a = 'it''s;fine'",
 		"UPDATE t SET a = 'unterminated ; still one",
 	} {
-		if got := maskLiterals(sql); len(got) != len(sql) {
+		if got := maskLiterals(sql, true); len(got) != len(sql) {
 			t.Fatalf("maskLiterals(%q) changed length: %d -> %d", sql, len(sql), len(got))
 		}
 	}
-	if got := maskLiterals("UPDATE t SET a = 'x;y'"); strings.Contains(got, ";") {
+	if got := maskLiterals("UPDATE t SET a = 'x;y'", true); strings.Contains(got, ";") {
 		t.Fatalf("semicolon inside string must be masked, got %q", got)
 	}
 	// $1 占位符不是美元引用，不能被当成字符串开头吞掉后面内容
-	if got := maskLiterals("UPDATE t SET a = $1; UPDATE b SET c = 2"); CountStatements("UPDATE t SET a = $1; UPDATE b SET c = 2") != 2 {
+	if got := maskLiterals("UPDATE t SET a = $1; UPDATE b SET c = 2", true); CountStatements("UPDATE t SET a = $1; UPDATE b SET c = 2", DialectGeneric) != 2 {
 		t.Fatalf("$1 must not be treated as dollar quote, got %q", got)
 	}
 }
@@ -117,7 +117,7 @@ func TestDollarTag(t *testing.T) {
 
 // MySQL 的 # 行注释：注释里的分号不能被当成语句分隔，否则
 // `UPDATE user SET status = 1 # active\nWHERE ...` 会被拆成不带 WHERE 的全表更新。
-// PG 的 #> / #>> 是操作符，不是注释。
+// #> / #>> 是 PG 的 JSON 操作符，不算注释。
 func TestHashLineComment(t *testing.T) {
 	cases := []struct {
 		in   string
@@ -130,9 +130,33 @@ func TestHashLineComment(t *testing.T) {
 		{"SELECT 1 # 未闭合到结尾; UPDATE t SET a = 1", 1},
 	}
 	for _, c := range cases {
-		if got := CountStatements(c.in); got != c.want {
-			t.Errorf("CountStatements(%q) = %d, want %d (masked: %q)", c.in, got, c.want, maskLiterals(c.in))
+		if got := CountStatements(c.in, DialectMySQL); got != c.want {
+			t.Errorf("CountStatements(%q) = %d, want %d (masked: %q)", c.in, got, c.want, maskLiterals(c.in, true))
 		}
+	}
+}
+
+// `#` 只在 MySQL 里是注释。PG 里它是操作符（异或 / 几何 / jsonb 的 #-）：
+// 当成注释会把后半段吞掉，「一条工单一条语句」和 DROP TABLE / TRUNCATE 禁令都能被绕过。
+func TestHashIsNotCommentForPostgreSQL(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT 1 # 2; DROP TABLE t",
+		"SELECT '{}'::jsonb #- 'a'; TRUNCATE TABLE t",
+		"SELECT 1 # 2; UPDATE t SET a = 1",
+	} {
+		if got := CountStatements(sql, DialectGeneric); got != 2 {
+			t.Errorf("PG CountStatements(%q) = %d, want 2", sql, got)
+		}
+	}
+	if err := ValidateChangeSQL("SELECT 1 # 2; DROP TABLE t", DialectGeneric); err == nil {
+		t.Error("PG: multi-statement must be rejected")
+	}
+	if err := ValidateChangeSQL("SELECT 1 # 2; DROP TABLE t", DialectMySQL); err != nil {
+		t.Errorf("MySQL: # starts a comment, got %v", err)
+	}
+	// 两边都是一条、都不含禁止关键字
+	if err := ValidateChangeSQL("SELECT '{}'::jsonb #- 'a'", DialectGeneric); err != nil {
+		t.Errorf("PG jsonb #- must be valid: %v", err)
 	}
 }
 

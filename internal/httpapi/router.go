@@ -105,6 +105,8 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.POST("/change-tickets/:id/cancel", d.Change.Cancel)
 			authed.POST("/change-tickets/:id/execute", d.Change.Execute)
 			authed.POST("/change-tickets/:id/rollback", d.Change.Rollback)
+			authed.POST("/change-tickets/:id/recover", d.Change.Recover)
+			authed.POST("/change-tickets/:id/skip-rollback", d.Change.SkipRollback)
 
 			// 批次：多条语句拆成的多张工单。用独立前缀而不是 /change-tickets/batch/...，
 			// 避免与 /change-tickets/:id/... 的路径参数冲突。
