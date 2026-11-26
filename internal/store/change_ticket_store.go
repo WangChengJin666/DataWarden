@@ -253,18 +253,19 @@ func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error 
 // 这是防并发双执行的关键：两个 DBA 同时点「执行」（或自动执行与手动执行撞上），
 // 只有一次 UPDATE 能匹配到 status='approved'，另一个拿到 false 后什么都不做。
 // 同一条 UPDATE 还顺带校验批次顺序：同批次里若有序号更小、且尚未执行成功的
-// 工单（待审批 / 失败 / 已回滚），本张不能执行。放在 SQL 里而不是先查再改，
-// 是为了让「检查顺序」和「占用状态」是一个原子动作——分两步的话，
-// 两个人同时执行第 1、2 张时第 2 张可能看到「第 1 张还在 executing」之前的快照。
+// 工单（待审批 / 失败 / 已回滚），本张不能执行。顺序检查与占状态在同一条
+// UPDATE 里完成，且批次工单会先在事务里取该批次的咨询锁（见 execOrdered）：
+// READ COMMITTED 下子查询读到的是语句开始时的快照，不加锁的话两个人同时
+// 执行第 1、2 张时第 2 张可能看到「第 1 张还在 executing」之前的快照。
 //
 // 只认 approved、不认 executing：进程若在执行途中崩溃，工单会停在 executing，
 // 由启动时的 RecoverStuck 推回 approved，运行期不自动重试——
 // 同一条语句被执行两次的后果远比「需要重启才能重试」严重。
 //
-// 单张工单（batch_id 为空）在外层就短路，不进子查询：它们占绝大多数，
+// 单张工单（batch_id 为空）不取咨询锁、也在 SQL 里短路掉子查询：它们占绝大多数，
 // 没必要每张都扫一遍批次索引。
 func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, error) {
-	tag, err := s.pool.Exec(ctx,
+	n, err := s.execOrdered(ctx, id,
 		`UPDATE change_ticket SET status = 'executing'
 		 WHERE id = $1 AND status = 'approved'
 		   AND (change_ticket.batch_id = '' OR NOT EXISTS (
@@ -275,7 +276,44 @@ func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, e
 	if err != nil {
 		return false, fmt.Errorf("begin execute: %w", err)
 	}
-	return tag.RowsAffected() > 0, nil
+	return n > 0, nil
+}
+
+// execOrdered 在批次锁下执行「占位」UPDATE，返回影响行数。
+//
+// 批次工单先在同一事务里取 pg_advisory_xact_lock(batch_id)：并发的两个人对
+// 同一批次的不同工单下手时，后到的会等先到的提交；READ COMMITTED 下等完
+// 再执行 UPDATE 用的是新快照，子查询能看到对方刚写入的状态。锁随事务结束释放，
+// 不会有残留。单张工单（batch_id 为空）跳过加锁。工单不存在时返回 0 行。
+func (s *ChangeTicketStore) execOrdered(ctx context.Context, id int64, sql string, args ...any) (int64, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var batchID string
+	err = tx.QueryRow(ctx, `SELECT batch_id FROM change_ticket WHERE id = $1`, id).Scan(&batchID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("load batch: %w", err)
+	}
+	if batchID != "" {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, batchID); err != nil {
+			return 0, fmt.Errorf("lock batch: %w", err)
+		}
+	}
+
+	tag, err := tx.Exec(ctx, sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // FinishExecute 记录执行结果：executing → executed / failed。
@@ -300,32 +338,39 @@ func (s *ChangeTicketStore) FinishExecute(ctx context.Context, id int64, affecte
 
 // BeginRollback 占住回滚权，返回是否抢占成功。
 //
-// 首次回滚：仅 executed 且从未回滚过的工单，用 rollback_by IS NULL 作为占位标记
+// 首次回滚：仅 executed 且从未回滚过的工单，用 rollback_at IS NULL 作为占位标记
 // 而不是新增一个状态——回滚是同步执行的，不存在「回滚中」需要展示的阶段；
 // 两个 DBA 同时点回滚，只有一个能占到。
+//
+// 占位看 rollback_at 而不是 rollback_by：BeginRollback 先写 rollback_by，随后
+// 若 FinishRollback 落库失败，rollback_at 仍是 NULL，这张还能再次占位重试；
+// 用 rollback_by IS NULL 的话它会永久停在 executed 且再也回滚不了。
+// 副作用是回滚语句可能已在目标库生效、只是结果没记上，重试会再跑一次——
+// 与执行路径里 RecoverStuck 推回 approved 后由 DBA 决定是否重试是同一个口径。
 //
 // 回滚失败（rollback_failed）可以重试：失败通常是因为后序的改动还在（引用了本条
 // 建的表 / 插的数据），逆序回滚到它时再跑一次就能过。不给重试入口的话，
 // 这种工单只能直接改库。
 //
-// 重试没有数据库层面的占位（rollback_by 在首次回滚时就已经写上了，也没有
-// 「回滚中」状态），所以用进程内的 rollbackBusy 兜住并发：同一个进程里两个 DBA
-// 同时重试同一张，只有一个能进。进程崩溃时锁随进程消失，不会有残留——
+// 重试没有数据库层面的占位（rollback_by / rollback_at 在首次回滚时就已经写上了，
+// 也没有「回滚中」状态），所以用进程内的 rollbackBusy 兜住并发：同一个进程里
+// 两个 DBA 同时重试同一张，只有一个能进。进程崩溃时锁随进程消失，不会有残留——
 // 这与 RecoverStuck 依赖的「单实例部署」是同一个前提。
 //
 // 同样顺带校验批次顺序：同批次里若有序号更大、且**可能仍生效**的工单
 // （executing / executed / rollback_failed），本张不能回滚——先撤前一条会留下
 // 「后面的改动建立在不存在的数据上」的半截状态。批次必须逆序回滚，
-// 整批回滚入口（handler.RollbackBatch）也按此执行。
+// 整批回滚入口（handler.RollbackBatch）也按此执行。批次工单同样先取批次
+// 咨询锁（见 execOrdered），避免与「后序正在执行」撞车。
 func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bool, error) {
 	if !s.lockRollback(id) {
 		return false, nil
 	}
 	release := func() { s.unlockRollback(id) }
-	tag, err := s.pool.Exec(ctx,
+	n, err := s.execOrdered(ctx, id,
 		`UPDATE change_ticket SET rollback_by = $1
 		 WHERE id = $2
-		   AND ((status = 'executed' AND rollback_by IS NULL) OR status = 'rollback_failed')
+		   AND ((status = 'executed' AND rollback_at IS NULL) OR status = 'rollback_failed')
 		   AND (change_ticket.batch_id = '' OR NOT EXISTS (
 		       SELECT 1 FROM change_ticket n
 		        WHERE n.batch_id = change_ticket.batch_id
@@ -336,7 +381,7 @@ func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bo
 		release()
 		return false, fmt.Errorf("begin rollback: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		release()
 		return false, nil
 	}

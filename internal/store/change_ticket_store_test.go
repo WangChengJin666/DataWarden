@@ -287,12 +287,21 @@ func TestChangeTicketStore_RollbackRetry(t *testing.T) {
 	if !ok {
 		t.Fatal("rollback_failed must be retryable")
 	}
+	// 占位未释放时，另一个人的重试会被进程内占位挡住（rollback_at 已写、
+	// 数据库条件拦不住，只能靠 rollbackBusy）
+	if ok, _ := s.BeginRollback(ctx, id, 9); ok {
+		s.unlockRollback(id)
+		t.Fatal("rollback in flight must not be taken by another caller")
+	}
 	if err := s.FinishRollback(ctx, id, 3, ""); err != nil {
 		t.Fatalf("finish retry: %v", err)
 	}
 	got, _ = s.Get(ctx, id)
 	if got.Status != model.TicketRolledBack || got.RollbackAffectedRows != 3 || got.RollbackError != "" {
 		t.Fatalf("unexpected ticket after retry: %+v", got)
+	}
+	if got.RollbackBy == nil || *got.RollbackBy != 8 {
+		t.Fatalf("rollback_by must be the retrying operator, got %+v", got.RollbackBy)
 	}
 	// 已回滚的不能再回滚；占位已释放（不会因为残留锁而误报 busy）
 	ok, _ = s.BeginRollback(ctx, id, 8)

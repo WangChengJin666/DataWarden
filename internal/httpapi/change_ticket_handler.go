@@ -473,11 +473,17 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 	// 落结果的失败只记日志：语句已经在目标库执行了，这时给审批人回 500
 	// 只会让人以为「没执行」而再点一次。工单会停在 executing，
 	// 由下次启动的 RecoverStuck 推回 approved，DBA 可据此决定是否重试。
+	//
+	// 落库用独立的短超时 ctx，不与语句执行共用：语句跑满超时返回时
+	// 原 ctx 已过期，共用的话落库必然失败——执行路径还能靠 RecoverStuck 救回，
+	// 回滚路径则会卡在「已占位、未完成」上。
+	fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer fcancel()
 	if rollback {
-		if err := h.Tickets.FinishRollback(ctx, t.ID, res.AffectedRows, errText); err != nil {
+		if err := h.Tickets.FinishRollback(fctx, t.ID, res.AffectedRows, errText); err != nil {
 			log.Printf("change ticket %d finish rollback: %v", t.ID, err)
 		}
-	} else if err := h.Tickets.FinishExecute(ctx, t.ID, res.AffectedRows, res.ElapsedMs, errText); err != nil {
+	} else if err := h.Tickets.FinishExecute(fctx, t.ID, res.AffectedRows, res.ElapsedMs, errText); err != nil {
 		log.Printf("change ticket %d finish execute: %v", t.ID, err)
 	}
 
