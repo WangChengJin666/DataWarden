@@ -198,6 +198,8 @@ var publicFieldNames = map[string]struct{}{
 	// 值不会进提示——不过值本来就是用户自己写的，这里只是保持「只报名字」的统一做法。
 	"datasource_id": {}, "database": {}, "title": {}, "reason": {},
 	"sql_text": {}, "rollback_sql": {},
+	// 批次提交的语句列表（每项是 sql_text / rollback_sql），同样只报名字。
+	"statements": {},
 }
 
 // isPublicField 判断该 JSON 字段名是否允许出现在响应里。

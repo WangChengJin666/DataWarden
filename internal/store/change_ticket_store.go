@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -26,19 +28,70 @@ func NewChangeTicketStore(pool *pgxpool.Pool) *ChangeTicketStore {
 	return &ChangeTicketStore{pool: pool}
 }
 
-// Create 插入工单，状态默认 pending。
+// Create 插入单张工单，状态默认 pending。等价于只有一个元素的批次。
 func (s *ChangeTicketStore) Create(ctx context.Context, t *model.ChangeTicket) (int64, error) {
-	var id int64
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO change_ticket
-			(user_id, datasource_id, database, title, reason, sql_text, rollback_sql, status)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending') RETURNING id`,
-		t.UserID, t.DatasourceID, t.Database, t.Title, t.Reason, t.SQLText, t.RollbackSQL,
-	).Scan(&id)
+	ids, _, err := s.CreateBatch(ctx, []model.ChangeTicket{*t})
 	if err != nil {
-		return 0, fmt.Errorf("insert change ticket: %w", err)
+		return 0, err
 	}
-	return id, nil
+	return ids[0], nil
+}
+
+// CreateBatch 在一个事务里创建一批工单，按切片顺序赋予 seq（从 1 起）。
+//
+// 返回每张工单的 id（与入参顺序一致）以及批次 ID：多张时生成 batch_id，
+// 单张时为空串。handler 要把 batch_id 回给前端做「同批」展示，
+// 所以不能只在 store 内部生成后藏起来。
+// 必须是事务：拆成 N 张要么全部建出来，要么一张都不建——只建出一半，
+// 用户会以为提交成功，而审批人看到的批次缺了后半段。
+func (s *ChangeTicketStore) CreateBatch(ctx context.Context, list []model.ChangeTicket) ([]int64, string, error) {
+	if len(list) == 0 {
+		return nil, "", fmt.Errorf("empty batch")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	batchID := ""
+	if len(list) > 1 {
+		batchID, err = newBatchID()
+		if err != nil {
+			return nil, "", fmt.Errorf("gen batch id: %w", err)
+		}
+	}
+
+	ids := make([]int64, 0, len(list))
+	for i := range list {
+		t := list[i]
+		var id int64
+		err = tx.QueryRow(ctx,
+			`INSERT INTO change_ticket
+				(user_id, datasource_id, database, batch_id, seq, title, reason, sql_text, rollback_sql, status)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending') RETURNING id`,
+			t.UserID, t.DatasourceID, t.Database, batchID, i+1,
+			t.Title, t.Reason, t.SQLText, t.RollbackSQL,
+		).Scan(&id)
+		if err != nil {
+			return nil, "", fmt.Errorf("insert change ticket: %w", err)
+		}
+		ids = append(ids, id)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", fmt.Errorf("commit: %w", err)
+	}
+	return ids, batchID, nil
+}
+
+// newBatchID 生成批次 ID：8 字节随机数的十六进制，前缀 b 便于肉眼识别。
+func newBatchID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "b" + hex.EncodeToString(b[:]), nil
 }
 
 // changeTicketSelect 是工单的统一查询列。数值列用 COALESCE 兜成 0：
@@ -46,7 +99,7 @@ func (s *ChangeTicketStore) Create(ctx context.Context, t *model.ChangeTicket) (
 // 是否执行过由 status 与 executed_at 表达），扫描 NULL 会直接报错。
 const changeTicketSelect = `
 	SELECT t.id, t.user_id, u.username, t.datasource_id, d.name, t.database,
-	       t.title, t.reason, t.sql_text, t.rollback_sql, t.status,
+	       t.batch_id, t.seq, t.title, t.reason, t.sql_text, t.rollback_sql, t.status,
 	       t.reviewer_id, t.review_comment, t.reviewed_at,
 	       t.executed_at, COALESCE(t.exec_elapsed_ms, 0), COALESCE(t.affected_rows, 0), t.exec_error,
 	       t.rollback_at, t.rollback_by, COALESCE(t.rollback_affected_rows, 0), t.rollback_error,
@@ -61,7 +114,7 @@ func scanChangeTicket(row interface {
 	var t model.ChangeTicket
 	err := row.Scan(
 		&t.ID, &t.UserID, &t.Username, &t.DatasourceID, &t.DatasourceName, &t.Database,
-		&t.Title, &t.Reason, &t.SQLText, &t.RollbackSQL, &t.Status,
+		&t.BatchID, &t.Seq, &t.Title, &t.Reason, &t.SQLText, &t.RollbackSQL, &t.Status,
 		&t.ReviewerID, &t.ReviewComment, &t.ReviewedAt,
 		&t.ExecutedAt, &t.ExecElapsedMs, &t.AffectedRows, &t.ExecError,
 		&t.RollbackAt, &t.RollbackBy, &t.RollbackAffectedRows, &t.RollbackError,
@@ -118,6 +171,28 @@ func (s *ChangeTicketStore) ListByUser(ctx context.Context, userID int64) ([]mod
 	return s.list(ctx, "t.user_id = $1", userID)
 }
 
+// ListByBatch 按执行顺序列出一个批次的全部工单。
+func (s *ChangeTicketStore) ListByBatch(ctx context.Context, batchID string) ([]model.ChangeTicket, error) {
+	if batchID == "" {
+		return nil, fmt.Errorf("batch id is required")
+	}
+	rows, err := s.pool.Query(ctx,
+		changeTicketSelect+` WHERE t.batch_id = $1 ORDER BY t.seq`, batchID)
+	if err != nil {
+		return nil, fmt.Errorf("list change tickets by batch: %w", err)
+	}
+	defer rows.Close()
+	out := []model.ChangeTicket{}
+	for rows.Next() {
+		t, err := scanChangeTicket(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan change ticket: %w", err)
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
 // Approve 审批通过：pending → approved。条件更新保证并发审批只有一次生效。
 func (s *ChangeTicketStore) Approve(ctx context.Context, id, reviewerID int64, comment string) error {
 	tag, err := s.pool.Exec(ctx,
@@ -169,12 +244,24 @@ func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error 
 //
 // 这是防并发双执行的关键：两个 DBA 同时点「执行」（或自动执行与手动执行撞上），
 // 只有一次 UPDATE 能匹配到 status='approved'，另一个拿到 false 后什么都不做。
+// 同一条 UPDATE 还顺带校验批次顺序：同批次里若有序号更小、且尚未执行成功的
+// 工单（待审批 / 失败 / 已回滚），本张不能执行。放在 SQL 里而不是先查再改，
+// 是为了让「检查顺序」和「占用状态」是一个原子动作——分两步的话，
+// 两个人同时执行第 1、2 张时第 2 张可能看到「第 1 张还在 executing」之前的快照。
+//
 // 只认 approved、不认 executing：进程若在执行途中崩溃，工单会停在 executing，
 // 由启动时的 RecoverStuck 推回 approved，运行期不自动重试——
 // 同一条语句被执行两次的后果远比「需要重启才能重试」严重。
 func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, error) {
 	tag, err := s.pool.Exec(ctx,
-		`UPDATE change_ticket SET status = 'executing' WHERE id = $1 AND status = 'approved'`, id)
+		`UPDATE change_ticket SET status = 'executing'
+		 WHERE id = $1 AND status = 'approved'
+		   AND NOT EXISTS (
+		       SELECT 1 FROM change_ticket p
+		        WHERE p.batch_id = change_ticket.batch_id
+		          AND p.batch_id <> ''
+		          AND p.seq < change_ticket.seq
+		          AND p.status <> 'executed')`, id)
 	if err != nil {
 		return false, fmt.Errorf("begin execute: %w", err)
 	}
@@ -205,10 +292,20 @@ func (s *ChangeTicketStore) FinishExecute(ctx context.Context, id int64, affecte
 //
 // 用 rollback_by IS NULL 作为占位标记而不是新增一个状态：回滚是同步执行的，
 // 不存在「回滚中」需要展示的阶段；两个 DBA 同时点回滚，只有一个能占到。
+//
+// 同样顺带校验批次顺序：同批次里若有序号更大、且仍生效（executed）的工单，
+// 本张不能回滚——先撤前一条会留下「后面的改动建立在不存在的数据上」的半截状态。
+// 批次必须逆序回滚，整批回滚入口（handler.RollbackBatch）也按此执行。
 func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bool, error) {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket SET rollback_by = $1
-		 WHERE id = $2 AND status = 'executed' AND rollback_by IS NULL`,
+		 WHERE id = $2 AND status = 'executed' AND rollback_by IS NULL
+		   AND NOT EXISTS (
+		       SELECT 1 FROM change_ticket n
+		        WHERE n.batch_id = change_ticket.batch_id
+		          AND n.batch_id <> ''
+		          AND n.seq > change_ticket.seq
+		          AND n.status = 'executed')`,
 		by, id)
 	if err != nil {
 		return false, fmt.Errorf("begin rollback: %w", err)

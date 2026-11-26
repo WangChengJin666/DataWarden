@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,15 +31,47 @@ type memTickets struct {
 
 func newMemTickets() *memTickets { return &memTickets{items: map[int64]*model.ChangeTicket{}, next: 1} }
 
-func (m *memTickets) Create(_ context.Context, t *model.ChangeTicket) (int64, error) {
+func (m *memTickets) Create(ctx context.Context, t *model.ChangeTicket) (int64, error) {
+	ids, _, err := m.CreateBatch(ctx, []model.ChangeTicket{*t})
+	if err != nil {
+		return 0, err
+	}
+	return ids[0], nil
+}
+
+// CreateBatch 与 store 同语义：多张时生成 batch_id、按顺序赋 seq；单张 batch_id 为空。
+func (m *memTickets) CreateBatch(_ context.Context, list []model.ChangeTicket) ([]int64, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	t.ID = m.next
-	m.next++
-	t.Status = model.TicketPending
-	cp := *t
-	m.items[t.ID] = &cp
-	return t.ID, nil
+	batchID := ""
+	if len(list) > 1 {
+		batchID = "b" + strconv.FormatInt(m.next, 10)
+	}
+	ids := make([]int64, 0, len(list))
+	for i := range list {
+		t := list[i]
+		t.ID = m.next
+		m.next++
+		t.Status = model.TicketPending
+		t.BatchID, t.Seq = batchID, i+1
+		cp := t
+		m.items[t.ID] = &cp
+		ids = append(ids, t.ID)
+	}
+	return ids, batchID, nil
+}
+
+func (m *memTickets) ListByBatch(_ context.Context, batchID string) ([]model.ChangeTicket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []model.ChangeTicket{}
+	for _, t := range m.items {
+		if t.BatchID == batchID {
+			out = append(out, *t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
+	return out, nil
 }
 
 func (m *memTickets) Get(_ context.Context, id int64) (*model.ChangeTicket, error) {
@@ -117,6 +150,21 @@ func (m *memTickets) Cancel(_ context.Context, id, userID int64) error {
 }
 
 func (m *memTickets) BeginExecute(_ context.Context, id int64) (bool, error) {
+	m.mu.Lock()
+	t, ok := m.items[id]
+	blocked := false
+	if ok && t.BatchID != "" {
+		// 与 store 的 NOT EXISTS 子查询同语义：前序有未执行成功的就不能执行。
+		for _, p := range m.items {
+			if p.BatchID == t.BatchID && p.Seq < t.Seq && p.Status != model.TicketExecuted {
+				blocked = true
+			}
+		}
+	}
+	m.mu.Unlock()
+	if blocked || !ok {
+		return false, nil
+	}
 	err := m.transition(id, model.TicketApproved, model.TicketExecuting, nil)
 	if errors.Is(err, store.ErrTicketState) {
 		return false, nil
@@ -148,6 +196,12 @@ func (m *memTickets) BeginRollback(_ context.Context, id, by int64) (bool, error
 	if t.Status != model.TicketExecuted || t.RollbackBy != nil {
 		return false, nil
 	}
+	// 后序仍生效的不能先回滚（必须逆序）。
+	for _, n := range m.items {
+		if n.BatchID == t.BatchID && t.BatchID != "" && n.Seq > t.Seq && n.Status == model.TicketExecuted {
+			return false, nil
+		}
+	}
 	t.RollbackBy = &by
 	return true, nil
 }
@@ -168,7 +222,9 @@ type changeStub struct {
 	readOnly bool
 	execErr  error
 	affected int64
-	got      []string
+	// failOn 非 nil 时，语句包含该子串即返回 execErr，用于模拟「第 N 条失败」。
+	failOn string
+	got    []string
 }
 
 func (s *changeStub) Ping(context.Context) error                           { return nil }
@@ -191,6 +247,9 @@ func (s *changeStub) ProbeWrite(context.Context) error {
 
 func (s *changeStub) ExecInDatabase(_ context.Context, _, sql string) (int64, error) {
 	s.got = append(s.got, sql)
+	if s.failOn != "" && !strings.Contains(sql, s.failOn) {
+		return s.affected, nil
+	}
 	return s.affected, s.execErr
 }
 
@@ -251,7 +310,7 @@ func (f *changeFixture) do(t *testing.T, token, method, path, body string) (int,
 const validTicket = `{"datasource_id":1,"database":"shop","title":"改配置","reason":"运营要求",` +
 	`"sql_text":"UPDATE cfg SET v = 2 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 1 WHERE id = 1"}`
 
-// 提交校验：多条语句要报条数；DROP TABLE 要拒；缺回滚语句要拒；Redis 要拒。
+// 提交校验：单条里塞多条语句要报条数；DROP TABLE 要拒；缺回滚语句要拒；Redis 要拒。
 func TestChangeTicket_Create_Validation(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -259,11 +318,16 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		want     int
 		contains string
 	}{
-		{"多条语句", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1; UPDATE b SET y = 2;","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "当前包含 2 条"},
+		{"单条里塞多条语句", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1; UPDATE b SET y = 2;","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "当前包含 2 条"},
 		{"DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"DROP TABLE a","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "DROP TABLE"},
 		{"缺回滚", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1"}`, http.StatusBadRequest, "rollback_sql"},
 		{"Redis", `{"datasource_id":2,"database":"0","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "MySQL / PostgreSQL"},
 		{"缺原因", `{"datasource_id":1,"database":"shop","title":"t","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "变更原因"},
+		// statements 形式
+		{"第 2 条缺回滚", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"UPDATE b SET y = 2"}]}`, http.StatusBadRequest, "第 2 条"},
+		{"第 2 条是 DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"DROP TABLE b","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "第 2 条"},
+		{"超过上限", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[` + strings.Repeat(`{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"},`, maxChangeBatch+1) + `{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "一次最多提交"},
+		{"statements 为空数组时回退到单条", validTicket, http.StatusCreated, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -272,14 +336,176 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 			if code != c.want {
 				t.Fatalf("status = %d, body = %v", code, body)
 			}
-			if !strings.Contains(body["error"].(string), c.contains) {
+			if c.contains != "" && !strings.Contains(body["error"].(string), c.contains) {
 				t.Fatalf("error = %q, want contains %q", body["error"], c.contains)
 			}
-			if len(f.tickets.items) != 0 {
+			if c.want != http.StatusCreated && len(f.tickets.items) != 0 {
 				t.Fatal("invalid ticket must not be stored")
 			}
 		})
 	}
+}
+
+// 多条语句：按顺序建出多张工单并绑定批次，标题带序号，单张不带。
+func TestChangeTicket_CreateBatch(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	body := `{"datasource_id":1,"database":"shop","title":"上线","reason":"r","statements":[` +
+		`{"sql_text":"CREATE TABLE a (id INT)","rollback_sql":"DROP TABLE a"},` +
+		`{"sql_text":"INSERT INTO a VALUES (1)","rollback_sql":"DELETE FROM a WHERE id = 1"}]}`
+	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %v", code, resp)
+	}
+	ids := resp["ids"].([]any)
+	batchID := resp["batch_id"].(string)
+	if len(ids) != 2 || batchID == "" || resp["id"] != ids[0] {
+		t.Fatalf("body = %v", resp)
+	}
+	first := f.tickets.items[int64(ids[0].(float64))]
+	second := f.tickets.items[int64(ids[1].(float64))]
+	if first.Title != "上线（1/2）" || second.Title != "上线（2/2）" || first.Seq != 1 || second.Seq != 2 || first.BatchID != batchID {
+		t.Fatalf("tickets = %+v / %+v", first, second)
+	}
+
+	// 申请人可以看自己的批次
+	code, resp = f.do(t, alice, http.MethodGet, "/api/v1/change-batches/"+batchID, "")
+	if code != http.StatusOK || len(resp["items"].([]any)) != 2 {
+		t.Fatalf("list batch status = %d, body = %v", code, resp)
+	}
+	// 单张：batch_id 为空
+	code, resp = f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", validTicket)
+	if code != http.StatusCreated || resp["batch_id"] != "" {
+		t.Fatalf("single status = %d, body = %v", code, resp)
+	}
+}
+
+// 整批通过：按 seq 顺序执行；中途失败即停，后面的保持 pending；已执行的跳过不重复跑。
+func TestChangeTicket_ApproveBatch_StopsOnFailure(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2", "UPDATE c SET z = 3")
+
+	f.stub.failOn, f.stub.execErr = "UPDATE b", errors.New("Error 1054: Unknown column 'y'")
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{"comment":"可以"}`)
+	if code != http.StatusOK || body["stopped"] != true {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	results := body["results"].([]any)
+	if len(results) != 2 || results[1].(map[string]any)["status"] != string(model.TicketFailed) {
+		t.Fatalf("results = %v", results)
+	}
+	if !strings.Contains(results[1].(map[string]any)["error"].(string), "Unknown column") {
+		t.Fatalf("results = %v", results)
+	}
+	if len(f.stub.got) != 2 || f.tickets.items[ids[2]].Status != model.TicketPending {
+		t.Fatalf("executed = %v, third = %s", f.stub.got, f.tickets.items[ids[2]].Status)
+	}
+
+	// 再点整批通过：第 1 张跳过，第 2 张是 failed → 立刻停止，第 3 张仍 pending
+	f.stub.failOn, f.stub.execErr = "", nil
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	results = body["results"].([]any)
+	if code != http.StatusOK || body["stopped"] != true || len(results) != 2 || len(f.stub.got) != 2 {
+		t.Fatalf("status = %d, results = %v", code, results)
+	}
+	if results[0].(map[string]any)["skipped"] != true {
+		t.Fatalf("executed ticket must be skipped, got %v", results[0])
+	}
+
+	// 整批回滚：未生效的（failed / pending）跳过，只回滚已生效的第 1 张
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
+	if code != http.StatusOK || body["stopped"] != false {
+		t.Fatalf("rollback status = %d, body = %v", code, body)
+	}
+	if len(f.stub.got) != 3 || f.stub.got[2] != "ROLLBACK a" || f.tickets.items[ids[0]].Status != model.TicketRolledBack {
+		t.Fatalf("executed = %v", f.stub.got)
+	}
+}
+
+// 整批通过全部成功，再整批逆序回滚。
+func TestChangeTicket_BatchApproveAndRollbackOrder(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2", "UPDATE c SET z = 3")
+
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	if code != http.StatusOK || body["stopped"] != false {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	if strings.Join(f.stub.got, "|") != "UPDATE a SET x = 1|UPDATE b SET y = 2|UPDATE c SET z = 3" {
+		t.Fatalf("executed = %v", f.stub.got)
+	}
+	// 单张回滚第 1 张被拦：后面的还生效着，必须逆序
+	code, _ = f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(ids[0]))+"/rollback", `{}`)
+	if code != http.StatusConflict || len(f.stub.got) != 3 {
+		t.Fatalf("out-of-order rollback status = %d", code)
+	}
+
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
+	if code != http.StatusOK || body["stopped"] != false {
+		t.Fatalf("rollback status = %d, body = %v", code, body)
+	}
+	if strings.Join(f.stub.got[3:], "|") != "ROLLBACK c|ROLLBACK b|ROLLBACK a" {
+		t.Fatalf("rollback order = %v", f.stub.got[3:])
+	}
+	for _, id := range ids {
+		if f.tickets.items[id].Status != model.TicketRolledBack {
+			t.Fatalf("ticket %d = %s", id, f.tickets.items[id].Status)
+		}
+	}
+}
+
+// 批次里只要有自己提交的工单就整批拒绝，一张都不执行；非 DBA 不能操作别人的批次。
+func TestChangeTicket_BatchGuards(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	// 当前登录用户在 memUsers 里固定是 uid=1
+	_, batchID := seedBatch(f, 1, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	code, _ := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	if code != http.StatusConflict || len(f.stub.got) != 0 {
+		t.Fatalf("self approve status = %d, exec count = %d", code, len(f.stub.got))
+	}
+	// 自己的批次可以看
+	if code, _ := f.do(t, alice, http.MethodGet, "/api/v1/change-batches/"+batchID, ""); code != http.StatusOK {
+		t.Fatalf("own batch list status = %d", code)
+	}
+
+	// 开发者：不能看别人的批次，也不能整批通过
+	f2 := newChangeFixture(t, "developer", false)
+	alice2 := loginAndGetToken(t, f2.engine, "alice", "correct")
+	_, other := seedBatch(f2, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	if code, _ := f2.do(t, alice2, http.MethodGet, "/api/v1/change-batches/"+other, ""); code != http.StatusForbidden {
+		t.Fatalf("developer list others batch status = %d", code)
+	}
+	if code, _ := f2.do(t, alice2, http.MethodPost, "/api/v1/change-batches/"+other+"/approve", `{}`); code != http.StatusForbidden {
+		t.Fatalf("developer approve batch status = %d", code)
+	}
+	// 不存在的批次
+	if code, _ := f.do(t, alice, http.MethodGet, "/api/v1/change-batches/nope", ""); code != http.StatusNotFound {
+		t.Fatalf("unknown batch status = %d", code)
+	}
+}
+
+// seedBatch 以 uid 的名义建一个批次，回滚语句固定为 ROLLBACK <首词后的表名>。
+func seedBatch(f *changeFixture, uid int64, sqls ...string) ([]int64, string) {
+	list := make([]model.ChangeTicket, 0, len(sqls))
+	for _, sql := range sqls {
+		parts := strings.Fields(sql)
+		table := ""
+		if len(parts) > 1 {
+			table = parts[1]
+		}
+		list = append(list, model.ChangeTicket{
+			UserID: uid, DatasourceID: 1, Database: "shop", Title: "批量", Reason: "r",
+			SQLText: sql, RollbackSQL: "ROLLBACK " + table,
+		})
+	}
+	ids, batchID, err := f.tickets.CreateBatch(context.Background(), list)
+	if err != nil {
+		panic(err)
+	}
+	return ids, batchID
 }
 
 // 开发者提交：需要目标库的查询授权 + 数据源账号可写。

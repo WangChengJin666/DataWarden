@@ -155,3 +155,80 @@ func TestChangeTicketStore_FailureAndStateErrors(t *testing.T) {
 		t.Fatalf("after recover status = %s", got.Status)
 	}
 }
+
+// 批次：一个事务建出 N 张，共用 batch_id、seq 递增；前一张没执行成功，后一张不能执行。
+func TestChangeTicketStore_BatchOrder(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+
+	// 先建一张单张工单，顺便拿到可用的用户与数据源，再造一个批次
+	seedID := seedTicket(t, pool, s, 0)
+	var uid, dsID int64
+	if err := pool.QueryRow(ctx, `SELECT user_id, datasource_id FROM change_ticket WHERE id = $1`, seedID).Scan(&uid, &dsID); err != nil {
+		t.Fatalf("seed lookup: %v", err)
+	}
+	mk := func(sql string) model.ChangeTicket {
+		return model.ChangeTicket{UserID: uid, DatasourceID: dsID, Database: "shop", Title: "t", SQLText: sql, RollbackSQL: "SELECT 1"}
+	}
+	ids, batchID, err := s.CreateBatch(ctx, []model.ChangeTicket{mk("CREATE TABLE a (id INT)"), mk("INSERT INTO a VALUES (1)"), mk("UPDATE a SET id = 2")})
+	if err != nil {
+		t.Fatalf("create batch: %v", err)
+	}
+	if batchID == "" {
+		t.Fatal("multi-ticket batch must return a batch id")
+	}
+	first, _ := s.Get(ctx, ids[0])
+	if first.BatchID != batchID || first.Seq != 1 {
+		t.Fatalf("first = batch %q seq %d, want batch %q / seq 1", first.BatchID, first.Seq, batchID)
+	}
+	// 单张工单的 batch_id 为空
+	single, _ := s.Get(ctx, seedID)
+	if single.BatchID != "" || single.Seq != 1 {
+		t.Fatalf("single ticket batch=%q seq=%d, want empty batch", single.BatchID, single.Seq)
+	}
+
+	batch, err := s.ListByBatch(ctx, first.BatchID)
+	if err != nil || len(batch) != 3 || batch[2].Seq != 3 || batch[2].ID != ids[2] {
+		t.Fatalf("ListByBatch = %d items, err %v", len(batch), err)
+	}
+
+	for _, id := range ids {
+		_ = s.Approve(ctx, id, 7, "")
+	}
+	// 第 2 张先点执行：前一张未执行，抢占失败
+	ok, err := s.BeginExecute(ctx, ids[1])
+	if err != nil || ok {
+		t.Fatalf("seq 2 before seq 1 must fail, got %v, %v", ok, err)
+	}
+	// 第 1 张执行成功后，第 2 张可以执行
+	ok, _ = s.BeginExecute(ctx, ids[0])
+	if !ok {
+		t.Fatal("seq 1 must begin")
+	}
+	if err := s.FinishExecute(ctx, ids[0], 0, 1, ""); err != nil {
+		t.Fatalf("finish seq 1: %v", err)
+	}
+	ok, _ = s.BeginExecute(ctx, ids[1])
+	if !ok {
+		t.Fatal("seq 2 must begin after seq 1 executed")
+	}
+	// 第 2 张仍生效时，第 1 张不能回滚（必须逆序）
+	_ = s.FinishExecute(ctx, ids[1], 1, 1, "")
+	ok, _ = s.BeginRollback(ctx, ids[0], 7)
+	if ok {
+		t.Fatal("seq 1 must not roll back while seq 2 is still in effect")
+	}
+	if ok, _ = s.BeginRollback(ctx, ids[1], 7); !ok {
+		t.Fatal("seq 2 (the last in effect) must be able to roll back")
+	}
+	_ = s.FinishRollback(ctx, ids[1], 0, "")
+	if ok, _ = s.BeginRollback(ctx, ids[0], 7); !ok {
+		t.Fatal("seq 1 must roll back once seq 2 is rolled back")
+	}
+	_ = s.FinishRollback(ctx, ids[0], 0, "")
+	ok, _ = s.BeginExecute(ctx, ids[2])
+	if ok {
+		t.Fatal("seq 3 must not run after seq 1 rolled back")
+	}
+}

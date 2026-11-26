@@ -105,6 +105,12 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.POST("/change-tickets/:id/cancel", d.Change.Cancel)
 			authed.POST("/change-tickets/:id/execute", d.Change.Execute)
 			authed.POST("/change-tickets/:id/rollback", d.Change.Rollback)
+
+			// 批次：多条语句拆成的多张工单。用独立前缀而不是 /change-tickets/batch/...，
+			// 避免与 /change-tickets/:id/... 的路径参数冲突。
+			authed.GET("/change-batches/:batchId", d.Change.ListBatch)
+			authed.POST("/change-batches/:batchId/approve", d.Change.ApproveBatch)
+			authed.POST("/change-batches/:batchId/rollback", d.Change.RollbackBatch)
 		}
 
 		// 已生效授权的查看与回收（仅 DBA / superadmin）

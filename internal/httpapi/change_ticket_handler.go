@@ -22,10 +22,12 @@ import (
 // Begin* 返回 bool 表示「是否抢占成功」：并发两次执行 / 回滚只有一次能成立，
 // handler 据此决定要不要真的去连库，这是防双执行的第一道闸。
 type ChangeTicketStore interface {
-	Create(ctx context.Context, t *model.ChangeTicket) (int64, error)
+	// CreateBatch 一次创建一批工单（单事务）。只有一张时 batch_id 为空串。
+	CreateBatch(ctx context.Context, list []model.ChangeTicket) (ids []int64, batchID string, err error)
 	Get(ctx context.Context, id int64) (*model.ChangeTicket, error)
 	ListByStatus(ctx context.Context, status string) ([]model.ChangeTicket, error)
 	ListByUser(ctx context.Context, userID int64) ([]model.ChangeTicket, error)
+	ListByBatch(ctx context.Context, batchID string) ([]model.ChangeTicket, error)
 	Approve(ctx context.Context, id, reviewerID int64, comment string) error
 	Reject(ctx context.Context, id, reviewerID int64, comment string) error
 	Cancel(ctx context.Context, id, userID int64) error
@@ -52,16 +54,35 @@ type ChangeTicketHandler struct {
 	ExecTimeout time.Duration
 }
 
+// changeStatementReq 是批次里的一条语句及其配对的回滚语句。
+//
+// 刻意不加 binding tag：嵌套结构的校验错误只能退化成「请求参数不合法」
+// （见 publicFieldName），而「第 2 条缺少回滚语句」这种提示对用户才有用，
+// 所以逐条校验放在 Create 里手写。
+type changeStatementReq struct {
+	SQLText     string `json:"sql_text"`
+	RollbackSQL string `json:"rollback_sql"`
+}
+
 type createChangeTicketReq struct {
 	DatasourceID int64  `json:"datasource_id" binding:"required"`
 	Database     string `json:"database" binding:"required"`
 	Title        string `json:"title" binding:"required"`
 	Reason       string `json:"reason"`
-	SQLText      string `json:"sql_text" binding:"required"`
-	RollbackSQL  string `json:"rollback_sql" binding:"required"`
+	// 单条写法（兼容旧前端）：sql_text / rollback_sql 直接给。
+	SQLText     string `json:"sql_text"`
+	RollbackSQL string `json:"rollback_sql"`
+	// 批量写法：按执行顺序给出，每条配对自己的回滚语句。
+	// 拆分与排序在提交前由用户确认（前端完成），服务端不再拆分语句，
+	// 只按给定顺序建出多张工单并绑定成一个批次。
+	Statements []changeStatementReq `json:"statements"`
 }
 
-// Create 提交工单。
+// maxChangeBatch 是一次提交的语句上限。批次在一个请求里顺序执行，
+// 条数越多请求越长（见 CHANGE_TICKET_HTTP_TIMEOUT_MS），也越难让审批人看懂。
+const maxChangeBatch = 20
+
+// Create 提交工单。多条语句时拆成多张工单并绑成一个批次。
 //
 // 校验顺序刻意把便宜的放前面：语句形态 → 数据源类型 → 开发者授权 →
 // 写权限探测（要连目标库）。先连库再报「语句不合法」是白白浪费一次连接。
@@ -73,16 +94,44 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	}
 	req.Database = strings.TrimSpace(req.Database)
 	req.Title = strings.TrimSpace(req.Title)
-	req.SQLText = strings.TrimSpace(req.SQLText)
-	req.RollbackSQL = strings.TrimSpace(req.RollbackSQL)
 
-	if err := changesvc.ValidateChangeSQL(req.SQLText); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": changeSQLErrorText(err, false)})
+	// 归一成语句列表：单条写法等价于只有一个元素的批次。
+	if len(req.Statements) == 0 {
+		req.Statements = []changeStatementReq{{
+			SQLText:     strings.TrimSpace(req.SQLText),
+			RollbackSQL: strings.TrimSpace(req.RollbackSQL),
+		}}
+	}
+	n := len(req.Statements)
+	if n > maxChangeBatch {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("一次最多提交 %d 条语句，当前 %d 条", maxChangeBatch, n)})
 		return
 	}
-	if err := changesvc.ValidateRollbackSQL(req.RollbackSQL); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "回滚语句不合法：" + changeSQLErrorText(err, true)})
-		return
+	for i, s := range req.Statements {
+		s.SQLText = strings.TrimSpace(s.SQLText)
+		s.RollbackSQL = strings.TrimSpace(s.RollbackSQL)
+		req.Statements[i] = s
+		// 逐条校验。第几条要报清楚：审批人按条看，申请人也得知道改哪一条。
+		prefix := ""
+		if n > 1 {
+			prefix = fmt.Sprintf("第 %d 条：", i+1)
+		}
+		if s.SQLText == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "变更语句不能为空"})
+			return
+		}
+		if err := changesvc.ValidateChangeSQL(s.SQLText); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + changeSQLErrorText(err, false)})
+			return
+		}
+		if s.RollbackSQL == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "缺少回滚语句（rollback_sql），请为每条变更语句配对一条回滚语句"})
+			return
+		}
+		if err := changesvc.ValidateRollbackSQL(s.RollbackSQL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "回滚语句不合法：" + changeSQLErrorText(err, true)})
+			return
+		}
 	}
 	if req.Reason == "" || len([]rune(req.Reason)) > 2000 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "变更原因必填，且不超过 2000 字"})
@@ -126,26 +175,37 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		return
 	}
 
-	id, err := h.Tickets.Create(c.Request.Context(), &model.ChangeTicket{
-		UserID:       uid,
-		DatasourceID: req.DatasourceID,
-		Database:     req.Database,
-		Title:        req.Title,
-		Reason:       req.Reason,
-		SQLText:      req.SQLText,
-		RollbackSQL:  req.RollbackSQL,
-	})
+	tickets := make([]model.ChangeTicket, 0, n)
+	for _, s := range req.Statements {
+		// 多张时标题带序号：列表里每张是独立一行，不带序号审批人分不清先后。
+		title := req.Title
+		if n > 1 {
+			title = fmt.Sprintf("%s（%d/%d）", req.Title, len(tickets)+1, n)
+		}
+		tickets = append(tickets, model.ChangeTicket{
+			UserID:       uid,
+			DatasourceID: req.DatasourceID,
+			Database:     req.Database,
+			Title:        title,
+			Reason:       req.Reason,
+			SQLText:      s.SQLText,
+			RollbackSQL:  s.RollbackSQL,
+		})
+	}
+	ids, batchID, err := h.Tickets.CreateBatch(c.Request.Context(), tickets)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
 	auditEvent(c, uid, username, "change.submit", req.DatasourceID, map[string]any{
-		"ticket_id": id,
-		"database":  req.Database,
-		"title":     req.Title,
-		"sql":       req.SQLText,
+		"ticket_ids": ids,
+		"batch_id":   batchID,
+		"database":   req.Database,
+		"title":      req.Title,
+		"statements": n,
+		"sql":        tickets[0].SQLText,
 	})
-	c.JSON(http.StatusCreated, gin.H{"id": id})
+	c.JSON(http.StatusCreated, gin.H{"id": ids[0], "ids": ids, "batch_id": batchID})
 }
 
 // probeWrite 连目标库探测写权限，并负责关闭 adapter。
@@ -236,8 +296,16 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ticket_id": id, "status": model.TicketApproved})
 		return
 	}
-	res := h.run(c, uid, username, existing, false)
-	c.JSON(http.StatusOK, res)
+	h.respondRun(c, h.run(c, uid, username, existing, false))
+}
+
+// respondRun 把单张工单的执行结果写回响应：请求级错误原样回，否则回工单结果。
+func (h *ChangeTicketHandler) respondRun(c *gin.Context, o runOutcome) {
+	if o.code != 0 {
+		c.JSON(o.code, gin.H{"error": o.msg})
+		return
+	}
+	c.JSON(http.StatusOK, o.body)
 }
 
 // Reject 驳回工单，必须填写原因。
@@ -309,7 +377,7 @@ func (h *ChangeTicketHandler) Execute(c *gin.Context) {
 		writeChangeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, h.run(c, uid, username, existing, false))
+	h.respondRun(c, h.run(c, uid, username, existing, false))
 }
 
 // Rollback 执行工单的回滚语句。不走审批，仅 DBA / superadmin，仅一次。
@@ -327,18 +395,31 @@ func (h *ChangeTicketHandler) Rollback(c *gin.Context) {
 		writeChangeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, h.run(c, uid, username, existing, true))
+	h.respondRun(c, h.run(c, uid, username, existing, true))
 }
+
+// runOutcome 是单张工单执行 / 回滚的结果。
+//
+// code 非 0 表示请求级错误（服务未配置、没抢到执行权、状态不符），
+// 此时 body 无效、msg 是给用户看的提示。执行失败**不是**请求级错误，
+// 它体现在 body.status（failed / rollback_failed）与 body.error 里。
+type runOutcome struct {
+	body gin.H
+	code int
+	msg  string
+}
+
+var errRunNotConfigured = runOutcome{code: http.StatusServiceUnavailable, msg: "change ticket service not configured"}
+var errRunTaken = runOutcome{code: http.StatusConflict, msg: "工单已被处理或当前状态不允许该操作，请刷新后查看"}
 
 // run 是执行与回滚共用的编排：抢占 → 连库执行 → 落结果 → 审计。
 //
-// 返回的 map 里 status 是最终状态；执行失败不会变成 HTTP 错误，
+// body.status 是最终状态；执行失败不会变成请求级错误，
 // 而是作为工单结果（error）返回——审批人需要看到「通过成功但执行失败」
-// 这件事的完整信息，而不是一个 500。写入响应失败时返回 nil，调用方直接返回即可。
-func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t *model.ChangeTicket, rollback bool) gin.H {
+// 这件事的完整信息，而不是一个 500。单张与批次共用它，所以它不写响应。
+func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t *model.ChangeTicket, rollback bool) runOutcome {
 	if h.Service == nil || h.Factory == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "change ticket service not configured"})
-		return nil
+		return errRunNotConfigured
 	}
 
 	// 执行不继承请求 ctx：审批人关页面不应中断一条正在跑的 DDL。
@@ -356,13 +437,18 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 		ok, err = h.Tickets.BeginExecute(ctx, t.ID)
 	}
 	if err != nil {
-		writeChangeError(c, err)
-		return nil
+		if errors.Is(err, store.ErrTicketNotFound) {
+			return runOutcome{code: http.StatusNotFound, msg: "工单不存在"}
+		}
+		if errors.Is(err, store.ErrTicketState) {
+			return errRunTaken
+		}
+		log.Printf("change ticket %d begin: %v", t.ID, err)
+		return runOutcome{code: http.StatusInternalServerError, msg: "internal error"}
 	}
 	if !ok {
 		// 没抢到：要么已被别人执行，要么状态不对（如从未执行过的工单不能回滚）
-		c.JSON(http.StatusConflict, gin.H{"error": "工单已被处理或当前状态不允许该操作，请刷新后查看"})
-		return nil
+		return errRunTaken
 	}
 
 	ad, adErr := h.Factory(t.DatasourceID)
@@ -402,18 +488,242 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 	}
 	auditEvent(c, uid, username, action, t.DatasourceID, map[string]any{
 		"ticket_id":     t.ID,
+		"batch_id":      t.BatchID,
 		"sql":           sqlText,
 		"affected_rows": res.AffectedRows,
 		"elapsed_ms":    res.ElapsedMs,
 		"error":         errText,
 	})
-	return gin.H{
+	return runOutcome{body: gin.H{
 		"ticket_id":     t.ID,
+		"seq":           t.Seq,
 		"status":        finalStatus,
 		"affected_rows": res.AffectedRows,
 		"elapsed_ms":    res.ElapsedMs,
 		"error":         errText,
+	}}
+}
+
+// ListBatch 返回一个批次的全部工单（按执行顺序）。
+//
+// 申请人可以看自己的批次，其余人须是 DBA / superadmin——与 ListMine / List 同口径。
+// 单张工单（batch_id 为空）不在讨论范围：它们没有「同批」可展示。
+func (h *ChangeTicketHandler) ListBatch(c *gin.Context) {
+	uid, _, role := currentUser(c)
+	batchID := strings.TrimSpace(c.Param("batchId"))
+	if batchID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "batch_id 必填"})
+		return
 	}
+	items, err := h.Tickets.ListByBatch(c.Request.Context(), batchID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+		return
+	}
+	if len(items) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "批次不存在"})
+		return
+	}
+	if !model.Role(role).IsPrivileged() {
+		for _, t := range items {
+			if t.UserID != uid {
+				c.JSON(http.StatusForbidden, gin.H{"error": "仅 DBA 或超级管理员可以查看他人的工单批次"})
+				return
+			}
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"batch_id": batchID, "items": items})
+}
+
+// ApproveBatch 一键「整批通过」：按 seq 顺序逐张审批并执行，遇失败即停。
+//
+// 批次不是事务：第 3 条失败时前 2 条已经在目标库生效。所以这里的策略是
+// **停**而不是继续——后面的语句多半依赖前面的结果，强行往下跑只会制造
+// 更多需要回滚的改动。剩余的工单保持 pending，DBA 修正后可对它们单独处理，
+// 或用 RollbackBatch 把已生效的部分逆序撤回。
+//
+// 开始前先检查整批不能有自己提交的工单：执行到一半才发现自审，
+// 留下的是「批了一半」的状态，比一开始就拒绝糟得多。
+func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
+	uid, username, ok := h.requirePrivileged(c)
+	if !ok {
+		return
+	}
+	batchID := strings.TrimSpace(c.Param("batchId"))
+	var req reviewReq
+	_ = c.ShouldBindJSON(&req)
+
+	items, code, msg := h.loadBatch(c, batchID)
+	if code != 0 {
+		c.JSON(code, gin.H{"error": msg})
+		return
+	}
+	for _, t := range items {
+		if t.UserID == uid {
+			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("不能审批自己提交的工单（第 %d 条）", t.Seq)})
+			return
+		}
+	}
+
+	results := make([]gin.H, 0, len(items))
+	for i := range items {
+		t := items[i]
+		switch t.Status {
+		case model.TicketExecuted:
+			// 已执行过（上次整批通过中途失败后再点）：跳过，不重复执行。
+			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "skipped": true})
+			continue
+		case model.TicketApproved:
+			// 审批过但没执行成功（如进程崩溃后被 RecoverStuck 推回）：直接执行。
+		case model.TicketPending:
+			if err := h.Tickets.Approve(c.Request.Context(), t.ID, uid, req.Comment); err != nil {
+				results = append(results, h.stopItem(t, "审批失败", err))
+				h.finishBatch(c, batchID, results, true)
+				return
+			}
+			auditEvent(c, uid, username, "change.approve", t.DatasourceID, map[string]any{
+				"ticket_id": t.ID, "batch_id": batchID, "user_id": t.UserID, "comment": req.Comment,
+			})
+			t.Status = model.TicketApproved
+		default:
+			// rejected / canceled / failed / rolled_back…：批次已经不是完整可执行的状态。
+			results = append(results, gin.H{
+				"ticket_id": t.ID, "seq": t.Seq, "status": t.Status,
+				"error": fmt.Sprintf("第 %d 条状态为 %s，批次已不完整，已停止；剩余工单未处理", t.Seq, changeStatusText(t.Status)),
+			})
+			h.finishBatch(c, batchID, results, true)
+			return
+		}
+		if h.Service == nil || h.Factory == nil {
+			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": model.TicketApproved, "error": "自动执行未配置，工单已通过，需 DBA 手动执行"})
+			h.finishBatch(c, batchID, results, true)
+			return
+		}
+		o := h.run(c, uid, username, &t, false)
+		if o.code != 0 {
+			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "error": o.msg})
+			h.finishBatch(c, batchID, results, true)
+			return
+		}
+		results = append(results, o.body)
+		if o.body["status"] != model.TicketExecuted {
+			// 执行失败：停。后面的语句多半依赖这一条的结果。
+			h.finishBatch(c, batchID, results, true)
+			return
+		}
+	}
+	h.finishBatch(c, batchID, results, false)
+}
+
+// RollbackBatch 整批逆序回滚：从最后一条生效的开始，逐张回滚，遇失败即停。
+//
+// 逆序是必须的而不是偏好：第 2 条引用了第 1 条建出来的表，先回滚第 1 条
+// 会让第 2 条的回滚语句报错。已经回滚过的（rolled_back）跳过，所以
+// 中途失败后再点一次是安全的，不会重复回滚。
+func (h *ChangeTicketHandler) RollbackBatch(c *gin.Context) {
+	uid, username, ok := h.requirePrivileged(c)
+	if !ok {
+		return
+	}
+	items, code, msg := h.loadBatch(c, strings.TrimSpace(c.Param("batchId")))
+	if code != 0 {
+		c.JSON(code, gin.H{"error": msg})
+		return
+	}
+
+	batchID := items[0].BatchID
+	results := make([]gin.H, 0, len(items))
+	for i := len(items) - 1; i >= 0; i-- {
+		t := items[i]
+		switch t.Status {
+		case model.TicketRolledBack:
+			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "skipped": true})
+			continue
+		case model.TicketExecuted:
+			// 可回滚。
+		default:
+			// pending / failed / rejected / canceled 的没执行过，没有可回滚的内容，跳过即可；
+			// rollback_failed 需要人工介入，停在这里让 DBA 看到报错。
+			if t.Status == model.TicketRollbackFailed {
+				results = append(results, h.stopItem(t, "该工单此前回滚失败，需人工处理", nil))
+				h.finishBatch(c, batchID, results, true)
+				return
+			}
+			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "skipped": true})
+			continue
+		}
+		o := h.run(c, uid, username, &t, true)
+		if o.code != 0 {
+			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "error": o.msg})
+			h.finishBatch(c, batchID, results, true)
+			return
+		}
+		results = append(results, o.body)
+		if o.body["status"] != model.TicketRolledBack {
+			h.finishBatch(c, batchID, results, true)
+			return
+		}
+	}
+	h.finishBatch(c, batchID, results, false)
+}
+
+// loadBatch 取出一个批次的全部工单；不存在或是单张工单时给出对应的错误。
+func (h *ChangeTicketHandler) loadBatch(c *gin.Context, batchID string) ([]model.ChangeTicket, int, string) {
+	if batchID == "" {
+		return nil, http.StatusBadRequest, "invalid batchId"
+	}
+	items, err := h.Tickets.ListByBatch(c.Request.Context(), batchID)
+	if err != nil {
+		return nil, http.StatusInternalServerError, "internal error"
+	}
+	if len(items) == 0 {
+		return nil, http.StatusNotFound, "批次不存在"
+	}
+	return items, 0, ""
+}
+
+// stopItem 把 store 的条件更新失败转成批次结果里的一行。
+func (h *ChangeTicketHandler) stopItem(t model.ChangeTicket, what string, err error) gin.H {
+	// 条件更新 0 行 = 状态在读取之后被别人改了 / 工单已不存在；其余是存储层故障。
+	reason := "工单状态已变化，请刷新后查看"
+	if err != nil && !errors.Is(err, store.ErrTicketState) && !errors.Is(err, store.ErrTicketNotFound) {
+		reason = "请稍后重试"
+	}
+	return gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "error": what + "：" + reason + "。批次已停止，剩余工单未处理"}
+}
+
+// finishBatch 写批次的统一响应。results 里的顺序：通过按 seq 升序，回滚按 seq 降序。
+func (h *ChangeTicketHandler) finishBatch(c *gin.Context, batchID string, results []gin.H, stopped bool) {
+	msg := "全部处理完成"
+	if stopped {
+		msg = "中途已停止，后面的工单未处理；已生效的改动可整批回滚"
+	}
+	c.JSON(http.StatusOK, gin.H{"batch_id": batchID, "stopped": stopped, "message": msg, "results": results})
+}
+
+// changeStatusText 是工单状态的中文说法，用于拼提示。
+func changeStatusText(s model.ChangeTicketStatus) string {
+	switch s {
+	case model.TicketPending:
+		return "待审批"
+	case model.TicketApproved:
+		return "已通过待执行"
+	case model.TicketExecuting:
+		return "执行中"
+	case model.TicketExecuted:
+		return "已执行"
+	case model.TicketFailed:
+		return "执行失败"
+	case model.TicketRolledBack:
+		return "已回滚"
+	case model.TicketRollbackFailed:
+		return "回滚失败"
+	case model.TicketRejected:
+		return "已驳回"
+	case model.TicketCanceled:
+		return "已撤销"
+	}
+	return string(s)
 }
 
 // execTimeout 是整次执行（含落库）的上限。

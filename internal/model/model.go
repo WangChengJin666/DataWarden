@@ -403,6 +403,8 @@ func (s ChangeTicketStatus) Valid() bool {
 // ChangeTicket 是一张数据更新工单：审批通过后自动执行的变更语句。
 //
 // 一张工单**一条语句**，回滚语句由申请人填写并在审批时一并审。
+// 一次提交多条语句时拆成一个批次（BatchID 相同、Seq 递增）：
+// 每张各自审批与执行，但执行必须按序——前一张没执行成功，后一张不能执行。
 // 执行结果与回滚结果直接落在各自的列上：一个工单最多执行一次、回滚一次，
 // 拆成子表只会让看结果多一次 JOIN。
 type ChangeTicket struct {
@@ -414,6 +416,10 @@ type ChangeTicket struct {
 	// Database 是目标库。MySQL 用它在专用连接上 USE；PostgreSQL 的这个值
 	// 是 schema，只用于鉴权，SQL 里的表名需要自己带 schema 前缀。
 	Database     string             `json:"database"`
+	// BatchID 是批次 ID：一次提交拆出的多张工单共用，空串表示单张。
+	// Seq 是批次内的执行顺序（从 1 起），前一张执行成功之前后一张不能执行。
+	BatchID      string             `json:"batch_id,omitempty"`
+	Seq          int                `json:"seq"`
 	Title        string             `json:"title"`
 	Reason       string             `json:"reason"`
 	SQLText      string             `json:"sql_text"`
