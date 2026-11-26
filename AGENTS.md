@@ -141,6 +141,10 @@ docs/superpowers/         # plans / specs，内部设计资料
   （回滚语句恢复不了数据）。回滚语句由申请人填写，放宽允许 `DROP TABLE`，仍禁止 `DROP DATABASE`。
   前后端各有一份词法实现（`web/src/sql/parse.ts` 的 `countStatements` / `splitStatements` / `startsWithKeyword`、
   `internal/changesvc`），改规则时两边都要改。
+  `web/src/sql/parse.ts` 的 `maskLiterals` 是补全与拆分共用的字面量遮罩：默认模式只遮 `'…'`
+  （补全依赖它保持等长，不要改语义）；`{identifiers:true}` 模式额外遮 `"` / `` ` ``（供拆分 /
+  `countStatements` 用，取别名 `maskStrings`）。PostgreSQL 美元引用 `$$…$$` / `$tag$…$tag$` 的
+  tag 正则必须与后端 `dollarTag` 一致（**空 tag 合法**），否则前后端拆分结果不同、后端会拒。
 - **多条语句 = 批次，不是多语句工单**：前端 `splitStatements` 拆分并让用户确认顺序后，按
   `statements` 数组提交；后端逐条校验、`CreateBatch` 单事务建出多张工单（`batch_id` / `seq`，
   上限 20）。**后端不拆分语句**。顺序约束写在 store 的 `BeginExecute` / `BeginRollback` 的同一条
@@ -162,6 +166,18 @@ docs/superpowers/         # plans / specs，内部设计资料
   500 会让人以为没执行而再点一次。
 - **无授权 / 自审不用 403**：前端把 403 当成「权限被改」会强制重新登录，分别用 400 / 409。
 - 审批请求会同步等语句执行完（`CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒），前端执行类请求超时放宽到 10 分钟。
+- **占位与执行期互斥是两回事**：`execOrdered`（事务 + 批次咨询锁 `pg_advisory_xact_lock` + 占位 UPDATE）
+  只保证占位时刻同一批次串行；语句真正执行的整段时间由 handler 持有 `LockBatch/UnlockBatch`
+  （进程内，执行与回滚共用），堵「A 正在回滚 seq1 时 B 占位 seq2 成功」的窗口。依赖单实例部署。
+- **`run` 里三个 ctx 分开**：执行用 `execTimeout`、落库用 `changePersistTimeout`（30s）、
+  审计用 `changeAuditTimeout`（10s，**写审计前才建**）。审计 ctx 不能在 run 开头建——语句超 10s
+  审计必丢；整批审批每张各建 ctx，不能整批共用一个。
+- **`persist_failed` 必须明说、批次必须立刻停**：语句跑了但落库失败时，响应加 `persist_failed:true`，
+  error 追加「[结果未记上]…不要重试」且**不回 persistErr 原文**（含 SQLSTATE）。此时表里这张仍是
+  `executing / executed`，下一张必被顺序约束拦下并显示成「工单已被处理」——所以整批接口遇
+  `persist_failed` 直接以 `batchPersistStopped` 收尾，前端用 warning 弹窗。
+- **他人的批次回 404，不是 403**（`ListBatch`，403 会被前端当掉线强制重登）；`requirePrivileged`
+  的 403 是刻意的。
 
 ## 自检清单
 
