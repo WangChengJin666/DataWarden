@@ -35,6 +35,7 @@ import {
   listDatabases,
   listMyChangeTickets,
   listMyDatasources,
+  CHANGE_LIST_LIMIT,
   rejectChangeTicket,
   recoverChangeTicket,
   rollbackChangeBatch,
@@ -236,7 +237,9 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   // dialect 换了（改选数据源）要重算：`#` 在 MySQL 里是注释、在 PostgreSQL 里是操作符。
   const stmts = useMemo(() => splitStatements(sqlText ?? '', dialect), [sqlText, dialect])
   const multi = stmts.length > 1
-  const tooMany = stmts.length > MAX_BATCH
+  // 上限按「将提交的行数」算而不是编辑器里的语句数：用户在预览里删掉几行后应当可以提交，
+  // 而「编辑器里语句太多」另有更贴切的提示（下面 editorTooMany）。
+  const editorTooMany = stmts.length > MAX_BATCH * 2
 
   const [rows, setRows] = useState<StatementRow[]>([])
   // 用户在预览里删掉的语句（按内容记条数），见 syncRows
@@ -273,6 +276,7 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
       }),
     [rows, dialect],
   )
+  const tooMany = rows.length > MAX_BATCH
   const hasError =
     tooMany ||
     (multi && rows.length === 0) ||
@@ -354,11 +358,16 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   }
 
   const submit = async () => {
+    // 校验是异步的，期间按钮还没进入 loading：没有这道门闩，连点会建出两份工单
+    // （后端 CreateBatch 不做幂等）。
+    if (submitting) return
+    setSubmitting(true)
     // 先校验表单：未填标题 / 原因时不打开确认弹窗，否则字段错误被遮罩挡住看不到
     const ok = await validatedFields().then(
       () => true,
       () => false,
     )
+    setSubmitting(false)
     if (!ok) return
     // 多条：先让用户确认执行顺序，确认后才真正提交
     if (multi) {
@@ -438,7 +447,15 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
           type="error"
           showIcon
           style={{ marginBottom: 8, maxWidth: 960 }}
-          message={`一次最多提交 ${MAX_BATCH} 条语句，当前 ${stmts.length} 条，请分多次提交。`}
+          message={`一次最多提交 ${MAX_BATCH} 张工单，当前预览里有 ${rows.length} 张（编辑器里共 ${stmts.length} 条语句）。请删掉一些或在编辑器里拆成两次提交。`}
+        />
+      )}
+      {editorTooMany && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 8, maxWidth: 960 }}
+          message={`编辑器里有 ${stmts.length} 条语句，预览会一次性拆开，建议改成分几批提交。`}
         />
       )}
       {!multi && issueAlerts(singleIssues)}
@@ -559,6 +576,7 @@ export default function ChangesPage() {
   // 「无需回滚」的确认弹窗：目标工单 + 必填的核实说明
   const [skipTarget, setSkipTarget] = useState<ChangeTicket | null>(null)
   const [skipNote, setSkipNote] = useState('')
+  const [skipError, setSkipError] = useState('')
   // 批次操作：整批通过 / 整批回滚
   const [batchAction, setBatchAction] = useState<{ batchId: string; mode: 'approve' | 'rollback' } | null>(null)
   const [batchBusy, setBatchBusy] = useState(false)
@@ -830,10 +848,13 @@ function noResponseWarning(label: string) {
       message.success(`工单 #${skipTarget.id} 已标记为无需回滚`)
       setSkipTarget(null)
       setSkipNote('')
+      setSkipError('')
       if (detail?.batch_id && detail.batch_id === skipTarget.batch_id) setBatchItemsRefresh((n) => n + 1)
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      // 业务拒绝（400 长度超限 / 409 状态已变）：弹窗是唯一能说明「为什么」的地方，
+      // 用 Alert 留在弹窗里，不要只闪一条 toast。
+      setSkipError((e as Error).message)
     } finally {
       setBusy(false)
     }
@@ -843,6 +864,10 @@ function noResponseWarning(label: string) {
 
   const [batchTickets, setBatchTickets] = useState<ChangeTicket[]>([])
   const [batchLoadFailed, setBatchLoadFailed] = useState(false)
+  // 重新拉批次列表：用一个自增序号驱动 effect，而不是重建 batchAction 对象——
+  // 重建会连带触发一次「清空表格 + 禁用确认按钮」，看着像卡住。
+  const [batchReloadSeq, setBatchReloadSeq] = useState(0)
+  const reloadBatch = () => setBatchReloadSeq((n) => n + 1)
   useEffect(() => {
     if (!batchAction) {
       setBatchTickets([])
@@ -851,6 +876,7 @@ function noResponseWarning(label: string) {
     }
     // 先清空上一个批次的列表，避免弹窗短暂显示别的批次的工单；
     // 关闭或切换批次后到达的旧响应直接丢弃
+    void batchReloadSeq // 计入依赖：reloadBatch 只改它
     let stale = false
     setBatchTickets([])
     setBatchLoadFailed(false)
@@ -866,12 +892,9 @@ function noResponseWarning(label: string) {
     return () => {
       stale = true
     }
-  }, [batchAction])
+  }, [batchAction, batchReloadSeq])
 
   const batchLoaded = !!batchAction && !batchLoadFailed && batchTickets.length > 0
-  // 当前弹窗指向的批次：doBatch 的 catch 在异步之后才跑，闭包里的 batchAction 是发起请求时的值
-  const batchActionRef = useRef(batchAction)
-  batchActionRef.current = batchAction
   const batchHasOwn = batchTickets.some((t) => t.username === me?.username)
   const batchPending = batchTickets.some((t) => t.status === 'pending' || t.status === 'approved')
   // 回滚失败的可重试，所以也算「仍生效」；执行超时、结果未定的可能已经生效，同样算
@@ -907,7 +930,8 @@ function noResponseWarning(label: string) {
         message.error((e as Error).message)
         // 后端拒绝了（多半是状态已变化）：重新拉取批次，让弹窗里的状态跟上。
         // 只在用户没有关掉 / 切换弹窗时才做——闭包里的 batchAction 是发起请求时的值。
-        if (batchActionRef.current?.batchId === batchAction.batchId) setBatchAction({ ...batchAction })
+        // 后端拒绝了（多半是状态已变化）：重新拉一次批次，让弹窗里的状态跟上
+        reloadBatch()
         void load()
       }
       // 语句可能已经在目标库跑过：开着的详情（含同批工单）要跟上
@@ -1055,7 +1079,7 @@ function noResponseWarning(label: string) {
             </Popconfirm>
           )}
           {mode === 'review' && canSkipRollback(r) && (
-            <Button size="small" onClick={() => { setSkipTarget(r); setSkipNote('') }}>
+            <Button size="small" onClick={() => { setSkipTarget(r); setSkipNote(''); setSkipError('') }}>
               无需回滚
             </Button>
           )}
@@ -1115,6 +1139,14 @@ function noResponseWarning(label: string) {
     >
       {tab === 'submit' && <SubmitTab onSubmitted={() => void load()} />}
 
+      {tab === 'mine' && mine.length >= CHANGE_LIST_LIMIT && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={`只显示最近 ${CHANGE_LIST_LIMIT} 张工单，更早的没有列出。`}
+        />
+      )}
       {tab === 'mine' && (
         <Table
           rowKey="id"
@@ -1150,6 +1182,14 @@ function noResponseWarning(label: string) {
               ]}
             />
           </Space>
+          {all.length >= CHANGE_LIST_LIMIT && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={`这个筛选下只返回了最近 ${CHANGE_LIST_LIMIT} 张工单，更早的没有列出；批次的「整批」入口若不在其中，请打开同批任意一张的「查看」操作。`}
+            />
+          )}
           <Table
             rowKey="id"
             columns={columns('review')}
@@ -1186,9 +1226,18 @@ function noResponseWarning(label: string) {
                 message={
                   detail.exec_error.startsWith('[没有执行]')
                     ? '这条语句没有发出去（没连上目标库 / 选不到目标库）'
-                    : '这张工单可能已经执行过'
+                    : '上次执行被打断，这张工单可能已经执行过'
                 }
-                description={<pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{detail.exec_error}</pre>}
+                description={
+                  <>
+                    <pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{detail.exec_error}</pre>
+                    {!detail.exec_error.startsWith('[没有执行]') ? (
+                      <Text type="secondary">
+                        它没有「结果未定」标记，所以不能回滚：核实后如果确实已经生效，请重新提交一张回滚工单。
+                      </Text>
+                    ) : null}
+                  </>
+                }
               />
             ) : null}
             {isDBA && detail.status === 'executing' ? (
@@ -1219,7 +1268,7 @@ function noResponseWarning(label: string) {
                 message="前向执行结果未定，回滚语句可能本来就不适用"
                 description="到目标库核实过、确认变更没有生效时，可以把它标记为「无需回滚」：工单记为已回滚，同批里排在前面的工单才能继续回滚。"
                 action={
-                  <Button size="small" onClick={() => { setSkipTarget(detail); setSkipNote('') }}>
+                  <Button size="small" onClick={() => { setSkipTarget(detail); setSkipNote(''); setSkipError('') }}>
                     无需回滚
                   </Button>
                 }
@@ -1348,7 +1397,7 @@ function noResponseWarning(label: string) {
                 style={{ marginBottom: 12 }}
                 message="批次工单加载失败，请关闭弹窗后重试。"
                 action={
-                  <Button size="small" onClick={() => setBatchAction({ ...batchAction })}>
+                  <Button size="small" onClick={reloadBatch}>
                     重新加载
                   </Button>
                 }
@@ -1428,7 +1477,10 @@ function noResponseWarning(label: string) {
       <Modal
         title={`标记无需回滚 · 工单 #${skipTarget?.id ?? ''}`}
         open={!!skipTarget}
-        onCancel={() => setSkipTarget(null)}
+        onCancel={() => {
+          setSkipTarget(null)
+          setSkipError('')
+        }}
         onOk={doSkipRollback}
         confirmLoading={busy}
         okText="确认无需回滚"
@@ -1454,8 +1506,11 @@ function noResponseWarning(label: string) {
                 description={<pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{skipTarget.rollback_error}</pre>}
               />
             ) : null}
+            {skipError ? <Alert type="error" showIcon style={{ marginBottom: 12 }} message={skipError} /> : null}
             <Input.TextArea
               rows={3}
+              maxLength={2000}
+              showCount
               placeholder="核实说明（必填）：到目标库查了什么、为什么确认变更没有生效"
               value={skipNote}
               onChange={(e) => setSkipNote(e.target.value)}

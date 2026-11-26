@@ -664,6 +664,9 @@ export async function listMyChangeTickets(): Promise<ChangeTicket[]> {
 }
 
 /** DBA 按状态查看工单。status 为空表示全部。 */
+/** 后端一次最多返回的工单条数（见 store.list 的 limit 200）：超出部分不会返回，UI 要明说。 */
+export const CHANGE_LIST_LIMIT = 200
+
 export async function listChangeTickets(status = 'pending'): Promise<ChangeTicket[]> {
   const { data } = await http.get<{ items: ChangeTicket[] }>('/change-tickets', {
     params: { status },

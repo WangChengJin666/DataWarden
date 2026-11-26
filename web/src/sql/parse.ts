@@ -78,7 +78,9 @@ export function maskLiterals(sql: string, opts: MaskOptions = {}): string {
     const c = sql[i]
     const next = sql[i + 1]
 
-    // 行注释
+    // 行注释。MySQL 要求 `--` 后跟空白，`a--1` 实际是 a - (-1)；这里按 MySQL 也当注释处理，
+    // 与后端 changesvc.maskLiterals 保持一致——前后端不一致会让拆分与校验打架，
+    // 而「把运算当注释」最多只会让 isUnconditionalWrite 多报一条提醒（方向偏安全）。
     if (c === '-' && next === '-') {
       let end = sql.indexOf('\n', i)
       if (end < 0) end = n
@@ -208,7 +210,9 @@ export function splitStatements(sql: string, dialect?: SqlDialect): string[] {
  * 判断一条 UPDATE / DELETE 语句是否带 WHERE 条件。
  *
  * 只看代码部分（已遮掉字符串、注释与引号标识符），避免 `SET note = 'no where'` 被误判。
- * 工单页用它给出红字提醒：没有 WHERE 的更新会作用于整张表。
+ * 判据是「代码部分出现过 WHERE」，**不区分层级**：`UPDATE a SET b = (SELECT 1 FROM t WHERE id = 1)`
+ * 的 WHERE 在子查询里，也算「有条件」——只少一条提醒，不会误拦，所以不做括号层级扫描。
+ * 工单页用它给出提醒：没有 WHERE 的更新会作用于整张表。
  */
 export function isUnconditionalWrite(sql: string, dialect?: SqlDialect): boolean {
   const masked = maskStrings(sql, dialect).trim()
