@@ -284,7 +284,7 @@ func (m *memTickets) SkipRollback(_ context.Context, id, by int64, note string) 
 	return nil
 }
 
-func (m *memTickets) FinishRollback(_ context.Context, id int64, affected int64, rollbackErr string) error {
+func (m *memTickets) FinishRollback(_ context.Context, id, by int64, affected int64, rollbackErr string) error {
 	if m.rollbackErr != nil {
 		return m.rollbackErr
 	}
@@ -297,6 +297,11 @@ func (m *memTickets) FinishRollback(_ context.Context, id int64, affected int64,
 	if !ok {
 		m.mu.Unlock()
 		return store.ErrTicketNotFound
+	}
+	if t.RollbackBy == nil || *t.RollbackBy != by {
+		// 与 store 一致：FinishRollback 只认本次占位人（rollback_by = by）
+		m.mu.Unlock()
+		return store.ErrTicketState
 	}
 	// 首次回滚从 executed（或结果未定的 failed）起，重试从 rollback_failed 起
 	from := model.TicketExecuted
@@ -1259,8 +1264,9 @@ func TestChangeTicket_BeginClaimFailureIsNotExecuted(t *testing.T) {
 	if code != http.StatusServiceUnavailable || !strings.Contains(body["error"].(string), "本次没有执行") {
 		t.Fatalf("status = %d, body = %v", code, body)
 	}
-	if body["error"].(string) != "无法确认执行占位，本次没有执行，请稍后重试；审批（如有）已经生效，不需要重新审批" {
-		t.Fatalf("error = %q", body["error"])
+	if msg := body["error"].(string); !strings.HasPrefix(msg, "无法确认执行占位，本次没有执行") ||
+		!strings.Contains(msg, "重置为待执行") {
+		t.Fatalf("error = %q", msg)
 	}
 	if strings.Contains(body["error"].(string), "shutting down") {
 		t.Fatal("store error text must not leak")
@@ -1478,6 +1484,15 @@ func TestChangeTicket_SkipRollbackUnblocksBatch(t *testing.T) {
 	if code, _ := f2.do(t, loginAndGetToken(t, f2.engine, "alice", "correct"), http.MethodPost, p+"/skip-rollback", `{"comment":"x"}`); code != http.StatusForbidden {
 		t.Fatalf("developer = %d", code)
 	}
+	// 批次正在执行 / 回滚时不能标记：它改的是别人顺序判断的输入
+	if !f.tickets.LockBatch(batchID) {
+		t.Fatal("lock batch")
+	}
+	if code, body := f.do(t, alice, http.MethodPost, p+"/skip-rollback", `{"comment":"x"}`); code != http.StatusConflict ||
+		!strings.Contains(body["error"].(string), "正在执行或回滚") {
+		t.Fatalf("batch busy = %d %v", code, body)
+	}
+	f.tickets.UnlockBatch(batchID)
 
 	code, body = f.do(t, alice, http.MethodPost, p+"/skip-rollback", `{"comment":"查了 information_schema，cfg 没有 c 列"}`)
 	if code != http.StatusOK || body["status"] != string(model.TicketRolledBack) {

@@ -35,7 +35,8 @@ type ChangeTicketStore interface {
 	// FinishExecute 的 unknown 表示没拿到目标库的结果（超时 / 取消），语句可能已生效。
 	FinishExecute(ctx context.Context, id int64, affected int64, elapsedMs int64, execErr string, unknown bool) error
 	BeginRollback(ctx context.Context, id, by int64) (bool, error)
-	FinishRollback(ctx context.Context, id int64, affected int64, rollbackErr string) error
+	// FinishRollback 只认本次占位人（rollback_by = by）：别的操作人改过的行不能被覆盖。
+	FinishRollback(ctx context.Context, id, by int64, affected int64, rollbackErr string) error
 	// RecoverOne 把一张停在 executing 的工单推回 approved（运行期出口）：
 	// 仅当本进程没有人在执行它时成立，返回是否生效。见 store.ChangeTicketStore.RecoverOne。
 	RecoverOne(ctx context.Context, id int64) (bool, error)
@@ -494,6 +495,15 @@ func (h *ChangeTicketHandler) SkipRollback(c *gin.Context) {
 		writeChangeStoreError(c, err)
 		return
 	}
+	// 它改的是**别人顺序判断的输入**（后序是否「可能仍生效」），所以与语句执行 / 回滚互斥：
+	// 整批回滚正在跑时标记，会让它这一轮的最初判断与本轮结果对不上。
+	if existing.BatchID != "" {
+		if !h.Tickets.LockBatch(existing.BatchID) {
+			c.JSON(http.StatusConflict, gin.H{"error": "该批次有工单正在执行或回滚，请等它结束后再标记"})
+			return
+		}
+		defer h.Tickets.UnlockBatch(existing.BatchID)
+	}
 	if err := h.Tickets.SkipRollback(c.Request.Context(), id, uid, req.Comment); err != nil {
 		if errors.Is(err, store.ErrTicketState) {
 			c.JSON(http.StatusConflict, gin.H{"error": "只有「执行失败且结果未定」或「回滚失败」且前向结果未定的工单可以标记无需回滚，请刷新后查看"})
@@ -632,9 +642,14 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 		}
 		// store 已经复核过（并且会重试落库）：走到这里说明占位确实没有生效（见 BeginExecute），语句没有执行。
 		// 回 503 并明说「没有执行」：审批路径下审批已落库，工单停在 approved，稍后可再执行。
+		// 走到这里 store 已经复核过占位状态（uncertain 时）并对不上：占位没有生效，
+		// 语句没有执行。回 503 明说，并提醒工单可能仍显示为「执行中」——
+		// 占位 UPDATE 的提交结果不确定、复核又读不到时，表里可能已经是 executing，
+		// 那需要的是「重置为待执行」，而不是一直重试。
 		log.Printf("change ticket %d begin: %v", t.ID, err)
 		return runOutcome{code: http.StatusServiceUnavailable,
-			msg: "无法确认执行占位，本次没有执行，请稍后重试；审批（如有）已经生效，不需要重新审批"}
+			msg: "无法确认执行占位，本次没有执行，请稍后重试；审批（如有）已经生效，不需要重新审批。" +
+				"如果刷新后这张工单显示为「执行中」，说明占位已经写入，请用「重置为待执行」后再继续"}
 	}
 	if !ok {
 		if mode == runAfterApprove {
@@ -690,7 +705,7 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 	defer fcancel()
 	var persistErr error
 	if rollback {
-		persistErr = h.Tickets.FinishRollback(fctx, t.ID, res.AffectedRows, errText)
+		persistErr = h.Tickets.FinishRollback(fctx, t.ID, uid, res.AffectedRows, errText)
 	} else {
 		persistErr = h.Tickets.FinishExecute(fctx, t.ID, res.AffectedRows, res.ElapsedMs, errText, unknown)
 	}

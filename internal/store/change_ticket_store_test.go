@@ -96,7 +96,7 @@ func TestChangeTicketStore_RollbackOnce(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("second BeginRollback must fail, got %v, %v", ok, err)
 	}
-	if err := s.FinishRollback(ctx, id, 3, ""); err != nil {
+	if err := s.FinishRollback(ctx, id, 7, 3, ""); err != nil {
 		t.Fatalf("finish rollback: %v", err)
 	}
 	got, _ := s.Get(ctx, id)
@@ -223,11 +223,11 @@ func TestChangeTicketStore_BatchOrder(t *testing.T) {
 	if ok, _ = s.BeginRollback(ctx, ids[1], 7); !ok {
 		t.Fatal("seq 2 (the last in effect) must be able to roll back")
 	}
-	_ = s.FinishRollback(ctx, ids[1], 0, "")
+	_ = s.FinishRollback(ctx, ids[1], 7, 0, "")
 	if ok, _ = s.BeginRollback(ctx, ids[0], 7); !ok {
 		t.Fatal("seq 1 must roll back once seq 2 is rolled back")
 	}
-	_ = s.FinishRollback(ctx, ids[0], 0, "")
+	_ = s.FinishRollback(ctx, ids[0], 7, 0, "")
 	ok, _ = s.BeginExecute(ctx, ids[2])
 	if ok {
 		t.Fatal("seq 3 must not run after seq 1 rolled back")
@@ -275,7 +275,7 @@ func TestChangeTicketStore_RollbackRetry(t *testing.T) {
 	if ok, _ := s.BeginRollback(ctx, id, 8); ok {
 		t.Fatal("concurrent rollback must be rejected")
 	}
-	if err := s.FinishRollback(ctx, id, 0, "Error 1451: foreign key"); err != nil {
+	if err := s.FinishRollback(ctx, id, 7, 0, "Error 1451: foreign key"); err != nil {
 		t.Fatalf("finish rollback: %v", err)
 	}
 	got, _ := s.Get(ctx, id)
@@ -294,7 +294,11 @@ func TestChangeTicketStore_RollbackRetry(t *testing.T) {
 		s.unlockRollback(id)
 		t.Fatal("rollback in flight must not be taken by another caller")
 	}
-	if err := s.FinishRollback(ctx, id, 3, ""); err != nil {
+	// 落结果只认本次占位人（8），拿 7 去落会被状态校验挡下
+	if err := s.FinishRollback(ctx, id, 7, 3, ""); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("finish by non-claimant: want ErrTicketState, got %v", err)
+	}
+	if err := s.FinishRollback(ctx, id, 8, 3, ""); err != nil {
 		t.Fatalf("finish retry: %v", err)
 	}
 	got, _ = s.Get(ctx, id)
@@ -329,7 +333,7 @@ func TestChangeTicketStore_RollbackReclaimAfterPersistFailure(t *testing.T) {
 	// 已取消的 ctx：落库在触库前就失败，等价于「语句跑完、结果没记上」
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := s.FinishRollback(cctx, id, 0, ""); err == nil {
+	if err := s.FinishRollback(cctx, id, 7, 0, ""); err == nil {
 		t.Fatal("finish with canceled ctx must fail")
 	}
 	got, _ := s.Get(ctx, id)
@@ -339,7 +343,7 @@ func TestChangeTicketStore_RollbackReclaimAfterPersistFailure(t *testing.T) {
 	if ok, _ := s.BeginRollback(ctx, id, 8); !ok {
 		t.Fatal("must be reclaimable after persist failure")
 	}
-	if err := s.FinishRollback(ctx, id, 3, ""); err != nil {
+	if err := s.FinishRollback(ctx, id, 8, 3, ""); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 	got, _ = s.Get(ctx, id)
@@ -385,7 +389,7 @@ func TestChangeTicketStore_RollbackUnknownOutcome(t *testing.T) {
 	if ok, _ := s.BeginRollback(ctx, unknown, 7); !ok {
 		t.Fatal("unknown-outcome failure must be rollback-able")
 	}
-	if err := s.FinishRollback(ctx, unknown, 2, ""); err != nil {
+	if err := s.FinishRollback(ctx, unknown, 7, 2, ""); err != nil {
 		t.Fatalf("finish rollback: %v", err)
 	}
 	if got, _ = s.Get(ctx, unknown); got.Status != model.TicketRolledBack {
@@ -500,16 +504,17 @@ func TestChangeTicketStore_RecoverOne(t *testing.T) {
 	if got.Status != model.TicketApproved || !strings.Contains(got.ExecError, "结果未定") {
 		t.Fatalf("recovered = %+v", got)
 	}
-	// 已有提示不被覆盖；不在 executing 的再点返回 false
-	got.ExecError = "已有说明"
+	// 已有的历史报错要留着（追加而不是覆盖）；不在 executing 的再点返回 false
 	if _, err := pool.Exec(ctx, `UPDATE change_ticket SET status = 'executing', exec_error = $1 WHERE id = $2`, "已有说明", id); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := s.RecoverOne(ctx, id); !ok {
 		t.Fatal("recover again")
 	}
-	if got, _ = s.Get(ctx, id); got.ExecError != "已有说明" {
-		t.Fatalf("existing note overwritten: %q", got.ExecError)
+	// E'\n' 会落成反斜杠 + n 两个字符（verifier 的转义），这里按那个字面量断言
+	if got, _ = s.Get(ctx, id); !strings.Contains(got.ExecError, "结果未定") ||
+		!strings.Contains(got.ExecError, "已有说明") || got.ExecError == "已有说明" {
+		t.Fatalf("recovered note must keep the old error too, got %q", got.ExecError)
 	}
 	if ok, err := s.RecoverOne(ctx, id); err != nil || ok {
 		t.Fatalf("recover non-executing: ok = %v, err = %v", ok, err)
@@ -581,7 +586,7 @@ func TestChangeTicketStore_SkipRollback(t *testing.T) {
 	if ok, _ := s.BeginRollback(ctx, ids[0], 7); !ok {
 		t.Fatal("seq 1 must roll back after seq 2 is skipped")
 	}
-	_ = s.FinishRollback(ctx, ids[0], 0, "")
+	_ = s.FinishRollback(ctx, ids[0], 7, 0, "")
 
 	// 回滚失败且前向结果未定的也可以标记
 	third, _, err := s.CreateBatch(ctx, []model.ChangeTicket{mk("UPDATE a SET x = 1"), mk("ALTER TABLE cfg ADD COLUMN d INT")})
@@ -602,7 +607,7 @@ func TestChangeTicketStore_SkipRollback(t *testing.T) {
 	if ok, _ := s.BeginRollback(ctx, third[1], 7); !ok {
 		t.Fatal("begin rollback")
 	}
-	_ = s.FinishRollback(ctx, third[1], 0, "Error 1091: can't drop")
+	_ = s.FinishRollback(ctx, third[1], 7, 0, "Error 1091: can't drop")
 	got, _ = s.Get(ctx, third[1])
 	if got.Status != model.TicketRollbackFailed {
 		t.Fatalf("status = %s", got.Status)

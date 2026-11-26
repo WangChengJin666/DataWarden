@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opensourceprj/datawarden/internal/model"
 )
@@ -341,8 +342,16 @@ func (s *ChangeTicketStore) unlockExec(id int64) {
 // 的语句执行。整个执行期的互斥由 handler 调 LockBatch 负责。
 // 回滚用 context.Background()：请求 ctx 已取消时 pgconn 会直接关掉连接而不是
 // 发 ROLLBACK，每次取消都白丢一条池连接。
-// 第二个返回值 uncertain 表示错误发生在 COMMIT 阶段：占位可能在服务端已经生效、只是响应没回来。
-// 只有这种情况调用方才需要复核状态；提交之前出错的，占位一定没生效。
+// 第二个返回值 uncertain 表示「这次失败可能发生在服务端的 UPDATE 已经提交之后」，
+// 调用方必须复核状态才能回答「占没占到」。判据是 pgconn.SafeToRetry：
+//   - 网络类错误（连接被断、协议错乱、ctx 在等响应时到期）一律不安全——
+//     服务端可能已经把 UPDATE 提交了，只是响应没回到客户端；
+//   - 拿到过服务端的错误响应（SQLSTATE）且该错误在提交之前（含等咨询锁时的
+//     55P03 lock_timeout），服务端一定已经把整个事务回滚了，占位没生效，不算 uncertain。
+// 不能只看 tx.Commit：连接池里有 lock_timeout=5s，两个请求撞同一批次时后到的
+// 等锁超时，客户端看到的是「Exec 报错」，结论却与「提交前出错」完全不同口径——
+// 这种情况其实也是安全的（服务端回滚了），但反过来「ctx 超时导致 Exec 报错」
+// 就不安全。统一交给 SafeToRetry 判定比逐处列举可靠。
 func (s *ChangeTicketStore) execOrdered(ctx context.Context, id int64, sql string, args ...any) (n int64, uncertain bool, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -356,17 +365,19 @@ func (s *ChangeTicketStore) execOrdered(ctx context.Context, id int64, sql strin
 		return 0, false, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("load batch: %w", err)
+		// SafeToRetry 为 false 只说明「连接上的事务状态未知」，对读语句没有影响；但为了
+		// 不让调用方在连接已经不可信时继续用这条 tx，一律按不确定处理。
+		return 0, !pgconn.SafeToRetry(err), fmt.Errorf("load batch: %w", err)
 	}
 	if batchID != "" {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('change_ticket_batch'), hashtext($1))`, batchID); err != nil {
-			return 0, false, fmt.Errorf("lock batch: %w", err)
+			return 0, !pgconn.SafeToRetry(err), fmt.Errorf("lock batch: %w", err)
 		}
 	}
 
 	tag, err := tx.Exec(ctx, sql, args...)
 	if err != nil {
-		return 0, false, err
+		return 0, !pgconn.SafeToRetry(err), err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, true, fmt.Errorf("commit: %w", err)
@@ -433,8 +444,14 @@ func persistRetry(ctx context.Context, fn func(ctx context.Context) error) error
 	}
 	rctx, rcancel := context.WithTimeout(context.Background(), changePersistRetryTimeout)
 	defer rcancel()
-	if rerr := fn(rctx); rerr == nil {
+	rerr := fn(rctx)
+	if rerr == nil {
 		return nil
+	}
+	// 重试走到「状态不符 / 工单不存在」时，那才是真实结论：状态在这 15 秒里被别人改了
+	// （RecoverOne、RecoverStuck、人工改库）。回第一次的存储错误会把原因说错。
+	if errors.Is(rerr, ErrTicketState) || errors.Is(rerr, ErrTicketNotFound) {
+		return rerr
 	}
 	return fmt.Errorf("finish (retried): %w", err)
 }
@@ -574,7 +591,10 @@ func (s *ChangeTicketStore) UnlockBatch(batchID string) {
 //
 // 条件里用 status 而不是 rollback_at IS NULL：重试时 rollback_at 已经有值
 // （记录的是上次失败的时间），要允许覆盖。
-func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id int64, affected int64, rollbackErr string) error {
+// 同时要求 rollback_by = 本次操作人：占位复核（BeginRollback）在提交结果不确定时
+// 就是靠这一列判断「占位是不是我的」，落结果时同样只认自己的占位——
+// 否则别人（或 SkipRollback）改过的行会被我这次的结果覆盖，审计里的操作人对不上。
+func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id, by int64, affected int64, rollbackErr string) error {
 	defer s.unlockRollback(id)
 	status := string(model.TicketRolledBack)
 	if rollbackErr != "" {
@@ -584,9 +604,9 @@ func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id int64, affect
 		tag, err := s.pool.Exec(ctx,
 			`UPDATE change_ticket
 			 SET status = $1, rollback_at = now(), rollback_affected_rows = $2, rollback_error = $3
-			 WHERE id = $4 AND rollback_by IS NOT NULL
+			 WHERE id = $4 AND rollback_by = $5
 			   AND (status IN ('executed', 'rollback_failed') OR (status = 'failed' AND exec_unknown))`,
-			status, affected, rollbackErr, id)
+			status, affected, rollbackErr, id, by)
 		if err != nil {
 			return err
 		}
@@ -604,21 +624,30 @@ func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id int64, affect
 // 而提示只会说「正在执行中」。单实例部署 + 本进程没有它的占位（execBusy），
 // 就能确定没有人在执行它——FinishExecute 返回时占位一定已经解除。
 // 与 RecoverStuck 一样在 exec_error 里留言：语句其实已经生效的工单，推回后和
-// 「一条都没跑」的长得一样。
+// 「一条都没跑」的长得一样。**追加**而不是覆盖：这个字段里可能还有上一次执行的报错，
+// 抹掉它等于把「这条可能已经生效过」的线索一起抹掉。
 // 返回 false 表示工单不在 executing，或本进程正有人在执行它。
+//
+// 用 lockExec 而不是只读一下 execBusy：检查与写库必须原子，否则刚检查完
+// 别人就可能占位并把状态推进到 executing，这一条 UPDATE 会把正在执行的行改回
+// approved（那时 FinishExecute 必然落 0 行，语句跑了却没结果）。
 func (s *ChangeTicketStore) RecoverOne(ctx context.Context, id int64) (bool, error) {
-	s.execMu.Lock()
-	_, busy := s.execBusy[id]
-	s.execMu.Unlock()
-	if busy {
+	if !s.lockExec(id) {
 		return false, nil
 	}
-	n, _, err := s.execOrdered(ctx, id,
+	defer s.unlockExec(id)
+	n, uncertain, err := s.execOrdered(ctx, id,
 		`UPDATE change_ticket
 		 SET status = 'approved',
-		     exec_error = CASE WHEN exec_error = '' THEN $1 ELSE exec_error END
+		     exec_error = CASE WHEN exec_error = '' THEN $1 ELSE $1 || E'\n' || exec_error END
 		 WHERE id = $2 AND status = 'executing'`, recoveredNote, id)
 	if err != nil {
+		// 提交结果不确定时复核：已经是 approved 说明这次写进去了，照实回 true。
+		if uncertain {
+			if cur, gerr := s.recheck(id); gerr == nil && cur.Status == model.TicketApproved {
+				return true, nil
+			}
+		}
 		return false, fmt.Errorf("recover change ticket: %w", err)
 	}
 	return n > 0, nil
@@ -633,7 +662,8 @@ const skipRollbackNote = "[无需回滚] DBA 已到目标库核实：前向语�
 // 只认 failed / rollback_failed 且 exec_unknown 的工单——这两类的共同点是前向语句
 // **可能**生效，所以才会进回滚流程；核实没生效之后，它们在批次里卡住的是逆序回滚
 // （后序检查把它们当成「可能仍生效」）。标成 rolled_back 之后，前序的工单才能回滚。
-// 不碰目标库，所以没有顺序约束。
+// 不碰目标库，所以没有顺序约束。但它改变的是**别人顺序判断的输入**：handler 因此在
+// 批次锁（LockBatch）保护下调用它，与其它的整批回滚互斥。
 // 普通的 executed 不在此列：那一定是生效了的，要撤只能真的跑回滚语句。
 func (s *ChangeTicketStore) SkipRollback(ctx context.Context, id, by int64, note string) error {
 	tag, err := s.pool.Exec(ctx,
@@ -670,7 +700,7 @@ func (s *ChangeTicketStore) RecoverStuck(ctx context.Context) (int64, error) {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket
 		 SET status = 'approved',
-		     exec_error = CASE WHEN exec_error = '' THEN $1 ELSE exec_error END
+		     exec_error = CASE WHEN exec_error = '' THEN $1 ELSE $1 || E'\n' || exec_error END
 		 WHERE status = 'executing'`, recoveredNote)
 	if err != nil {
 		return 0, fmt.Errorf("recover stuck change tickets: %w", err)
