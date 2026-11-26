@@ -310,3 +310,61 @@ func TestChangeTicketStore_RollbackRetry(t *testing.T) {
 		t.Fatalf("rolled_back must not roll back again: %+v", t_)
 	}
 }
+
+// 首次回滚已占位、但结果落库失败：工单停在 executed 且 rollback_at 为空，
+// 仍可再次占位（0285b3f 之前会永久卡死），占位也确实被释放。
+func TestChangeTicketStore_RollbackReclaimAfterPersistFailure(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0)
+	_ = s.Approve(ctx, id, 7, "")
+	_, _ = s.BeginExecute(ctx, id)
+	_ = s.FinishExecute(ctx, id, 1, 1, "")
+
+	if ok, _ := s.BeginRollback(ctx, id, 7); !ok {
+		t.Fatal("first rollback must begin")
+	}
+	// 已取消的 ctx：落库在触库前就失败，等价于「语句跑完、结果没记上」
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.FinishRollback(cctx, id, 0, ""); err == nil {
+		t.Fatal("finish with canceled ctx must fail")
+	}
+	got, _ := s.Get(ctx, id)
+	if got.Status != model.TicketExecuted || got.RollbackAt != nil {
+		t.Fatalf("ticket must stay executed with rollback_at NULL: %+v", got)
+	}
+	if ok, _ := s.BeginRollback(ctx, id, 8); !ok {
+		t.Fatal("must be reclaimable after persist failure")
+	}
+	if err := s.FinishRollback(ctx, id, 3, ""); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	got, _ = s.Get(ctx, id)
+	if got.Status != model.TicketRolledBack || got.RollbackBy == nil || *got.RollbackBy != 8 {
+		t.Fatalf("unexpected: %+v", got)
+	}
+}
+
+// 不存在的工单：返回 false 而不是 error（占位 UPDATE 0 行的同一口径）。
+// LockBatch 对同一批次互斥，UnlockBatch 后可再次占位。
+func TestChangeTicketStore_MissingAndBatchLock(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	if ok, err := s.BeginExecute(ctx, 999999); ok || err != nil {
+		t.Fatalf("nonexistent execute = %v, %v", ok, err)
+	}
+	if ok, err := s.BeginRollback(ctx, 999999, 7); ok || err != nil {
+		t.Fatalf("nonexistent rollback = %v, %v", ok, err)
+	}
+
+	if !s.LockBatch("b1") || s.LockBatch("b1") {
+		t.Fatal("same batch must be mutually exclusive")
+	}
+	s.UnlockBatch("b1")
+	if !s.LockBatch("b1") {
+		t.Fatal("lock must be reusable after unlock")
+	}
+}

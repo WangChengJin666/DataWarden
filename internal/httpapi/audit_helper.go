@@ -30,6 +30,16 @@ func SetAuditor(a EventRecorder) { auditDeps = a }
 
 // auditEvent 记录一次业务审计。审计失败不阻断请求，只影响可观测性。
 func auditEvent(c *gin.Context, actorID int64, actorName, action string, datasourceID int64, detail map[string]any) {
+	auditEventCtx(c.Request.Context(), c, actorID, actorName, action, datasourceID, detail)
+}
+
+// auditEventCtx 是 auditEvent 的带 ctx 版本。
+//
+// 用在「操作已经脱离请求生命周期」的地方：工单的执行 / 回滚用的是独立 ctx
+// （审批人关页面不应中断一条正在跑的 DDL），它们的审计也必须用独立 ctx——
+// 否则客户端一超时，语句照常执行完、状态也落了库，唯独审计因请求 ctx 已取消
+// 而丢掉，而且越是耗时长、越需要留痕的语句越容易丢。
+func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName, action string, datasourceID int64, detail map[string]any) {
 	if auditDeps == nil {
 		return
 	}
@@ -40,7 +50,7 @@ func auditEvent(c *gin.Context, actorID int64, actorName, action string, datasou
 	if datasourceID > 0 {
 		object = "datasource:" + itoaInt64(datasourceID)
 	}
-	_ = auditDeps.Record(c.Request.Context(), querysvc.AuditEvent{
+	_ = auditDeps.Record(ctx, querysvc.AuditEvent{
 		ActorID:   actorID,
 		ActorName: actorName,
 		Action:    action,

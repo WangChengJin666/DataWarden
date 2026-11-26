@@ -27,9 +27,31 @@ type memTickets struct {
 	next    int64
 	items   map[int64]*model.ChangeTicket
 	execErr error // 非 nil 时模拟 FinishExecute 之前的落库失败
+	// rollbackErr 非 nil 时模拟「回滚语句跑完、结果没记上」
+	rollbackErr error
+	batchBusy   map[string]struct{}
 }
 
-func newMemTickets() *memTickets { return &memTickets{items: map[int64]*model.ChangeTicket{}, next: 1} }
+func newMemTickets() *memTickets {
+	return &memTickets{items: map[int64]*model.ChangeTicket{}, next: 1, batchBusy: map[string]struct{}{}}
+}
+
+// LockBatch / UnlockBatch 与 store 同语义：同一批次同时只能有一个在执行 / 回滚。
+func (m *memTickets) LockBatch(batchID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, busy := m.batchBusy[batchID]; busy {
+		return false
+	}
+	m.batchBusy[batchID] = struct{}{}
+	return true
+}
+
+func (m *memTickets) UnlockBatch(batchID string) {
+	m.mu.Lock()
+	delete(m.batchBusy, batchID)
+	m.mu.Unlock()
+}
 
 func (m *memTickets) Create(ctx context.Context, t *model.ChangeTicket) (int64, error) {
 	ids, _, err := m.CreateBatch(ctx, []model.ChangeTicket{*t})
@@ -201,8 +223,9 @@ func (m *memTickets) BeginRollback(_ context.Context, id, by int64) (bool, error
 	if t.Status != model.TicketExecuted && t.Status != model.TicketRollbackFailed {
 		return false, nil
 	}
-	// 首次回滚靠 rollback_by 占位；回滚失败后可重试。
-	if t.Status == model.TicketExecuted && t.RollbackBy != nil {
+	// 首次回滚靠 rollback_at 占位（与 store 一致）：占位后结果落库失败时
+	// rollback_by 已写、rollback_at 仍为空，必须还能再占位。回滚失败后可重试。
+	if t.Status == model.TicketExecuted && t.RollbackAt != nil {
 		return false, nil
 	}
 	// 后序可能仍生效（executing / executed / rollback_failed）的不能先回滚（必须逆序）。
@@ -217,6 +240,9 @@ func (m *memTickets) BeginRollback(_ context.Context, id, by int64) (bool, error
 }
 
 func (m *memTickets) FinishRollback(_ context.Context, id int64, affected int64, rollbackErr string) error {
+	if m.rollbackErr != nil {
+		return m.rollbackErr
+	}
 	to := model.TicketRolledBack
 	if rollbackErr != "" {
 		to = model.TicketRollbackFailed
@@ -495,12 +521,12 @@ func TestChangeTicket_BatchGuards(t *testing.T) {
 		t.Fatalf("own batch list status = %d", code)
 	}
 
-	// 开发者：不能看别人的批次，也不能整批通过
+	// 开发者：不能看别人的批次（回 404 而不是 403——403 会被前端当成掉线强制重登），也不能整批通过
 	f2 := newChangeFixture(t, "developer", false)
 	alice2 := loginAndGetToken(t, f2.engine, "alice", "correct")
 	_, other := seedBatch(f2, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
-	if code, _ := f2.do(t, alice2, http.MethodGet, "/api/v1/change-batches/"+other, ""); code != http.StatusForbidden {
-		t.Fatalf("developer list others batch status = %d", code)
+	if code, body := f2.do(t, alice2, http.MethodGet, "/api/v1/change-batches/"+other, ""); code != http.StatusNotFound {
+		t.Fatalf("developer list others batch status = %d, body = %v", code, body)
 	}
 	if code, _ := f2.do(t, alice2, http.MethodPost, "/api/v1/change-batches/"+other+"/approve", `{}`); code != http.StatusForbidden {
 		t.Fatalf("developer approve batch status = %d", code)
@@ -628,12 +654,23 @@ func TestChangeTicket_ApproveBatchApprovedAndGuards(t *testing.T) {
 			t.Fatalf("unknown batch %s status = %d", path, code)
 		}
 	}
-	// 开发者不能整批回滚
+	// 开发者不能整批回滚（角色门禁，刻意 403）
 	f2 := newChangeFixture(t, "developer", false)
 	alice2 := loginAndGetToken(t, f2.engine, "alice", "correct")
 	_, other := seedBatch(f2, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
 	if code, _ := f2.do(t, alice2, http.MethodPost, "/api/v1/change-batches/"+other+"/rollback", `{}`); code != http.StatusForbidden {
 		t.Fatalf("developer rollback batch status = %d", code)
+	}
+	// 自动执行未配置：整批回滚同样 503，且不连库
+	f4 := newChangeFixture(t, "dba", false)
+	f4.handler.Service = nil
+	alice4 := loginAndGetToken(t, f4.engine, "alice", "correct")
+	_, bid4 := seedBatch(f4, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	if code, _ := f4.do(t, alice4, http.MethodPost, "/api/v1/change-batches/"+bid4+"/rollback", `{}`); code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured rollback status = %d", code)
+	}
+	if len(f4.stub.got) != 0 {
+		t.Fatalf("nothing may run without service, got %v", f4.stub.got)
 	}
 	// 自动执行未配置：一张都不批
 	f3 := newChangeFixture(t, "dba", false)
@@ -648,6 +685,134 @@ func TestChangeTicket_ApproveBatchApprovedAndGuards(t *testing.T) {
 		if tk.Status != model.TicketPending {
 			t.Fatalf("no ticket may be approved, got %s", tk.Status)
 		}
+	}
+}
+
+// 批次的各个停止分支：不是 pending / approved / executed 的工单让整批通过停下；
+// 正在执行的让整批回滚停下（不能当成「没有可回滚内容」跳过）；
+// 批次被别的请求占着时，结果行带工单状态并停止。
+func TestChangeTicket_BatchStopBranches(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+
+	// 第 2 张被申请人撤销：第 1 张照常执行，整批通过走到第 2 张时停下
+	_ = f.tickets.Cancel(context.Background(), ids[1], 2)
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	results := body["results"].([]any)
+	if code != http.StatusOK || body["stopped"] != true || len(results) != 2 || len(f.stub.got) != 1 {
+		t.Fatalf("canceled: status = %d, body = %v, executed = %v", code, body, f.stub.got)
+	}
+	if row := results[0].(map[string]any); row["status"] != string(model.TicketExecuted) {
+		t.Fatalf("seq 1 row = %v", row)
+	}
+	if row := results[1].(map[string]any); row["status"] != string(model.TicketCanceled) || row["error"] == "" {
+		t.Fatalf("canceled row = %v", row)
+	}
+
+	// 批次被另一个请求占着（它正在回滚第 1 张）：审批已落库，但占不到执行权就不连库，
+	// 结果行带工单当前状态
+	ids2, batch2 := seedBatch(f, 2, "UPDATE c SET z = 3", "UPDATE d SET w = 4")
+	f.tickets.LockBatch(batch2)
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batch2+"/approve", `{}`)
+	results = body["results"].([]any)
+	f.tickets.UnlockBatch(batch2)
+	if code != http.StatusOK || body["stopped"] != true || len(results) != 1 || len(f.stub.got) != 1 {
+		t.Fatalf("busy: status = %d, body = %v, executed = %v", code, body, f.stub.got)
+	}
+	if row := results[0].(map[string]any); row["status"] != string(model.TicketApproved) || !strings.Contains(row["error"].(string), "正在执行或回滚") {
+		t.Fatalf("busy row = %v", row)
+	}
+	// 占位释放后同一批可以正常通过
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batch2+"/approve", `{}`)
+	if code != http.StatusOK || body["stopped"] != false || len(f.stub.got) != 3 {
+		t.Fatalf("after unlock: status = %d, body = %v, executed = %v", code, body, f.stub.got)
+	}
+
+	// 第 2 张卡在 executing（进程执行途中崩溃、还没重启）：整批回滚必须停，不能报「全部完成」
+	f.tickets.mu.Lock()
+	f.tickets.items[ids2[1]].Status = model.TicketExecuting
+	f.tickets.mu.Unlock()
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batch2+"/rollback", `{}`)
+	results = body["results"].([]any)
+	if code != http.StatusOK || body["stopped"] != true || len(results) != 1 || len(f.stub.got) != 3 {
+		t.Fatalf("executing: status = %d, body = %v, executed = %v", code, body, f.stub.got)
+	}
+	if row := results[0].(map[string]any); row["status"] != string(model.TicketExecuting) || !strings.Contains(row["error"].(string), "正在执行中") {
+		t.Fatalf("executing row = %v", row)
+	}
+}
+
+// 回滚语句跑完、结果落库失败：接口照常返回工单的最终状态；再点整批回滚时
+// 这张（rollback_at 仍为空）能重新占位，不会被「已占过位」卡死。
+func TestChangeTicket_RollbackBatchAfterPersistFailure(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	if code != http.StatusOK || body["stopped"] != false {
+		t.Fatalf("approve status = %d, body = %v", code, body)
+	}
+
+	f.tickets.rollbackErr = errors.New("pq: the database system is shutting down")
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
+	f.tickets.rollbackErr = nil
+	results := body["results"].([]any)
+	if code != http.StatusOK || len(results) != 2 || results[0].(map[string]any)["status"] != string(model.TicketRolledBack) {
+		t.Fatalf("rollback status = %d, body = %v", code, body)
+	}
+	// 语句确实在目标库上跑过，只是状态没记上：表里第 2 张仍是 executed，
+	// 于是同一轮里第 1 张被逆序约束拦下（后序「仍生效」），批次停在这里
+	f.tickets.mu.Lock()
+	st := f.tickets.items[ids[1]].Status
+	f.tickets.mu.Unlock()
+	if body["stopped"] != true || len(f.stub.got) != 3 || st != model.TicketExecuted {
+		t.Fatalf("executed = %v, seq 2 status = %s, stopped = %v", f.stub.got, st, body["stopped"])
+	}
+
+	// 再点：第 2 张重新占位并回滚，第 1 张接着回滚
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
+	results = body["results"].([]any)
+	if code != http.StatusOK || body["stopped"] != false || len(results) != 2 || len(f.stub.got) != 5 {
+		t.Fatalf("retry status = %d, body = %v, executed = %v", code, body, f.stub.got)
+	}
+	for _, id := range ids {
+		if f.tickets.items[id].Status != model.TicketRolledBack {
+			t.Fatalf("ticket %d = %s", id, f.tickets.items[id].Status)
+		}
+	}
+}
+
+// 客户端断连 / 超时后，语句执行与审计都要继续：审计不能挂在请求 ctx 上。
+// 直接调 run，给它一个 ctx 已取消的请求（审计用 mongo_testhelper_test.go 的 recordingAuditor）。
+func TestChangeTicket_AuditSurvivesRequestCancel(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	rec := &recordingAuditor{}
+	SetAuditor(rec)
+	t.Cleanup(func() { SetAuditor(nil) })
+
+	id, _ := f.tickets.Create(context.Background(), &model.ChangeTicket{
+		UserID: 2, DatasourceID: 1, Database: "shop", Title: "改配置", Reason: "r",
+		SQLText: "UPDATE cfg SET v = 2 WHERE id = 1", RollbackSQL: "UPDATE cfg SET v = 1 WHERE id = 1",
+	})
+	_ = f.tickets.Approve(context.Background(), id, 7, "")
+	tk, _ := f.tickets.Get(context.Background(), id)
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/x", nil).WithContext(cctx)
+
+	o := f.handler.run(c, 1, "alice", tk, false)
+	if o.code != 0 || o.body["status"] != model.TicketExecuted {
+		t.Fatalf("outcome = %+v", o)
+	}
+	if len(f.stub.got) != 1 {
+		t.Fatalf("statement must still run, got %v", f.stub.got)
+	}
+	if len(rec.events) != 1 || rec.events[0].Action != "change.execute" ||
+		rec.events[0].Detail["sql"] != tk.SQLText || rec.events[0].Detail["batch_id"] != "" {
+		t.Fatalf("audit events = %+v", rec.events)
 	}
 }
 

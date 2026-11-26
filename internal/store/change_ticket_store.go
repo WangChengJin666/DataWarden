@@ -26,10 +26,13 @@ type ChangeTicketStore struct {
 	// rollbackMu 保护 rollbackBusy：正在回滚的工单 id 集合（见 BeginRollback）。
 	rollbackMu   sync.Mutex
 	rollbackBusy map[int64]struct{}
+	// batchMu 保护 batchBusy：正在执行 / 回滚语句的批次 ID 集合（见 LockBatch）。
+	batchMu    sync.Mutex
+	batchBusy  map[string]struct{}
 }
 
 func NewChangeTicketStore(pool *pgxpool.Pool) *ChangeTicketStore {
-	return &ChangeTicketStore{pool: pool, rollbackBusy: map[int64]struct{}{}}
+	return &ChangeTicketStore{pool: pool, rollbackBusy: map[int64]struct{}{}, batchBusy: map[string]struct{}{}}
 }
 
 // Create 插入单张工单，状态默认 pending。等价于只有一个元素的批次。
@@ -56,7 +59,7 @@ func (s *ChangeTicketStore) CreateBatch(ctx context.Context, list []model.Change
 	if err != nil {
 		return nil, "", fmt.Errorf("begin tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	batchID := ""
 	if len(list) > 1 {
@@ -181,7 +184,7 @@ func (s *ChangeTicketStore) ListByBatch(ctx context.Context, batchID string) ([]
 		return nil, fmt.Errorf("batch id is required")
 	}
 	rows, err := s.pool.Query(ctx,
-		changeTicketSelect+` WHERE t.batch_id = $1 ORDER BY t.seq`, batchID)
+		changeTicketSelect+` WHERE t.batch_id = $1 ORDER BY t.seq, t.id`, batchID)
 	if err != nil {
 		return nil, fmt.Errorf("list change tickets by batch: %w", err)
 	}
@@ -281,16 +284,22 @@ func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, e
 
 // execOrdered 在批次锁下执行「占位」UPDATE，返回影响行数。
 //
-// 批次工单先在同一事务里取 pg_advisory_xact_lock(batch_id)：并发的两个人对
-// 同一批次的不同工单下手时，后到的会等先到的提交；READ COMMITTED 下等完
-// 再执行 UPDATE 用的是新快照，子查询能看到对方刚写入的状态。锁随事务结束释放，
-// 不会有残留。单张工单（batch_id 为空）跳过加锁。工单不存在时返回 0 行。
+// 批次工单先在同一事务里取 pg_advisory_xact_lock：并发的两个人对同一批次的
+// 不同工单下手时，后到的会等先到的提交；READ COMMITTED 下等完再执行 UPDATE
+// 用的是新快照，子查询能看到对方刚写入的状态。锁随事务结束释放，不会有残留。
+// 双参形式 + 固定前缀：与库里其他咨询锁（账号超管锁、迁移锁）分开键空间。
+// 单张工单（batch_id 为空）跳过加锁。工单不存在时返回 0 行。
+//
+// 它只保证**占位那一刻**同批次串行；咨询锁随提交即释放，不覆盖随后目标库上
+// 的语句执行。整个执行期的互斥由 handler 调 LockBatch 负责。
+// 回滚用 context.Background()：请求 ctx 已取消时 pgconn 会直接关掉连接而不是
+// 发 ROLLBACK，每次取消都白丢一条池连接。
 func (s *ChangeTicketStore) execOrdered(ctx context.Context, id int64, sql string, args ...any) (int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	var batchID string
 	err = tx.QueryRow(ctx, `SELECT batch_id FROM change_ticket WHERE id = $1`, id).Scan(&batchID)
@@ -301,7 +310,7 @@ func (s *ChangeTicketStore) execOrdered(ctx context.Context, id int64, sql strin
 		return 0, fmt.Errorf("load batch: %w", err)
 	}
 	if batchID != "" {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, batchID); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('change_ticket_batch'), hashtext($1))`, batchID); err != nil {
 			return 0, fmt.Errorf("lock batch: %w", err)
 		}
 	}
@@ -360,8 +369,7 @@ func (s *ChangeTicketStore) FinishExecute(ctx context.Context, id int64, affecte
 // 同样顺带校验批次顺序：同批次里若有序号更大、且**可能仍生效**的工单
 // （executing / executed / rollback_failed），本张不能回滚——先撤前一条会留下
 // 「后面的改动建立在不存在的数据上」的半截状态。批次必须逆序回滚，
-// 整批回滚入口（handler.RollbackBatch）也按此执行。批次工单同样先取批次
-// 咨询锁（见 execOrdered），避免与「后序正在执行」撞车。
+// 整批回滚入口（handler.RollbackBatch）也按此执行。
 func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bool, error) {
 	if !s.lockRollback(id) {
 		return false, nil
@@ -404,6 +412,35 @@ func (s *ChangeTicketStore) unlockRollback(id int64) {
 	s.rollbackMu.Lock()
 	delete(s.rollbackBusy, id)
 	s.rollbackMu.Unlock()
+}
+
+// LockBatch 标记「这个批次有工单正在目标库上执行 / 回滚」，返回是否占成功。
+// UnlockBatch 解除占位。
+//
+// 占位 UPDATE 里的顺序约束只看得到已落库的状态，管不到这一段窗口：
+// 批次 [1 executed, 2 approved]，A 开始回滚 1（后序是 approved，不拦），
+// 回滚语句还在跑时 B 执行 2——NOT EXISTS 看到 1 仍是 executed，放行，
+// 于是 2 的改动叠在正在被撤掉的 1 之上。反向（执行中回滚前序）被
+// executing 状态挡住了，只有这一个方向漏。所以 handler 在整个语句执行期
+// 按批次占位，执行与回滚共用同一把。
+//
+// 进程内锁，依赖单实例部署（与 RecoverStuck、rollbackBusy 同一个前提）。
+// 单张工单（batch_id 为空）没有可撞车的同批工单，handler 不会调它。
+func (s *ChangeTicketStore) LockBatch(batchID string) bool {
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	if _, busy := s.batchBusy[batchID]; busy {
+		return false
+	}
+	s.batchBusy[batchID] = struct{}{}
+	return true
+}
+
+// UnlockBatch 解除 LockBatch 的占位。
+func (s *ChangeTicketStore) UnlockBatch(batchID string) {
+	s.batchMu.Lock()
+	delete(s.batchBusy, batchID)
+	s.batchMu.Unlock()
 }
 
 // FinishRollback 记录回滚结果：executed / rollback_failed → rolled_back / rollback_failed，

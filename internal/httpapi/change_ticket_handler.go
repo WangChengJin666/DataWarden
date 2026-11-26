@@ -35,6 +35,11 @@ type ChangeTicketStore interface {
 	FinishExecute(ctx context.Context, id int64, affected int64, elapsedMs int64, execErr string) error
 	BeginRollback(ctx context.Context, id, by int64) (bool, error)
 	FinishRollback(ctx context.Context, id int64, affected int64, rollbackErr string) error
+	// LockBatch / UnlockBatch 在整个语句执行期按批次占位（执行与回滚共用）。
+	// 占位 UPDATE 里的顺序约束只看得到已落库的状态：A 正在回滚第 1 张时，
+	// B 执行第 2 张会看到第 1 张仍是 executed 而被放行。见 store.ChangeTicketStore.LockBatch。
+	LockBatch(batchID string) bool
+	UnlockBatch(batchID string)
 }
 
 // ChangeTicketHandler 处理数据更新工单：提交、审批（通过即自动执行）、回滚。
@@ -201,13 +206,22 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
-	auditEvent(c, uid, username, "change.submit", req.DatasourceID, map[string]any{
+	// 独立短超时：工单表只是一个 UPDATE，不该跟着语句等上几分钟
+	actx, acancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer acancel()
+	sqlList := make([]string, 0, len(tickets))
+	for _, tk := range tickets {
+		sqlList = append(sqlList, tk.SQLText)
+	}
+	// 批次把每条语句都记下来：只记第 1 条的话，审计里看不出后面改了什么
+	auditEventCtx(actx, c, uid, username, "change.submit", req.DatasourceID, map[string]any{
 		"ticket_ids": ids,
 		"batch_id":   batchID,
 		"database":   req.Database,
 		"title":      req.Title,
 		"statements": n,
 		"sql":        tickets[0].SQLText,
+		"sql_list":   sqlList,
 	})
 	c.JSON(http.StatusCreated, gin.H{"id": ids[0], "ids": ids, "batch_id": batchID})
 }
@@ -426,10 +440,22 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 		return errRunNotConfigured
 	}
 
-	// 执行不继承请求 ctx：审批人关页面不应中断一条正在跑的 DDL。
-	// 落库也用同一个 ctx，超时取「语句超时 + 30 秒余量」。
+// 执行不继承请求 ctx：审批人关页面不应中断一条正在跑的 DDL。
 	ctx, cancel := context.WithTimeout(context.Background(), h.execTimeout())
 	defer cancel()
+	// 审计同理，不能挂在请求 ctx 上：客户端一超时，语句照常跑完、状态也落了库，
+	// 唯独这条已经在生产库生效的变更没有审计记录。
+	actx, acancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer acancel()
+
+	// 整个语句执行期按批次占位。放在占位 UPDATE 之前：先占到 UPDATE 再发现
+	// 批次被占，就得把已经改成 executing 的状态再改回去，没有干净的退路。
+	if t.BatchID != "" {
+		if !h.Tickets.LockBatch(t.BatchID) {
+			return runOutcome{code: http.StatusConflict, msg: "该批次有工单正在执行或回滚，请等它结束后再试"}
+		}
+		defer h.Tickets.UnlockBatch(t.BatchID)
+	}
 
 	sqlText, action := t.SQLText, "change.execute"
 	var ok bool
@@ -496,7 +522,7 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 	case errText != "":
 		finalStatus = model.TicketFailed
 	}
-	auditEvent(c, uid, username, action, t.DatasourceID, map[string]any{
+	auditEventCtx(actx, c, uid, username, action, t.DatasourceID, map[string]any{
 		"ticket_id":     t.ID,
 		"batch_id":      t.BatchID,
 		"sql":           sqlText,
@@ -534,10 +560,13 @@ func (h *ChangeTicketHandler) ListBatch(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "批次不存在"})
 		return
 	}
+	// 与 404 同一文案：对非特权用户不区分「批次存在但不是我的」和「不存在」。
+	// 更不能用 403——前端拦截器把 403 当成「角色在别处被改了」并强制重新登录，
+	// 而这里只是看了一个别人的批次，重新登录解决不了，只会让人反复被踢出去。
 	if !model.Role(role).IsPrivileged() {
 		for _, t := range items {
 			if t.UserID != uid {
-				c.JSON(http.StatusForbidden, gin.H{"error": "仅 DBA 或超级管理员可以查看他人的工单批次"})
+				c.JSON(http.StatusNotFound, gin.H{"error": "批次不存在"})
 				return
 			}
 		}
@@ -586,6 +615,13 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 		return
 	}
 
+	// 审批落库与审计用独立 ctx：批次是一个请求串行跑 N 张、每张最长几分钟，
+	// 客户端超时 / 关页面是预期内的事。挂着请求 ctx 的话，当前这张跑完后
+	// 下一张的 Approve 会因 ctx 取消而失败，批次在无人接收响应的情况下停住，
+	// 结果行里还写着「请稍后重试」这种与真实原因无关的话。
+	bctx, bcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer bcancel()
+
 	results := make([]gin.H, 0, len(items))
 	for i := range items {
 		t := items[i]
@@ -597,12 +633,12 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 		case model.TicketApproved:
 			// 审批过但没执行成功（如进程崩溃后被 RecoverStuck 推回）：直接执行。
 		case model.TicketPending:
-			if err := h.Tickets.Approve(c.Request.Context(), t.ID, uid, req.Comment); err != nil {
+			if err := h.Tickets.Approve(bctx, t.ID, uid, req.Comment); err != nil {
 				results = append(results, h.stopItem(t, "审批失败", err))
 				h.finishBatch(c, batchID, results, true, batchApproveStopped)
 				return
 			}
-			auditEvent(c, uid, username, "change.approve", t.DatasourceID, map[string]any{
+			auditEventCtx(bctx, c, uid, username, "change.approve", t.DatasourceID, map[string]any{
 				"ticket_id": t.ID, "batch_id": batchID, "user_id": t.UserID, "comment": req.Comment,
 			})
 			t.Status = model.TicketApproved
@@ -619,7 +655,7 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 		}
 		o := h.run(c, uid, username, &t, false)
 		if o.code != 0 {
-			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "error": o.msg})
+			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "error": o.msg})
 			h.finishBatch(c, batchID, results, true, batchApproveStopped)
 			return
 		}
@@ -666,13 +702,22 @@ func (h *ChangeTicketHandler) RollbackBatch(c *gin.Context) {
 			continue
 		case model.TicketExecuted, model.TicketRollbackFailed:
 			// 可回滚（后者是重试）。
+		case model.TicketExecuting:
+			// 正在执行（多半是进程在执行途中崩溃、还没重启）：不是「没有可回滚的内容」，
+			// 而是结果未定。标成跳过并回「全部处理完成」会让人以为整批已经撤干净了。
+			results = append(results, gin.H{
+				"ticket_id": t.ID, "seq": t.Seq, "status": t.Status,
+				"error": fmt.Sprintf("第 %d 条正在执行中，结果未定，整批回滚已停止；请等它结束（或重启服务后由它回到待执行）再试", t.Seq),
+			})
+			h.finishBatch(c, batchID, results, true, batchRollbackStopped)
+			return
 		default:
 			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "skipped": true})
 			continue
 		}
 		o := h.run(c, uid, username, &t, true)
 		if o.code != 0 {
-			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "error": o.msg})
+			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "error": o.msg})
 			h.finishBatch(c, batchID, results, true, batchRollbackStopped)
 			return
 		}
@@ -718,7 +763,6 @@ const (
 )
 
 // finishBatch 写批次的统一响应。results 里的顺序：通过按 seq 升序，回滚按 seq 降序。
-// stoppedMsg 非空表示中途停止，它就是给用户看的停止说明。
 // stoppedMsg 非空表示中途停止，它就是给用户看的停止说明。
 func (h *ChangeTicketHandler) finishBatch(c *gin.Context, batchID string, results []gin.H, stopped bool, stoppedMsg string) {
 	msg := "全部处理完成"
@@ -766,6 +810,11 @@ func (h *ChangeTicketHandler) execTimeout() time.Duration {
 }
 
 // requirePrivileged 要求 dba / superadmin。失败时已写入 403。
+//
+// 角色门禁**刻意**用 403：前端拦截器据此清会话并让用户重新登录取最新身份，
+// 这正是「角色在别处被改了、本地缓存还是旧值」时需要的行为。
+// 但资源级的拒绝（不是自己的批次、没授权的库）不能照抄成 403——那种情况
+// 重新登录解决不了，见 ListBatch 与 Create 里的说明。
 func (h *ChangeTicketHandler) requirePrivileged(c *gin.Context) (int64, string, bool) {
 	uid, username, role := currentUser(c)
 	if !model.Role(role).IsPrivileged() {
