@@ -149,7 +149,7 @@ let rowKeySeed = 1
  * - 新出现的语句追加在末尾（没有位置信息可参考，放最后最安全，由用户自己挪）；
  * - 用户在预览里删掉的语句按**条数**记在 removed 里（同一条语句出现两次、只删一次时，
  *   另一次必须留着），编辑器再变也不会把它复活——想要回来就把它从编辑器里
- *   再粘一遍。
+ *   再粘一遍（条数超过删掉的，或编辑器清空后重新出现）。
  */
 function syncRows(prev: StatementRow[], stmts: string[], removed: Map<string, number>): StatementRow[] {
   // 每种语句需要几行：编辑器里出现的次数，减去用户在预览里删掉的次数
@@ -159,11 +159,14 @@ function syncRows(prev: StatementRow[], stmts: string[], removed: Map<string, nu
   }
   for (const [sql, n] of removed) {
     const count = wanted.get(sql) ?? 0
-    // 删掉的条数不能超过编辑器里现有的条数：删光两条后又粘回一条时，那一条要显示出来
-    const deleted = Math.min(n, count)
-    if (deleted !== n) removed.set(sql, deleted)
-    if (count - deleted > 0) wanted.set(sql, count - deleted)
-    else wanted.delete(sql)
+    if (count < n) {
+      // 编辑器里这条语句的条数比删掉的还少（或已经没有）：多出来的是用户重新粘回来的，
+      // 不能继续当删过的——否则「删光两条、再粘回一条」时那一条永远不显示
+      removed.delete(sql)
+      continue
+    }
+    if (count === n) wanted.delete(sql)
+    else wanted.set(sql, count - n)
   }
   // 先按现有顺序保留还在编辑器里的行（保住用户调过的顺序与已填的回滚）
   const used = new Map<string, number>()
@@ -570,7 +573,15 @@ export default function ChangesPage() {
    */
   const showResult = (label: string, affected: number, error?: string, persistFailed?: boolean) => {
     if (persistFailed) {
-      Modal.warning({ title: `${label}的结果未记上，请刷新确认`, width: 720, content: <pre style={{ whiteSpace: 'pre-wrap' }}>{error}</pre> })
+      Modal.warning({
+        title: `${label}的结果未记上，请刷新确认`,
+        width: 720,
+        content: (
+          <pre style={{ whiteSpace: 'pre-wrap' }}>
+            {error || '语句已在目标库执行，但工单状态写入失败。请刷新确认工单的当前状态；确认之前不要重试，重试会让语句再执行一次。'}
+          </pre>
+        ),
+      })
     } else if (error) {
       Modal.error({ title: `${label}失败`, width: 720, content: <pre style={{ whiteSpace: 'pre-wrap' }}>{error}</pre> })
     } else {
@@ -580,13 +591,24 @@ export default function ChangesPage() {
 
   /** 整批通过 / 回滚的结果：每张一行，中途停止时说明停在哪。 */
   const showBatchResult = (label: string, res: ChangeBatchResult) => {
+    // 语句跑了但状态没记上的行：表里给的状态是按语句结果推的，不能当成功展示
+    const persistFailed = res.results.filter((r) => r.persist_failed)
     const cols: ColumnsType<ChangeBatchResult['results'][number]> = [
       { title: '序号', dataIndex: 'seq', width: 60 },
       { title: '工单', dataIndex: 'ticket_id', width: 70 },
       {
         title: '结果',
         width: 110,
-        render: (_, r) => (r.skipped ? <Tag>跳过</Tag> : r.status ? statusTag(r.status) : <Tag color="error">未处理</Tag>),
+        render: (_, r) =>
+          r.persist_failed ? (
+            <Tag color="warning">结果未记上</Tag>
+          ) : r.skipped ? (
+            <Tag>跳过</Tag>
+          ) : r.status ? (
+            statusTag(r.status)
+          ) : (
+            <Tag color="error">未处理</Tag>
+          ),
       },
       { title: '影响行数', dataIndex: 'affected_rows', width: 90, render: (v: number) => v ?? '—' },
       {
@@ -595,17 +617,28 @@ export default function ChangesPage() {
           r.error ? <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontSize: 12 }}>{r.error}</pre> : '',
       },
     ]
-    Modal.info({
+    const modal = persistFailed.length > 0 ? Modal.warning : Modal.info
+    modal({
       title: (
         <span>
           {label}
-          {res.stopped ? '（中途停止）' : '（全部完成）'}
+          {persistFailed.length > 0
+            ? `（有 ${persistFailed.length} 张结果未记上，请刷新确认）`
+            : res.stopped ? '（中途停止）' : '（全部完成）'}
         </span>
       ),
       width: 820,
       content: (
         <>
-          <Alert type={res.stopped ? 'warning' : 'success'} showIcon message={res.message} style={{ margin: '8px 0 12px' }} />
+          {persistFailed.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message="这些工单的语句已经执行，但状态没有写进工单表。请刷新确认它们的当前状态；确认之前不要重试，重试会让语句再执行一次。"
+              style={{ margin: '8px 0 12px' }}
+            />
+          )}
+          <Alert type={res.stopped || persistFailed.length > 0 ? 'warning' : 'success'} showIcon message={res.message} style={{ margin: '8px 0 12px' }} />
           <Table
             rowKey={(r) => String(r.ticket_id)}
             size="small"
