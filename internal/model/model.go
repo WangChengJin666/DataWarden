@@ -363,6 +363,78 @@ type GrantRequest struct {
 	CreatedAt      time.Time          `json:"created_at"`
 }
 
+// ChangeTicketStatus 是数据更新工单的状态。
+//
+// 状态机：
+//
+//	pending → approved → executing → executed → rolled_back
+//	   │          │           │            └─(失败)→ rollback_failed
+//	   │          │           └─(失败)→ failed
+//	   │          └─(进程在执行途中崩溃：停在 approved 或 executing，DBA 可手动执行)
+//	   ├─→ rejected
+//	   └─→ canceled
+//
+// 每一次流转都是「条件更新」（UPDATE ... WHERE status = 旧值），
+// 并发两次点通过/执行只有一次能成功，不需要额外的锁。
+type ChangeTicketStatus string
+
+const (
+	TicketPending        ChangeTicketStatus = "pending"
+	TicketApproved       ChangeTicketStatus = "approved"
+	TicketExecuting      ChangeTicketStatus = "executing"
+	TicketExecuted       ChangeTicketStatus = "executed"
+	TicketFailed         ChangeTicketStatus = "failed"
+	TicketRolledBack     ChangeTicketStatus = "rolled_back"
+	TicketRollbackFailed ChangeTicketStatus = "rollback_failed"
+	TicketRejected       ChangeTicketStatus = "rejected"
+	TicketCanceled       ChangeTicketStatus = "canceled"
+)
+
+// Valid 判断状态值是否合法（读取侧校验用）。
+func (s ChangeTicketStatus) Valid() bool {
+	switch s {
+	case TicketPending, TicketApproved, TicketExecuting, TicketExecuted, TicketFailed,
+		TicketRolledBack, TicketRollbackFailed, TicketRejected, TicketCanceled:
+		return true
+	}
+	return false
+}
+
+// ChangeTicket 是一张数据更新工单：审批通过后自动执行的变更语句。
+//
+// 一张工单**一条语句**，回滚语句由申请人填写并在审批时一并审。
+// 执行结果与回滚结果直接落在各自的列上：一个工单最多执行一次、回滚一次，
+// 拆成子表只会让看结果多一次 JOIN。
+type ChangeTicket struct {
+	ID           int64              `json:"id"`
+	UserID       int64              `json:"user_id"`
+	Username     string             `json:"username,omitempty"` // 列表展示用，非表字段
+	DatasourceID int64              `json:"datasource_id"`
+	DatasourceName string           `json:"datasource_name,omitempty"`
+	// Database 是目标库。MySQL 用它在专用连接上 USE；PostgreSQL 的这个值
+	// 是 schema，只用于鉴权，SQL 里的表名需要自己带 schema 前缀。
+	Database     string             `json:"database"`
+	Title        string             `json:"title"`
+	Reason       string             `json:"reason"`
+	SQLText      string             `json:"sql_text"`
+	RollbackSQL  string             `json:"rollback_sql"`
+	Status       ChangeTicketStatus `json:"status"`
+	ReviewerID   *int64             `json:"reviewer_id,omitempty"`
+	ReviewComment string            `json:"review_comment"`
+	ReviewedAt   *time.Time         `json:"reviewed_at,omitempty"`
+	// 执行结果
+	ExecutedAt     *time.Time `json:"executed_at,omitempty"`
+	ExecElapsedMs  int64      `json:"exec_elapsed_ms"`
+	AffectedRows   int64      `json:"affected_rows"`
+	ExecError      string     `json:"exec_error,omitempty"`
+	// 回滚结果
+	RollbackAt           *time.Time `json:"rollback_at,omitempty"`
+	RollbackBy           *int64     `json:"rollback_by,omitempty"`
+	RollbackAffectedRows int64      `json:"rollback_affected_rows"`
+	RollbackError        string     `json:"rollback_error,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+}
+
 // 登录失败的分类错误。
 //
 // 放在 model 而不是 store：httpapi 通过接口依赖数据层，不能反过来 import store
