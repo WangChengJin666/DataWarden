@@ -216,9 +216,10 @@ export interface ChangeTicket {
 export interface ChangeTicketResult {
   ticket_id: number
   seq?: number
-  status: ChangeTicketStatus
-  affected_rows: number
-  elapsed_ms: number
+  /** 批次里请求级失败（没抢到 / 状态不符）的项没有 status，只有 error。 */
+  status?: ChangeTicketStatus
+  affected_rows?: number
+  elapsed_ms?: number
   error?: string
   /** 批次操作里表示这一张被跳过（已执行 / 已回滚 / 未生效过），没有实际处理。 */
   skipped?: boolean

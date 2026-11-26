@@ -118,13 +118,25 @@ export function maskLiterals(sql: string): string {
 }
 
 /**
+ * 在 maskLiterals 的基础上，把 `"…"` 与 `` `…` `` 也遮掉。
+ *
+ * maskLiterals 故意保留这两段：补全要把 `FROM "AppUser" u` 当成表引用来解析。
+ * 但工单的条数 / 拆分 / 关键字判断要与后端 changesvc.maskLiterals 对齐
+ * （后端三种引号都遮），否则 PostgreSQL 的 `SET note = "a;b"` 会被前端当成两条，
+ * 拆成两张残缺的工单提交上去。
+ */
+function maskStrings(sql: string): string {
+  return maskLiterals(sql).replace(/"[^"\n]*"|`[^`\n]*`/g, (s) => s.replace(/[^\n]/g, ' '))
+}
+
+/**
  * 统计 SQL 里的语句条数：字符串与注释里的分号不算，末尾多余的分号也不算。
  *
  * 工单提交前用它实时提示；多条时提交页会进入「拆分预览」。后端会用同一套规则
  * 再判每一条（changesvc.CountStatements），这里是展示层的提前提醒。
  */
 export function countStatements(sql: string): number {
-  return maskLiterals(sql)
+  return maskStrings(sql)
     .split(';')
     .filter((part) => part.trim() !== '').length
 }
@@ -132,7 +144,7 @@ export function countStatements(sql: string): number {
 /**
  * 把一段包含多条语句的 SQL 按分号拆开，返回每条语句的**原文**（trim 过）。
  *
- * 只切代码部分的分号：字符串与注释里的不切（靠 maskLiterals 遮掉后再找）。
+ * 只切代码部分的分号：字符串与注释里的不切（靠 maskStrings 遮掉后再找）。
  * 语句前面的注释跟着那条语句走（它位于上一个分号与语句之间）；
  * 只剩注释、没有代码的片段会被丢弃。末尾多一个分号不会多出一条空语句。
  *
@@ -140,7 +152,7 @@ export function countStatements(sql: string): number {
  * 用户可以在预览里调整后再提交。后端不拆分（每张工单仍只能有一条语句）。
  */
 export function splitStatements(sql: string): string[] {
-  const masked = maskLiterals(sql)
+  const masked = maskStrings(sql)
   const parts: string[] = []
   let start = 0
   for (let i = 0; i < masked.length; i++) {
@@ -150,17 +162,17 @@ export function splitStatements(sql: string): string[] {
     }
   }
   parts.push(sql.slice(start))
-  return parts.map((p) => p.trim()).filter((p) => p !== '' && maskLiterals(p).trim() !== '')
+  return parts.map((p) => p.trim()).filter((p) => p !== '' && maskStrings(p).trim() !== '')
 }
 
 /**
  * 判断一条 UPDATE / DELETE 语句是否带 WHERE 条件。
  *
- * 只看代码部分（已遮掉字符串与注释），避免 `SET note = 'no where'` 被误判。
+ * 只看代码部分（已遮掉字符串、注释与引号标识符），避免 `SET note = 'no where'` 被误判。
  * 工单页用它给出红字提醒：没有 WHERE 的更新会作用于整张表。
  */
 export function isUnconditionalWrite(sql: string): boolean {
-  const masked = maskLiterals(sql).trim()
+  const masked = maskStrings(sql).trim()
   if (!/^(UPDATE|DELETE)\b/i.test(masked)) return false
   return !/\bWHERE\b/i.test(masked)
 }
@@ -168,10 +180,10 @@ export function isUnconditionalWrite(sql: string): boolean {
 /**
  * 判断语句是否以某个关键字开头（关键字之间允许任意空白，且后面不能紧跟标识符字符）。
  *
- * `DROP\n  TABLE` 与 `DROP TABLE` 同等对待；表名 `DROP_TABLES` 不会命中 `DROP TABLE`。
+ * `DROP\n  TABLE` 与 `DROP TABLE` 同等对待；表名 `DROP_TABLES` 与 `"DROP TABLE"` 都不会命中。
  */
 export function startsWithKeyword(sql: string, keyword: string): boolean {
-  const masked = maskLiterals(sql).trim()
+  const masked = maskStrings(sql).trim()
   const re = new RegExp('^' + keyword.replace(/\s+/g, '\\s+') + '(?![A-Za-z0-9_])', 'i')
   return re.test(masked)
 }

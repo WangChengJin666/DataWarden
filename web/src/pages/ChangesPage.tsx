@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   AutoComplete,
@@ -18,6 +18,7 @@ import {
   Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
+import axios from 'axios'
 import { DownOutlined, UpOutlined } from '@ant-design/icons'
 import { EditorView } from '@codemirror/view'
 import { sql } from '@codemirror/lang-sql'
@@ -142,17 +143,38 @@ interface StatementRow {
 let rowKeySeed = 1
 
 /**
- * 把编辑器里拆出来的语句同步到预览行。
+ * 把编辑器里拆出来的语句同步到预览行，尽量保住用户已经做过的事。
  *
- * 按位置对应：同一位置的语句没变就保留已填的回滚语句（用户多半是改了第 3 条、
- * 前两条的回滚不该丢）；语句变了则清空回滚——旧的回滚对不上新语句，留着比空着更危险。
+ * - 按语句**内容**复用旧行（不按位置）：用户在预览里调过顺序，编辑器再改一个字符，
+ *   不该把顺序打回去、把别的行的回滚清空；
+ * - 新出现的语句追加在末尾（没有位置信息可参考，放最后最安全，由用户自己挪）；
+ * - 用户在预览里删掉的语句记在 removed 里，编辑器再变也不会把它复活——
+ *   想要回来就把它从编辑器里重新粘一遍（内容变了就不在 removed 里了）。
  */
-function syncRows(prev: StatementRow[], stmts: string[]): StatementRow[] {
-  return stmts.map((sql, i) => {
-    const old = prev[i]
-    if (old && old.sql === sql) return old
-    return { key: rowKeySeed++, sql, rollback: '' }
-  })
+function syncRows(prev: StatementRow[], stmts: string[], removed: Set<string>): StatementRow[] {
+  // 每种语句需要几行（同一条语句出现多次就几行）
+  const wanted = new Map<string, number>()
+  for (const s of stmts) {
+    if (removed.has(s)) continue
+    wanted.set(s, (wanted.get(s) ?? 0) + 1)
+  }
+  // 先按现有顺序保留还在编辑器里的行（保住用户调过的顺序与已填的回滚）
+  const used = new Map<string, number>()
+  const next: StatementRow[] = []
+  for (const r of prev) {
+    const have = used.get(r.sql) ?? 0
+    if (have < (wanted.get(r.sql) ?? 0)) {
+      next.push(r)
+      used.set(r.sql, have + 1)
+    }
+  }
+  // 编辑器里有、而现有行不够的，补在末尾
+  for (const [sql, need] of wanted) {
+    for (let i = used.get(sql) ?? 0; i < need; i++) {
+      next.push({ key: rowKeySeed++, sql, rollback: '' })
+    }
+  }
+  return next
 }
 
 interface SubmitProps {
@@ -175,12 +197,21 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   const tooMany = stmts.length > MAX_BATCH
 
   const [rows, setRows] = useState<StatementRow[]>([])
+  // 用户在预览里删掉的语句（按内容记），见 syncRows
+  const removedRef = useRef(new Set<string>())
   const stmtKey = stmts.join('\u0000')
   useEffect(() => {
-    setRows((prev) => syncRows(prev, stmts))
+    setRows((prev) => syncRows(prev, stmts, removedRef.current))
     // stmts 由 stmtKey 派生，用 join 后的串做依赖避免每次渲染都重建
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stmtKey])
+
+  // 进入多条模式时清掉单条模式的回滚语句：那个字段不渲染了，但值还在 Form 里，
+  // 切回单条时它会原样出现，容易让人误以为已经为当前语句填好了回滚。
+  useEffect(() => {
+    if (multi) form.setFieldValue('rollback_sql', undefined)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [multi])
 
   const [confirming, setConfirming] = useState(false)
 
@@ -202,6 +233,7 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   )
   const hasError =
     tooMany ||
+    (multi && rows.length === 0) ||
     singleIssues.some((i) => i.level === 'error') ||
     (multi && rowIssues.some((list) => list.some((i) => i.level === 'error')))
 
@@ -230,10 +262,24 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
     })
   }
 
-  const doSubmit = async () => {
-    const fields: (string | number)[] = ['datasource_id', 'database', 'title', 'reason', 'sql_text']
+  const removeRow = (row: StatementRow) => {
+    removedRef.current.add(row.sql)
+    setRows((prev) => prev.filter((x) => x.key !== row.key))
+  }
+
+  const validatedFields = async () => {
+    const fields: string[] = ['datasource_id', 'database', 'title', 'reason', 'sql_text']
     if (!multi) fields.push('rollback_sql')
-    const values = await form.validateFields(fields)
+    return form.validateFields(fields)
+  }
+
+  const doSubmit = async () => {
+    // 表单在打开确认弹窗前已经校验过；这里只取值
+    const values = await validatedFields().catch(() => null)
+    if (!values) {
+      setConfirming(false)
+      return
+    }
     const statements = multi
       ? rows.map((r) => ({ sql_text: r.sql, rollback_sql: r.rollback.trim() }))
       : [{ sql_text: (values.sql_text as string).trim(), rollback_sql: (values.rollback_sql as string).trim() }]
@@ -254,6 +300,7 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
       }
       form.resetFields()
       setRows([])
+      removedRef.current = new Set()
       setDbOptions([])
       onSubmitted()
     } catch (e) {
@@ -264,6 +311,12 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   }
 
   const submit = async () => {
+    // 先校验表单：未填标题 / 原因时不打开确认弹窗，否则字段错误被遮罩挡住看不到
+    const ok = await validatedFields().then(
+      () => true,
+      () => false,
+    )
+    if (!ok) return
     // 多条：先让用户确认执行顺序，确认后才真正提交
     if (multi) {
       setConfirming(true)
@@ -360,6 +413,17 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
             style={{ marginBottom: 12 }}
             message="每张工单一条语句，DBA 会按这里的顺序逐张审批并执行；某一条失败则停止，后面的不会执行。请调整顺序并为每条配对回滚语句。"
           />
+          {rows.length < stmts.length && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={`已从预览里删除 ${stmts.length - rows.length} 条语句，它们不会提交。删除的语句在编辑器里内容不变就不会再加回来。`}
+            />
+          )}
+          {rows.length === 0 && (
+            <Alert type="error" showIcon style={{ marginBottom: 12 }} message="至少保留一条语句才能提交。" />
+          )}
           {rows.map((r, i) => (
             <div
               key={r.key}
@@ -374,7 +438,7 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
                   disabled={i === rows.length - 1}
                   onClick={() => move(i, i + 1)}
                 />
-                <Popconfirm title="删除这条语句？（不会提交）" onConfirm={() => setRows((p) => p.filter((x) => x.key !== r.key))}>
+                <Popconfirm title="删除这条语句？（不会提交）" onConfirm={() => removeRow(r)}>
                   <Button size="small" danger>
                     删除
                   </Button>
@@ -441,6 +505,7 @@ export default function ChangesPage() {
   const [detail, setDetail] = useState<ChangeTicket | null>(null)
   // 详情属于某个批次时，顺带拉出同批工单
   const [batchItems, setBatchItems] = useState<ChangeTicket[]>([])
+  const [batchItemsFailed, setBatchItemsFailed] = useState(false)
   const [review, setReview] = useState<{ ticket: ChangeTicket; action: 'approve' | 'reject' } | null>(null)
   const [comment, setComment] = useState('')
   const [rollbackTarget, setRollbackTarget] = useState<ChangeTicket | null>(null)
@@ -472,11 +537,23 @@ export default function ChangesPage() {
   useEffect(() => {
     if (!detail?.batch_id) {
       setBatchItems([])
+      setBatchItemsFailed(false)
       return
     }
+    // 快速切换详情时，过期响应不能覆盖当前批次的列表
+    let stale = false
+    setBatchItems([])
+    setBatchItemsFailed(false)
     listChangeBatch(detail.batch_id)
-      .then((b) => setBatchItems(b.items))
-      .catch(() => setBatchItems([]))
+      .then((b) => {
+        if (!stale) setBatchItems(b.items)
+      })
+      .catch(() => {
+        if (!stale) setBatchItemsFailed(true)
+      })
+    return () => {
+      stale = true
+    }
   }, [detail])
 
   const showResult = (label: string, affected: number, error?: string) => {
@@ -536,9 +613,9 @@ export default function ChangesPage() {
         // 通过即自动执行：请求会等到语句跑完，大表 DDL 可能要几分钟
         const res = await approveChangeTicket(review.ticket.id, comment)
         if (res.error) {
-          showResult('执行', res.affected_rows, res.error)
+          showResult('执行', res.affected_rows ?? 0, res.error)
         } else {
-          showResult('审批通过并执行', res.affected_rows)
+          showResult('审批通过并执行', res.affected_rows ?? 0)
         }
       } else {
         await rejectChangeTicket(review.ticket.id, comment)
@@ -558,7 +635,7 @@ export default function ChangesPage() {
     setBusy(true)
     try {
       const res = await executeChangeTicket(t.id)
-      showResult('执行', res.affected_rows, res.error)
+      showResult('执行', res.affected_rows ?? 0, res.error)
       void load()
     } catch (e) {
       message.error((e as Error).message)
@@ -572,7 +649,7 @@ export default function ChangesPage() {
     setBusy(true)
     try {
       const res = await rollbackChangeTicket(rollbackTarget.id)
-      showResult('回滚', res.affected_rows, res.error)
+      showResult('回滚', res.affected_rows ?? 0, res.error)
       setRollbackTarget(null)
       void load()
     } catch (e) {
@@ -585,22 +662,37 @@ export default function ChangesPage() {
   // ---- 批次：整批通过 / 整批回滚 ----
 
   const [batchTickets, setBatchTickets] = useState<ChangeTicket[]>([])
+  const [batchLoadFailed, setBatchLoadFailed] = useState(false)
   useEffect(() => {
     if (!batchAction) {
       setBatchTickets([])
+      setBatchLoadFailed(false)
       return
     }
+    // 先清空上一个批次的列表，避免弹窗短暂显示别的批次的工单；
+    // 关闭或切换批次后到达的旧响应直接丢弃
+    let stale = false
+    setBatchTickets([])
+    setBatchLoadFailed(false)
     listChangeBatch(batchAction.batchId)
-      .then((b) => setBatchTickets(b.items))
-      .catch((e) => {
-        message.error((e as Error).message)
-        setBatchAction(null)
+      .then((b) => {
+        if (!stale) setBatchTickets(b.items)
       })
+      .catch((e) => {
+        if (stale) return
+        message.error((e as Error).message)
+        setBatchLoadFailed(true)
+      })
+    return () => {
+      stale = true
+    }
   }, [batchAction])
 
+  const batchLoaded = !!batchAction && !batchLoadFailed && batchTickets.length > 0
   const batchHasOwn = batchTickets.some((t) => t.username === me?.username)
   const batchPending = batchTickets.some((t) => t.status === 'pending' || t.status === 'approved')
-  const batchInEffect = batchTickets.some((t) => t.status === 'executed')
+  // 回滚失败的可重试，所以也算「仍生效」
+  const batchInEffect = batchTickets.some((t) => t.status === 'executed' || t.status === 'rollback_failed')
 
   const doBatch = async () => {
     if (!batchAction) return
@@ -608,18 +700,50 @@ export default function ChangesPage() {
     try {
       const res =
         batchAction.mode === 'approve'
-          ? await approveChangeBatch(batchAction.batchId, comment)
-          : await rollbackChangeBatch(batchAction.batchId)
+          ? await approveChangeBatch(batchAction.batchId, comment, batchTickets.length)
+          : await rollbackChangeBatch(batchAction.batchId, batchTickets.length)
       setBatchAction(null)
       setComment('')
       showBatchResult(batchAction.mode === 'approve' ? '整批通过' : '整批回滚', res)
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      // 后端用的是独立 ctx，浏览器超时断开后语句仍会继续执行
+      const err = e as Error & { code?: string }
+      if (axios.isAxiosError(err) && (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT')) {
+        Modal.warning({
+          title: '请求超时',
+          content: '等待后端执行结果超时，不代表没有执行。请刷新列表查看各工单的状态，不要立即重复提交。',
+        })
+      } else {
+        message.error(err.message)
+      }
+      void load()
     } finally {
       setBatchBusy(false)
     }
   }
+
+  /**
+   * 按批次汇总本页数据：entryId 是该批在本页 seq 最小的工单，整批按钮只挂在它上面
+   * （避免每行都出现一遍）。按钮显示与否看整批里有没有可处理的状态，
+   * 而不是只看入口那一行——整批通过中途失败时，入口行可能已 executed，后面的仍待执行。
+   */
+  const batchAgg = (rows: ChangeTicket[]) => {
+    const m = new Map<string, { entryId: number; minSeq: number; pending: boolean; inEffect: boolean }>()
+    for (const r of rows) {
+      if (!r.batch_id) continue
+      const cur = m.get(r.batch_id) ?? { entryId: r.id, minSeq: r.seq, pending: false, inEffect: false }
+      if (r.seq < cur.minSeq) {
+        cur.entryId = r.id
+        cur.minSeq = r.seq
+      }
+      if (r.status === 'pending' || r.status === 'approved') cur.pending = true
+      if (r.status === 'executed' || r.status === 'rollback_failed') cur.inEffect = true
+      m.set(r.batch_id, cur)
+    }
+    return m
+  }
+  const batchEntries = batchAgg(tab === 'review' && isDBA ? all : mine)
 
   const columns = (mode: 'mine' | 'review'): ColumnsType<ChangeTicket> => [
     { title: 'ID', dataIndex: 'id', width: 60 },
@@ -666,27 +790,34 @@ export default function ChangesPage() {
           <Button size="small" onClick={() => setDetail(r)}>
             查看
           </Button>
-          {mode === 'mine' && r.status === 'pending' && (
-            <Button
-              size="small"
-              onClick={async () => {
+          {mode === 'mine' && (r.status === 'pending' || r.status === 'approved') && (
+            <Popconfirm
+              title="撤销这张工单？"
+              description={r.status === 'approved' ? '已通过但尚未执行，撤销后不再执行。' : undefined}
+              onConfirm={async () => {
                 await cancelChangeTicket(r.id).catch((e) => message.error((e as Error).message))
                 void load()
               }}
             >
-              撤销
-            </Button>
+              <Button size="small">撤销</Button>
+            </Popconfirm>
           )}
-          {mode === 'review' && r.batch_id && (r.status === 'pending' || r.status === 'approved') && (
-            <Button size="small" type="primary" onClick={() => { setBatchAction({ batchId: r.batch_id!, mode: 'approve' }); setComment('') }}>
-              整批通过
-            </Button>
-          )}
-          {mode === 'review' && r.batch_id && r.status === 'executed' && (
-            <Button size="small" danger onClick={() => setBatchAction({ batchId: r.batch_id!, mode: 'rollback' })}>
-              整批回滚
-            </Button>
-          )}
+          {mode === 'review' &&
+            r.batch_id &&
+            batchEntries.get(r.batch_id)?.entryId === r.id &&
+            batchEntries.get(r.batch_id)?.pending && (
+              <Button size="small" type="primary" onClick={() => { setBatchAction({ batchId: r.batch_id!, mode: 'approve' }); setComment('') }}>
+                整批通过
+              </Button>
+            )}
+          {mode === 'review' &&
+            r.batch_id &&
+            batchEntries.get(r.batch_id)?.entryId === r.id &&
+            batchEntries.get(r.batch_id)?.inEffect && (
+              <Button size="small" danger onClick={() => setBatchAction({ batchId: r.batch_id!, mode: 'rollback' })}>
+                整批回滚
+              </Button>
+            )}
           {mode === 'review' && !r.batch_id && r.status === 'pending' && (
             <>
               {r.username === me?.username ? (
@@ -838,7 +969,16 @@ export default function ChangesPage() {
             )}
           </>
         )}
-        {detail?.batch_id && batchItems.length === 0 && <Text type="secondary">（同批工单加载中…）</Text>}
+        {detail?.batch_id && !batchItemsFailed && batchItems.length === 0 && <Text type="secondary">（同批工单加载中…）</Text>}
+        {detail?.batch_id && batchItemsFailed && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginTop: 12 }}
+            message="同批工单加载失败"
+            description="关闭弹窗后重新打开可重试。"
+          />
+        )}
       </Modal>
 
       {/* 批次操作弹窗：列出同批工单，整批通过或整批逆序回滚 */}
@@ -851,7 +991,9 @@ export default function ChangesPage() {
         okText={batchAction?.mode === 'approve' ? '确认整批通过并执行' : '确认整批回滚'}
         okButtonProps={{
           danger: batchAction?.mode === 'rollback',
-          disabled: batchHasOwn || (batchAction?.mode === 'approve' ? !batchPending : !batchInEffect),
+          disabled:
+            !batchLoaded ||
+            (batchAction?.mode === 'approve' ? batchHasOwn || !batchPending : !batchInEffect),
         }}
         width={900}
       >
@@ -864,10 +1006,23 @@ export default function ChangesPage() {
               message={
                 batchAction.mode === 'approve'
                   ? '整批通过会立即按顺序执行，并等待全部执行结束。后面的语句通常依赖前面的结果，请核对顺序。'
-                  : '整批回滚立即执行、不走审批，且每张工单只能回滚一次。将从最后一条生效的开始逆序回滚。'
+                  : '整批回滚立即执行、不走审批，且每张工单只能回滚一次。将从最后一条生效的开始逆序回滚；回滚失败的会重试。'
               }
             />
-            {batchHasOwn && (
+            {batchLoadFailed && (
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message="批次工单加载失败，请关闭弹窗后重试。"
+                action={
+                  <Button size="small" onClick={() => setBatchAction({ ...batchAction })}>
+                    重新加载
+                  </Button>
+                }
+              />
+            )}
+            {batchAction.mode === 'approve' && batchHasOwn && (
               <Alert type="error" showIcon style={{ marginBottom: 12 }} message="批次里有自己提交的工单，不能整批审批。" />
             )}
             {batchAction.mode === 'approve' && (
@@ -883,7 +1038,7 @@ export default function ChangesPage() {
                 rowKey="id"
                 size="small"
                 pagination={false}
-                loading={batchTickets.length === 0}
+                loading={!!batchAction && !batchLoadFailed && batchTickets.length === 0}
                 columns={batchCols}
                 dataSource={batchAction.mode === 'rollback' ? [...batchTickets].reverse() : batchTickets}
               />
