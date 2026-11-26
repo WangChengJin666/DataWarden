@@ -96,11 +96,15 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	req.Title = strings.TrimSpace(req.Title)
 
 	// 归一成语句列表：单条写法等价于只有一个元素的批次。
+	// 两种写法同时给时直接拒：静默丢掉其中一半，会让申请人以为另一半天提交了。
 	if len(req.Statements) == 0 {
 		req.Statements = []changeStatementReq{{
 			SQLText:     strings.TrimSpace(req.SQLText),
 			RollbackSQL: strings.TrimSpace(req.RollbackSQL),
 		}}
+	} else if strings.TrimSpace(req.SQLText) != "" || strings.TrimSpace(req.RollbackSQL) != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "sql_text / rollback_sql 与 statements 只能用一种写法"})
+		return
 	}
 	n := len(req.Statements)
 	if n > maxChangeBatch {
@@ -539,8 +543,14 @@ func (h *ChangeTicketHandler) ListBatch(c *gin.Context) {
 //
 // 批次不是事务：第 3 条失败时前 2 条已经在目标库生效。所以这里的策略是
 // **停**而不是继续——后面的语句多半依赖前面的结果，强行往下跑只会制造
-// 更多需要回滚的改动。剩余的工单保持 pending，DBA 修正后可对它们单独处理，
-// 或用 RollbackBatch 把已生效的部分逆序撤回。
+// 更多需要回滚的改动。停下的后续工单（pending / approved）**不能再单独执行**：
+// store 的顺序约束要求前序全部执行成功，而失败的工单没有重试入口。
+// 出路只有两条：RollbackBatch 把已生效的部分逆序撤回，或申请人把剩余的
+// 撤掉后修正语句重新提交。
+//
+// 请求时长：每张的执行上限是 execTimeout，N 张串行都在这一个请求里。
+// 调用方的 HTTP 超时必须按条数放大（前端已按 10 分钟 × 条数设置）；
+// 即便超时断开，已执行的工单状态与审计都已落库，重新 GET 批次即可看到进度。
 //
 // 开始前先检查整批不能有自己提交的工单：执行到一半才发现自审，
 // 留下的是「批了一半」的状态，比一开始就拒绝糟得多。
@@ -564,6 +574,11 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 			return
 		}
 	}
+	// 自动执行没配置时一张都不要批：批了也只能停在 approved，等人手动执行。
+	if h.Service == nil || h.Factory == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "自动执行未配置，请对工单逐张处理"})
+		return
+	}
 
 	results := make([]gin.H, 0, len(items))
 	for i := range items {
@@ -578,7 +593,7 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 		case model.TicketPending:
 			if err := h.Tickets.Approve(c.Request.Context(), t.ID, uid, req.Comment); err != nil {
 				results = append(results, h.stopItem(t, "审批失败", err))
-				h.finishBatch(c, batchID, results, true)
+				h.finishBatch(c, batchID, results, true, batchApproveStopped)
 				return
 			}
 			auditEvent(c, uid, username, "change.approve", t.DatasourceID, map[string]any{
@@ -586,40 +601,40 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 			})
 			t.Status = model.TicketApproved
 		default:
-			// rejected / canceled / failed / rolled_back…：批次已经不是完整可执行的状态。
+			// rejected / canceled / failed / rolled_back / rollback_failed / executing：
+			// 这一张不会变成 executed，后面的语句就轮不到执行，没有继续的意义。
 			results = append(results, gin.H{
 				"ticket_id": t.ID, "seq": t.Seq, "status": t.Status,
-				"error": fmt.Sprintf("第 %d 条状态为 %s，批次已不完整，已停止；剩余工单未处理", t.Seq, changeStatusText(t.Status)),
+				"error": fmt.Sprintf("第 %d 条状态为「%s」，无法按顺序继续，批次已停止；剩余工单未处理。已生效的改动可整批回滚，剩余的可撤销后重新提交",
+					t.Seq, changeStatusText(t.Status)),
 			})
-			h.finishBatch(c, batchID, results, true)
-			return
-		}
-		if h.Service == nil || h.Factory == nil {
-			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": model.TicketApproved, "error": "自动执行未配置，工单已通过，需 DBA 手动执行"})
-			h.finishBatch(c, batchID, results, true)
+			h.finishBatch(c, batchID, results, true, batchApproveStopped)
 			return
 		}
 		o := h.run(c, uid, username, &t, false)
 		if o.code != 0 {
 			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "error": o.msg})
-			h.finishBatch(c, batchID, results, true)
+			h.finishBatch(c, batchID, results, true, batchApproveStopped)
 			return
 		}
 		results = append(results, o.body)
 		if o.body["status"] != model.TicketExecuted {
 			// 执行失败：停。后面的语句多半依赖这一条的结果。
-			h.finishBatch(c, batchID, results, true)
+			h.finishBatch(c, batchID, results, true, batchApproveStopped)
 			return
 		}
 	}
-	h.finishBatch(c, batchID, results, false)
+	h.finishBatch(c, batchID, results, false, "")
 }
 
 // RollbackBatch 整批逆序回滚：从最后一条生效的开始，逐张回滚，遇失败即停。
 //
 // 逆序是必须的而不是偏好：第 2 条引用了第 1 条建出来的表，先回滚第 1 条
-// 会让第 2 条的回滚语句报错。已经回滚过的（rolled_back）跳过，所以
-// 中途失败后再点一次是安全的，不会重复回滚。
+// 会让第 2 条的回滚语句报错。已经回滚过的（rolled_back）跳过，没执行过的
+// （pending / failed / rejected / canceled）没有可回滚的内容，也跳过——
+// 所以中途失败后再点一次是安全的，不会重复回滚。
+// 上次回滚失败的（rollback_failed）会再试一次：失败多半是因为当时后序的
+// 改动还在，逆序走到它时通常就能过了；再失败仍然停在这里。
 func (h *ChangeTicketHandler) RollbackBatch(c *gin.Context) {
 	uid, username, ok := h.requirePrivileged(c)
 	if !ok {
@@ -628,6 +643,10 @@ func (h *ChangeTicketHandler) RollbackBatch(c *gin.Context) {
 	items, code, msg := h.loadBatch(c, strings.TrimSpace(c.Param("batchId")))
 	if code != 0 {
 		c.JSON(code, gin.H{"error": msg})
+		return
+	}
+	if h.Service == nil || h.Factory == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "change ticket service not configured"})
 		return
 	}
 
@@ -639,38 +658,31 @@ func (h *ChangeTicketHandler) RollbackBatch(c *gin.Context) {
 		case model.TicketRolledBack:
 			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "skipped": true})
 			continue
-		case model.TicketExecuted:
-			// 可回滚。
+		case model.TicketExecuted, model.TicketRollbackFailed:
+			// 可回滚（后者是重试）。
 		default:
-			// pending / failed / rejected / canceled 的没执行过，没有可回滚的内容，跳过即可；
-			// rollback_failed 需要人工介入，停在这里让 DBA 看到报错。
-			if t.Status == model.TicketRollbackFailed {
-				results = append(results, h.stopItem(t, "该工单此前回滚失败，需人工处理", nil))
-				h.finishBatch(c, batchID, results, true)
-				return
-			}
 			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "skipped": true})
 			continue
 		}
 		o := h.run(c, uid, username, &t, true)
 		if o.code != 0 {
 			results = append(results, gin.H{"ticket_id": t.ID, "seq": t.Seq, "error": o.msg})
-			h.finishBatch(c, batchID, results, true)
+			h.finishBatch(c, batchID, results, true, batchRollbackStopped)
 			return
 		}
 		results = append(results, o.body)
 		if o.body["status"] != model.TicketRolledBack {
-			h.finishBatch(c, batchID, results, true)
+			h.finishBatch(c, batchID, results, true, batchRollbackStopped)
 			return
 		}
 	}
-	h.finishBatch(c, batchID, results, false)
+	h.finishBatch(c, batchID, results, false, "")
 }
 
 // loadBatch 取出一个批次的全部工单；不存在或是单张工单时给出对应的错误。
 func (h *ChangeTicketHandler) loadBatch(c *gin.Context, batchID string) ([]model.ChangeTicket, int, string) {
 	if batchID == "" {
-		return nil, http.StatusBadRequest, "invalid batchId"
+		return nil, http.StatusBadRequest, "批次 ID 不能为空"
 	}
 	items, err := h.Tickets.ListByBatch(c.Request.Context(), batchID)
 	if err != nil {
@@ -692,11 +704,20 @@ func (h *ChangeTicketHandler) stopItem(t model.ChangeTicket, what string, err er
 	return gin.H{"ticket_id": t.ID, "seq": t.Seq, "status": t.Status, "error": what + "：" + reason + "。批次已停止，剩余工单未处理"}
 }
 
+// 批次中途停止时的说明。两种操作停下的含义不同：通过停在「后面的还没执行」，
+// 回滚停在「序号更小的还没撤回」——后者再提示「可整批回滚」就成了循环指引。
+const (
+	batchApproveStopped  = "中途已停止：后面的工单未执行。已生效的改动可整批回滚，未执行的可撤销后修正语句重新提交"
+	batchRollbackStopped = "中途已停止：序号更小的工单尚未回滚，修正原因后可再次整批回滚（已回滚的会跳过）"
+)
+
 // finishBatch 写批次的统一响应。results 里的顺序：通过按 seq 升序，回滚按 seq 降序。
-func (h *ChangeTicketHandler) finishBatch(c *gin.Context, batchID string, results []gin.H, stopped bool) {
+// stoppedMsg 非空表示中途停止，它就是给用户看的停止说明。
+// stoppedMsg 非空表示中途停止，它就是给用户看的停止说明。
+func (h *ChangeTicketHandler) finishBatch(c *gin.Context, batchID string, results []gin.H, stopped bool, stoppedMsg string) {
 	msg := "全部处理完成"
 	if stopped {
-		msg = "中途已停止，后面的工单未处理；已生效的改动可整批回滚"
+		msg = stoppedMsg
 	}
 	c.JSON(http.StatusOK, gin.H{"batch_id": batchID, "stopped": stopped, "message": msg, "results": results})
 }

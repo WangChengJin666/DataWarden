@@ -17,7 +17,18 @@
 ALTER TABLE change_ticket ADD COLUMN IF NOT EXISTS batch_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE change_ticket ADD COLUMN IF NOT EXISTS seq INT NOT NULL DEFAULT 0;
 
-CREATE INDEX IF NOT EXISTS idx_change_ticket_batch ON change_ticket (batch_id, seq);
+-- IF NOT EXISTS 只在列不存在时生效：若某个环境先有了可空的 batch_id，
+-- 上面的 NOT NULL 会被静默跳过，NULL 与 NULL 比较得 NULL，顺序保护就悄悄失效了。
+-- 所以这里兜一次：先补默认值，再补约束。两步都可重复执行。
+UPDATE change_ticket SET batch_id = '' WHERE batch_id IS NULL;
+ALTER TABLE change_ticket ALTER COLUMN batch_id SET NOT NULL;
+ALTER TABLE change_ticket ALTER COLUMN batch_id SET DEFAULT '';
+
+-- 部分唯一索引：只收批次工单。单张工单的 batch_id 全是 ''，收进来只会让索引
+-- 随工单量线性增长。早期版本建过全量索引，这里顺带替换掉。
+DROP INDEX IF EXISTS idx_change_ticket_batch;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_change_ticket_batch
+    ON change_ticket (batch_id, seq) WHERE batch_id <> '';
 
 COMMENT ON COLUMN change_ticket.batch_id IS
     '批次 ID：一次提交拆出的多张工单共用。空串表示单张工单。';

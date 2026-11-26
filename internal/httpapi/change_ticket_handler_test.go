@@ -141,12 +141,17 @@ func (m *memTickets) Reject(_ context.Context, id, reviewerID int64, comment str
 func (m *memTickets) Cancel(_ context.Context, id, userID int64) error {
 	m.mu.Lock()
 	t, ok := m.items[id]
-	allowed := ok && t.UserID == userID
+	// pending / approved 可撤（后者是批次里轮不到执行的那些），executing 起不可撤，与 store 一致。
+	allowed := ok && t.UserID == userID && (t.Status == model.TicketPending || t.Status == model.TicketApproved)
+	status := model.TicketPending
+	if ok {
+		status = t.Status
+	}
 	m.mu.Unlock()
 	if !allowed {
 		return store.ErrTicketState
 	}
-	return m.transition(id, model.TicketPending, model.TicketCanceled, nil)
+	return m.transition(id, status, model.TicketCanceled, nil)
 }
 
 func (m *memTickets) BeginExecute(_ context.Context, id int64) (bool, error) {
@@ -193,12 +198,17 @@ func (m *memTickets) BeginRollback(_ context.Context, id, by int64) (bool, error
 	if !ok {
 		return false, store.ErrTicketNotFound
 	}
-	if t.Status != model.TicketExecuted || t.RollbackBy != nil {
+	if t.Status != model.TicketExecuted && t.Status != model.TicketRollbackFailed {
 		return false, nil
 	}
-	// 后序仍生效的不能先回滚（必须逆序）。
+	// 首次回滚靠 rollback_by 占位；回滚失败后可重试。
+	if t.Status == model.TicketExecuted && t.RollbackBy != nil {
+		return false, nil
+	}
+	// 后序可能仍生效（executing / executed / rollback_failed）的不能先回滚（必须逆序）。
 	for _, n := range m.items {
-		if n.BatchID == t.BatchID && t.BatchID != "" && n.Seq > t.Seq && n.Status == model.TicketExecuted {
+		if n.BatchID == t.BatchID && t.BatchID != "" && n.Seq > t.Seq &&
+			(n.Status == model.TicketExecuted || n.Status == model.TicketExecuting || n.Status == model.TicketRollbackFailed) {
 			return false, nil
 		}
 	}
@@ -211,7 +221,19 @@ func (m *memTickets) FinishRollback(_ context.Context, id int64, affected int64,
 	if rollbackErr != "" {
 		to = model.TicketRollbackFailed
 	}
-	return m.transition(id, model.TicketExecuted, to, func(t *model.ChangeTicket) {
+	m.mu.Lock()
+	t, ok := m.items[id]
+	if !ok {
+		m.mu.Unlock()
+		return store.ErrTicketNotFound
+	}
+	// 首次回滚从 executed 起，重试从 rollback_failed 起
+	from := model.TicketExecuted
+	if t.Status == model.TicketRollbackFailed {
+		from = model.TicketRollbackFailed
+	}
+	m.mu.Unlock()
+	return m.transition(id, from, to, func(t *model.ChangeTicket) {
 		now := time.Now()
 		t.RollbackAt, t.RollbackAffectedRows, t.RollbackError = &now, affected, rollbackErr
 	})
@@ -327,7 +349,9 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		{"第 2 条缺回滚", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"UPDATE b SET y = 2"}]}`, http.StatusBadRequest, "第 2 条"},
 		{"第 2 条是 DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"DROP TABLE b","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "第 2 条"},
 		{"超过上限", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[` + strings.Repeat(`{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"},`, maxChangeBatch+1) + `{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "一次最多提交"},
-		{"statements 为空数组时回退到单条", validTicket, http.StatusCreated, ""},
+		{"未传 statements 时按单条处理", validTicket, http.StatusCreated, ""},
+		{"statements 为空数组时回退到单条", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[],"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusCreated, ""},
+		{"两种写法同时给", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1","statements":[{"sql_text":"UPDATE b SET y = 2","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "只能用一种写法"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -487,7 +511,147 @@ func TestChangeTicket_BatchGuards(t *testing.T) {
 	}
 }
 
-// seedBatch 以 uid 的名义建一个批次，回滚语句固定为 ROLLBACK <首词后的表名>。
+// 整批回滚中途失败：停在失败的那张；修正后再点，失败的那张重试，已回滚的跳过。
+// approved 的工单（轮不到执行的）申请人可以撤销。
+func TestChangeTicket_RollbackBatchRetry(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+
+	// 两张都执行
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	if code != http.StatusOK || body["stopped"] != false {
+		t.Fatalf("approve status = %d, body = %v", code, body)
+	}
+	// 第 2 张的回滚失败
+	f.stub.failOn, f.stub.execErr = "ROLLBACK b", errors.New("Error 1451: foreign key")
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
+	results := body["results"].([]any)
+	if code != http.StatusOK || body["stopped"] != true || len(results) != 1 {
+		t.Fatalf("rollback status = %d, body = %v", code, body)
+	}
+	if results[0].(map[string]any)["status"] != string(model.TicketRollbackFailed) {
+		t.Fatalf("results = %v", results)
+	}
+	if f.tickets.items[ids[0]].Status != model.TicketExecuted {
+		t.Fatalf("seq 1 must be untouched, got %s", f.tickets.items[ids[0]].Status)
+	}
+
+	// 单张回滚第 1 张：后序回滚失败（可能仍生效），被拦
+	code, _ = f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(ids[0]))+"/rollback", `{}`)
+	if code != http.StatusConflict {
+		t.Fatalf("out-of-order rollback status = %d", code)
+	}
+
+	// 修正后重试整批回滚：第 2 张重试成功，第 1 张接着回滚
+	f.stub.failOn, f.stub.execErr = "", nil
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
+	results = body["results"].([]any)
+	if code != http.StatusOK || body["stopped"] != false || len(results) != 2 {
+		t.Fatalf("retry status = %d, body = %v", code, body)
+	}
+	if strings.Join(f.stub.got[2:], "|") != "ROLLBACK b|ROLLBACK b|ROLLBACK a" {
+		t.Fatalf("executed = %v", f.stub.got)
+	}
+
+	// 再点一次：全部跳过，不再执行
+	_, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
+	results = body["results"].([]any)
+	if len(results) != 2 || results[0].(map[string]any)["skipped"] != true || len(f.stub.got) != 5 {
+		t.Fatalf("results = %v, executed = %v", results, f.stub.got)
+	}
+}
+
+// 批次执行中途失败后：剩余 pending 的轮不到执行，申请人可撤销后重新提交；
+// 已通过的（approved）同样可撤。
+func TestChangeTicket_CancelStuckBatchTickets(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct") // uid=1
+	ids, batchID := seedBatch(f, 1, "UPDATE a SET x = 1", "UPDATE b SET y = 2", "UPDATE c SET z = 3")
+	// 自己提交的批次不能整批审批：直接把第 1 张标成 failed、第 2 张标成 approved 来模拟「中途失败」
+	f.tickets.mu.Lock()
+	f.tickets.items[ids[0]].Status = model.TicketFailed
+	f.tickets.items[ids[1]].Status = model.TicketApproved
+	f.tickets.mu.Unlock()
+
+	// 第 2 张轮不到执行
+	code, _ := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(ids[1]))+"/execute", `{}`)
+	if code != http.StatusConflict {
+		t.Fatalf("execute stuck ticket status = %d", code)
+	}
+	// 整批再点：第 1 张 failed → 立刻停止
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	if code != http.StatusConflict { // 申请人本人是 uid=1，自审拦截
+		t.Fatalf("self approve status = %d, body = %v", code, body)
+	}
+
+	// 申请人撤销 approved 与 pending 的
+	for _, id := range ids[1:] {
+		code, _ = f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(id))+"/cancel", `{}`)
+		if code != http.StatusOK {
+			t.Fatalf("cancel %d status = %d", id, code)
+		}
+	}
+	if f.tickets.items[ids[1]].Status != model.TicketCanceled || f.tickets.items[ids[2]].Status != model.TicketCanceled {
+		t.Fatal("stuck tickets must be cancelable")
+	}
+}
+
+// 批次里已有 approved（崩溃恢复后）的工单：整批通过直接执行，不再审批；非 DBA 的回滚入口 403。
+func TestChangeTicket_ApproveBatchApprovedAndGuards(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	_ = f.tickets.Approve(context.Background(), ids[0], 7, "早先批过")
+	f.tickets.mu.Lock()
+	before := len(f.tickets.items[ids[0]].ReviewComment)
+	f.tickets.mu.Unlock()
+
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{"comment":"这次的意见"}`)
+	if code != http.StatusOK || body["stopped"] != false {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	if len(f.stub.got) != 2 {
+		t.Fatalf("executed = %v", f.stub.got)
+	}
+	// 早先的审批意见不被覆盖
+	f.tickets.mu.Lock()
+	after := f.tickets.items[ids[0]].ReviewComment
+	f.tickets.mu.Unlock()
+	if before == 0 || after != "早先批过" {
+		t.Fatalf("review comment overwritten: %q", after)
+	}
+
+	// 不存在的批次
+	for _, path := range []string{"/approve", "/rollback"} {
+		if code, _ := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/nope"+path, `{}`); code != http.StatusNotFound {
+			t.Fatalf("unknown batch %s status = %d", path, code)
+		}
+	}
+	// 开发者不能整批回滚
+	f2 := newChangeFixture(t, "developer", false)
+	alice2 := loginAndGetToken(t, f2.engine, "alice", "correct")
+	_, other := seedBatch(f2, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	if code, _ := f2.do(t, alice2, http.MethodPost, "/api/v1/change-batches/"+other+"/rollback", `{}`); code != http.StatusForbidden {
+		t.Fatalf("developer rollback batch status = %d", code)
+	}
+	// 自动执行未配置：一张都不批
+	f3 := newChangeFixture(t, "dba", false)
+	f3.handler.Service = nil
+	alice3 := loginAndGetToken(t, f3.engine, "alice", "correct")
+	_, bid := seedBatch(f3, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	code, _ = f3.do(t, alice3, http.MethodPost, "/api/v1/change-batches/"+bid+"/approve", `{}`)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured status = %d", code)
+	}
+	for _, tk := range f3.tickets.items {
+		if tk.Status != model.TicketPending {
+			t.Fatalf("no ticket may be approved, got %s", tk.Status)
+		}
+	}
+}
+
+// seedBatch 以 uid 的名义建一个批次，回滚语句固定为 ROLLBACK <表名>。
 func seedBatch(f *changeFixture, uid int64, sqls ...string) ([]int64, string) {
 	list := make([]model.ChangeTicket, 0, len(sqls))
 	for _, sql := range sqls {

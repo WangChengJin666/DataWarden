@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,10 +23,13 @@ var (
 
 type ChangeTicketStore struct {
 	pool *pgxpool.Pool
+	// rollbackMu 保护 rollbackBusy：正在回滚的工单 id 集合（见 BeginRollback）。
+	rollbackMu   sync.Mutex
+	rollbackBusy map[int64]struct{}
 }
 
 func NewChangeTicketStore(pool *pgxpool.Pool) *ChangeTicketStore {
-	return &ChangeTicketStore{pool: pool}
+	return &ChangeTicketStore{pool: pool, rollbackBusy: map[int64]struct{}{}}
 }
 
 // Create 插入单张工单，状态默认 pending。等价于只有一个元素的批次。
@@ -225,11 +229,15 @@ func (s *ChangeTicketStore) Reject(ctx context.Context, id, reviewerID int64, co
 	return nil
 }
 
-// Cancel 申请人在审批前撤销：pending → canceled。只能撤自己的。
+// Cancel 申请人在执行前撤销：pending / approved → canceled。只能撤自己的。
+//
+// approved 也允许撤：批次里前一张失败后，后面已通过的单子永远轮不到执行
+// （BeginExecute 的顺序约束），不让撤的话它们会一直挂在列表里。
+// executing 不在此列——语句已经在目标库跑了，撤回没有意义。
 func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket SET status = 'canceled'
-		 WHERE id = $1 AND user_id = $2 AND status = 'pending'`,
+		 WHERE id = $1 AND user_id = $2 AND status IN ('pending', 'approved')`,
 		id, userID)
 	if err != nil {
 		return fmt.Errorf("cancel change ticket: %w", err)
@@ -252,16 +260,18 @@ func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error 
 // 只认 approved、不认 executing：进程若在执行途中崩溃，工单会停在 executing，
 // 由启动时的 RecoverStuck 推回 approved，运行期不自动重试——
 // 同一条语句被执行两次的后果远比「需要重启才能重试」严重。
+//
+// 单张工单（batch_id 为空）在外层就短路，不进子查询：它们占绝大多数，
+// 没必要每张都扫一遍批次索引。
 func (s *ChangeTicketStore) BeginExecute(ctx context.Context, id int64) (bool, error) {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket SET status = 'executing'
 		 WHERE id = $1 AND status = 'approved'
-		   AND NOT EXISTS (
+		   AND (change_ticket.batch_id = '' OR NOT EXISTS (
 		       SELECT 1 FROM change_ticket p
 		        WHERE p.batch_id = change_ticket.batch_id
-		          AND p.batch_id <> ''
 		          AND p.seq < change_ticket.seq
-		          AND p.status <> 'executed')`, id)
+		          AND p.status <> 'executed'))`, id)
 	if err != nil {
 		return false, fmt.Errorf("begin execute: %w", err)
 	}
@@ -288,33 +298,76 @@ func (s *ChangeTicketStore) FinishExecute(ctx context.Context, id int64, affecte
 	return nil
 }
 
-// BeginRollback 占住回滚权：仅 executed 且从未回滚过的工单能回滚一次。
+// BeginRollback 占住回滚权，返回是否抢占成功。
 //
-// 用 rollback_by IS NULL 作为占位标记而不是新增一个状态：回滚是同步执行的，
-// 不存在「回滚中」需要展示的阶段；两个 DBA 同时点回滚，只有一个能占到。
+// 首次回滚：仅 executed 且从未回滚过的工单，用 rollback_by IS NULL 作为占位标记
+// 而不是新增一个状态——回滚是同步执行的，不存在「回滚中」需要展示的阶段；
+// 两个 DBA 同时点回滚，只有一个能占到。
 //
-// 同样顺带校验批次顺序：同批次里若有序号更大、且仍生效（executed）的工单，
-// 本张不能回滚——先撤前一条会留下「后面的改动建立在不存在的数据上」的半截状态。
-// 批次必须逆序回滚，整批回滚入口（handler.RollbackBatch）也按此执行。
+// 回滚失败（rollback_failed）可以重试：失败通常是因为后序的改动还在（引用了本条
+// 建的表 / 插的数据），逆序回滚到它时再跑一次就能过。不给重试入口的话，
+// 这种工单只能直接改库。
+//
+// 重试没有数据库层面的占位（rollback_by 在首次回滚时就已经写上了，也没有
+// 「回滚中」状态），所以用进程内的 rollbackBusy 兜住并发：同一个进程里两个 DBA
+// 同时重试同一张，只有一个能进。进程崩溃时锁随进程消失，不会有残留——
+// 这与 RecoverStuck 依赖的「单实例部署」是同一个前提。
+//
+// 同样顺带校验批次顺序：同批次里若有序号更大、且**可能仍生效**的工单
+// （executing / executed / rollback_failed），本张不能回滚——先撤前一条会留下
+// 「后面的改动建立在不存在的数据上」的半截状态。批次必须逆序回滚，
+// 整批回滚入口（handler.RollbackBatch）也按此执行。
 func (s *ChangeTicketStore) BeginRollback(ctx context.Context, id, by int64) (bool, error) {
+	if !s.lockRollback(id) {
+		return false, nil
+	}
+	release := func() { s.unlockRollback(id) }
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket SET rollback_by = $1
-		 WHERE id = $2 AND status = 'executed' AND rollback_by IS NULL
-		   AND NOT EXISTS (
+		 WHERE id = $2
+		   AND ((status = 'executed' AND rollback_by IS NULL) OR status = 'rollback_failed')
+		   AND (change_ticket.batch_id = '' OR NOT EXISTS (
 		       SELECT 1 FROM change_ticket n
 		        WHERE n.batch_id = change_ticket.batch_id
-		          AND n.batch_id <> ''
 		          AND n.seq > change_ticket.seq
-		          AND n.status = 'executed')`,
+		          AND n.status IN ('executing', 'executed', 'rollback_failed')))`,
 		by, id)
 	if err != nil {
+		release()
 		return false, fmt.Errorf("begin rollback: %w", err)
 	}
-	return tag.RowsAffected() > 0, nil
+	if tag.RowsAffected() == 0 {
+		release()
+		return false, nil
+	}
+	return true, nil
 }
 
-// FinishRollback 记录回滚结果：executed → rolled_back / rollback_failed。
+// lockRollback 标记一张工单正在回滚；已在回滚中则返回 false。
+func (s *ChangeTicketStore) lockRollback(id int64) bool {
+	s.rollbackMu.Lock()
+	defer s.rollbackMu.Unlock()
+	if _, busy := s.rollbackBusy[id]; busy {
+		return false
+	}
+	s.rollbackBusy[id] = struct{}{}
+	return true
+}
+
+// unlockRollback 解除回滚占位。FinishRollback 一定会调它。
+func (s *ChangeTicketStore) unlockRollback(id int64) {
+	s.rollbackMu.Lock()
+	delete(s.rollbackBusy, id)
+	s.rollbackMu.Unlock()
+}
+
+// FinishRollback 记录回滚结果：executed / rollback_failed → rolled_back / rollback_failed，
+// 并解除 BeginRollback 的占位。
+//
+// 条件里用 status 而不是 rollback_at IS NULL：重试时 rollback_at 已经有值
+// （记录的是上次失败的时间），要允许覆盖。
 func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id int64, affected int64, rollbackErr string) error {
+	defer s.unlockRollback(id)
 	status := string(model.TicketRolledBack)
 	if rollbackErr != "" {
 		status = string(model.TicketRollbackFailed)
@@ -322,7 +375,7 @@ func (s *ChangeTicketStore) FinishRollback(ctx context.Context, id int64, affect
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket
 		 SET status = $1, rollback_at = now(), rollback_affected_rows = $2, rollback_error = $3
-		 WHERE id = $4 AND rollback_by IS NOT NULL AND rollback_at IS NULL`,
+		 WHERE id = $4 AND rollback_by IS NOT NULL AND status IN ('executed', 'rollback_failed')`,
 		status, affected, rollbackErr, id)
 	if err != nil {
 		return fmt.Errorf("finish rollback: %w", err)

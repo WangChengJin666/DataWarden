@@ -231,4 +231,73 @@ func TestChangeTicketStore_BatchOrder(t *testing.T) {
 	if ok {
 		t.Fatal("seq 3 must not run after seq 1 rolled back")
 	}
+	// 轮不到执行的 approved 工单要能由申请人撤掉，否则会一直挂在列表里
+	if err := s.Cancel(ctx, ids[2], uid+999); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("cancel by others = %v, want ErrTicketState", err)
+	}
+	if err := s.Cancel(ctx, ids[2], uid); err != nil {
+		t.Fatalf("approved ticket must be cancelable by its owner: %v", err)
+	}
+	got, _ := s.Get(ctx, ids[2])
+	if got.Status != model.TicketCanceled {
+		t.Fatalf("status = %s, want canceled", got.Status)
+	}
+
+	// 后序正在 executing 时，前序不能回滚
+	ids2, _, _ := s.CreateBatch(ctx, []model.ChangeTicket{mk("UPDATE a SET x = 1"), mk("UPDATE b SET y = 2")})
+	_ = s.Approve(ctx, ids2[0], 7, "")
+	_ = s.Approve(ctx, ids2[1], 7, "")
+	_, _ = s.BeginExecute(ctx, ids2[0])
+	_ = s.FinishExecute(ctx, ids2[0], 1, 1, "")
+	_, _ = s.BeginExecute(ctx, ids2[1]) // 停在 executing
+	ok, _ = s.BeginRollback(ctx, ids2[0], 7)
+	if ok {
+		t.Fatal("seq 1 must not roll back while seq 2 is executing")
+	}
+}
+
+// 回滚失败可以重试：同一进程内并发重试只有一个能进，成功后不能再回滚。
+func TestChangeTicketStore_RollbackRetry(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0)
+	_ = s.Approve(ctx, id, 7, "")
+	_, _ = s.BeginExecute(ctx, id)
+	_ = s.FinishExecute(ctx, id, 1, 1, "")
+
+	// 第一次回滚失败
+	ok, _ := s.BeginRollback(ctx, id, 7)
+	if !ok {
+		t.Fatal("first rollback must begin")
+	}
+	if ok, _ := s.BeginRollback(ctx, id, 8); ok {
+		t.Fatal("concurrent rollback must be rejected")
+	}
+	if err := s.FinishRollback(ctx, id, 0, "Error 1451: foreign key"); err != nil {
+		t.Fatalf("finish rollback: %v", err)
+	}
+	got, _ := s.Get(ctx, id)
+	if got.Status != model.TicketRollbackFailed || got.RollbackError == "" {
+		t.Fatalf("unexpected ticket: %+v", got)
+	}
+
+	// 重试成功
+	ok, _ = s.BeginRollback(ctx, id, 8)
+	if !ok {
+		t.Fatal("rollback_failed must be retryable")
+	}
+	if err := s.FinishRollback(ctx, id, 3, ""); err != nil {
+		t.Fatalf("finish retry: %v", err)
+	}
+	got, _ = s.Get(ctx, id)
+	if got.Status != model.TicketRolledBack || got.RollbackAffectedRows != 3 || got.RollbackError != "" {
+		t.Fatalf("unexpected ticket after retry: %+v", got)
+	}
+	// 已回滚的不能再回滚；占位已释放（不会因为残留锁而误报 busy）
+	ok, _ = s.BeginRollback(ctx, id, 8)
+	if ok {
+		t_, _ := s.Get(ctx, id)
+		t.Fatalf("rolled_back must not roll back again: %+v", t_)
+	}
 }
