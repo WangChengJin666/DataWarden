@@ -221,6 +221,8 @@ export interface ChangeTicketResult {
   affected_rows?: number
   elapsed_ms?: number
   error?: string
+  /** 语句已在目标库执行，但工单状态没写进去：刷新确认，不要立即重试（重试会再执行一次）。 */
+  persist_failed?: boolean
   /** 批次操作里表示这一张被跳过（已执行 / 已回滚 / 未生效过），没有实际处理。 */
   skipped?: boolean
 }

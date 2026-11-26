@@ -106,8 +106,10 @@ export function maskLiterals(sql: string, opts: { identifiers?: boolean } = {}):
       i = j
       continue
     }
+    // PG 的美元引用 $$…$$ / $tag$…$tag$，常用于函数体。tag 可为空，否则不能以数字开头
+    // （$1 是占位符、$user 是变量），与后端 changesvc.dollarTag 同规则。
     if (c === '$') {
-      const m = /^\$[A-Za-z_]*\$/.exec(sql.slice(i))
+      const m = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))
       if (m) {
         const tag = m[0]
         const end = sql.indexOf(tag, i + tag.length)

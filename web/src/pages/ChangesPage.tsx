@@ -158,8 +158,11 @@ function syncRows(prev: StatementRow[], stmts: string[], removed: Map<string, nu
     wanted.set(s, (wanted.get(s) ?? 0) + 1)
   }
   for (const [sql, n] of removed) {
-    const left = (wanted.get(sql) ?? 0) - n
-    if (left > 0) wanted.set(sql, left)
+    const count = wanted.get(sql) ?? 0
+    // 删掉的条数不能超过编辑器里现有的条数：删光两条后又粘回一条时，那一条要显示出来
+    const deleted = Math.min(n, count)
+    if (deleted !== n) removed.set(sql, deleted)
+    if (count - deleted > 0) wanted.set(sql, count - deleted)
     else wanted.delete(sql)
   }
   // 先按现有顺序保留还在编辑器里的行（保住用户调过的顺序与已填的回滚）
@@ -561,8 +564,14 @@ export default function ChangesPage() {
     }
   }, [detail])
 
-  const showResult = (label: string, affected: number, error?: string) => {
-    if (error) {
+  /**
+   * 单张执行 / 回滚的结果提示。persistFailed 表示语句跑了、但状态没记上：
+   * 这时后端给的是「按语句结果推出来的状态」，不能当成功报，要用警告样式并原文展示说明。
+   */
+  const showResult = (label: string, affected: number, error?: string, persistFailed?: boolean) => {
+    if (persistFailed) {
+      Modal.warning({ title: `${label}的结果未记上，请刷新确认`, width: 720, content: <pre style={{ whiteSpace: 'pre-wrap' }}>{error}</pre> })
+    } else if (error) {
       Modal.error({ title: `${label}失败`, width: 720, content: <pre style={{ whiteSpace: 'pre-wrap' }}>{error}</pre> })
     } else {
       message.success(`${label}成功，影响 ${affected} 行`)
@@ -618,9 +627,9 @@ export default function ChangesPage() {
         // 通过即自动执行：请求会等到语句跑完，大表 DDL 可能要几分钟
         const res = await approveChangeTicket(review.ticket.id, comment)
         if (res.error) {
-          showResult('执行', res.affected_rows ?? 0, res.error)
+          showResult('执行', res.affected_rows ?? 0, res.error, res.persist_failed)
         } else {
-          showResult('审批通过并执行', res.affected_rows ?? 0)
+          showResult('审批通过并执行', res.affected_rows ?? 0, undefined, res.persist_failed)
         }
       } else {
         await rejectChangeTicket(review.ticket.id, comment)
@@ -640,7 +649,7 @@ export default function ChangesPage() {
     setBusy(true)
     try {
       const res = await executeChangeTicket(t.id)
-      showResult('执行', res.affected_rows ?? 0, res.error)
+      showResult('执行', res.affected_rows ?? 0, res.error, res.persist_failed)
       void load()
     } catch (e) {
       message.error((e as Error).message)
@@ -654,7 +663,7 @@ export default function ChangesPage() {
     setBusy(true)
     try {
       const res = await rollbackChangeTicket(rollbackTarget.id)
-      showResult('回滚', res.affected_rows ?? 0, res.error)
+      showResult('回滚', res.affected_rows ?? 0, res.error, res.persist_failed)
       setRollbackTarget(null)
       void load()
     } catch (e) {
@@ -694,6 +703,9 @@ export default function ChangesPage() {
   }, [batchAction])
 
   const batchLoaded = !!batchAction && !batchLoadFailed && batchTickets.length > 0
+  // 当前弹窗指向的批次：doBatch 的 catch 在异步之后才跑，闭包里的 batchAction 是发起请求时的值
+  const batchActionRef = useRef(batchAction)
+  batchActionRef.current = batchAction
   const batchHasOwn = batchTickets.some((t) => t.username === me?.username)
   const batchPending = batchTickets.some((t) => t.status === 'pending' || t.status === 'approved')
   // 回滚失败的可重试，所以也算「仍生效」
@@ -725,8 +737,9 @@ export default function ChangesPage() {
         })
       } else {
         message.error(err.message)
-        // 后端拒绝了（多半是状态已变化）：重新拉取批次，让弹窗里的状态跟上
-        if (batchAction) setBatchAction({ ...batchAction })
+        // 后端拒绝了（多半是状态已变化）：重新拉取批次，让弹窗里的状态跟上。
+        // 只在用户没有关掉 / 切换弹窗时才做——闭包里的 batchAction 是发起请求时的值。
+        if (batchActionRef.current?.batchId === batchAction.batchId) setBatchAction({ ...batchAction })
       }
       void load()
     } finally {
@@ -996,7 +1009,11 @@ export default function ChangesPage() {
       <Modal
         title={batchAction?.mode === 'approve' ? `整批通过 ${batchTickets.length} 张工单` : `整批回滚 ${batchTickets.length} 张工单`}
         open={!!batchAction}
-        onCancel={() => setBatchAction(null)}
+        onCancel={() => {
+          // 请求在途时关掉弹窗，结果提示会照常弹出，但弹窗里的状态已是旧值；留着比关掉更不容易误操作
+          if (!batchBusy) setBatchAction(null)
+        }}
+        maskClosable={false}
         onOk={doBatch}
         confirmLoading={batchBusy}
         okText={batchAction?.mode === 'approve' ? '确认整批通过并执行' : '确认整批回滚'}
