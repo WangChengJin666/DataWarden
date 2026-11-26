@@ -18,7 +18,6 @@ import {
   Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
-import axios from 'axios'
 import { DownOutlined, UpOutlined } from '@ant-design/icons'
 import { EditorView } from '@codemirror/view'
 import { sql } from '@codemirror/lang-sql'
@@ -148,15 +147,20 @@ let rowKeySeed = 1
  * - 按语句**内容**复用旧行（不按位置）：用户在预览里调过顺序，编辑器再改一个字符，
  *   不该把顺序打回去、把别的行的回滚清空；
  * - 新出现的语句追加在末尾（没有位置信息可参考，放最后最安全，由用户自己挪）；
- * - 用户在预览里删掉的语句记在 removed 里，编辑器再变也不会把它复活——
- *   想要回来就把它从编辑器里重新粘一遍（内容变了就不在 removed 里了）。
+ * - 用户在预览里删掉的语句按**条数**记在 removed 里（同一条语句出现两次、只删一次时，
+ *   另一次必须留着），编辑器再变也不会把它复活——想要回来就把它从编辑器里
+ *   再粘一遍。
  */
-function syncRows(prev: StatementRow[], stmts: string[], removed: Set<string>): StatementRow[] {
-  // 每种语句需要几行（同一条语句出现多次就几行）
+function syncRows(prev: StatementRow[], stmts: string[], removed: Map<string, number>): StatementRow[] {
+  // 每种语句需要几行：编辑器里出现的次数，减去用户在预览里删掉的次数
   const wanted = new Map<string, number>()
   for (const s of stmts) {
-    if (removed.has(s)) continue
     wanted.set(s, (wanted.get(s) ?? 0) + 1)
+  }
+  for (const [sql, n] of removed) {
+    const left = (wanted.get(sql) ?? 0) - n
+    if (left > 0) wanted.set(sql, left)
+    else wanted.delete(sql)
   }
   // 先按现有顺序保留还在编辑器里的行（保住用户调过的顺序与已填的回滚）
   const used = new Map<string, number>()
@@ -197,8 +201,8 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   const tooMany = stmts.length > MAX_BATCH
 
   const [rows, setRows] = useState<StatementRow[]>([])
-  // 用户在预览里删掉的语句（按内容记），见 syncRows
-  const removedRef = useRef(new Set<string>())
+  // 用户在预览里删掉的语句（按内容记条数），见 syncRows
+  const removedRef = useRef(new Map<string, number>())
   const stmtKey = stmts.join('\u0000')
   useEffect(() => {
     setRows((prev) => syncRows(prev, stmts, removedRef.current))
@@ -263,7 +267,8 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
   }
 
   const removeRow = (row: StatementRow) => {
-    removedRef.current.add(row.sql)
+    const removed = removedRef.current
+    removed.set(row.sql, (removed.get(row.sql) ?? 0) + 1)
     setRows((prev) => prev.filter((x) => x.key !== row.key))
   }
 
@@ -300,7 +305,7 @@ function SubmitTab({ onSubmitted }: SubmitProps) {
       }
       form.resetFields()
       setRows([])
-      removedRef.current = new Set()
+      removedRef.current = new Map()
       setDbOptions([])
       onSubmitted()
     } catch (e) {
@@ -707,15 +712,21 @@ export default function ChangesPage() {
       showBatchResult(batchAction.mode === 'approve' ? '整批通过' : '整批回滚', res)
       void load()
     } catch (e) {
-      // 后端用的是独立 ctx，浏览器超时断开后语句仍会继续执行
+      // 后端用的是独立 ctx，浏览器超时 / 断网时语句仍会继续执行。
+      // 拦截器抛出的是普通 Error，只在「没有响应」时带 axios 的 code。
       const err = e as Error & { code?: string }
-      if (axios.isAxiosError(err) && (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT')) {
+      if (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' || err.code === 'ERR_NETWORK') {
+        // 关掉弹窗：里面的状态是打开时的旧值，留着 OK 按钮会让人再点一次
+        setBatchAction(null)
+        setComment('')
         Modal.warning({
-          title: '请求超时',
-          content: '等待后端执行结果超时，不代表没有执行。请刷新列表查看各工单的状态，不要立即重复提交。',
+          title: '没有得到执行结果',
+          content: '等待后端响应超时或网络已断开，不代表没有执行。请刷新列表查看各工单的状态，不要立即重复提交。',
         })
       } else {
         message.error(err.message)
+        // 后端拒绝了（多半是状态已变化）：重新拉取批次，让弹窗里的状态跟上
+        if (batchAction) setBatchAction({ ...batchAction })
       }
       void load()
     } finally {
