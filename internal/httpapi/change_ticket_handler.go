@@ -527,10 +527,15 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 	// 状态没记上时必须说出来：表里这张仍是 executing / executed（回滚占位还在），
 	// 响应里却报「已执行 / 已回滚」的话，DBA 看到就走了，之后有人再点一次，
 	// 语句会被重跑——对不幂等的回滚（SET v = v - 1、INSERT 回补）会改坏数据。
+	// 只说「没写进去」，不回 persistErr 原文（含 SQLSTATE 等内部细节），原文进审计与服务端日志。
 	note := errText
 	if persistErr != nil {
-		note = strings.TrimSpace(errText + "\n" + fmt.Sprintf(
-			"[结果未记上] 语句已在目标库执行，但工单状态写入失败（%v）。请刷新确认工单的当前状态，不要立即重试；重试会让语句再执行一次。", persistErr))
+		ran := "语句已在目标库执行"
+		if errText != "" {
+			ran = "语句已尝试执行（结果见上）"
+		}
+		note = strings.TrimSpace(errText + "\n"+fmt.Sprintf(
+			"[结果未记上] %s，但工单状态写入失败，表里的状态没有更新。请刷新确认工单的当前状态；在确认之前不要重试，重试会让语句再执行一次。", ran))
 	}
 	// 审计的 ctx 在这里才建：它的预算是「写一条审计」的，不是「等语句跑完」的。
 	// 建在 run 开头的话，语句一超过预算审计就必然写不进去，等于没修。
@@ -701,6 +706,12 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 			h.finishBatch(c, batchID, results, true, batchApproveStopped)
 			return
 		}
+		if o.body["persist_failed"] == true {
+			// 语句成功但状态没记上：表里这张仍是 executing，下一张一定会被顺序约束
+			// 拦下并显示成「工单已被处理」——那是在误导。在这里就停，把真实原因说清楚。
+			h.finishBatch(c, batchID, results, true, batchPersistStopped)
+			return
+		}
 	}
 	h.finishBatch(c, batchID, results, false, "")
 }
@@ -762,6 +773,12 @@ func (h *ChangeTicketHandler) RollbackBatch(c *gin.Context) {
 			h.finishBatch(c, batchID, results, true, batchRollbackStopped)
 			return
 		}
+		if o.body["persist_failed"] == true {
+			// 同 ApproveBatch：表里这张仍是 executed，序号更小的一定回滚不了，
+			// 与其让它在下一轮以「工单已被处理」停下，不如在这里说明真实原因。
+			h.finishBatch(c, batchID, results, true, batchPersistStopped)
+			return
+		}
 	}
 	h.finishBatch(c, batchID, results, false, "")
 }
@@ -796,6 +813,9 @@ func (h *ChangeTicketHandler) stopItem(t model.ChangeTicket, what string, err er
 const (
 	batchApproveStopped  = "中途已停止：后面的工单未执行。已生效的改动可整批回滚，未执行的可撤销后修正语句重新提交"
 	batchRollbackStopped = "中途已停止：序号更小的工单尚未回滚，修正原因后可再次整批回滚（已回滚的会跳过）"
+	// 语句已经在目标库跑过、工单状态却没写进去：后面的一定过不了顺序约束，
+	// 而且这张在状态上还是「未完成」，再点一次会让语句重跑。
+	batchPersistStopped = "中途已停止：有一张工单的语句已经执行，但结果没有记上。请先刷新确认它的状态，不要立即重试（重试会让语句再执行一次）；其余工单未处理"
 )
 
 // finishBatch 写批次的统一响应。results 里的顺序：通过按 seq 升序，回滚按 seq 降序。

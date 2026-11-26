@@ -149,7 +149,11 @@ func (m *memTickets) transition(id int64, from, to model.ChangeTicketStatus, mut
 	return nil
 }
 
-func (m *memTickets) Approve(_ context.Context, id, reviewerID int64, comment string) error {
+func (m *memTickets) Approve(ctx context.Context, id, reviewerID int64, comment string) error {
+	// 与真实 store 一样检查 ctx：过期的 ctx 下审批必须失败（见 ApproveBatchApproveCtxPerTicket）
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return m.transition(id, model.TicketPending, model.TicketApproved, func(t *model.ChangeTicket) {
 		t.ReviewerID, t.ReviewComment = &reviewerID, comment
 	})
@@ -764,20 +768,23 @@ func TestChangeTicket_RollbackBatchAfterPersistFailure(t *testing.T) {
 	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
 	f.tickets.rollbackErr = nil
 	results := body["results"].([]any)
-	if code != http.StatusOK || len(results) != 2 || results[0].(map[string]any)["status"] != string(model.TicketRolledBack) {
+	if code != http.StatusOK || len(results) != 1 || results[0].(map[string]any)["status"] != string(model.TicketRolledBack) {
 		t.Fatalf("rollback status = %d, body = %v", code, body)
 	}
 	// 响应必须明说「结果没记上」，不能只报 rolled_back 让人以为已经撤干净
 	if row := results[0].(map[string]any); row["persist_failed"] != true || !strings.Contains(row["error"].(string), "结果未记上") {
 		t.Fatalf("persist failure must be surfaced: %v", row)
 	}
-	// 语句确实在目标库上跑过，只是状态没记上：表里第 2 张仍是 executed，
-	// 于是同一轮里第 1 张被逆序约束拦下（后序「仍生效」），批次停在这里
+	// 语句确实在目标库上跑过，只是状态没记上：批次在这里就停，并说明真实原因
+	// （表里第 2 张仍是 executed，序号更小的那张此刻回滚不了）
 	f.tickets.mu.Lock()
 	st := f.tickets.items[ids[1]].Status
 	f.tickets.mu.Unlock()
 	if body["stopped"] != true || len(f.stub.got) != 3 || st != model.TicketExecuted {
 		t.Fatalf("executed = %v, seq 2 status = %s, stopped = %v", f.stub.got, st, body["stopped"])
+	}
+	if msg := body["message"].(string); !strings.Contains(msg, "结果没有记上") || strings.Contains(msg, "序号更小") {
+		t.Fatalf("stop message must state the real cause, got %q", msg)
 	}
 
 	// 再点：第 2 张重新占位并回滚，第 1 张接着回滚
@@ -859,6 +866,33 @@ func TestChangeTicket_ApproveBatchApproveCtxPerTicket(t *testing.T) {
 	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{"comment":"可以"}`)
 	if code != http.StatusOK || body["stopped"] != false || len(f.stub.got) != 2 {
 		t.Fatalf("status = %d, body = %v, executed = %v", code, body, f.stub.got)
+	}
+}
+
+// 整批通过时某张「语句成功、状态没记上」：批次在这一张就停并说明真实原因，
+// 不再往下走（下一张一定会被顺序约束拦下，显示成「工单已被处理」）。
+func TestChangeTicket_ApproveBatchStopsOnPersistFailure(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	f.tickets.execErr = errors.New("pq: the database system is shutting down")
+	defer func() { f.tickets.execErr = nil }()
+
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	results := body["results"].([]any)
+	if code != http.StatusOK || body["stopped"] != true || len(results) != 1 || len(f.stub.got) != 1 {
+		t.Fatalf("status = %d, body = %v, executed = %v", code, body, f.stub.got)
+	}
+	row := results[0].(map[string]any)
+	if row["persist_failed"] != true || row["error"].(string) == "" {
+		t.Fatalf("row = %v", row)
+	}
+	if !strings.Contains(body["message"].(string), "结果没有记上") {
+		t.Fatalf("message = %q", body["message"])
+	}
+	// 第 2 张没被碰
+	if f.tickets.items[ids[1]].Status != model.TicketPending {
+		t.Fatalf("seq 2 must stay pending, got %s", f.tickets.items[ids[1]].Status)
 	}
 }
 
