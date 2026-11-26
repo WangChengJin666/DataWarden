@@ -55,12 +55,18 @@ function unquote(raw: string): string {
  *
  * 等长是关键：替换后所有下标仍与原文一致，补全范围（from）才不会错位。
  * 不去掉的话，注释里的 `from` 或字符串里的 `t.` 会污染解析结果。
+ *
+ * `identifiers` 为 true 时连 `"…"` 与 `` `…` `` 也遮掉（见 maskStrings）；
+ * 默认保留它们，因为补全要把 `FROM "AppUser" u` 当成表引用来解析。
  */
-export function maskLiterals(sql: string): string {
+export function maskLiterals(sql: string, opts: { identifiers?: boolean } = {}): string {
   let out = ''
   let i = 0
   const n = sql.length
   const blank = (s: string) => s.replace(/[^\n]/g, ' ')
+  // 三种引号的转义规则一致：双写转义；MySQL 的单引号串另认反斜杠。
+  // 反斜杠只在 identifiers 模式下认——补全那条路径一直不认它，这里不改它的行为。
+  const isQuote = (ch: string) => ch === "'" || (opts.identifiers && (ch === '"' || ch === '`'))
 
   while (i < n) {
     const c = sql[i]
@@ -82,15 +88,15 @@ export function maskLiterals(sql: string): string {
       i = end
       continue
     }
-    // 字符串：'...' 与 $tag$...$tag$（PG 的美元引用）
-    if (c === "'") {
+    // 字符串 '...' 与 $tag$...$tag$（PG 的美元引用）；identifiers 模式下还有 "..." 与 `...`
+    if (isQuote(c)) {
       let j = i + 1
       while (j < n) {
-        if (sql[j] === "'" && sql[j + 1] === "'") {
+        if (opts.identifiers && c === "'" && sql[j] === '\\' && j + 1 < n) {
           j += 2
           continue
         }
-        if (sql[j] === "'") {
+        if (sql[j] === c) {
           j += 1
           break
         }
@@ -120,13 +126,16 @@ export function maskLiterals(sql: string): string {
 /**
  * 在 maskLiterals 的基础上，把 `"…"` 与 `` `…` `` 也遮掉。
  *
- * maskLiterals 故意保留这两段：补全要把 `FROM "AppUser" u` 当成表引用来解析。
+ * maskLiterals 默认保留这两段：补全要把 `FROM "AppUser" u` 当成表引用来解析。
  * 但工单的条数 / 拆分 / 关键字判断要与后端 changesvc.maskLiterals 对齐
  * （后端三种引号都遮），否则 PostgreSQL 的 `SET note = "a;b"` 会被前端当成两条，
  * 拆成两张残缺的工单提交上去。
+ *
+ * 走同一个扫描器而不是另写正则：引号成对、双写转义、`\'` 的判定只能有一份，
+ * 正则版会把 `"a"";"` 这类切错。
  */
 function maskStrings(sql: string): string {
-  return maskLiterals(sql).replace(/"[^"\n]*"|`[^`\n]*`/g, (s) => s.replace(/[^\n]/g, ' '))
+  return maskLiterals(sql, { identifiers: true })
 }
 
 /**

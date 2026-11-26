@@ -90,14 +90,22 @@ http.interceptors.response.use(
     // 503 + Retry-After 是本项目「等超管集合锁超时」的信号。
     // 后端返回的中文已经可以直接展示，这里保留后端文案。
     if (err.response?.status === 503) {
-      return Promise.reject(
-        new Error(err.response.data?.error || '账号管理操作繁忙，请稍后重试'),
-      )
+      return Promise.reject(withCode(new Error(err.response.data?.error || '账号管理操作繁忙，请稍后重试'), err))
     }
     const msg = err.response?.data?.error || err.message || '请求失败'
-    return Promise.reject(new Error(msg))
+    // 没有响应（超时 / 断网）时把 axios 的 code 带出去：调用方要区分「请求超时」
+    // 与「后端拒绝了」，前者的操作可能已经在服务端执行了。
+    return Promise.reject(withCode(new Error(msg), err))
   },
 )
+
+/** 把 axios 错误码（ECONNABORTED / ETIMEDOUT / ERR_NETWORK）挂到业务错误上。 */
+function withCode(e: Error, err: AxiosError): Error {
+  if (!err.response && err.code) {
+    ;(e as Error & { code?: string }).code = err.code
+  }
+  return e
+}
 
 export async function login(username: string, password: string): Promise<LoginResponse> {
   const { data } = await http.post<LoginResponse>('/login', { username, password })
