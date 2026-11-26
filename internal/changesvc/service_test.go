@@ -115,6 +115,27 @@ func TestDollarTag(t *testing.T) {
 	}
 }
 
+// MySQL 的 # 行注释：注释里的分号不能被当成语句分隔，否则
+// `UPDATE user SET status = 1 # active\nWHERE ...` 会被拆成不带 WHERE 的全表更新。
+// PG 的 #> / #>> 是操作符，不是注释。
+func TestHashLineComment(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{"UPDATE user SET status = 1 # only a; b\nWHERE active = 1", 1},
+		{"UPDATE t SET a = 1 # x\n;\nUPDATE t SET b = 2", 2},
+		{"SELECT data #> '{a;b}' FROM t; SELECT 1", 2},
+		{"SELECT '#' FROM t; SELECT 2", 2},
+		{"SELECT 1 # 未闭合到结尾; UPDATE t SET a = 1", 1},
+	}
+	for _, c := range cases {
+		if got := CountStatements(c.in); got != c.want {
+			t.Errorf("CountStatements(%q) = %d, want %d (masked: %q)", c.in, got, c.want, maskLiterals(c.in))
+		}
+	}
+}
+
 // 执行：语句原样交给 adapter，超时生效。
 func TestService_Execute(t *testing.T) {
 	s := &Service{Timeout: 50 * time.Millisecond}

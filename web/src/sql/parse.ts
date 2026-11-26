@@ -80,6 +80,17 @@ export function maskLiterals(sql: string, opts: { identifiers?: boolean } = {}):
       i = end
       continue
     }
+    // MySQL 的 `#` 行注释：只在 identifiers 模式（工单的条数 / 拆分）下认，补全路径行为不变。
+    // 不认的话 `UPDATE user SET status = 1 # active\nWHERE ...` 会被按分号拆成两条，
+    // 第 1 条在 MySQL 上是不带 WHERE 的全表更新——预览与实际执行不一致。
+    // PG 的 `#>` / `#>>` JSON 操作符不是注释，排除掉。
+    if (opts.identifiers && c === '#' && next !== '>') {
+      let end = sql.indexOf('\n', i)
+      if (end < 0) end = n
+      out += blank(sql.slice(i, end))
+      i = end
+      continue
+    }
     // 块注释
     if (c === '/' && next === '*') {
       let end = sql.indexOf('*/', i + 2)

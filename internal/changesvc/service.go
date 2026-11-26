@@ -124,7 +124,11 @@ func collapseSpaces(s string) string {
 //   - "..."                    —— PostgreSQL 标识符 / ANSI 字符串
 //   - `...`                    —— MySQL 标识符
 //   - $tag$...$tag$            —— PostgreSQL 美元引用，常用于函数体
-//   - -- 行注释、/* 块注释 */
+//   - -- 行注释、/* 块注释 */、# 行注释（MySQL）
+//
+// `#` 后面紧跟 `>` 的不算注释：PG 的 #> / #>> 是 JSON 操作符。PG 里独立的 `#`
+// 是几何操作符，极少见，按注释处理只会让同行后面的分号不被当作分隔——语句照样整条执行。
+// 前端 maskLiterals(sql, {identifiers:true}) 与这里同规则，改规则两边都要改。
 //
 // 未闭合的字面量视为延伸到结尾：宁可把后面的分号吞掉判成一条，
 // 也不能把一段没写完的字符串当成代码去数分号——前者只是提交后被数据库
@@ -145,6 +149,15 @@ func maskLiterals(sql string) string {
 		c := sql[i]
 		switch {
 		case c == '-' && i+1 < n && sql[i+1] == '-':
+			end := strings.IndexByte(sql[i:], '\n')
+			if end < 0 {
+				end = n
+			} else {
+				end += i
+			}
+			blank(i, end)
+			i = end
+		case c == '#' && (i+1 >= n || sql[i+1] != '>'):
 			end := strings.IndexByte(sql[i:], '\n')
 			if end < 0 {
 				end = n
