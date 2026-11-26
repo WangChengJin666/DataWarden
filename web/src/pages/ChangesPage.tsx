@@ -1176,13 +1176,18 @@ function noResponseWarning(label: string) {
             <SqlBlock title="变更语句" value={detail.sql_text} />
             <SqlBlock title="回滚语句" value={detail.rollback_sql} />
             {detail.review_comment ? <p>审批意见：{detail.review_comment}</p> : null}
-            {/* 没有 executed_at 却有 exec_error：重置 / 重启恢复时后端留的话——这条可能已经执行过 */}
+            {/* 没有 executed_at 却有 exec_error：可能是「没连上目标库、一条都没执行」，
+                也可能是重置 / 重启恢复留下的「可能已经执行过」。按前缀区分。 */}
             {!detail.executed_at && detail.exec_error ? (
               <Alert
                 style={{ marginTop: 8 }}
-                type="warning"
+                type={detail.exec_error.startsWith('[没有执行]') ? 'error' : 'warning'}
                 showIcon
-                message="这张工单可能已经执行过"
+                message={
+                  detail.exec_error.startsWith('[没有执行]')
+                    ? '这条语句没有发出去（没连上目标库 / 选不到目标库）'
+                    : '这张工单可能已经执行过'
+                }
                 description={<pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{detail.exec_error}</pre>}
               />
             ) : null}

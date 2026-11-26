@@ -201,6 +201,8 @@ docs/superpowers/         # plans / specs，内部设计资料
   （原 ctx 多半已到期）；回滚占位不改变 status，复核还要同时满足「可回滚状态」且 `rollback_by == 本次操作人`。
   `BeginExecute` 另有进程内按工单占位 `execBusy`（`FinishExecute` 解除），单实例下保证复核到的
   占位只可能是自己的。handler 侧的复读（`takenRun` / `freshGet`）同样用独立 ctx。
+- **没连上目标库 ≠ 执行失败**：`adapter.ErrTargetDatabase`（MySQL 建连后显式 Ping、未填目标库）
+  由 `run` 翻成「[没有执行] 没能连上目标库」，不要落成普通 failed 让人去核实效果。
 - **落结果失败会重试一次**（`store.persistRetry`）：语句已经在目标库跑过，这是唯一还能挽回的一步，
   用全新的 Background ctx 再写一次；取消、状态不符、不存在不重试，两次都失败才算 `persist_failed`。
   重试发生在进程内占位的保护之下，中间插不进别人。
