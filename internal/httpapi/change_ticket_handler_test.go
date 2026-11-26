@@ -18,6 +18,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/auth"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/querysvc"
 	"github.com/opensourceprj/datawarden/internal/store"
 )
 
@@ -272,6 +273,8 @@ type changeStub struct {
 	affected int64
 	// failOn 非 nil 时，语句包含该子串即返回 execErr，用于模拟「第 N 条失败」。
 	failOn string
+	// delay 让每次执行阻塞一会儿，用来验证「预算不该在语句之前就开始算」。
+	delay time.Duration
 	got    []string
 }
 
@@ -295,6 +298,9 @@ func (s *changeStub) ProbeWrite(context.Context) error {
 
 func (s *changeStub) ExecInDatabase(_ context.Context, _, sql string) (int64, error) {
 	s.got = append(s.got, sql)
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
 	if s.failOn != "" && !strings.Contains(sql, s.failOn) {
 		return s.affected, nil
 	}
@@ -761,6 +767,10 @@ func TestChangeTicket_RollbackBatchAfterPersistFailure(t *testing.T) {
 	if code != http.StatusOK || len(results) != 2 || results[0].(map[string]any)["status"] != string(model.TicketRolledBack) {
 		t.Fatalf("rollback status = %d, body = %v", code, body)
 	}
+	// 响应必须明说「结果没记上」，不能只报 rolled_back 让人以为已经撤干净
+	if row := results[0].(map[string]any); row["persist_failed"] != true || !strings.Contains(row["error"].(string), "结果未记上") {
+		t.Fatalf("persist failure must be surfaced: %v", row)
+	}
 	// 语句确实在目标库上跑过，只是状态没记上：表里第 2 张仍是 executed，
 	// 于是同一轮里第 1 张被逆序约束拦下（后序「仍生效」），批次停在这里
 	f.tickets.mu.Lock()
@@ -783,13 +793,33 @@ func TestChangeTicket_RollbackBatchAfterPersistFailure(t *testing.T) {
 	}
 }
 
-// 客户端断连 / 超时后，语句执行与审计都要继续：审计不能挂在请求 ctx 上。
-// 直接调 run，给它一个 ctx 已取消的请求（审计用 mongo_testhelper_test.go 的 recordingAuditor）。
+// 客户端断连 / 超时后，语句执行与审计都要继续：审计不能挂在请求 ctx 上，
+// 也不能用「在 run 开头就启动」的预算——语句一跑长，审计就写不进去。
+// 直接调 run，给它一个 ctx 已取消的请求，并让语句耗时超过审计预算。
+type ctxCheckAuditor struct {
+	events []querysvc.AuditEvent
+	bad    int // 收到时 ctx 已经取消 / 过期的次数
+}
+
+func (a *ctxCheckAuditor) Record(ctx context.Context, e querysvc.AuditEvent) error {
+	if err := ctx.Err(); err != nil {
+		a.bad++
+		return err
+	}
+	a.events = append(a.events, e)
+	return nil
+}
+
 func TestChangeTicket_AuditSurvivesRequestCancel(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
-	rec := &recordingAuditor{}
+	rec := &ctxCheckAuditor{}
 	SetAuditor(rec)
 	t.Cleanup(func() { SetAuditor(nil) })
+	// 审计预算远小于语句耗时：如果 ctx 在 run 开头就建，到这里必然已过期
+	oldAudit, oldPersist := changeAuditTimeout, changePersistTimeout
+	changeAuditTimeout, changePersistTimeout = 50*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { changeAuditTimeout, changePersistTimeout = oldAudit, oldPersist })
+	f.stub.delay = 200 * time.Millisecond
 
 	id, _ := f.tickets.Create(context.Background(), &model.ChangeTicket{
 		UserID: 2, DatasourceID: 1, Database: "shop", Title: "改配置", Reason: "r",
@@ -810,9 +840,25 @@ func TestChangeTicket_AuditSurvivesRequestCancel(t *testing.T) {
 	if len(f.stub.got) != 1 {
 		t.Fatalf("statement must still run, got %v", f.stub.got)
 	}
-	if len(rec.events) != 1 || rec.events[0].Action != "change.execute" ||
-		rec.events[0].Detail["sql"] != tk.SQLText || rec.events[0].Detail["batch_id"] != "" {
-		t.Fatalf("audit events = %+v", rec.events)
+	if rec.bad != 0 || len(rec.events) != 1 || rec.events[0].Action != "change.execute" ||
+		rec.events[0].Detail["sql"] != tk.SQLText || rec.events[0].Detail["persist_failed"] != false {
+		t.Fatalf("audit: bad ctx = %d, events = %+v", rec.bad, rec.events)
+	}
+}
+
+// 整批通过的审批 ctx 每张各建一个：第 1 张语句跑得比审批预算长，后面的照样能批。
+func TestChangeTicket_ApproveBatchApproveCtxPerTicket(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	_, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	old := changeApproveTimeout
+	changeApproveTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { changeApproveTimeout = old })
+	f.stub.delay = 250 * time.Millisecond
+
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{"comment":"可以"}`)
+	if code != http.StatusOK || body["stopped"] != false || len(f.stub.got) != 2 {
+		t.Fatalf("status = %d, body = %v, executed = %v", code, body, f.stub.got)
 	}
 }
 

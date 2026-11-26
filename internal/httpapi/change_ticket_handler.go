@@ -206,8 +206,8 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
-	// 独立短超时：工单表只是一个 UPDATE，不该跟着语句等上几分钟
-	actx, acancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// 独立短超时：提交本身是同步的，但审计不该因为请求刚结束就写不进去
+	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
 	defer acancel()
 	sqlList := make([]string, 0, len(tickets))
 	for _, tk := range tickets {
@@ -299,11 +299,15 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		return
 	}
 
-	if err := h.Tickets.Approve(c.Request.Context(), id, uid, req.Comment); err != nil {
+	// 审批落库与审计用独立短超时 ctx：审批一落库，后面「通过即执行」用的是
+	// 独立 ctx，客户端此刻断开时变更照常执行，审批的审计不能因此丢掉。
+	bctx, bcancel := context.WithTimeout(context.Background(), changeApproveTimeout)
+	defer bcancel()
+	if err := h.Tickets.Approve(bctx, id, uid, req.Comment); err != nil {
 		writeChangeError(c, err)
 		return
 	}
-	auditEvent(c, uid, username, "change.approve", existing.DatasourceID, map[string]any{
+	auditEventCtx(bctx, c, uid, username, "change.approve", existing.DatasourceID, map[string]any{
 		"ticket_id": id,
 		"user_id":   existing.UserID,
 		"comment":   req.Comment,
@@ -440,13 +444,9 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 		return errRunNotConfigured
 	}
 
-// 执行不继承请求 ctx：审批人关页面不应中断一条正在跑的 DDL。
+	// 执行不继承请求 ctx：审批人关页面不应中断一条正在跑的 DDL。
 	ctx, cancel := context.WithTimeout(context.Background(), h.execTimeout())
 	defer cancel()
-	// 审计同理，不能挂在请求 ctx 上：客户端一超时，语句照常跑完、状态也落了库，
-	// 唯独这条已经在生产库生效的变更没有审计记录。
-	actx, acancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer acancel()
 
 	// 整个语句执行期按批次占位。放在占位 UPDATE 之前：先占到 UPDATE 再发现
 	// 批次被占，就得把已经改成 executing 的状态再改回去，没有干净的退路。
@@ -503,14 +503,16 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 	// 落库用独立的短超时 ctx，不与语句执行共用：语句跑满超时返回时
 	// 原 ctx 已过期，共用的话落库必然失败——执行路径还能靠 RecoverStuck 救回，
 	// 回滚路径则会卡在「已占位、未完成」上。
-	fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	fctx, fcancel := context.WithTimeout(context.Background(), changePersistTimeout)
 	defer fcancel()
+	var persistErr error
 	if rollback {
-		if err := h.Tickets.FinishRollback(fctx, t.ID, res.AffectedRows, errText); err != nil {
-			log.Printf("change ticket %d finish rollback: %v", t.ID, err)
-		}
-	} else if err := h.Tickets.FinishExecute(fctx, t.ID, res.AffectedRows, res.ElapsedMs, errText); err != nil {
-		log.Printf("change ticket %d finish execute: %v", t.ID, err)
+		persistErr = h.Tickets.FinishRollback(fctx, t.ID, res.AffectedRows, errText)
+	} else {
+		persistErr = h.Tickets.FinishExecute(fctx, t.ID, res.AffectedRows, res.ElapsedMs, errText)
+	}
+	if persistErr != nil {
+		log.Printf("change ticket %d finish %s: %v", t.ID, action, persistErr)
 	}
 
 	finalStatus := model.TicketExecuted
@@ -522,6 +524,18 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 	case errText != "":
 		finalStatus = model.TicketFailed
 	}
+	// 状态没记上时必须说出来：表里这张仍是 executing / executed（回滚占位还在），
+	// 响应里却报「已执行 / 已回滚」的话，DBA 看到就走了，之后有人再点一次，
+	// 语句会被重跑——对不幂等的回滚（SET v = v - 1、INSERT 回补）会改坏数据。
+	note := errText
+	if persistErr != nil {
+		note = strings.TrimSpace(errText + "\n" + fmt.Sprintf(
+			"[结果未记上] 语句已在目标库执行，但工单状态写入失败（%v）。请刷新确认工单的当前状态，不要立即重试；重试会让语句再执行一次。", persistErr))
+	}
+	// 审计的 ctx 在这里才建：它的预算是「写一条审计」的，不是「等语句跑完」的。
+	// 建在 run 开头的话，语句一超过预算审计就必然写不进去，等于没修。
+	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
+	defer acancel()
 	auditEventCtx(actx, c, uid, username, action, t.DatasourceID, map[string]any{
 		"ticket_id":     t.ID,
 		"batch_id":      t.BatchID,
@@ -529,15 +543,32 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 		"affected_rows": res.AffectedRows,
 		"elapsed_ms":    res.ElapsedMs,
 		"error":         errText,
+		"persist_failed": persistErr != nil,
+		"persist_error":  errString(persistErr),
 	})
 	return runOutcome{body: gin.H{
-		"ticket_id":     t.ID,
-		"seq":           t.Seq,
-		"status":        finalStatus,
-		"affected_rows": res.AffectedRows,
-		"elapsed_ms":    res.ElapsedMs,
-		"error":         errText,
+		"ticket_id":      t.ID,
+		"seq":            t.Seq,
+		"status":         finalStatus,
+		"affected_rows":  res.AffectedRows,
+		"elapsed_ms":     res.ElapsedMs,
+		"error":          note,
+		"persist_failed": persistErr != nil,
 	}}
+}
+
+// 落库与审计各自独立的短超时。做成变量是为了能在测试里调小。
+var (
+	changePersistTimeout = 30 * time.Second
+	changeAuditTimeout   = 10 * time.Second
+	changeApproveTimeout = 30 * time.Second
+)
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // ListBatch 返回一个批次的全部工单（按执行顺序）。
@@ -619,8 +650,8 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 	// 客户端超时 / 关页面是预期内的事。挂着请求 ctx 的话，当前这张跑完后
 	// 下一张的 Approve 会因 ctx 取消而失败，批次在无人接收响应的情况下停住，
 	// 结果行里还写着「请稍后重试」这种与真实原因无关的话。
-	bctx, bcancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer bcancel()
+	// ctx 每张各建一个：预算是「写一次审批」的，整批共用一个的话，
+	// 第 1 张语句跑超过预算，后面的就全都批不了了。
 
 	results := make([]gin.H, 0, len(items))
 	for i := range items {
@@ -633,14 +664,19 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 		case model.TicketApproved:
 			// 审批过但没执行成功（如进程崩溃后被 RecoverStuck 推回）：直接执行。
 		case model.TicketPending:
-			if err := h.Tickets.Approve(bctx, t.ID, uid, req.Comment); err != nil {
+			bctx, bcancel := context.WithTimeout(context.Background(), changeApproveTimeout)
+			err := h.Tickets.Approve(bctx, t.ID, uid, req.Comment)
+			if err == nil {
+				auditEventCtx(bctx, c, uid, username, "change.approve", t.DatasourceID, map[string]any{
+					"ticket_id": t.ID, "batch_id": batchID, "user_id": t.UserID, "comment": req.Comment,
+				})
+			}
+			bcancel()
+			if err != nil {
 				results = append(results, h.stopItem(t, "审批失败", err))
 				h.finishBatch(c, batchID, results, true, batchApproveStopped)
 				return
 			}
-			auditEventCtx(bctx, c, uid, username, "change.approve", t.DatasourceID, map[string]any{
-				"ticket_id": t.ID, "batch_id": batchID, "user_id": t.UserID, "comment": req.Comment,
-			})
 			t.Status = model.TicketApproved
 		default:
 			// rejected / canceled / failed / rolled_back / rollback_failed / executing：
