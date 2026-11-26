@@ -23,6 +23,11 @@ type Config struct {
 	// 只在启动和「审批通过」两个时刻重建的话，一条过期授权会一直生效到下次重启，
 	// 这是真实的越权窗口。所以必须定时把数据库现状刷回内存。
 	AuthzRefreshSec int
+	// ChangeExecTimeoutSec 是数据更新工单单条语句的执行上限（秒）。
+	//
+	// 默认 300：给一张大表加索引、批量改历史数据都是正常工单，
+	// 查询那套 30 秒会让它们全部失败。
+	ChangeExecTimeoutSec int
 }
 
 // Load 从 getenv 读取配置。getenv 可注入，便于测试。
@@ -35,6 +40,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		RedisScanMaxKeys: orDefaultInt(getenv("REDIS_SCAN_MAX_KEYS"), 200),
 		QueryRowLimit:    orDefaultInt(getenv("QUERY_ROW_LIMIT"), 500),
 		AuthzRefreshSec:  orDefaultInt(getenv("AUTHZ_REFRESH_SEC"), 60),
+		ChangeExecTimeoutSec: orDefaultInt(getenv("CHANGE_EXEC_TIMEOUT_SEC"), 300),
 	}
 
 	if cfg.DatabaseURL == "" {

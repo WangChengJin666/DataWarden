@@ -194,6 +194,10 @@ var publicFieldNames = map[string]struct{}{
 	// old_password / new_password 是自己改密码的字段。只把字段名放进白名单，
 	// 值永远不会出现在提示里——writeBindError 只输出名字。
 	"old_password": {}, "new_password": {},
+	// 数据更新工单。SQL 正文（sql_text / rollback_sql）只露字段名，
+	// 值不会进提示——不过值本来就是用户自己写的，这里只是保持「只报名字」的统一做法。
+	"datasource_id": {}, "database": {}, "title": {}, "reason": {},
+	"sql_text": {}, "rollback_sql": {},
 }
 
 // isPublicField 判断该 JSON 字段名是否允许出现在响应里。
@@ -212,6 +216,7 @@ func publicFieldName(structField string) (string, bool) {
 		reflect.TypeOf(updateUserReq{}),
 		reflect.TypeOf(groupReq{}),
 		reflect.TypeOf(changeOwnPasswordReq{}),
+		reflect.TypeOf(createChangeTicketReq{}),
 	}
 	for _, t := range types {
 		f, ok := t.FieldByName(structField)

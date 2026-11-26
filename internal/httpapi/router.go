@@ -16,6 +16,8 @@ type Deps struct {
 	Export *ExportHandler
 	GrantReq    *GrantRequestHandler
 	Grant       *GrantHandler
+	// Change 处理数据更新工单：提交、审批（通过即自动执行）、回滚
+	Change      *ChangeTicketHandler
 	Metadata    *MetadataHandler
 	Redis       *RedisHandler
 	// Group / User 是账号管理（组与用户），仅 superadmin 可用
@@ -90,6 +92,19 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.POST("/grant/requests/:id/approve", d.GrantReq.Approve)
 			authed.POST("/grant/requests/:id/reject", d.GrantReq.Reject)
 			authed.POST("/grant/requests/:id/cancel", d.GrantReq.Cancel)
+		}
+
+		// 数据更新工单：所有角色都能提交与看自己的；审批 / 执行 / 回滚在 handler 内限 DBA
+		if d.Change != nil {
+			authed.POST("/change-tickets", d.Change.Create)
+			// /mine 必须写在任何 /:id 形态的路由之前（当前没有 GET /:id，提前说明以免后人加错位置）
+			authed.GET("/change-tickets/mine", d.Change.ListMine)
+			authed.GET("/change-tickets", d.Change.List)
+			authed.POST("/change-tickets/:id/approve", d.Change.Approve)
+			authed.POST("/change-tickets/:id/reject", d.Change.Reject)
+			authed.POST("/change-tickets/:id/cancel", d.Change.Cancel)
+			authed.POST("/change-tickets/:id/execute", d.Change.Execute)
+			authed.POST("/change-tickets/:id/rollback", d.Change.Rollback)
 		}
 
 		// 已生效授权的查看与回收（仅 DBA / superadmin）

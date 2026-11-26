@@ -15,6 +15,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/audit"
 	"github.com/opensourceprj/datawarden/internal/auth"
 	"github.com/opensourceprj/datawarden/internal/authz"
+	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/config"
 	"github.com/opensourceprj/datawarden/internal/db"
 	"github.com/opensourceprj/datawarden/internal/httpapi"
@@ -58,6 +59,15 @@ func main() {
 	groupStore := store.NewGroupStore(pool)
 	auditLogger := audit.NewLogger(pool)
 	issuer := auth.NewTokenIssuer(cfg.JWTSecret, 12*time.Hour)
+
+	// 上次进程若在执行工单途中崩溃，工单会停在 executing。此刻不可能还有
+	// 执行者在跑（单实例），把它们推回 approved，DBA 可以决定要不要重试。
+	ticketStore := store.NewChangeTicketStore(pool)
+	if n, err := ticketStore.RecoverStuck(ctx); err != nil {
+		log.Printf("recover stuck change tickets: %v", err)
+	} else if n > 0 {
+		log.Printf("recovered %d change ticket(s) stuck in executing", n)
+	}
 
 	enforcer, err := authz.NewEnforcer()
 	if err != nil {
@@ -144,6 +154,15 @@ func main() {
 			OnApprove: func(ctx context.Context, g *model.Grant) {
 				refreshAuthz(ctx)
 			},
+		},
+		Change: &httpapi.ChangeTicketHandler{
+			Tickets:  ticketStore,
+			Datasrc:  dsStore,
+			Factory:  makeAdapterFactory(ctx, dsStore),
+			Service:  &changesvc.Service{Timeout: time.Duration(cfg.ChangeExecTimeoutSec) * time.Second},
+			Enforcer: enforcer,
+			// 审批人在请求里等执行结果；上限略大于语句超时，给落库留余量
+			ExecTimeout: time.Duration(cfg.ChangeExecTimeoutSec)*time.Second + 30*time.Second,
 		},
 		Grant: &httpapi.GrantHandler{
 			Store: grantStore,
