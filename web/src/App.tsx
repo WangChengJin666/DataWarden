@@ -3,6 +3,7 @@ import AppLayout from './AppLayout'
 import LoginPage from './pages/LoginPage'
 import QueryPage from './pages/QueryPage'
 import ApplyPage from './pages/ApplyPage'
+import ChangesPage from './pages/ChangesPage'
 import DatasourcePage from './pages/DatasourcePage'
 import ReviewPage from './pages/ReviewPage'
 import GrantsPage from './pages/GrantsPage'
@@ -54,6 +55,8 @@ export default function App() {
         <Route index element={<Navigate to="/query" replace />} />
         <Route path="query" element={<QueryPage />} />
         <Route path="apply" element={<ApplyPage />} />
+        {/* 数据变更：所有角色都能提交与看自己的工单，审批 / 回滚入口只对 DBA 显示 */}
+        <Route path="changes" element={<ChangesPage />} />
         <Route
           path="datasources"
           element={

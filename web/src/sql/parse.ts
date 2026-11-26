@@ -118,6 +118,41 @@ export function maskLiterals(sql: string): string {
 }
 
 /**
+ * 统计 SQL 里的语句条数：字符串与注释里的分号不算，末尾多余的分号也不算。
+ *
+ * 数据更新工单只允许一条语句，提交前用它实时提示；后端会用同一套规则
+ * 再判一次（changesvc.CountStatements），这里是展示层的提前提醒。
+ */
+export function countStatements(sql: string): number {
+  return maskLiterals(sql)
+    .split(';')
+    .filter((part) => part.trim() !== '').length
+}
+
+/**
+ * 判断一条 UPDATE / DELETE 语句是否带 WHERE 条件。
+ *
+ * 只看代码部分（已遮掉字符串与注释），避免 `SET note = 'no where'` 被误判。
+ * 工单页用它给出红字提醒：没有 WHERE 的更新会作用于整张表。
+ */
+export function isUnconditionalWrite(sql: string): boolean {
+  const masked = maskLiterals(sql).trim()
+  if (!/^(UPDATE|DELETE)\b/i.test(masked)) return false
+  return !/\bWHERE\b/i.test(masked)
+}
+
+/**
+ * 判断语句是否以某个关键字开头（关键字之间允许任意空白，且后面不能紧跟标识符字符）。
+ *
+ * `DROP\n  TABLE` 与 `DROP TABLE` 同等对待；表名 `DROP_TABLES` 不会命中 `DROP TABLE`。
+ */
+export function startsWithKeyword(sql: string, keyword: string): boolean {
+  const masked = maskLiterals(sql).trim()
+  const re = new RegExp('^' + keyword.replace(/\s+/g, '\\s+') + '(?![A-Za-z0-9_])', 'i')
+  return re.test(masked)
+}
+
+/**
  * FROM / JOIN 后面的表引用。
  *
  * 匹配形态（`t1` 为库或表名）：

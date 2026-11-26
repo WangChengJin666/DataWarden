@@ -2,6 +2,8 @@ import axios, { AxiosError } from 'axios'
 import { message } from 'antd'
 import type {
   ApplyableDatasource,
+  ChangeTicket,
+  ChangeTicketResult,
   Datasource,
   DatasourceBrief,
   DatasourceInput,
@@ -565,4 +567,82 @@ export async function changeOwnPassword(oldPassword: string, newPassword: string
  */
 export async function deleteUser(id: number): Promise<void> {
   await http.delete(`/users/${id}`)
+}
+
+
+// ---------- 数据更新工单 ----------
+
+/** 执行类请求的超时：审批通过会在请求内同步等语句执行完，回滚同理。 */
+const CHANGE_TICKET_HTTP_TIMEOUT_MS = 10 * 60 * 1000
+
+/**
+ * 提交数据更新工单。
+ *
+ * 一张工单只能一条语句，回滚语句必填。后端会先校验语句形态、再确认
+ * 数据源账号有写权限，任何一步不过都会以 400 拒绝并把原因放在 error 里。
+ */
+export async function createChangeTicket(payload: {
+  datasource_id: number
+  database: string
+  title: string
+  reason: string
+  sql_text: string
+  rollback_sql: string
+}): Promise<number> {
+  const { data } = await http.post<{ id: number }>('/change-tickets', payload)
+  return data.id
+}
+
+export async function listMyChangeTickets(): Promise<ChangeTicket[]> {
+  const { data } = await http.get<{ items: ChangeTicket[] }>('/change-tickets/mine')
+  return data.items ?? []
+}
+
+/** DBA 按状态查看工单。status 为空表示全部。 */
+export async function listChangeTickets(status = 'pending'): Promise<ChangeTicket[]> {
+  const { data } = await http.get<{ items: ChangeTicket[] }>('/change-tickets', {
+    params: { status },
+  })
+  return data.items ?? []
+}
+
+/**
+ * 审批通过。通过即自动执行，返回的是**执行后**的状态：
+ * status 可能是 executed，也可能是 failed（error 里是目标库的报错原文）。
+ * 改表结构可能跑很久，这个请求会一直等到语句执行结束。
+ */
+export async function approveChangeTicket(
+  id: number,
+  comment: string,
+): Promise<ChangeTicketResult> {
+  // 默认 60 秒超时装不下一条大表 DDL：后端上限是 CHANGE_EXEC_TIMEOUT_SEC（默认 300 秒），
+  // 这里给 10 分钟，宁可多等也不能在前端先放弃——放弃之后语句仍在目标库跑着。
+  const { data } = await http.post<ChangeTicketResult>(`/change-tickets/${id}/approve`, { comment }, {
+    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS,
+  })
+  return data
+}
+
+export async function rejectChangeTicket(id: number, comment: string): Promise<void> {
+  await http.post(`/change-tickets/${id}/reject`, { comment })
+}
+
+export async function cancelChangeTicket(id: number): Promise<void> {
+  await http.post(`/change-tickets/${id}/cancel`)
+}
+
+/** 手动执行一张 approved 的工单（正常流程用不到，审批通过即自动执行）。 */
+export async function executeChangeTicket(id: number): Promise<ChangeTicketResult> {
+  const { data } = await http.post<ChangeTicketResult>(`/change-tickets/${id}/execute`, undefined, {
+    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS,
+  })
+  return data
+}
+
+/** 回滚。仅 DBA / 超管，工单必须是 executed，且只能回滚一次。 */
+export async function rollbackChangeTicket(id: number): Promise<ChangeTicketResult> {
+  const { data } = await http.post<ChangeTicketResult>(`/change-tickets/${id}/rollback`, undefined, {
+    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS,
+  })
+  return data
 }

@@ -163,6 +163,60 @@ export interface GrantRequest {
   created_at: string
 }
 
+/** 数据更新工单的状态。 */
+export type ChangeTicketStatus =
+  | 'pending'
+  | 'approved'
+  | 'executing'
+  | 'executed'
+  | 'failed'
+  | 'rolled_back'
+  | 'rollback_failed'
+  | 'rejected'
+  | 'canceled'
+
+/**
+ * 数据更新工单：审批通过后自动执行的一条变更语句。
+ *
+ * 一张工单一条语句；回滚语句由申请人填写，执行成功后 DBA 可以直接回滚（不走审批，仅一次）。
+ */
+export interface ChangeTicket {
+  id: number
+  user_id: number
+  username?: string
+  datasource_id: number
+  datasource_name?: string
+  /** 目标库。MySQL 是库名；PostgreSQL 是 schema。 */
+  database: string
+  title: string
+  reason: string
+  sql_text: string
+  rollback_sql: string
+  status: ChangeTicketStatus
+  reviewer_id?: number
+  review_comment: string
+  reviewed_at?: string
+  executed_at?: string
+  exec_elapsed_ms: number
+  affected_rows: number
+  /** 执行失败的原文。后端保留目标库的报错信息，便于排错。 */
+  exec_error?: string
+  rollback_at?: string
+  rollback_by?: number
+  rollback_affected_rows: number
+  rollback_error?: string
+  created_at: string
+}
+
+/** 审批 / 执行 / 回滚接口的返回：操作之后工单的最终状态。 */
+export interface ChangeTicketResult {
+  ticket_id: number
+  status: ChangeTicketStatus
+  affected_rows: number
+  elapsed_ms: number
+  error?: string
+}
+
 export interface QueryResult {
   columns: string[]
   rows: unknown[][]

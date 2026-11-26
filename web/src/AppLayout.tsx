@@ -4,6 +4,7 @@ import type { MenuProps } from 'antd'
 import {
   DatabaseOutlined,
   FileProtectOutlined,
+  FormOutlined,
   KeyOutlined,
   LogoutOutlined,
   SearchOutlined,
@@ -49,6 +50,9 @@ export default function AppLayout() {
     const base: MenuProps['items'] = [
       { key: '/query', icon: <SearchOutlined />, label: <Link to="/query">数据查询</Link> },
       { key: '/apply', icon: <FileProtectOutlined />, label: <Link to="/apply">申请授权</Link> },
+      // 数据变更对所有角色开放：开发者在这里提工单、看自己工单的执行结果；
+      // 审批与回滚的入口在同一个页面里，只对 DBA / 超管显示。
+      { key: '/changes', icon: <FormOutlined />, label: <Link to="/changes">数据变更</Link> },
     ]
     if (isDBA) {
       base.push(
