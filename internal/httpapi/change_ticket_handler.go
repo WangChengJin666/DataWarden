@@ -453,16 +453,25 @@ func (h *ChangeTicketHandler) Recover(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// 先读一次：审计要记在数据源上（与 SkipRollback 一致），并且能区分「不存在」与「状态不对」。
+	dsID, batchID := int64(0), ""
+	if cur, gerr := h.freshGet(id); gerr == nil {
+		dsID, batchID = cur.DatasourceID, cur.BatchID
+	} else if errors.Is(gerr, store.ErrTicketNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "工单不存在"})
+		return
+	}
 	done, err := h.Tickets.RecoverOne(c.Request.Context(), id)
 	if err != nil {
 		writeChangeStoreError(c, err)
 		return
 	}
 	if !done {
+		// 与 store 一致：本进程有人在执行它时不推回——这句不能说成「状态不对」。
 		c.JSON(http.StatusConflict, gin.H{"error": "工单当前不在「执行中」，或正在被执行，请刷新后查看"})
 		return
 	}
-	auditEvent(c, uid, username, "change.recover", 0, map[string]any{"ticket_id": id})
+	auditEvent(c, uid, username, "change.recover", dsID, map[string]any{"ticket_id": id, "batch_id": batchID})
 	c.JSON(http.StatusOK, gin.H{"ticket_id": id, "status": model.TicketApproved})
 }
 
@@ -490,6 +499,11 @@ func (h *ChangeTicketHandler) SkipRollback(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "标记无需回滚必须填写核实说明（到目标库查了什么、为什么确认没有生效）"})
 		return
 	}
+	// 它会被持久化进 rollback_error 并在列表 / 详情里展示，与变更原因同口径限长。
+	if len([]rune(req.Comment)) > 2000 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "核实说明不超过 2000 字"})
+		return
+	}
 	existing, err := h.Tickets.Get(c.Request.Context(), id)
 	if err != nil {
 		writeChangeStoreError(c, err)
@@ -503,6 +517,14 @@ func (h *ChangeTicketHandler) SkipRollback(c *gin.Context) {
 			return
 		}
 		defer h.Tickets.UnlockBatch(existing.BatchID)
+		// 取到锁之后再读一次：锁之前读到的状态可能已经被上一轮操作改掉了，
+		// 而这次写的是「前向没生效」这种定性结论，不能建立在旧快照上。
+		if cur, gerr := h.freshGet(id); gerr == nil {
+			if !skipRollbackAllowed(cur) {
+				c.JSON(http.StatusConflict, gin.H{"error": "只有「执行失败且结果未定」或「回滚失败」且前向结果未定的工单可以标记无需回滚，请刷新后查看"})
+				return
+			}
+		}
 	}
 	if err := h.Tickets.SkipRollback(c.Request.Context(), id, uid, req.Comment); err != nil {
 		if errors.Is(err, store.ErrTicketState) {
@@ -516,6 +538,13 @@ func (h *ChangeTicketHandler) SkipRollback(c *gin.Context) {
 		"ticket_id": id, "batch_id": existing.BatchID, "comment": req.Comment,
 	})
 	c.JSON(http.StatusOK, gin.H{"ticket_id": id, "status": model.TicketRolledBack})
+}
+
+// skipRollbackAllowed 与 store.SkipRollback 的 WHERE 同口径：只有「前向结果未定」
+// 的 failed / rollback_failed 能被标记成无需回滚。handler 先判一次是为了给出
+// 可读的理由（store 那边只回 ErrTicketState）。
+func skipRollbackAllowed(t *model.ChangeTicket) bool {
+	return t.ExecUnknown && (t.Status == model.TicketFailed || t.Status == model.TicketRollbackFailed)
 }
 
 // runOutcome 是单张工单执行 / 回滚的结果。
@@ -666,17 +695,28 @@ func (h *ChangeTicketHandler) run(c *gin.Context, uid int64, username string, t 
 	ad, adErr := h.Factory(t.DatasourceID)
 	var res changesvc.Result
 	var execErr error
+	// notStarted：没能连上目标库（建 adapter 失败，或 MySQL 的 USE 目标库失败），
+	// 语句一条都没发出去。它与「语句跑了但报错」对外必须说清楚——
+	// 后者才是批准人要去核实效果的那种。
+	notStarted := adErr != nil
 	if adErr != nil {
 		execErr = adErr
 	} else {
 		defer ad.Close()
 		res, execErr = h.Service.Execute(ctx, ad, t.Database, sqlText)
+		if execErr != nil && !res.OutcomeUnknown && errors.Is(execErr, adapter.ErrTargetDatabase) {
+			notStarted = true
+		}
 	}
 
 	unknown := execErr != nil && res.OutcomeUnknown
 	errText := ""
 	if execErr != nil {
 		errText = execErr.Error()
+		if notStarted {
+			// 没连上目标库：一条语句都没发出去，不能笼统地说「执行失败」让人去核实效果。
+			errText = fmt.Sprintf("[没有执行] 没能连上目标库，语句没有发出去。请检查数据源配置与目标库是否存在。\n%s", errText)
+		}
 		if unknown {
 			// 没拿到目标库的结果：不能报成普通的「执行失败」。普通的失败一定没生效，
 			// 而这里改动可能已经落库（MySQL 的 DDL 会隐式提交），工单会记成 failed 但
@@ -873,6 +913,12 @@ func (h *ChangeTicketHandler) ApproveBatch(c *gin.Context) {
 	results := make([]gin.H, 0, len(items))
 	for i := range items {
 		t := items[i]
+		// 每张执行前重读一次（独立 ctx）：落结果没记上时表里会停在 executing，
+		// 而这里必须按**表里的真实状态**决定跳不跳过——跳过已执行的很正常，
+		// 跳过「其实没记上、可能已经生效」的那张就是把真正的问题藏起来。
+		if cur, gerr := h.freshGet(t.ID); gerr == nil {
+			t = *cur
+		}
 		switch t.Status {
 		case model.TicketExecuted:
 			// 已执行过（上次整批通过中途失败后再点）：跳过，不重复执行。
@@ -1016,9 +1062,15 @@ func (h *ChangeTicketHandler) RollbackBatch(c *gin.Context) {
 			h.finishBatch(c, batchID, results, true, batchRollbackPersistStopped)
 			return
 		}
+		if o.body["rollback_unknown"] == true {
+			// 回滚语句超时、结果未定：这不是「回滚语句不适用」，不能引导去点「无需回滚」——
+			// 撤回可能已经生效，标成「无需回滚」会把真实结果盖掉。
+			h.finishBatch(c, batchID, results, true, batchRollbackUnknown)
+			return
+		}
 		if o.body["status"] != model.TicketRolledBack {
 			// 回滚语句本身跑不通：分两种原因，提示不同。
-			if t.ExecUnknown {
+			if t.ExecUnknown && o.body["persist_failed"] != true {
 				// 这张的前向语句结果未定。多半是它其实没生效（超时发生在锁等待阶段），
 				// 回滚语句要删的东西根本不存在——再试多少次都一样，后序却卡在这里撤不掉。
 				h.finishBatch(c, batchID, results, true, batchRollbackNotApplicable)
@@ -1068,6 +1120,8 @@ const (
 	// 而且再点一次会让语句重跑。两条路径停下来的样子不同，分开说。
 	batchPersistStopped = "中途已停止：有一张工单的语句已尝试执行，但结果没有记上，它当前显示为「执行中」。在它的状态落定之前，整批通过与整批回滚都不会继续；其余工单未处理。" +
 		"可用「重置为待执行」放回后先到目标库核实，不要直接重试（重试会让语句再执行一次）"
+	batchRollbackUnknown = "中途已停止：有一张工单的回滚语句执行超时，没有拿到目标库的结果——撤回可能已经生效，也可能没有。" +
+		"请先到目标库核实，再决定是否继续回滚；不要把它标成「无需回滚」，那会盖掉真实结果"
 	batchRollbackPersistStopped = "中途已停止：有一张工单的回滚语句已尝试执行，但结果没有记上，它当前仍显示为「已执行」。它落定之前其余的都撤不了；其余工单未处理。" +
 		"请先刷新确认它的状态，不要立即重试（重试会让回滚语句再执行一次）"
 )

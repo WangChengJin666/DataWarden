@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -33,6 +34,10 @@ type memTickets struct {
 	// beginErr / getErr 非 nil 时模拟平台库在「占位」/「读取」这一步故障
 	beginErr, getErr error
 	batchBusy        map[string]struct{}
+	// failOnce 非 nil 时，落结果的第一次调用失败、第二次成功（模拟 store 的 persistRetry）。
+	// 用它验证「重试成功就不该报 persist_failed」。
+	failOnce    error
+	finishCalls int
 }
 
 func newMemTickets() *memTickets {
@@ -212,7 +217,15 @@ func (m *memTickets) BeginExecute(_ context.Context, id int64) (bool, error) {
 	return err == nil, err
 }
 
-func (m *memTickets) FinishExecute(_ context.Context, id int64, affected int64, elapsedMs int64, execErr string, unknown bool) error {
+func (m *memTickets) FinishExecute(ctx context.Context, id int64, affected int64, elapsedMs int64, execErr string, unknown bool) error {
+	return retryPersist(func() error { return m.finishExecuteOnce(ctx, id, affected, elapsedMs, execErr, unknown) })
+}
+
+func (m *memTickets) finishExecuteOnce(_ context.Context, id int64, affected int64, elapsedMs int64, execErr string, unknown bool) error {
+	// 与 store 一致：存储层故障（failOnce）再试一次，两次都失败才算没记上。
+	if err := m.takeTransient(); err != nil {
+		return err
+	}
 	if m.execErr != nil {
 		return m.execErr
 	}
@@ -255,11 +268,18 @@ func (m *memTickets) BeginRollback(_ context.Context, id, by int64) (bool, error
 	return true, nil
 }
 
+// recoveredNoteStub 与 store.recoveredNote 同口径（测试里不引用未导出常量，保持同一句话）。
+const recoveredNoteStub = "[结果未定] 上次执行途中服务重启，这条语句可能已经在目标库生效，只是结果没有记上。" +
+	"执行之前请先到目标库核实；重新执行会让语句再跑一遍。"
+
 // RecoverOne / SkipRollback 与 store 同语义。
 func (m *memTickets) RecoverOne(_ context.Context, id int64) (bool, error) {
 	err := m.transition(id, model.TicketExecuting, model.TicketApproved, func(t *model.ChangeTicket) {
+		// 与 store 一致：**追加**而不是仅在为空时写，历史报错要留着
 		if t.ExecError == "" {
-			t.ExecError = "[结果未定] 上次执行途中服务重启"
+			t.ExecError = recoveredNoteStub
+		} else {
+			t.ExecError = recoveredNoteStub + "\n" + t.ExecError
 		}
 	})
 	if errors.Is(err, store.ErrTicketState) || errors.Is(err, store.ErrTicketNotFound) {
@@ -267,6 +287,9 @@ func (m *memTickets) RecoverOne(_ context.Context, id int64) (bool, error) {
 	}
 	return err == nil, err
 }
+
+// skipRollbackNoteStub 与 store.skipRollbackNote 同口径：前端按前缀 "[无需回滚]" 判断。
+const skipRollbackNoteStub = "[无需回滚] DBA 已到目标库核实：前向语句没有生效，没有需要撤回的改动。"
 
 func (m *memTickets) SkipRollback(_ context.Context, id, by int64, note string) error {
 	m.mu.Lock()
@@ -280,11 +303,18 @@ func (m *memTickets) SkipRollback(_ context.Context, id, by int64, note string) 
 	}
 	now := time.Now()
 	t.Status, t.RollbackAt, t.RollbackBy, t.RollbackAffectedRows, t.RollbackError =
-		model.TicketRolledBack, &now, &by, 0, "[无需回滚] "+note
+		model.TicketRolledBack, &now, &by, 0, skipRollbackNoteStub+" "+note
 	return nil
 }
 
-func (m *memTickets) FinishRollback(_ context.Context, id, by int64, affected int64, rollbackErr string) error {
+func (m *memTickets) FinishRollback(ctx context.Context, id, by int64, affected int64, rollbackErr string) error {
+	return retryPersist(func() error { return m.finishRollbackOnce(ctx, id, by, affected, rollbackErr) })
+}
+
+func (m *memTickets) finishRollbackOnce(_ context.Context, id, by int64, affected int64, rollbackErr string) error {
+	if err := m.takeTransient(); err != nil {
+		return err
+	}
 	if m.rollbackErr != nil {
 		return m.rollbackErr
 	}
@@ -313,6 +343,30 @@ func (m *memTickets) FinishRollback(_ context.Context, id, by int64, affected in
 		now := time.Now()
 		t.RollbackAt, t.RollbackAffectedRows, t.RollbackError = &now, affected, rollbackErr
 	})
+}
+
+// takeTransient 模拟 store.persistRetry：failOnce 只让第一次落库失败，随后清掉。
+// 它被刻意放在两次尝试之间——调用方（FinishExecute / FinishRollback）会为
+// 存储层故障再调一次，与 store 的实现对齐；只有两次都失败才算真的没记上。
+func (m *memTickets) takeTransient() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.finishCalls++
+	if m.failOnce != nil {
+		err := m.failOnce
+		m.failOnce = nil
+		return err
+	}
+	return nil
+}
+
+// retryPersist 与 store.persistRetry 同口径：存储层故障再试一次。
+func retryPersist(fn func() error) error {
+	err := fn()
+	if err == nil {
+		return nil
+	}
+	return fn()
 }
 
 // changeStub 是可写的 adapter 替身：记录执行过的语句，返回预设结果。
@@ -369,6 +423,8 @@ type changeFixture struct {
 	datasrc *memDatasources
 	handler *ChangeTicketHandler
 	engine  *gin.Engine
+	// factoryErr 非 nil 时 AdapterFactory 直接失败（连不上目标库）
+	factoryErr error
 }
 
 func newChangeFixture(t *testing.T, role string, readOnly bool) *changeFixture {
@@ -387,7 +443,12 @@ func newChangeFixture(t *testing.T, role string, readOnly bool) *changeFixture {
 	f.handler = &ChangeTicketHandler{
 		Tickets:  f.tickets,
 		Datasrc:  f.datasrc,
-		Factory:  func(int64) (adapter.Adapter, error) { return f.stub, nil },
+		Factory: func(int64) (adapter.Adapter, error) {
+			if f.factoryErr != nil {
+				return nil, f.factoryErr
+			}
+			return f.stub, nil
+		},
 		Service:  &changesvc.Service{Timeout: time.Second},
 		Enforcer: f.enf,
 	}
@@ -1531,5 +1592,153 @@ func TestChangeTicket_StoreErrorIsOpaque(t *testing.T) {
 	}
 	if code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/1/skip-rollback", `{"comment":"x"}`); code != http.StatusInternalServerError {
 		t.Fatalf("skip-rollback = %d %v", code, body)
+	}
+}
+
+// ---- 第 6 轮复核补的用例 ----
+
+// 连不上目标库 / 目标库不存在：语句一条都没发出去，错误文本要明说「没有执行」，
+// 批次不能提示「已生效的改动可整批回滚」。
+func TestChangeTicket_NotStartedIsNotFailure(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+
+	// 建 adapter 就失败
+	f.factoryErr = errors.New("dial tcp 10.0.0.9:3306: connect: connection refused")
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(ids[0]))+"/approve", `{}`)
+	errText, _ := body["error"].(string)
+	if code != http.StatusOK || body["status"] != string(model.TicketFailed) {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	if !strings.Contains(errText, "[没有执行]") || body["exec_unknown"] != false {
+		t.Fatalf("error = %q, unknown = %v", errText, body["exec_unknown"])
+	}
+	if f.tickets.items[ids[0]].Status != model.TicketFailed {
+		t.Fatalf("ticket = %s", f.tickets.items[ids[0]].Status)
+	}
+
+	// 选不到目标库（MySQL USE 失败）同样归成「没有执行」。
+	// 上一段把第 1 张落成了 failed，这里重置成待审批并按批次重建场景。
+	f.factoryErr = nil
+	f.tickets.mu.Lock()
+	for _, id := range ids {
+		f.tickets.items[id].Status = model.TicketPending
+	}
+	f.tickets.mu.Unlock()
+	f.stub.execErr = fmt.Errorf("%w: Error 1049: Unknown database 'shoppp'", adapter.ErrTargetDatabase)
+	code, body = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	errText, _ = body["results"].([]any)[0].(map[string]any)["error"].(string)
+	if code != http.StatusOK || body["stopped"] != true {
+		t.Fatalf("batch: %d %v", code, body)
+	}
+	if !strings.Contains(errText, "[没有执行]") {
+		t.Fatalf("row error = %q", errText)
+	}
+	if !strings.Contains(errText, "没能连上目标库") {
+		t.Fatalf("row error must say nothing ran: %q", errText)
+	}
+}
+
+// 落结果第一次失败、重试成功：不能报成 persist_failed。
+func TestChangeTicket_PersistRetrySucceeds(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	id, _ := f.tickets.Create(context.Background(), &model.ChangeTicket{
+		UserID: 2, DatasourceID: 1, Database: "shop", Title: "改配置", Reason: "r",
+		SQLText: "UPDATE cfg SET v = 2 WHERE id = 1", RollbackSQL: "UPDATE cfg SET v = 1 WHERE id = 1",
+	})
+	f.tickets.failOnce = errors.New("connection reset by peer")
+
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(id))+"/approve", `{}`)
+	if code != http.StatusOK || body["status"] != string(model.TicketExecuted) || body["persist_failed"] != false {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	if got, _ := f.tickets.Get(context.Background(), id); got.Status != model.TicketExecuted {
+		t.Fatalf("ticket = %s", got.Status)
+	}
+	if f.tickets.finishCalls != 2 {
+		t.Fatalf("finish calls = %d, want 2 (一次失败 + 一次重试)", f.tickets.finishCalls)
+	}
+}
+
+// 回滚超时（rollback_unknown）不是「回滚语句不适用」：批次不能用 batchRollbackNotApplicable
+// 引导去点「无需回滚」，否则会把真实结果盖掉。
+func TestChangeTicket_RollbackUnknownOutcomeIsNotNotApplicable(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "ALTER TABLE cfg ADD COLUMN c INT")
+	// 目标库替身不区分数据源：直接摆好场景——第 1 张已执行，第 2 张前向结果未定。
+	// 后者就是「回滚语句本来可能不适用」的那一类，但这次是**回滚语句自己超时**。
+	f.tickets.mu.Lock()
+	f.tickets.items[ids[0]].Status = model.TicketExecuted
+	f.tickets.items[ids[1]].Status = model.TicketFailed
+	f.tickets.items[ids[1]].ExecUnknown = true
+	f.tickets.mu.Unlock()
+	f.handler.Service = &changesvc.Service{Timeout: 30 * time.Millisecond}
+	f.stub.delay = 150 * time.Millisecond
+
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/rollback", `{}`)
+	msg, _ := body["message"].(string)
+	if code != http.StatusOK || body["stopped"] != true {
+		t.Fatalf("rollback = %d %v", code, body)
+	}
+	// 文案里出现「不要把它标成无需回滚」正是要断言的行为
+	if !strings.Contains(msg, "不要把它标成「无需回滚」") || !strings.Contains(msg, "撤回可能已经生效") {
+		t.Fatalf("message = %q", msg)
+	}
+	row := body["results"].([]any)[0].(map[string]any)
+	if row["rollback_unknown"] != true || row["status"] != string(model.TicketRollbackFailed) {
+		t.Fatalf("row = %v", row)
+	}
+}
+
+// 单张审批路径上「审批已落库、批次锁被占」：回 200 + deferred，前端才能正确说「审批生效了」。
+func TestChangeTicket_ApproveDeferredKeepTicketID(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	if !f.tickets.LockBatch(batchID) {
+		t.Fatal("lock batch")
+	}
+	defer f.tickets.UnlockBatch(batchID)
+
+	code, body := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets/"+strconv.Itoa(int(ids[0]))+"/approve", `{}`)
+	if code != http.StatusOK || body["deferred"] != true || body["status"] != string(model.TicketApproved) {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	if body["ticket_id"] == nil || body["error"] == nil {
+		t.Fatalf("body = %v", body)
+	}
+	if got, _ := f.tickets.Get(context.Background(), ids[0]); got.Status != model.TicketApproved {
+		t.Fatalf("ticket = %s", got.Status)
+	}
+}
+
+// 无需回滚：核实说明限长；取锁后状态已变（上一轮整批回滚已经处理掉这张）就拒。
+func TestChangeTicket_SkipRollbackGuards(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	ids, batchID := seedBatch(f, 2, "UPDATE a SET x = 1", "ALTER TABLE cfg ADD COLUMN c INT")
+	f.handler.Service = &changesvc.Service{Timeout: 30 * time.Millisecond}
+	f.stub.delay, f.stub.failOn = 150*time.Millisecond, "ADD COLUMN"
+	_, _ = f.do(t, alice, http.MethodPost, "/api/v1/change-batches/"+batchID+"/approve", `{}`)
+	p := "/api/v1/change-tickets/" + strconv.Itoa(int(ids[1]))
+
+	long := strings.Repeat("核", 2001)
+	if code, body := f.do(t, alice, http.MethodPost, p+"/skip-rollback", `{"comment":"`+long+`"}`); code != http.StatusBadRequest ||
+		!strings.Contains(body["error"].(string), "2000") {
+		t.Fatalf("long comment = %d %v", code, body)
+	}
+
+	// 锁之后状态已被改成 rolled_back（模拟上一轮整批回滚刚好处理完它）
+	f.tickets.mu.Lock()
+	f.tickets.items[ids[1]].Status = model.TicketRolledBack
+	f.tickets.mu.Unlock()
+	if code, body := f.do(t, alice, http.MethodPost, p+"/skip-rollback", `{"comment":"查过"}`); code != http.StatusConflict {
+		t.Fatalf("stale = %d %v", code, body)
+	}
+	if f.tickets.items[ids[1]].RollbackError != "" {
+		t.Fatal("rejected request must not write anything")
 	}
 }

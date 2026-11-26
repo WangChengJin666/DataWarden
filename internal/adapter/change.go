@@ -12,6 +12,9 @@ import (
 var (
 	// ErrWriteUnsupported 表示该类型的数据源不支持变更工单（Redis / MongoDB）。
 	ErrWriteUnsupported = errors.New("datasource type does not support change tickets")
+	// ErrTargetDatabase 表示连不上或选不到目标库（MySQL 的 USE 失败、工单没填目标库），
+	// 语句一条都没发出去。调用方据此区分「没执行」与「执行了但失败」。
+	ErrTargetDatabase = errors.New("cannot select target database")
 	// ErrReadOnlyAccount 表示数据源账号没有任何写权限。
 	//
 	// 由 ProbeWrite 在解析权限后返回。它只是「申请时」的提前拦截：
@@ -145,13 +148,20 @@ func (a *mysqlAdapter) ExecInDatabase(ctx context.Context, db, sqlText string) (
 	if db == "" {
 		// 变更语句没有「默认库」可回落：连上后不带库执行，裸表名会报 1046，
 		// 而一个带库前缀的语句又会在错误的假设下执行。直接拒绝。
-		return 0, fmt.Errorf("change ticket requires a target database")
+		return 0, fmt.Errorf("%w: 工单没有填目标库", ErrTargetDatabase)
 	}
 	db2, err := a.dedicatedConn(ctx, db, 0)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %w", ErrTargetDatabase, err)
 	}
 	defer db2.Close()
+	// database/sql 的连接是惰性建立的：dedicatedConn 只造了连接串，真正连上去是在
+	// 第一次用到连接时。目标库不存在 / 无权限时错误会从那一步冒出来，且看起来
+	// 像「语句执行失败」。这里显式 Ping 一次，把它归成「选不到目标库」——
+	// 语句一条都没发出去，与执行失败是两回事。
+	if err := db2.PingContext(ctx); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrTargetDatabase, err)
+	}
 
 	res, err := db2.ExecContext(ctx, sqlText)
 	if err != nil {
