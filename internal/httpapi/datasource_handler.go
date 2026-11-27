@@ -98,13 +98,20 @@ var validTypes = map[string]bool{
 // ApplyScopes 固定为空：可申请范围不再由数据源配置（不填即全部），
 // 旧版前端带上来的值直接丢弃，避免「界面已无此配置、库里却还留着旧白名单」
 // 造成两套口径。
+//
+// Redis 的 Database 强制清空：数据源不绑定 db，db 号在查询 / 导出 / 工单时指定。
+// 老数据可能还存着 db 号，这里不清的话，列表与详情会显示一个已经不生效的值。
 func (r datasourceReq) toModel() *model.Datasource {
+	database := r.Database
+	if model.DatasourceType(r.Type) == model.TypeRedis {
+		database = ""
+	}
 	return &model.Datasource{
 		Name:         r.Name,
 		Type:         model.DatasourceType(r.Type),
 		Host:         r.Host,
 		Port:         r.Port,
-		Database:     r.Database,
+		Database:     database,
 		Username:     r.Username,
 		Password:     r.Password,
 		AuthSource:   r.AuthSource,
@@ -125,7 +132,7 @@ func (r datasourceReq) toModel() *model.Datasource {
 //   - PostgreSQL：库名必填，它是 DSN 的 dbname
 //   - MongoDB：默认库必填，否则不知道要查哪个库
 //   - MySQL：库名可空（连接但不选库，查询时写 db.table）
-//   - Redis：库名是 db 号，可空（默认 0）
+//   - Redis：不绑定 db（database 存空），db 号在查询 / 导出 / 工单时由用户选择
 func validateDatasource(ds *model.Datasource) string {
 	switch ds.Type {
 	case model.TypePostgreSQL:

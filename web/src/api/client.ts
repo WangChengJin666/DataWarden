@@ -323,6 +323,8 @@ export async function exportQuery(payload: {
   key?: string
   /** Redis：SCAN 模式 */
   pattern?: string
+  /** Redis：落在哪个 db，不传按 0（与查询接口同一个字段，鉴权与导出闸门都按它判定） */
+  db?: number
   row_limit?: number
   filename?: string
 }): Promise<{ blob: Blob; filename: string; truncated: boolean }> {
@@ -430,6 +432,11 @@ function filenameFromHeader(header: unknown): string {
 
 export async function executeRedis(payload: {
   datasource_id: number
+  /**
+   * Redis 的 db 号，不传按 0。数据源不绑定 db（一个数据源覆盖整个实例），
+   * 每次查询自己指定落在哪个 db；鉴权对象 ds:<id>:<db>:<key> 用的也是它。
+   */
+  db?: number
   key?: string
   pattern?: string
   row_limit?: number

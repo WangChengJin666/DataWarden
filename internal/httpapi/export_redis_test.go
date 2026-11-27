@@ -13,14 +13,15 @@ import (
 )
 
 // redisExportHandler 装配一个 Redis 导出链路：执行用替身，闸门与 key 级
-// 鉴权各自可控。db 固定为 37，用来验证闸门拿到的是**数据源配置的 db 号**。
+// 鉴权各自可控。db 号由各用例的请求体给出（替身原样回传），用来验证闸门
+// 拿到的是**请求里选的 db 号**。
 func redisExportHandler(grants ExportStore, enf ExportDenier, q redisq.Queryer) *ExportHandler {
 	return &ExportHandler{
 		Service:      newTestQueryServiceWithEnforcer(&recordingAuditor{}, fakeEnforcer{allow: true}),
 		Factory:      fakeFactory,
 		Grants:       grants,
 		Enforcer:     enf,
-		RedisFactory: stubRedisFactory(q, 37),
+		RedisFactory: stubRedisFactory(q),
 	}
 }
 
@@ -93,19 +94,18 @@ func TestExportRedis_PrivilegedSkipsGate(t *testing.T) {
 	}
 }
 
-// 开发者导出 Redis 的闸门按**数据源配置的 db 号**判定，而不是请求体里的
-// 任何字段（Redis 请求里根本没有 database）。
+// 开发者导出 Redis 的闸门按**请求里选的 db 号**判定（数据源不绑定 db）。
 //
 // 用 37 而不是 "shop" 做键：如果实现错拿了别的值去查授权，
 // 这条用例会直接 403，而不是碰巧通过。
-func TestExportRedis_DeveloperGateUsesDatasourceDbNumber(t *testing.T) {
+func TestExportRedis_DeveloperGateUsesRequestDbNumber(t *testing.T) {
 	grants := &fakeExportGrants{allowed: map[string]bool{grantKey(2, "37"): true}}
 	q := &stubRedisQueryer{res: &redisq.QueryResponse{Items: []*redisq.KeyValue{
 		{Key: "user:1", Type: "hash", Fields: map[string]string{"b": "2", "a": "1"}, TTL: 30},
 	}}}
 	h := redisExportHandler(grants, fakeEnforcer{allow: true}, q)
 
-	w := doExportRedis(t, h, string(model.RoleDeveloper), map[string]any{"key": "user:1"})
+	w := doExportRedis(t, h, string(model.RoleDeveloper), map[string]any{"db": 37, "key": "user:1"})
 	if w.Code != http.StatusOK {
 		t.Fatalf("已批导出的 db 应放行，status = %d, body=%s", w.Code, w.Body.String())
 	}
@@ -120,6 +120,16 @@ func TestExportRedis_DeveloperGateUsesDatasourceDbNumber(t *testing.T) {
 			t.Errorf("hash 未按 field 展开，工作表里缺少 %q", want)
 		}
 	}
+
+	// 同一个数据源换一个没批导出的 db：闸门必须按新 db 重新判定，不能沿用。
+	grants.called = nil
+	w = doExportRedis(t, h, string(model.RoleDeveloper), map[string]any{"db": 36, "key": "user:1"})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("没批导出的 db 应拒绝，status = %d, body=%s", w.Code, w.Body.String())
+	}
+	if len(grants.called) != 1 || grants.called[0] != grantKey(2, "36") {
+		t.Fatalf("闸门收到的判定依据 = %v, want [%s]", grants.called, grantKey(2, "36"))
+	}
 }
 
 // 导出闸门只到 db，查询权限却可以细到 key 前缀。key 级判定必须是闸门：
@@ -130,7 +140,7 @@ func TestExportRedis_KeyOutsideGrantPrefixDenied(t *testing.T) {
 	q := &stubRedisQueryer{}
 	h := redisExportHandler(grants, fakeEnforcer{allow: false}, q)
 
-	w := doExportRedis(t, h, string(model.RoleDeveloper), map[string]any{"key": "order:9"})
+	w := doExportRedis(t, h, string(model.RoleDeveloper), map[string]any{"db": 37, "key": "order:9"})
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("key 不在授权前缀内应拒绝，status = %d, body=%s", w.Code, w.Body.String())
 	}
@@ -185,9 +195,10 @@ func TestExportRedis_ParametersBeforeGate(t *testing.T) {
 	h := redisExportHandler(grants, fakeEnforcer{allow: true}, &stubRedisQueryer{})
 
 	cases := map[string]map[string]any{
-		"都不填":   {},
-		"都填":    {"key": "user:1", "pattern": "user:*"},
-		"只有空白": {"key": "   ", "pattern": "  "},
+		"都不填":    {},
+		"都填":     {"key": "user:1", "pattern": "user:*"},
+		"只有空白":   {"key": "   ", "pattern": "  "},
+		"db 是负数": {"key": "user:1", "db": -1},
 	}
 	for name, body := range cases {
 		w := doExportRedis(t, h, string(model.RoleDeveloper), body)

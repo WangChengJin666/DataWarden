@@ -89,7 +89,8 @@ type ExportHandler struct {
 	// Enforcer 用于区分「没查询权限」与「没导出权限」，可为 nil
 	//（此时两种情况都回同一句话，不影响安全性）。
 	Enforcer ExportDenier
-	// RedisFactory 解析 Redis 数据源的连接与 db 号，供 type=redis 的导出使用。
+	// RedisFactory 解析 Redis 数据源的连接，供 type=redis 的导出使用。
+	// db 号由请求携带，数据源不绑定 db。
 	// 为 nil 时 Redis 导出一律 503（其余类型不受影响）。
 	RedisFactory RedisTargetFactory
 }
@@ -122,9 +123,12 @@ type exportRequest struct {
 	Filter     string   `json:"filter"`
 	Command    string   `json:"command"`
 	// Key / Pattern 仅 Redis 使用，与 /query/redis 同义：精确 key 或 SCAN 模式，二选一。
-	Key       string `json:"key"`
-	Pattern   string `json:"pattern"`
-	RowLimit  int    `json:"row_limit"`
+	Key     string `json:"key"`
+	Pattern string `json:"pattern"`
+	// DB 仅 Redis 使用：本次导出落在哪个 db（不传按 0）。数据源不绑定 db，
+	// 导出闸门与 key 级鉴权的对象 ds:<id>:<db>:<key> 用的就是它。
+	DB       int `json:"db"`
+	RowLimit int `json:"row_limit"`
 	// Filename 是前端建议的文件名（不含扩展名），后端只做清洗，
 	// 不接受任意字符——它直接进 Content-Disposition。
 	Filename string `json:"filename"`
@@ -307,8 +311,8 @@ func (h *ExportHandler) Export(c *gin.Context) {
 //
 // 闸门是两级的，缺一不可：
 //  1. 导出权限：CanExportDatabase(uid, ds, <db 号>)。Redis 没有库名，
-//     Casbin 对象里的「库」段就是数据源配置的 db 号（ds:<id>:<db>:<key>），
-//     这里必须传同一个数字，否则整源授权（scope "*"）之外的库级授权对不上。
+//     Casbin 对象里的「库」段就是请求里选的 db 号（ds:<id>:<db>:<key>），
+//     数据源不绑定 db。整源授权（scope "*"）之外的库级授权靠这个数字对上。
 //  2. key 级查询权限：与查询接口同一套候选（KeyCandidates）。
 //     第 1 级只到 db，而查询权限可以细到 key 前缀，少了这一级，
 //     导出就成了比查询更宽的旁路。
@@ -335,11 +339,14 @@ func (h *ExportHandler) exportRedis(c *gin.Context, req *exportRequest) {
 	case key == "" && pattern == "":
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入 key 或 key 模式"})
 		return
+	case req.DB < 0:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "redis db 号不能为负数"})
+		return
 	}
 
 	uid, _, role := currentUser(c)
 
-	target, err := h.RedisFactory(c.Request.Context(), req.DatasourceID)
+	target, err := h.RedisFactory(c.Request.Context(), req.DatasourceID, req.DB)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

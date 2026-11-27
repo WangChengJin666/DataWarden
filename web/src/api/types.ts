@@ -330,6 +330,8 @@ export interface RedisQueryResult {
   items: RedisKeyValue[]
   truncated: boolean
   elapsed_ms: number
+  /** 这次查询实际落在的 db 号（后端回填），结果卡片据此标明数据来自哪个库 */
+  db?: number
 }
 
 /** 测试连接的结果。「连不上」用 ok:false 表示，不是 HTTP 错误。 */

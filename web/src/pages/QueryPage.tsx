@@ -481,6 +481,9 @@ export default function QueryPage() {
 
   const [redisMode, setRedisMode] = useState<'exact' | 'scan'>('exact')
   const [redisKey, setRedisKey] = useState('')
+  // Redis 的 db 号：数据源不绑定 db（一个数据源覆盖整个实例），查询时自己选。
+  // 不传按 0，这里显式给出默认值，让用户一眼看到当前查的是哪个 db。
+  const [redisDB, setRedisDB] = useState(0)
   const [redisResult, setRedisResult] = useState<RedisQueryResult | null>(null)
   // Redis 值详情弹窗：集合（list/set/zset）与二进制（bitmap/HLL）共用，
   // 存被点开的那一条，null 表示关闭
@@ -789,6 +792,11 @@ export default function QueryPage() {
         message.warning(redisError)
         return
       }
+      // min={0} 只在失焦时收拢，输入过程中仍可能是负数，提交前再挡一次
+      if (redisDB < 0) {
+        message.warning('db 号不能是负数')
+        return
+      }
     }
 
     setLoading(true)
@@ -800,7 +808,8 @@ export default function QueryPage() {
       if (isRedis) {
         // 带上限：与导出用同一个「限 N 行」，页面上看到多少个 key、
         // 导出就是多少个（后端 Redis 服务另有扫描上限，超出会被截断）。
-        const base = { datasource_id: datasourceId, row_limit: queryRowLimit }
+        // db 号随请求走：后端按它 SELECT 并拼鉴权对象，不看数据源配置。
+        const base = { datasource_id: datasourceId, db: redisDB, row_limit: queryRowLimit }
         const payload =
           redisMode === 'exact'
             ? { ...base, key: redisKey.trim() }
@@ -904,13 +913,17 @@ export default function QueryPage() {
         message.warning(redisError)
         return
       }
+      // min={0} 只在失焦时收拢，输入过程中仍可能是负数，提交前再挡一次
+      if (redisDB < 0) {
+        message.warning('db 号不能是负数')
+        return
+      }
       const subject = redisKey.trim()
-      // 文件名带的是 key / 模式本身，模式里的 * 会被后端清洗成下划线。
-      const filename = `${current?.name ?? 'redis'}_${subject}`
-      payload =
-        redisMode === 'exact'
-          ? { datasource_id: datasourceId, type: 'redis', key: subject, row_limit: rowLimit, filename }
-          : { datasource_id: datasourceId, type: 'redis', pattern: subject, row_limit: rowLimit, filename }
+      // 文件名带上 db 号与 key / 模式本身，模式里的 * 会被后端清洗成下划线。
+      // 不带 db 的话，同一个 key 在两个 db 各导一次，两个文件名一样分不清。
+      const filename = `${current?.name ?? 'redis'}_db${redisDB}_${subject}`
+      const redisBase = { datasource_id: datasourceId, type: 'redis' as const, db: redisDB, row_limit: rowLimit, filename }
+      payload = redisMode === 'exact' ? { ...redisBase, key: subject } : { ...redisBase, pattern: subject }
     } else if (isMongo) {
       if (!database.trim()) {
         message.warning('请选择库')
@@ -1073,6 +1086,9 @@ export default function QueryPage() {
         <Tag color={redisResult.exact ? 'blue' : 'default'}>
           {redisResult.exact ? '精确查询' : 'SCAN 模糊查询'}
         </Tag>
+        {/* 标明数据来自哪个 db：用户查完可能已经改了上面的 db 输入框，
+            结果必须是「查询那一刻」的 db，所以用后端回填的值而不是当前输入 */}
+        <Tag color="purple">db {redisResult.db ?? 0}</Tag>
         {redisResult.truncated ? <Tag color="warning">结果已截断</Tag> : null}
       </Space>
       <Table
@@ -1505,6 +1521,22 @@ export default function QueryPage() {
           </Card>
         ) : isRedis ? (
           <Card size="small" type="inner" title="Redis 查询">
+            {/* db 号在数据源里不配置：一个 Redis 数据源覆盖整个实例，查询时自己选。
+                不做成 0–15 的下拉：databases 数量可配置，写死上限会误拒合法的 db。 */}
+            <Space size="middle" style={{ marginBottom: 12 }} align="start">
+              <InputNumber
+                min={0}
+                precision={0}
+                value={redisDB}
+                onChange={(v) => setRedisDB(v ?? 0)}
+                addonBefore="db"
+                style={{ width: 160 }}
+              />
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                要查的 db 号。授权按数据源批，整源授权下所有 db 都能查；
+                若只批了某个 db，换到别的 db 会被拒绝。
+              </Text>
+            </Space>
             <Tabs
               activeKey={redisMode}
               onChange={(k) => setRedisMode(k as 'exact' | 'scan')}

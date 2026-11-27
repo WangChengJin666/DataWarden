@@ -295,10 +295,12 @@ func syncAuthz(ctx context.Context, e *authz.Enforcer, users *store.UserStore, g
 	return e.SyncGrants(policies)
 }
 
-// makeRedisTargetFactory 按数据源 ID 构造 Redis 查询目标。
-// db 号来自数据源的 database 字段（Redis 存 db index），密码来自 secret_ref。
+// makeRedisTargetFactory 按数据源 ID 与 db 号构造 Redis 查询目标。
+//
+// db 号来自请求而不是数据源配置（Redis 数据源覆盖整个实例，不绑定 db）：
+// 查询 / 导出 / 工单各自指定，连接按「数据源 + db」复用。密码来自数据源自身。
 func makeRedisTargetFactory(ctx context.Context, dsStore *store.DatasourceStore, cfg *config.Config) httpapi.RedisTargetFactory {
-	return func(ctx context.Context, datasourceID int64) (*httpapi.RedisTarget, error) {
+	return func(ctx context.Context, datasourceID int64, db int) (*httpapi.RedisTarget, error) {
 		ds, err := dsStore.Get(ctx, datasourceID)
 		if err != nil {
 			return nil, err
@@ -306,48 +308,58 @@ func makeRedisTargetFactory(ctx context.Context, dsStore *store.DatasourceStore,
 		if ds.Type != model.TypeRedis {
 			return nil, fmt.Errorf("datasource %d is not a redis datasource", datasourceID)
 		}
-
-		dbIndex, err := redisq.ParseDBIndex(ds.Database)
-		if err != nil {
-			return nil, err
+		// handler 层已经校验过，这里是最后一道：负数传给驱动会报难懂的错。
+		if db < 0 {
+			return nil, fmt.Errorf("redis db index must be non-negative, got %d", db)
 		}
 
 		password := ds.Password
 
-		// 缓存连接：相同数据源复用同一 client，避免每次查询重新握手
-		client, err := redisClients.get(datasourceID, ds, password, dbIndex, cfg.RedisScanMaxKeys)
+		// 缓存连接：相同数据源 + 相同 db 复用同一 client，避免每次查询重新握手。
+		// 必须把 db 放进 key：一个 client 在 SELECT 之后固定落在一个 db 上，
+		// 按 id 缓存会让「查 db 3」拿到「连着 db 0」的连接，查到的是别的库的数据。
+		client, err := redisClients.get(datasourceID, db, ds, password, cfg.RedisScanMaxKeys)
 		if err != nil {
 			return nil, err
 		}
 
 		return &httpapi.RedisTarget{
 			Query:    redisq.NewQueryService(client, cfg.RedisScanMaxKeys),
-			Database: dbIndex,
+			Database: db,
 		}, nil
 	}
 }
 
 // redisClientCache 复用 Redis 连接，避免每次查询都重新 AUTH。
+//
+// key 是「数据源 ID + db 号」而不是只有 ID，理由见 makeRedisTargetFactory。
 type redisClientCache struct {
 	mu      sync.Mutex
-	clients map[int64]*redisq.Client
+	clients map[redisClientKey]*redisq.Client
 }
 
-var redisClients = &redisClientCache{clients: map[int64]*redisq.Client{}}
+// redisClientKey 是连接缓存的键：同一个数据源的不同 db 是不同的连接。
+type redisClientKey struct {
+	datasourceID int64
+	db           int
+}
 
-func (c *redisClientCache) get(id int64, ds *model.Datasource, password string, dbIndex, maxKeys int) (*redisq.Client, error) {
+var redisClients = &redisClientCache{clients: map[redisClientKey]*redisq.Client{}}
+
+func (c *redisClientCache) get(id int64, db int, ds *model.Datasource, password string, maxKeys int) (*redisq.Client, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if cl, ok := c.clients[id]; ok {
+	key := redisClientKey{datasourceID: id, db: db}
+	if cl, ok := c.clients[key]; ok {
 		return cl, nil
 	}
 	addr := fmt.Sprintf("%s:%d", ds.Host, ds.Port)
-	cl, err := redisq.NewClient(addr, ds.Username, password, dbIndex, maxKeys)
+	cl, err := redisq.NewClient(addr, ds.Username, password, db, maxKeys)
 	if err != nil {
 		return nil, err
 	}
-	c.clients[id] = cl
+	c.clients[key] = cl
 	return cl, nil
 }
 

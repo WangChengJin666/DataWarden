@@ -130,6 +130,11 @@ docs/superpowers/         # plans / specs，内部设计资料
   整源授权不会走到按 scope 裁剪的分支，所以这不会造成漏表。
 - **Redis 鉴权的 `KeyCandidates` 末尾那个 `"*"` 不能删**：整源授权对 Redis
   生效完全依赖它拼出 `ds:<id>:<db>:*`。
+- **Redis 数据源不绑定 db**：`ds.Database` 对 Redis 恒为空（`toModel` 强制清空），
+  db 号由请求携带——`/query/redis` 与 `/query/export` 的 `db` 字段（int，缺省 0）、
+  工单的 `database`（字符串，提交时校验非负整数）。`RedisTargetFactory(ctx, id, db)`，
+  连接缓存 key 是 `(数据源, db)`（一个 client `SELECT` 后固定在一个 db，按 id 缓存会串库）。
+  鉴权对象 `ds:<id>:<db>:<key>` 的 db 段必须用请求里的 db，不能用别的值回落。
 - **Redis 前缀授权向下覆盖**：对目标 key 逐级向上生成候选，任一命中即放行；`redisq/safety_test.go`
   通过解析源码强制"不使用 `KEYS`"，有人写了会直接测试失败。
 - **MongoDB 用白名单而非黑名单**校验命令，`$out`/`$merge` 在解析阶段拒绝。

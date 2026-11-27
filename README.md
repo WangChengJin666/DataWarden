@@ -201,18 +201,21 @@ Redis 没有表的概念，鉴权用 key 前缀。授权粒度同样是数据源
 请求示例：
 
 ```json
-// 精确查询
-{ "datasource_id": 2, "key": "user:1001:name" }
+// 精确查询（db 号随请求携带，不传按 0）
+{ "datasource_id": 2, "db": 3, "key": "user:1001:name" }
 
 // 模糊查询（必须带至少 2 个有效字符的前缀）
-{ "datasource_id": 2, "pattern": "user:1001:*" }
+{ "datasource_id": 2, "db": 3, "pattern": "user:1001:*" }
 ```
 
 模糊查询走 `SCAN` 游标遍历，**绝不使用 `KEYS`**（`internal/redisq/safety_test.go`
 通过解析源码强制这条规则，有人写 `Keys()` 会直接测试失败）。前缀去掉分隔符后不足 2 个字符
 的模式会被拒绝，避免退化成接近全库扫描。
 
-数据源配置里 `database` 字段填 Redis 的 **db 号**（如 `37`）。
+**Redis 数据源不绑定 db。** 一个 Redis 数据源覆盖整个实例，`database` 字段对 Redis 存空；
+db 号由用户在**查询 / 导出 / 工单**时选择，随请求携带（`db` 字段，工单填在目标库里）。
+连接按「数据源 + db」缓存复用。鉴权对象 `ds:<数据源ID>:<db>:<key>` 里的 db 段用的就是请求里的值：
+整源授权（`ds:<id>:*:*`）对所有 db 生效，库级授权（`ds:<id>:3:*`）只放行 db 3。
 
 ## 数据源凭据
 
@@ -284,7 +287,7 @@ Redis 没有表的概念，鉴权用 key 前缀。授权粒度同样是数据源
 | PostgreSQL | 必填 | 必填 | **必填** | — |
 | MySQL | 必填 | 必填 | 可选 | — |
 | MongoDB | 必填 | 必填 | **必填** | 留空 = `admin`（与 mongosh 一致）；业务库账号填该库名 |
-| Redis | **可选** | 视实例而定 | 可选（默认 db 0） | — |
+| Redis | **可选** | 视实例而定 | **不绑定 db**（查询 / 工单时选 db 号） | — |
 
 **为什么只有 PostgreSQL 必须填库名：** 它的连接串是
 `postgres://user:pw@host:port/DBNAME`，库名是连接的一部分，留空会连到与用户同名的库

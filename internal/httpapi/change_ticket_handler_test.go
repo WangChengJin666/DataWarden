@@ -950,7 +950,10 @@ func TestChangeTicket_Create_AllDatasourceTypes(t *testing.T) {
 	// Redis 的变更链路需要 RedisFactory（真实装配里是复用的客户端）；
 	// 这里给一个不会真的连库的执行器：提交阶段只用到写权限探测（替身返回可写），
 	// 真正执行 Redis 命令的行为在 changesvc / redisq 的测试里覆盖。
-	f.handler.RedisFactory = func(context.Context, int64) (*RedisTarget, error) {
+	// 替身记下收到的 db 号：数据源不绑定 db，工单填的 database 必须原样变成连接的 db。
+	var gotRedisDB int
+	f.handler.RedisFactory = func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
+		gotRedisDB = db
 		// 生产环境这里是 redisq.QueryService（包着复用的客户端）；测试不连库，
 		// 给一个 nil 客户端的 QueryService —— 提交阶段只用到写权限探测（替身放行）。
 		return &RedisTarget{Query: redisq.NewQueryService(nil, 0)}, nil
@@ -963,6 +966,9 @@ func TestChangeTicket_Create_AllDatasourceTypes(t *testing.T) {
 	}{
 		{"postgresql", `{"datasource_id":1,"database":"public","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated},
 		{"redis", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"SET a 1\nHSET h f v","rollback_sql":"DEL a"}`, http.StatusCreated},
+		// db 号由申请人选，不是非负整数就拒：不能等到连 Redis 才报驱动层的错
+		{"redis db 号不是整数", `{"datasource_id":2,"database":"abc","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest},
+		{"redis db 号是负数", `{"datasource_id":2,"database":"-1","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest},
 		{"mongodb", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 2}})","rollback_sql":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 1}})"}`, http.StatusCreated},
 		{"mysql", `{"datasource_id":4,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated},
 		// 命令不在白名单 / 操作不受支持
@@ -973,10 +979,18 @@ func TestChangeTicket_Create_AllDatasourceTypes(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			gotRedisDB = -1
 			token := loginAndGetToken(t, f.engine, "alice", "correct")
 			code, body := f.do(t, token, http.MethodPost, "/api/v1/change-tickets", c.body)
 			if code != c.status {
 				t.Fatalf("status = %d, body = %v", code, body)
+			}
+			if c.name == "redis" && gotRedisDB != 3 {
+				t.Errorf("Redis 连接拿到的 db = %d, want 3（工单填的 db 号）", gotRedisDB)
+			}
+			// 参数非法时不应走到连接：db 号校验在打开连接之前
+			if strings.HasPrefix(c.name, "redis db") && gotRedisDB != -1 {
+				t.Errorf("db 号非法时不应构造 Redis 连接，实际拿到 db = %d", gotRedisDB)
 			}
 		})
 	}

@@ -9,8 +9,8 @@ import (
 )
 
 // ParseDBIndex 解析 Redis 的 db 号。
-// datasource.database 字段对 Redis 存的是 db index（如 "37"），也兼容 "host:port/37" 的写法。
-// 空值视为 db 0。
+// 工单的 database 字段对 Redis 存的是 db index（如 "37"），也兼容 "host:port/37" 的写法。
+// 空值视为 db 0。数据源本身不再绑定 db，查询 / 导出的 db 号是整数，不经过这里。
 func ParseDBIndex(raw string) (int, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -50,6 +50,9 @@ type QueryResponse struct {
 	Items     []*KeyValue `json:"items"`
 	Truncated bool        `json:"truncated"`
 	ElapsedMs int64       `json:"elapsed_ms"`
+	// DB 是这次查询实际落在的 db 号，由 HTTP 层回填（客户端本身不记这个）。
+	// 数据源不绑定 db，结果必须自带 db 号，用户才知道看到的是哪个库的数据。
+	DB int `json:"db"`
 }
 
 // Queryer 是 Redis 查询的最小接口，便于在 HTTP 层注入替身。

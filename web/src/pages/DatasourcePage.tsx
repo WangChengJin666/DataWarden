@@ -116,8 +116,9 @@ const usernamePolicy: Record<
 //               库名是连接的一部分，留空会连到与用户同名的库并失败 → 必填
 //   MySQL       DSN 为 user:pw@tcp(host:port)/DBNAME，库名可留空，
 //               留空即「连接但不选库」，语句里写 db.table 完全可用 → 可选
-//   Redis       字段含义是 db 号，留空等于 db 0 → 可选
-//   MongoDB     可以连到实例而不指定库 → 可选
+//   Redis       **不显示这个字段**：一个数据源覆盖整个实例，db 号在查询 /
+//               导出 / 工单时由用户选择（见 showDatabaseField）
+//   MongoDB     必须知道默认库才能确定连哪个库 → 必填
 //
 // 之前一律设成必填是错的：用户完全可以先登记 MySQL 数据源，
 // 之后在查询里用 `库名.表名` 指定，不该被表单拦住。
@@ -144,8 +145,9 @@ const databasePolicy: Record<
   },
   redis: {
     required: false,
-    label: 'db 号（可选）',
-    placeholder: '不填为 0',
+    // 这一项只在没有命中 showDatabaseField 时兜底，正常情况下 Redis 不渲染该字段
+    label: 'db 号（不在这里配置）',
+    placeholder: '',
     hint: '',
   },
   mongodb: {
@@ -248,6 +250,9 @@ export default function DatasourcePage() {
   const currentType: DatasourceType | undefined = Form.useWatch('type', form)
   const policy = currentType ? usernamePolicy[currentType] : usernamePolicy.postgresql
   const dbPolicy = currentType ? databasePolicy[currentType] : databasePolicy.postgresql
+  // Redis 的 db 号不在数据源里配置：一个数据源覆盖整个实例，查询 / 导出 / 工单时再选。
+  // 登记时不填，免得让人以为「填了 3 就只能查 db 3」。
+  const showDatabaseField = currentType !== 'redis'
   const advancedFields = currentType ? advancedOptions[currentType] : []
 
   const isDBA = ['dba', 'superadmin'].includes(getCurrentUser()?.role ?? '')
@@ -326,6 +331,9 @@ export default function DatasourcePage() {
       // 登记时不填 = 该数据源下的库和表都可以申请。
       const input: DatasourceInput = {
         ...values,
+        // Redis 不绑定 db：编辑老数据时表单里可能还带着之前的 db 号，不提交。
+        // 后端同样会清空，这里只是不让请求体里出现一个已经没有意义的值。
+        database: values.type === 'redis' ? '' : values.database,
         // 空的高级参数不提交：后端会按「未设置」处理，避免存一堆空字符串
         options: cleanOptions(values.options) ?? {},
       }
@@ -439,7 +447,8 @@ export default function DatasourcePage() {
       render: (_, r) => (
         <Text code style={{ fontSize: 12 }}>
           {r.host}:{r.port}
-          {r.database ? `/${r.database}` : ''}
+          {/* Redis 不绑定 db，即使老数据里还留着 db 号也不显示：它已经不生效 */}
+          {r.type !== 'redis' && r.database ? `/${r.database}` : ''}
         </Text>
       ),
     },
@@ -655,9 +664,8 @@ export default function DatasourcePage() {
                 onChange={(v: DatasourceType) => {
                   form.setFieldValue('port', v === 'mysql' ? 3306 : v === 'redis' ? 6379 : v === 'mongodb' ? 27017 : 5432)
                   // 切换类型时必须清掉「语义已经变了」的字段：
-                  //   database —— MySQL 里是库名，Redis 里是 db 号。
-                  //     从 MySQL(shop) 切到 Redis 会残留 "shop"，测试连接报
-                  //     「db 号必须是整数」，而界面上看不出这个值是哪来的。
+                  //   database —— MySQL 里是库名，Redis 下已没有这个字段。
+                  //     从 MySQL(shop) 切到别的类型会残留 "shop"，而界面上看不出这个值是哪来的。
                   //   username —— Redis 通常是密码认证，残留账号会被拿去 AUTH 失败。
                   //   auth_source —— 只有 MongoDB 用。
                   // 之前只清了 username 和 auth_source，database 一直没清。
@@ -728,28 +736,37 @@ export default function DatasourcePage() {
           {/* 数据库名独占一行：label 和 extra 提示都比较长，
               放在「主机/端口」旁边时会把两栏挤成不等高、看起来错位。
               这里沿用账号/密码那一行的排版方式（左对齐、顶部对齐）。 */}
-          <Form.Item
-            name="database"
-            label={dbPolicy.label}
-            // hint 之前定义了却没渲染，是死字段。这里接上 extra，
-            // 让「PG 下填的是 database 名、不是 schema」这句话能真正显示出来。
-            extra={dbPolicy.hint || undefined}
-            rules={
-              dbPolicy.required
-                ? [
-                    {
-                      required: true,
-                      message:
-                        currentType === 'mongodb'
-                          ? 'MongoDB 必须填写默认库，否则无法确定要查哪个库'
-                          : 'PostgreSQL 必须填写数据库名',
-                    },
-                  ]
-                : []
-            }
-          >
-            <Input placeholder={dbPolicy.placeholder} />
-          </Form.Item>
+          {showDatabaseField ? (
+            <Form.Item
+              name="database"
+              label={dbPolicy.label}
+              // hint 之前定义了却没渲染，是死字段。这里接上 extra，
+              // 让「PG 下填的是 database 名、不是 schema」这句话能真正显示出来。
+              extra={dbPolicy.hint || undefined}
+              rules={
+                dbPolicy.required
+                  ? [
+                      {
+                        required: true,
+                        message:
+                          currentType === 'mongodb'
+                            ? 'MongoDB 必须填写默认库，否则无法确定要查哪个库'
+                            : 'PostgreSQL 必须填写数据库名',
+                      },
+                    ]
+                  : []
+              }
+            >
+              <Input placeholder={dbPolicy.placeholder} />
+            </Form.Item>
+          ) : (
+            // Redis 不绑定 db：用一段说明占住同一位置，告诉人 db 号去哪里填。
+            // 不留空行，否则主机/端口与账号/密码之间的间距会跟其他类型不一样。
+            <Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
+              Redis 不在数据源里配置 db 号：一个数据源覆盖整个实例，查询、导出和工单时再选择要操作的
+              db。测试连接会连 db 0 验证网络与密码。
+            </Text>
+          )}
 
           <Space size="middle" style={{ display: 'flex', alignItems: 'flex-start' }}>
             <Form.Item

@@ -23,22 +23,32 @@ import (
 type ChangeBackend struct {
 	// SQL 按数据源 ID 构造适配器（每次新建，调用方负责 Close）。
 	SQL AdapterFactory
-	// Redis 按数据源 ID 构造 Redis 目标（客户端复用，**不要 Close**）。
+	// Redis 按数据源 ID + db 号构造 Redis 目标（客户端复用，**不要 Close**）。
 	Redis RedisTargetFactory
 }
 
 // Open 打开一次变更所需的连接。
 //
+// database 是工单的目标库：Redis 下是 db 号（数据源不绑定 db，申请人提交时选），
+// SQL / MongoDB 下是库名或 schema，目前只有 Redis 的连接依赖它——
+// SQL 适配器按数据源建连后由执行器自己 USE 目标库，Mongo 走适配器自带的默认库。
+//
 // 返回的 close 只会关闭本次新建的连接；复用型客户端（Redis）不动它。
 // 调用方必须 defer close()。
-func (f *ChangeBackend) Open(ds *model.Datasource) (changesvc.Backend, func(), error) {
+func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.Backend, func(), error) {
 	var b changesvc.Backend
 	switch ds.Type {
 	case model.TypeRedis:
 		if f.Redis == nil {
 			return b, nil, fmt.Errorf("redis 变更未配置")
 		}
-		target, err := f.Redis(context.Background(), ds.ID)
+		// db 号来自工单：提交时校验过是非负整数，这里仍要处理解析失败——
+		// 存量工单或手工改库写进来的值没人保证过。
+		db, err := redisq.ParseDBIndex(database)
+		if err != nil {
+			return b, nil, fmt.Errorf("工单的 redis db 号不合法（%q）：%w", database, err)
+		}
+		target, err := f.Redis(context.Background(), ds.ID, db)
 		if err != nil {
 			return b, nil, err
 		}

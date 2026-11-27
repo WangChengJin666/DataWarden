@@ -13,14 +13,19 @@ import (
 	"github.com/opensourceprj/datawarden/internal/redisq"
 )
 
-// RedisTarget 描述一次 Redis 查询的目标，由工厂根据数据源配置解析。
+// RedisTarget 描述一次 Redis 查询的目标，由工厂按「数据源 + db 号」解析。
 type RedisTarget struct {
 	Query    redisq.Queryer
 	Database int // db 号，用于鉴权 object 拼接
 }
 
-// RedisTargetFactory 按数据源 ID 解析出可用的 Redis 连接与 db 号。
-type RedisTargetFactory func(ctx context.Context, datasourceID int64) (*RedisTarget, error)
+// RedisTargetFactory 按数据源 ID 与 db 号解析出可用的 Redis 连接。
+//
+// db 号由请求携带，数据源本身不绑定 db：一个 Redis 数据源覆盖整个实例，
+// 查询 / 导出 / 工单各自指定要落在哪个 db 上（连接按「数据源 + db」复用）。
+// 鉴权对象 ds:<id>:<db>:<key> 里的 db 段也来自这里，所以传进来的 db
+// 必须是用户在界面上选的那个，不能在工厂里替换成别的值。
+type RedisTargetFactory func(ctx context.Context, datasourceID int64, db int) (*RedisTarget, error)
 
 type RedisHandler struct {
 	// Enforcer 做 key 级鉴权，与 SQL 的表级鉴权对应
@@ -29,10 +34,13 @@ type RedisHandler struct {
 }
 
 type redisQueryReq struct {
-	DatasourceID int64  `json:"datasource_id" binding:"required"`
-	Key          string `json:"key"`
-	Pattern      string `json:"pattern"`
-	RowLimit     int    `json:"row_limit"`
+	DatasourceID int64 `json:"datasource_id" binding:"required"`
+	// DB 是本次查询落在哪个 db。数据源不绑定 db，所以每次查询自己指定；
+	// 不传按 0（与 Redis 客户端的默认值一致，旧调用方不带这个字段也能用）。
+	DB       int    `json:"db"`
+	Key      string `json:"key"`
+	Pattern  string `json:"pattern"`
+	RowLimit int    `json:"row_limit"`
 }
 
 // Query 执行 Redis 查询。
@@ -41,9 +49,10 @@ type redisQueryReq struct {
 // 由于授权通常给的是某个前缀（如 user:1001），而实际 key 会比它长
 // （user:1001:name），因此鉴权时逐级向上取候选，任意一个命中即放行。
 //
-// db 段固定写数据源自己配置的 db 号，而新口径下申请通过拿到的是
-// 整数据源授权（ds:<id>:*:*）。这两者要对上，只能靠候选里那一项
-// "*"——它拼出的对象是 ds:<id>:<db>:*，覆盖任意 db 下的任意 key。
+// db 段是请求里选的 db 号，而申请通过拿到的是整数据源授权
+// （ds:<id>:*:*）。这两者要对上，只能靠候选里那一项 "*"——它拼出的
+// 对象是 ds:<id>:<db>:*，被整源授权的 keyMatch 命中，覆盖任意 db 下的
+// 任意 key。库级授权（ds:<id>:3:*）则只会命中 db 3，与 SQL 的口径一致。
 // 因此 KeyCandidates 末尾的 "*" 不能去掉，否则整源授权对 Redis
 // 完全无效（SQL / Mongo 走的是 ds:<id>:<库>:*，不受影响，症状会显得
 // 很奇怪：「别的数据源能用，Redis 一律 403」）。
@@ -67,10 +76,16 @@ func (h *RedisHandler) Query(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "either key or pattern is required"})
 		return
 	}
+	// 参数问题是 400，先于连接与权限：负数 db 到驱动层才报错的话，
+	// 用户看到的是一句看不懂的 SELECT 失败。
+	if req.DB < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "redis db 号不能为负数"})
+		return
+	}
 
 	uid, username, _ := currentUser(c)
 
-	target, err := h.Factory(c.Request.Context(), req.DatasourceID)
+	target, err := h.Factory(c.Request.Context(), req.DatasourceID, req.DB)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -79,6 +94,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 	user := SubjectOf(uid)
 	if !h.EnforceKey(user, req.DatasourceID, target.Database, subject) {
 		auditEvent(c, uid, username, "redis.denied", req.DatasourceID, map[string]any{
+			"db":      target.Database,
 			"key":     req.Key,
 			"pattern": req.Pattern,
 		})
@@ -93,6 +109,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 	})
 	if err != nil {
 		auditEvent(c, uid, username, "redis.failed", req.DatasourceID, map[string]any{
+			"db":      target.Database,
 			"key":     req.Key,
 			"pattern": req.Pattern,
 			"error":   err.Error(),
@@ -105,7 +122,11 @@ func (h *RedisHandler) Query(c *gin.Context) {
 		return
 	}
 
+	// 把实际使用的 db 回给前端：结果卡片要标明「这是 db N 的数据」。
+	// 用 target.Database 而不是 req.DB，展示的必须是真正连上的那个。
+	res.DB = target.Database
 	auditEvent(c, uid, username, "redis.execute", req.DatasourceID, map[string]any{
+		"db":        target.Database,
 		"key":       req.Key,
 		"pattern":   req.Pattern,
 		"row_count": len(res.Items),

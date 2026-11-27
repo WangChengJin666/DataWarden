@@ -15,6 +15,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
+	"github.com/opensourceprj/datawarden/internal/redisq"
 	"github.com/opensourceprj/datawarden/internal/store"
 )
 
@@ -157,6 +158,17 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "该数据源类型不支持数据更新工单"})
 		return
 	}
+	// Redis 的目标库是 db 号：数据源不绑定 db，申请人提交时自己选。
+	// 在这里就拦住非整数 / 负数，而不是等连 Redis 时报驱动层的错；
+	// 前面的授权判定 ds:<id>:<db>:* 也要拿它拼对象，放行一个 "abc" 没有意义。
+	if ds.Type == model.TypeRedis {
+		if _, dbErr := redisq.ParseDBIndex(req.Database); dbErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "Redis 的目标库是 db 号，必须是非负整数，当前为「" + req.Database + "」",
+			})
+			return
+		}
+	}
 
 	for i, s := range req.Statements {
 		s.SQLText = strings.TrimSpace(s.SQLText)
@@ -211,7 +223,8 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 
 	// 打开一次变更连接：写权限探测、前置状态采集、自动回滚生成都在它上面做。
 	// 先探测再建工单：账号只有查询权限时在申请时就拦住，而不是等审批通过执行才失败。
-	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds)
+	// Redis 的快照与回滚必须落在工单选的 db 上，与执行阶段用的是同一个 db。
+	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, req.Database)
 	if err != nil {
 		writeChangeError(c, fmt.Errorf("无法连接数据源：%w", err))
 		return

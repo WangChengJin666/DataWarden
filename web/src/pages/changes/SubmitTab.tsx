@@ -65,7 +65,14 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
   }, [])
 
   const loadDatabases = async (id: number) => {
-    form.setFieldValue('database', undefined)
+    // Redis 的目标库是 db 号，数据源不绑定 db：没有库列表可拉，给个默认值 0，
+    // 用户按需改成别的 db。
+    const isRedis = datasources.find((d) => d.id === id)?.type === 'redis'
+    form.setFieldValue('database', isRedis ? '0' : undefined)
+    if (isRedis) {
+      setDbOptions([])
+      return
+    }
     try {
       setDbOptions(await listDatabases(id))
     } catch {
@@ -131,14 +138,22 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
           />
         </Form.Item>
         <Form.Item
-          label="目标库"
+          label={dsType === 'redis' ? '目标 db 号' : '目标库'}
           name="database"
           extra={dsType ? TARGET_HINT[dsType] : '先选择数据源，这里会提示该填什么。'}
-          rules={[{ required: true, whitespace: true, message: '请选择或填写目标库' }]}
+          rules={
+            dsType === 'redis'
+              ? [
+                  // db 号是整数：后端会拒掉非数字，但那要等连 Redis 之前；这里先在表单上标红
+                  { required: true, whitespace: true, message: '请填写要变更的 db 号' },
+                  { pattern: /^\d+$/, message: 'db 号必须是非负整数，例如 0' },
+                ]
+              : [{ required: true, whitespace: true, message: '请选择或填写目标库' }]
+          }
           style={{ width: 280 }}
         >
           <AutoComplete
-            placeholder="选择或直接输入"
+            placeholder={dsType === 'redis' ? '例如 0' : '选择或直接输入'}
             options={dbOptions.map((d) => ({ value: d }))}
             filterOption={(input, opt) => String(opt?.value ?? '').includes(input)}
           />

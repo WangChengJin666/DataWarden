@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,14 +29,17 @@ func (s *stubRedisQueryer) Query(ctx context.Context, req redisq.QueryRequest) (
 	return s.res, s.err
 }
 
-// stubRedisFactory 返回固定的 target。
-func stubRedisFactory(q redisq.Queryer, db int) RedisTargetFactory {
-	return func(ctx context.Context, id int64) (*RedisTarget, error) {
+// stubRedisFactory 返回固定的 target，并原样回传请求里的 db 号。
+//
+// db 号现在来自请求而不是数据源配置：替身必须把它带进 RedisTarget.Database，
+// 否则鉴权对象里永远是 0，测不出「请求的 db 有没有进鉴权」。
+func stubRedisFactory(q redisq.Queryer) RedisTargetFactory {
+	return func(ctx context.Context, id int64, db int) (*RedisTarget, error) {
 		return &RedisTarget{Query: q, Database: db}, nil
 	}
 }
 
-func redisRouter(t *testing.T, enforcerAllow bool, q redisq.Queryer, db int) *gin.Engine {
+func redisRouter(t *testing.T, enforcerAllow bool, q redisq.Queryer) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
@@ -46,7 +50,7 @@ func redisRouter(t *testing.T, enforcerAllow bool, q redisq.Queryer, db int) *gi
 		Query:       &QueryHandler{},
 		Redis: &RedisHandler{
 			Enforcer: &recordingEnforcer{allowed: enforcerAllow},
-			Factory:  stubRedisFactory(q, db),
+			Factory:  stubRedisFactory(q),
 		},
 	})
 }
@@ -65,7 +69,7 @@ func postRedis(t *testing.T, r http.Handler, token string, body map[string]any) 
 }
 
 func TestRedisQuery_RequiresAuth(t *testing.T) {
-	r := redisRouter(t, true, &stubRedisQueryer{res: &redisq.QueryResponse{}}, 37)
+	r := redisRouter(t, true, &stubRedisQueryer{res: &redisq.QueryResponse{}})
 	w := postRedis(t, r, "", map[string]any{"datasource_id": 1, "key": "a:b"})
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", w.Code)
@@ -74,7 +78,7 @@ func TestRedisQuery_RequiresAuth(t *testing.T) {
 
 func TestRedisQuery_DeniedWithoutPermission(t *testing.T) {
 	q := &stubRedisQueryer{res: &redisq.QueryResponse{}}
-	r := redisRouter(t, false, q, 37)
+	r := redisRouter(t, false, q)
 
 	tok := loginAndGetToken(t, r, "alice", "pw")
 	w := postRedis(t, r, tok, map[string]any{
@@ -95,7 +99,7 @@ func TestRedisQuery_ExactKeySuccess(t *testing.T) {
 		Exact: true,
 		Items: []*redisq.KeyValue{{Key: "user:1:name", Type: "string", Value: "alice"}},
 	}}
-	r := redisRouter(t, true, q, 37)
+	r := redisRouter(t, true, q)
 	tok := loginAndGetToken(t, r, "alice", "pw")
 
 	w := postRedis(t, r, tok, map[string]any{
@@ -119,7 +123,7 @@ func TestRedisQuery_PatternSuccess(t *testing.T) {
 		Exact: false,
 		Items: []*redisq.KeyValue{{Key: "order:1:a", Type: "string"}},
 	}}
-	r := redisRouter(t, true, q, 37)
+	r := redisRouter(t, true, q)
 	tok := loginAndGetToken(t, r, "alice", "pw")
 
 	w := postRedis(t, r, tok, map[string]any{
@@ -137,7 +141,7 @@ func TestRedisQuery_PatternSuccess(t *testing.T) {
 }
 
 func TestRedisQuery_RejectsEmptySubject(t *testing.T) {
-	r := redisRouter(t, true, &stubRedisQueryer{res: &redisq.QueryResponse{}}, 37)
+	r := redisRouter(t, true, &stubRedisQueryer{res: &redisq.QueryResponse{}})
 	tok := loginAndGetToken(t, r, "alice", "pw")
 
 	w := postRedis(t, r, tok, map[string]any{"datasource_id": 1})
@@ -148,7 +152,7 @@ func TestRedisQuery_RejectsEmptySubject(t *testing.T) {
 
 func TestRedisQuery_BroadPatternIsBadRequest(t *testing.T) {
 	q := &stubRedisQueryer{err: redisq.ErrPatternTooBroad}
-	r := redisRouter(t, true, q, 37)
+	r := redisRouter(t, true, q)
 	tok := loginAndGetToken(t, r, "alice", "pw")
 
 	w := postRedis(t, r, tok, map[string]any{
@@ -160,8 +164,12 @@ func TestRedisQuery_BroadPatternIsBadRequest(t *testing.T) {
 	}
 }
 
-// 鉴权 object 必须包含 db 号，且与实际数据源配置一致
-func TestRedisQuery_AuthObjectIncludesDB(t *testing.T) {
+// 鉴权 object 必须包含请求里选的 db 号。
+//
+// 数据源不绑定 db，db 只能来自请求：这一条测的就是「请求的 db 有没有进鉴权对象」。
+// 进不去的话所有 Redis 查询都会按 db 0 鉴权，拿到 db 3 授权的人查不了 db 3，
+// 而只有 db 0 授权的人反而能查任意 db。
+func TestRedisQuery_AuthObjectIncludesRequestDB(t *testing.T) {
 	enforcer := &recordingEnforcer{allowed: true}
 	q := &stubRedisQueryer{res: &redisq.QueryResponse{}}
 
@@ -174,16 +182,64 @@ func TestRedisQuery_AuthObjectIncludesDB(t *testing.T) {
 		Query:       &QueryHandler{},
 		Redis: &RedisHandler{
 			Enforcer: enforcer,
-			Factory:  stubRedisFactory(q, 37),
+			Factory:  stubRedisFactory(q),
 		},
 	})
 
 	tok := loginAndGetToken(t, r, "alice", "pw")
-	postRedis(t, r, tok, map[string]any{"datasource_id": 5, "key": "user:1:name"})
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 37, "key": "user:1:name"})
 
 	want := "ds:5:37:user:1:name"
 	if enforcer.lastObj != want {
 		t.Errorf("auth object = %q, want %q", enforcer.lastObj, want)
+	}
+	// 响应要回带实际使用的 db，结果卡片据此标明数据来自哪个库
+	var res redisq.QueryResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v, body=%s", err, w.Body.String())
+	}
+	if res.DB != 37 {
+		t.Errorf("response db = %d, want 37", res.DB)
+	}
+}
+
+// 不带 db 的旧调用方按 db 0 处理，不能因为缺字段而 400。
+func TestRedisQuery_DbDefaultsToZero(t *testing.T) {
+	enforcer := &recordingEnforcer{allowed: true}
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{}}
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}}, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Redis:       &RedisHandler{Enforcer: enforcer, Factory: stubRedisFactory(q)},
+	})
+
+	tok := loginAndGetToken(t, r, "alice", "pw")
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "key": "user:1:name"})
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	if want := "ds:5:0:user:1:name"; enforcer.lastObj != want {
+		t.Errorf("auth object = %q, want %q", enforcer.lastObj, want)
+	}
+}
+
+// 负数 db 是参数错误：400，且不能走到连接与权限判定。
+func TestRedisQuery_NegativeDbIsBadRequest(t *testing.T) {
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{}}
+	r := redisRouter(t, true, q)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": -1, "key": "user:1:name"})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body=%s", w.Code, w.Body.String())
+	}
+	if q.called {
+		t.Error("参数非法时不应执行查询")
 	}
 }
 
@@ -243,12 +299,12 @@ func TestRedisQuery_PrefixGrantAllowsChildKey(t *testing.T) {
 		Query:       &QueryHandler{},
 		Redis: &RedisHandler{
 			Enforcer: enforcer,
-			Factory:  stubRedisFactory(q, 37),
+			Factory:  stubRedisFactory(q),
 		},
 	})
 
 	tok := loginAndGetToken(t, r, "alice", "pw")
-	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "key": "user:1001:name"})
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 37, "key": "user:1001:name"})
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
@@ -272,17 +328,51 @@ func TestRedisQuery_PrefixGrantDoesNotLeakSibling(t *testing.T) {
 		Query:       &QueryHandler{},
 		Redis: &RedisHandler{
 			Enforcer: enforcer,
-			Factory:  stubRedisFactory(q, 37),
+			Factory:  stubRedisFactory(q),
 		},
 	})
 
 	tok := loginAndGetToken(t, r, "alice", "pw")
-	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "key": "user:1002:name"})
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 37, "key": "user:1002:name"})
 
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
 	}
 	if q.called {
 		t.Error("queryer must not be called for unauthorized sibling key")
+	}
+}
+
+// db 级授权不能串库：策略只给了 db 37，换到 db 36 查同一个 key 必须拒绝。
+//
+// 数据源不绑定 db 之后，这是「按 db 授权」还成立与否的唯一保证——
+// 鉴权对象里的 db 若不是请求里的那个，持有 db 37 授权的人就能查遍整个实例。
+func TestRedisQuery_DbScopedGrantDoesNotLeakOtherDb(t *testing.T) {
+	enforcer := &prefixEnforcer{policy: "ds:5:37:user:1001:*"}
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{}}
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}}, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Redis:       &RedisHandler{Enforcer: enforcer, Factory: stubRedisFactory(q)},
+	})
+
+	tok := loginAndGetToken(t, r, "alice", "pw")
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 36, "key": "user:1001:name"})
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
+	}
+	if q.called {
+		t.Error("没有该 db 的授权时不应执行查询")
+	}
+	// 候选里不应出现 db 37：鉴权必须按请求的 db 拼，不能回落到别的 db
+	for _, obj := range enforcer.calls {
+		if strings.HasPrefix(obj, "ds:5:37:") {
+			t.Errorf("鉴权对象用了别的 db：%q", obj)
+		}
 	}
 }

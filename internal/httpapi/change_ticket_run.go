@@ -724,7 +724,7 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	openErr := dsErr
 	snap := decodeSnapshot(it.Snapshot)
 	if dsErr == nil {
-		backend, closeBackend, openErr = (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds)
+		backend, closeBackend, openErr = (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, t.Database)
 		notStarted = openErr != nil
 		execErr = openErr
 	}
