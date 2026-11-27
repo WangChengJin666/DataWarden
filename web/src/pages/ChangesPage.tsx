@@ -196,6 +196,8 @@ export default function ChangesPage() {
       // 业务拒绝（400 长度超限 / 409 状态已变）：弹窗是唯一能说明「为什么」的地方，
       // 用 Alert 留在弹窗里，不要只闪一条 toast。
       setSkipError((e as Error).message)
+      // 409（状态已被别人改过）时列表/详情还是旧快照，弹窗里留着错误的同时刷新底层数据。
+      void load()
     } finally {
       setBusy(false)
     }

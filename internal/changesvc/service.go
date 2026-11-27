@@ -27,14 +27,14 @@ var (
 	ErrForbiddenStatement = errors.New("statement is not allowed in a change ticket")
 )
 
-// MultiStatementError 表示工单里写了多条语句。
+// MultiStatementError 表示一条语句字段里包含了多条语句。
 //
-// 带上条数：用户面对「只能写一条」却不知道自己哪里多了一句时，
+// 带上条数：用户面对「字段里只能写一条」却不知道自己哪里多了一句时，
 // 「当前包含 3 条」能把人直接引到分号那儿。
 type MultiStatementError struct{ Count int }
 
 func (e *MultiStatementError) Error() string {
-	return fmt.Sprintf("一张工单只能包含一条语句，当前包含 %d 条，请拆成多张工单分别提交", e.Count)
+	return fmt.Sprintf("一个语句字段只能包含一条语句，当前包含 %d 条；请改用逐条填写的方式提交（每条语句单独一项），不要把多条语句拼在同一个字段里", e.Count)
 }
 
 // forwardDenied 是工单语句禁止出现的起始关键字。

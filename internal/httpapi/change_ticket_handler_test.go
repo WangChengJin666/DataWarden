@@ -274,6 +274,11 @@ func (m *memTickets) BeginTicketExecute(_ context.Context, id int64) (bool, erro
 		if t.Status != model.TicketFailed && t.Status != model.TicketPartialFailed {
 			return false, nil
 		}
+		// 回滚占位已生效（rollback_by 已写）时不能续跑：与真实 store 的
+		// 「rollback_by IS NULL」同口径，占位在而结果没落定时先走回滚出口。
+		if t.RollbackBy != nil {
+			return false, nil
+		}
 		for i := range t.Items {
 			// 已回滚过的工单不能续跑；有子单正在执行也不能
 			if t.Items[i].Status == model.TicketExecuting || t.Items[i].RollbackAt != nil {
@@ -861,7 +866,7 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		want     int
 		contains string
 	}{
-		{"单条里塞多条语句", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1; UPDATE b SET y = 2;","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "当前包含 2 条"},
+		{"单条里塞多条语句", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1; UPDATE b SET y = 2;","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "当前包含 2 条；请改用逐条填写"},
 		{"DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"DROP TABLE a","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "DROP TABLE"},
 		// 回滚语句不再由任何人填写：只校验变更语句本身
 		{"只给变更语句即可", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1"}`, http.StatusCreated, ""},
@@ -2085,10 +2090,11 @@ func TestChangeTicket_BeginClaimFailureIsNotExecuted(t *testing.T) {
 		t.Fatalf("retry status = %d, body = %v", code, body)
 	}
 
-	// 回滚路径的占位失败同样是 503，不连库
+	// 回滚路径的占位失败同样是 503，不连库；文案是回滚专属版本
+	// （回滚占位不改 status，「点重置」的指引对回滚不适用，不能复用执行向文案）。
 	f.tickets.beginErr = errors.New("still down")
 	code, body = f.do(t, alice, http.MethodPost, p+"/rollback", `{}`)
-	if code != http.StatusServiceUnavailable || !strings.HasPrefix(body["error"].(string), "无法确认执行占位") {
+	if code != http.StatusServiceUnavailable || !strings.HasPrefix(body["error"].(string), "无法确认回滚占位") {
 		t.Fatalf("rollback begin failure = %d %v", code, body)
 	}
 	if len(f.stub.got) != 1 {

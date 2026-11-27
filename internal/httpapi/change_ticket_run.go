@@ -340,10 +340,16 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 		// 那需要的是「重置为待执行」，而不是一直重试。
 		log.Printf("change ticket %d begin: %v", t.ID, err)
 		// 占位的提交结果不确定、复核又读不到时，表里可能已经是占位成功：先把父单落定。
-		h.settleTicket(t.ID, uid, rollback, ticketSettleNote)
+		h.settleTicket(t.ID, uid, rollback, ticketBeginSettleNote)
 		if mode == runAfterApprove {
 			// 审批已经落库：回 200 + deferred，否则审批人会以为没批上再点一次通过。
 			return deferredTicket(t, deferredTicketBegin)
+		}
+		if rollback {
+			// 回滚占位只写 rollback_by、不改 status：工单不会显示「执行中」，
+			// 「点重置」的指引不适用；rollback_at 仍为 NULL 时可再次整单回滚。
+			return ticketOutcome{code: http.StatusServiceUnavailable,
+				msg: "无法确认回滚占位，本次没有执行任何回滚语句，请稍后重试；若刷新后工单的可回滚状态异常，请先到目标库核实再操作"}
 		}
 		return ticketOutcome{code: http.StatusServiceUnavailable,
 			msg: "无法确认执行占位，本次没有执行，请稍后重试；审批（如有）已经生效，不需要重新审批。" +
@@ -582,6 +588,10 @@ const (
 
 // ticketSettleNote 是占位之后、遍历子单之前出错时写进父单回滚结果的说明。
 const ticketSettleNote = "占位后读取工单失败，本次没有执行任何回滚语句"
+
+// ticketBeginSettleNote 是占位提交结果不确定（Begin 出错、复核又读不到）时
+// 写进父单回滚结果的说明：成因是占位没确认，不是读取失败。
+const ticketBeginSettleNote = "无法确认回滚占位，本次没有执行任何回滚语句"
 
 // settleTicket 在占位之后、遍历子单之前出错时落父单结果并解除占位（unlockClaim 在
 // Finish* 里），避免父单停在执行中、没有任何子单可供重置的死状态。

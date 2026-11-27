@@ -449,6 +449,11 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 	}
 	var req reviewReq
 	_ = c.ShouldBindJSON(&req)
+	// 审批意见会持久化进 review_comment 并入审计，与「核实说明 / 变更原因」同口径限长。
+	if len([]rune(req.Comment)) > 2000 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "审批意见不超过 2000 字"})
+		return
+	}
 
 	existing, err := h.Tickets.Get(c.Request.Context(), id)
 	if err != nil {
@@ -511,6 +516,11 @@ func (h *ChangeTicketHandler) Reject(c *gin.Context) {
 	_ = c.ShouldBindJSON(&req)
 	if strings.TrimSpace(req.Comment) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "驳回必须填写原因"})
+		return
+	}
+	// 驳回原因同样会持久化并入审计，与「核实说明 / 变更原因」同口径限长。
+	if len([]rune(req.Comment)) > 2000 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "驳回原因不超过 2000 字"})
 		return
 	}
 	existing, err := h.Tickets.Get(c.Request.Context(), id)
