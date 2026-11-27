@@ -55,6 +55,8 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
     [stmts, dialect],
   )
   const hasError = tooMany || issues.some((i) => i.level === 'error')
+  // 空内容也禁用提交：只有注释 / 空白时 stmts 会是空数组，别让按钮点了才吃后端 400
+  const cannotSubmit = hasError || stmts.length === 0
 
   useEffect(() => {
     listMyDatasources()
@@ -197,7 +199,7 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
       )}
       {issueAlerts(issues)}
 
-      <Button type="primary" onClick={submit} loading={submitting} disabled={hasError}>
+      <Button type="primary" onClick={submit} loading={submitting} disabled={cannotSubmit}>
         提交工单
       </Button>
     </Form>
