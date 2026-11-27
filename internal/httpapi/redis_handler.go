@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -64,7 +65,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 
 	var req redisQueryReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		writeBindError(c, err)
 		return
 	}
 
@@ -85,20 +86,29 @@ func (h *RedisHandler) Query(c *gin.Context) {
 
 	uid, username, _ := currentUser(c)
 
+	// 先鉴权、后建连接。db 在进工厂之前就是已知的 req.DB，没有理由先连：
+	// 反过来的话任何登录用户都能让服务端对任意数据源、任意 db 发起连接，
+	// 并从驱动报错里推断出实例的 db 数量。
+	user := SubjectOf(uid)
+	if !h.EnforceKey(user, req.DatasourceID, req.DB, subject) {
+		auditEvent(c, uid, username, "redis.denied", req.DatasourceID, map[string]any{
+			"db":      req.DB,
+			"key":     req.Key,
+			"pattern": req.Pattern,
+		})
+		c.JSON(http.StatusForbidden, gin.H{"error": "no permission for this redis key or pattern"})
+		return
+	}
+
 	target, err := h.Factory(c.Request.Context(), req.DatasourceID, req.DB)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-
-	user := SubjectOf(uid)
-	if !h.EnforceKey(user, req.DatasourceID, target.Database, subject) {
-		auditEvent(c, uid, username, "redis.denied", req.DatasourceID, map[string]any{
-			"db":      target.Database,
-			"key":     req.Key,
-			"pattern": req.Pattern,
-		})
-		c.JSON(http.StatusForbidden, gin.H{"error": "no permission for this redis key or pattern"})
+	// 鉴权是按 req.DB 判的，真正连上的必须也是它。工厂若返回了别的 db，
+	// 等于拿着 db A 的授权去读 db B，宁可 500 也不能继续。
+	if target.Database != req.DB {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis target db mismatch"})
 		return
 	}
 
@@ -124,6 +134,12 @@ func (h *RedisHandler) Query(c *gin.Context) {
 
 	// 把实际使用的 db 回给前端：结果卡片要标明「这是 db N 的数据」。
 	// 用 target.Database 而不是 req.DB，展示的必须是真正连上的那个。
+	// res 判空：Queryer 是可替换的接口，替身返回 (nil, nil) 时下面取字段会 panic。
+	if res == nil {
+		log.Printf("redis query ds=%d db=%d: queryer returned nil result", req.DatasourceID, target.Database)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis query returned no result"})
+		return
+	}
 	res.DB = target.Database
 	auditEvent(c, uid, username, "redis.execute", req.DatasourceID, map[string]any{
 		"db":        target.Database,

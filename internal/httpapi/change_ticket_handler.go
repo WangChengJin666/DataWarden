@@ -15,7 +15,6 @@ import (
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
-	"github.com/opensourceprj/datawarden/internal/redisq"
 	"github.com/opensourceprj/datawarden/internal/store"
 )
 
@@ -159,15 +158,18 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		return
 	}
 	// Redis 的目标库是 db 号：数据源不绑定 db，申请人提交时自己选。
-	// 在这里就拦住非整数 / 负数，而不是等连 Redis 时报驱动层的错；
-	// 前面的授权判定 ds:<id>:<db>:* 也要拿它拼对象，放行一个 "abc" 没有意义。
+	//
+	// 校验后把 req.Database 归一成纯十进制（"03" → "3"），之后的授权判定、
+	// 工单落库、执行时建连接用的都是这个归一值。三者必须同源：
+	// 此前鉴权对象拼的是原始串、连接却取 "x/3" 的尾段，持 ds:<id>:3:*
+	// 的人提交 "3:x/5" 就能通过授权、却把快照和写入落在 db 5。
 	if ds.Type == model.TypeRedis {
-		if _, dbErr := redisq.ParseDBIndex(req.Database); dbErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error": "Redis 的目标库是 db 号，必须是非负整数，当前为「" + req.Database + "」",
-			})
+		normalized, dbErr := normalizeTicketRedisDB(req.Database)
+		if dbErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": dbErr.Error()})
 			return
 		}
+		req.Database = normalized
 	}
 
 	for i, s := range req.Statements {
@@ -490,6 +492,7 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 	auditEventCtx(bctx, c, uid, username, "change.approve", existing.DatasourceID, map[string]any{
 		"ticket_id":  id,
 		"user_id":    existing.UserID,
+		"database":   existing.Database,
 		"statements": len(existing.Items),
 		"comment":    req.Comment,
 	})

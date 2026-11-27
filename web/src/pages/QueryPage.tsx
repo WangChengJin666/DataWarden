@@ -1528,7 +1528,14 @@ export default function QueryPage() {
                 min={0}
                 precision={0}
                 value={redisDB}
-                onChange={(v) => setRedisDB(v ?? 0)}
+                onChange={(v) => {
+                  setRedisDB(v ?? 0)
+                  // 结果卡片与导出都对应「查询那一刻」的 db。改了 db 旧结果就不再可信，
+                  // 导出按钮挂在结果卡片上，带着旧 db 的标签去导新 db 的数据会误导人，
+                  // 所以直接清掉旧结果，让用户按新 db 重新查。
+                  setRedisResult(null)
+                  setRedisDetail(null)
+                }}
                 addonBefore="db"
                 style={{ width: 160 }}
               />

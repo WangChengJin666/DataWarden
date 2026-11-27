@@ -717,19 +717,30 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	// 后者才是批准人要去核实效果的那种。
 	ds, dsErr := h.Datasrc.Get(ctx, t.DatasourceID)
 	notStarted := dsErr != nil
+	// 执行前再核一次 Redis 工单的 db 号：提交入口已归一成纯十进制，但存量工单、
+	// 手工改库的值没人保证过。规范值与记录不一致就按「没有执行」停下——
+	// 不能静默改成规范值去连（授权与快照记录的都是原串），也不能拿 "x/3"
+	// 让 ParseDBIndex 取尾段去连。回滚不拦：数据已经改进去了，必须还能撤回。
+	dbErr := checkTicketRedisDB(ds, dsErr, rollback, t.Database)
 	backend := changesvc.Backend{}
 	// closeBackend 初始为 nil 而不是空函数：defer nil() 会 panic，
 	// 而这段代码在「数据源读不到」时也必须能安全走完。
 	var closeBackend func()
 	openErr := dsErr
+	if dbErr != nil {
+		openErr = dbErr
+	}
 	snap := decodeSnapshot(it.Snapshot)
-	if dsErr == nil {
+	if dsErr == nil && dbErr == nil {
 		backend, closeBackend, openErr = (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, t.Database)
 		notStarted = openErr != nil
 		execErr = openErr
 	}
 	if closeBackend != nil {
 		defer closeBackend()
+	}
+	if openErr != nil {
+		execErr = openErr
 	}
 	if execErr == nil {
 		target := changesvc.Target{DatasourceID: ds.ID, Type: ds.Type, Database: t.Database}
@@ -764,7 +775,7 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	errText := ""
 	if execErr != nil {
 		errText = execErr.Error()
-		if notStarted {
+		if notStarted && dbErr == nil {
 			// 没连上目标库：一条语句都没发出去，不能笼统地说「执行失败」让人去核实效果。
 			errText = fmt.Sprintf("[没有执行] 没能连上目标库，语句没有发出去。请检查数据源配置与目标库是否存在。\n%s", errText)
 		}
@@ -847,9 +858,12 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
 	defer acancel()
 	auditEventCtx(actx, c, uid, username, action, t.DatasourceID, map[string]any{
-		"ticket_id":       t.ID,
-		"seq":             it.Seq,
-		"item_id":         it.ID,
+		"ticket_id": t.ID,
+		"seq":       it.Seq,
+		"item_id":   it.ID,
+		// 目标库（Redis 下是 db 号）直接进审计：事后追责时「改的是哪个库 / 哪个 db」
+		// 不该靠 ticket_id 再去 join 工单表。
+		"database":        t.Database,
 		"sql":             sqlText,
 		"affected_rows":   res.AffectedRows,
 		"elapsed_ms":      res.ElapsedMs,

@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
@@ -42,8 +44,9 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.B
 		if f.Redis == nil {
 			return b, nil, fmt.Errorf("redis 变更未配置")
 		}
-		// db 号来自工单：提交时校验过是非负整数，这里仍要处理解析失败——
-		// 存量工单或手工改库写进来的值没人保证过。
+		// db 号来自工单。执行路径在 runItem 里已经过 checkTicketRedisDB 核过，
+		// 走到这里的一定是规范十进制；这里仍要处理解析失败——回滚路径不拦
+		// 存量工单，"x/3" 这类旧写法仍用宽松的 ParseDBIndex 取尾段去连。
 		db, err := redisq.ParseDBIndex(database)
 		if err != nil {
 			return b, nil, fmt.Errorf("工单的 redis db 号不合法（%q）：%w", database, err)
@@ -85,6 +88,49 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.B
 		b.SQL = ad
 		return b, func() { _ = ad.Close() }, nil
 	}
+}
+
+// normalizeTicketRedisDB 校验并归一工单里填的 Redis db 号，返回可直接用于
+// 授权对象与落库的十进制字符串。
+//
+// 只接受纯十进制非负整数，刻意比 redisq.ParseDBIndex 严格：后者为了兼容
+// "host:port/37" 会取最后一个 "/" 之后的尾段，而工单的 database 还要原样
+// 拼进鉴权对象 ds:<id>:<database>:*——"3:x/5" 若被放行，授权按 db 3 判、
+// 连接却落在 db 5。归一之后授权对象、工单展示、建连接三者是同一个值。
+func normalizeTicketRedisDB(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("Redis 的目标库是 db 号，必须是非负整数")
+	}
+	for _, r := range raw {
+		if r < '0' || r > '9' {
+			return "", fmt.Errorf("Redis 的目标库是 db 号，必须是非负整数，当前为「%s」", raw)
+		}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return "", fmt.Errorf("Redis 的 db 号超出范围，当前为「%s」", raw)
+	}
+	return strconv.Itoa(n), nil
+}
+
+// checkTicketRedisDB 是执行前的第二道闸：数据源是 Redis 且不是回滚时，
+// 工单记录的 db 号必须已经是规范写法（normalizeTicketRedisDB 的原样输出）。
+//
+// 提交入口已经归一过，所以正常工单一定通过；会走到错误分支的只有存量工单、
+// 手工改库写进来的值。这种情况不能替用户修正后继续——授权判定与快照记录
+// 都是按原串做的，静默换成规范值去连等于改了目标；只能按「没有执行」停下。
+// 回滚路径刻意不拦：数据已经改进去了，无论当初怎么记的，必须还能撤回。
+//
+// 数据源读不到（dsErr != nil）时交回调用方原有的「没有执行」处理，这里不重复报。
+func checkTicketRedisDB(ds *model.Datasource, dsErr error, rollback bool, database string) error {
+	if dsErr != nil || rollback || ds.Type != model.TypeRedis {
+		return nil
+	}
+	if canonical, err := normalizeTicketRedisDB(database); err != nil || canonical != database {
+		return fmt.Errorf("[没有执行] 工单记录的 Redis db 号「%s」不是规范的非负整数，语句没有发出去。"+
+			"请重新提交工单，在「目标 db 号」里填写 0 或正整数", database)
+	}
+	return nil
 }
 
 // ChangedTypes 是支持数据变更工单的数据源类型。

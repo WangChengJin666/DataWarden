@@ -950,49 +950,169 @@ func TestChangeTicket_Create_AllDatasourceTypes(t *testing.T) {
 	// Redis 的变更链路需要 RedisFactory（真实装配里是复用的客户端）；
 	// 这里给一个不会真的连库的执行器：提交阶段只用到写权限探测（替身返回可写），
 	// 真正执行 Redis 命令的行为在 changesvc / redisq 的测试里覆盖。
-	// 替身记下收到的 db 号：数据源不绑定 db，工单填的 database 必须原样变成连接的 db。
+	// 替身记下收到的 db 号：数据源不绑定 db，工单填的 database 必须变成连接的 db。
 	var gotRedisDB int
+	redisFactoryCalled := false
 	f.handler.RedisFactory = func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
 		gotRedisDB = db
+		redisFactoryCalled = true
 		// 生产环境这里是 redisq.QueryService（包着复用的客户端）；测试不连库，
 		// 给一个 nil 客户端的 QueryService —— 提交阶段只用到写权限探测（替身放行）。
 		return &RedisTarget{Query: redisq.NewQueryService(nil, 0)}, nil
 	}
 
+	// wantErr：400 时响应里必须出现的文案（证明是 Create 里的校验拦的，
+	// 不是后面 Open 解析失败兜住的——两道校验叠在一起，只断 400 是假绿）。
+	// wantStoredDB：201 时工单落库的 database（验证归一化）。
 	cases := []struct {
-		name   string
-		body   string
-		status int
+		name          string
+		body          string
+		status        int
+		wantErr       string
+		wantStoredDB  string
+		wantFactoryDB int
 	}{
-		{"postgresql", `{"datasource_id":1,"database":"public","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated},
-		{"redis", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"SET a 1\nHSET h f v","rollback_sql":"DEL a"}`, http.StatusCreated},
-		// db 号由申请人选，不是非负整数就拒：不能等到连 Redis 才报驱动层的错
-		{"redis db 号不是整数", `{"datasource_id":2,"database":"abc","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest},
-		{"redis db 号是负数", `{"datasource_id":2,"database":"-1","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest},
-		{"mongodb", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 2}})","rollback_sql":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 1}})"}`, http.StatusCreated},
-		{"mysql", `{"datasource_id":4,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated},
+		{"postgresql", `{"datasource_id":1,"database":"public","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated, "", "public", -1},
+		{"redis", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"SET a 1\nHSET h f v","rollback_sql":"DEL a"}`, http.StatusCreated, "", "3", 3},
+		// db 号归一：前导零对库级授权 ds:<id>:3:* 才对得上，落库与展示也只留 "3"
+		{"redis db 号前导零归一", `{"datasource_id":2,"database":"03","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusCreated, "", "3", 3},
+		// db 号由申请人选，必须是纯十进制非负整数。下面几条在 Create 里就拒，
+		// 连接一次都不该建（wantFactoryDB = -1 表示工厂未被调用）。
+		{"redis db 号不是整数", `{"datasource_id":2,"database":"abc","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
+		{"redis db 号是负数", `{"datasource_id":2,"database":"-1","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
+		// 带路径前缀的写法：宽松解析会取尾段 5，而授权对象拼的是原始串
+		// （"3:x/5" 能命中 ds:<id>:3:*），两者指向不同的 db。必须整体拒绝。
+		{"redis db 号带路径前缀", `{"datasource_id":2,"database":"3:x/5","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
+		{"redis db 号超出范围", `{"datasource_id":2,"database":"99999999999999999999","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的 db 号超出范围", "", -1},
+		{"mongodb", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 2}})","rollback_sql":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 1}})"}`, http.StatusCreated, "", "shop", -1},
+		{"mysql", `{"datasource_id":4,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated, "", "shop", -1},
 		// 命令不在白名单 / 操作不受支持
-		{"redis 只读命令", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"GET a","rollback_sql":"DEL a"}`, http.StatusBadRequest},
-		{"redis 清库", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"FLUSHALL","rollback_sql":"DEL a"}`, http.StatusBadRequest},
-		{"mongo aggregate", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.aggregate([])","rollback_sql":"SELECT 1"}`, http.StatusBadRequest},
-		{"mongo 无条件删除", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.deleteMany({})","rollback_sql":"SELECT 1"}`, http.StatusBadRequest},
+		{"redis 只读命令", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"GET a","rollback_sql":"DEL a"}`, http.StatusBadRequest, "", "", -1},
+		{"redis 清库", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"FLUSHALL","rollback_sql":"DEL a"}`, http.StatusBadRequest, "", "", -1},
+		{"mongo aggregate", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.aggregate([])","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "", "", -1},
+		{"mongo 无条件删除", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.deleteMany({})","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "", "", -1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			gotRedisDB = -1
+			gotRedisDB, redisFactoryCalled = -1, false
 			token := loginAndGetToken(t, f.engine, "alice", "correct")
 			code, body := f.do(t, token, http.MethodPost, "/api/v1/change-tickets", c.body)
 			if code != c.status {
 				t.Fatalf("status = %d, body = %v", code, body)
 			}
-			if c.name == "redis" && gotRedisDB != 3 {
-				t.Errorf("Redis 连接拿到的 db = %d, want 3（工单填的 db 号）", gotRedisDB)
+			if c.wantErr != "" {
+				if msg, _ := body["error"].(string); !strings.Contains(msg, c.wantErr) {
+					t.Errorf("error = %q, 应包含 %q（要由 Create 里的校验拦住，而不是等到建连接）", msg, c.wantErr)
+				}
 			}
-			// 参数非法时不应走到连接：db 号校验在打开连接之前
-			if strings.HasPrefix(c.name, "redis db") && gotRedisDB != -1 {
-				t.Errorf("db 号非法时不应构造 Redis 连接，实际拿到 db = %d", gotRedisDB)
+			if c.wantFactoryDB != -1 && gotRedisDB != c.wantFactoryDB {
+				t.Errorf("Redis 连接拿到的 db = %d, want %d（工单填的 db 号）", gotRedisDB, c.wantFactoryDB)
+			}
+			if c.wantFactoryDB == -1 && redisFactoryCalled {
+				t.Errorf("这条用例不应构造 Redis 连接，实际拿到 db = %d", gotRedisDB)
+			}
+			if c.wantStoredDB != "" {
+				id := int64(body["id"].(float64))
+				if got := f.tickets.items[id].Database; got != c.wantStoredDB {
+					t.Errorf("工单落库的 database = %q, want %q", got, c.wantStoredDB)
+				}
 			}
 		})
+	}
+}
+
+// 执行与回滚必须落在工单自己的 db 上。
+//
+// 提交阶段的 db 传递有 Create 用例兜着，这里是另一半：执行 / 回滚阶段没有请求参数，
+// db 只能来自父单的 database。漏传的话会「在 db 3 采集快照、往 db 0 写入」，
+// 而且别的测试一条都不会红。
+func TestChangeTicket_Redis_ExecuteAndRollbackUseTicketDb(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	var gotDBs []int
+	f.handler.RedisFactory = func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
+		gotDBs = append(gotDBs, db)
+		// 记下 db 后立刻失败：测试不连库，Open 返回错误即「一条都没发出去」，
+		// 工单落 failed，不碰 nil 客户端。
+		return nil, errors.New("test: stop before connecting")
+	}
+	id, err := f.tickets.CreateTicket(context.Background(), &model.ChangeTicket{
+		UserID: 1, DatasourceID: 2, Database: "3", Title: "改缓存", Reason: "r",
+		Items: []model.ChangeTicketItem{{SQLText: "SET a 1", RollbackSQL: "DEL a"}},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	bob := bobToken(f, t)
+
+	// 审批即自动执行：执行阶段打开的连接必须是 db 3
+	code, body := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("approve = %d %v", code, body)
+	}
+	if len(gotDBs) != 1 || gotDBs[0] != 3 {
+		t.Fatalf("执行阶段打开的 db = %v, want [3]", gotDBs)
+	}
+
+	// 把子单标成已生效、父单标成已执行，再整单回滚：回滚同样必须打开 db 3
+	f.tickets.mu.Lock()
+	tk := f.tickets.items[id]
+	tk.Status = model.TicketExecuted
+	tk.Items[0].Status = model.TicketExecuted
+	f.tickets.mu.Unlock()
+	code, body = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), "")
+	if code != http.StatusOK {
+		t.Fatalf("rollback = %d %v", code, body)
+	}
+	if len(gotDBs) != 2 || gotDBs[1] != 3 {
+		t.Fatalf("回滚阶段打开的 db = %v, want [3 3]", gotDBs)
+	}
+}
+
+// 存量工单：db 号是提交入口归一之前的写法（"x/3"），或手工改库写进来的。
+//
+// 执行必须按「没有执行」停下、不建连接：授权判定与快照记录都是按原串做的，
+// 拿 ParseDBIndex 取尾段去连等于换了个目标。回滚不拦——数据已经改进去了，
+// 无论当初怎么记的，必须还能撤回（按尾段 3 连）。
+func TestChangeTicket_Redis_LegacyDbStopsExecuteButAllowsRollback(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	var gotDBs []int
+	f.handler.RedisFactory = func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
+		gotDBs = append(gotDBs, db)
+		return nil, errors.New("test: stop before connecting")
+	}
+	id, err := f.tickets.CreateTicket(context.Background(), &model.ChangeTicket{
+		UserID: 1, DatasourceID: 2, Database: "cache/3", Title: "旧工单", Reason: "r",
+		Items: []model.ChangeTicketItem{{SQLText: "SET a 1", RollbackSQL: "DEL a"}},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	bob := bobToken(f, t)
+
+	code, body := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("approve = %d %v", code, body)
+	}
+	if len(gotDBs) != 0 {
+		t.Fatalf("db 号不规范时不应建连接，实际打开了 %v", gotDBs)
+	}
+	it := itemOf(t, f.tickets, id, 1)
+	if it.Status != model.TicketFailed || !strings.Contains(it.ExecError, "[没有执行]") || !strings.Contains(it.ExecError, "db 号") {
+		t.Fatalf("子单 = %s, err = %q（应 failed 且说明 db 号不规范、没有执行）", it.Status, it.ExecError)
+	}
+
+	// 标成已生效后回滚：必须照样打开连接（取尾段 3）
+	f.tickets.mu.Lock()
+	tk := f.tickets.items[id]
+	tk.Status = model.TicketExecuted
+	tk.Items[0].Status = model.TicketExecuted
+	f.tickets.mu.Unlock()
+	code, body = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), "")
+	if code != http.StatusOK {
+		t.Fatalf("rollback = %d %v", code, body)
+	}
+	if len(gotDBs) != 1 || gotDBs[0] != 3 {
+		t.Fatalf("回滚阶段应按尾段连 db 3，实际 %v", gotDBs)
 	}
 }
 

@@ -346,19 +346,15 @@ func (h *ExportHandler) exportRedis(c *gin.Context, req *exportRequest) {
 
 	uid, _, role := currentUser(c)
 
-	target, err := h.RedisFactory(c.Request.Context(), req.DatasourceID, req.DB)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
 	subject := key
 	if key == "" {
 		subject = pattern
 	}
 
+	// 两级闸门都在建连接**之前**：db 在进工厂前就是已知的 req.DB，
+	// 先连再判会让任何登录用户都能让服务端对任意 db 发起连接。
 	// 导出闸门：管理角色免授权，开发者必须有覆盖该 db 的 can_export 授权。
-	authzDB := strconv.Itoa(target.Database)
+	authzDB := strconv.Itoa(req.DB)
 	if !model.Role(role).IsPrivileged() {
 		if h.Grants == nil {
 			c.JSON(http.StatusForbidden, gin.H{"error": "no permission to export"})
@@ -372,7 +368,7 @@ func (h *ExportHandler) exportRedis(c *gin.Context, req *exportRequest) {
 		if !allowed {
 			// 与 SQL / Mongo 同样的两种拒绝分开提示。
 			if h.Enforcer != nil && !enforceRedisKey(
-				h.Enforcer, SubjectOf(uid), req.DatasourceID, target.Database, subject) {
+				h.Enforcer, SubjectOf(uid), req.DatasourceID, req.DB, subject) {
 				c.JSON(http.StatusForbidden, gin.H{
 					"error": "no permission for this redis key or pattern（该 key 无查询权限，需先申请数据源授权）",
 				})
@@ -396,12 +392,23 @@ func (h *ExportHandler) exportRedis(c *gin.Context, req *exportRequest) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "no permission to export"})
 			return
 		}
-		if !enforceRedisKey(h.Enforcer, SubjectOf(uid), req.DatasourceID, target.Database, subject) {
+		if !enforceRedisKey(h.Enforcer, SubjectOf(uid), req.DatasourceID, req.DB, subject) {
 			c.JSON(http.StatusForbidden, gin.H{
 				"error": "no permission for this redis key or pattern（该 key 无查询权限，需先申请数据源授权）",
 			})
 			return
 		}
+	}
+
+	target, err := h.RedisFactory(c.Request.Context(), req.DatasourceID, req.DB)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	// 两级闸门都是按 req.DB 判的，真正连上的必须也是它。
+	if target.Database != req.DB {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis target db mismatch"})
+		return
 	}
 
 	rowLimit := clampExportRows(req.RowLimit)

@@ -384,7 +384,9 @@ export default function DatasourcePage() {
         type: values.type,
         host: values.host,
         port: values.port,
-        database: form.getFieldValue('database'),
+        // Redis 不绑定 db：即使编辑的是老数据（表单里还带着之前的 db 号），
+        // 也不把它送过去——探测固定连 db 0，与表单上的说明一致。
+        database: values.type === 'redis' ? '' : form.getFieldValue('database'),
         username: form.getFieldValue('username'),
         password: form.getFieldValue('password') || undefined,
         // MongoDB 必须把认证库一起送过去：后端用的是表单里的值，

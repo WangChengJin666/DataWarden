@@ -169,7 +169,7 @@ func TestRedisQuery_BroadPatternIsBadRequest(t *testing.T) {
 // 数据源不绑定 db，db 只能来自请求：这一条测的就是「请求的 db 有没有进鉴权对象」。
 // 进不去的话所有 Redis 查询都会按 db 0 鉴权，拿到 db 3 授权的人查不了 db 3，
 // 而只有 db 0 授权的人反而能查任意 db。
-func TestRedisQuery_AuthObjectIncludesRequestDB(t *testing.T) {
+func TestRedisQuery_AuthObjectIncludesRequestDb(t *testing.T) {
 	enforcer := &recordingEnforcer{allowed: true}
 	q := &stubRedisQueryer{res: &redisq.QueryResponse{}}
 
@@ -374,5 +374,92 @@ func TestRedisQuery_DbScopedGrantDoesNotLeakOtherDb(t *testing.T) {
 		if strings.HasPrefix(obj, "ds:5:37:") {
 			t.Errorf("鉴权对象用了别的 db：%q", obj)
 		}
+	}
+
+	// 对照：同一个 enforcer、同一个 key，换回 db 37 必须放行。
+	// 没有这一半，「所有请求一律 403」的实现也能通过上面的断言。
+	enforcer.calls = nil
+	w = postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 37, "key": "user:1001:name"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("持有 db 37 授权查 db 37 应放行，status = %d, body=%s", w.Code, w.Body.String())
+	}
+	if !q.called {
+		t.Error("db 37 放行后应执行查询")
+	}
+}
+
+// 未授权的请求不能触发建连：鉴权在工厂之前。
+//
+// 顺序反过来的话，任何登录用户都能让服务端对任意数据源、任意 db 发起连接，
+// 并从驱动报错（"DB index is out of range" 与 "no permission" 可区分）里
+// 推断出实例的 db 数量。
+func TestRedisQuery_DeniedDoesNotOpenConnection(t *testing.T) {
+	factoryCalled := false
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}}, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Redis: &RedisHandler{
+			Enforcer: &recordingEnforcer{allowed: false},
+			Factory: func(context.Context, int64, int) (*RedisTarget, error) {
+				factoryCalled = true
+				return &RedisTarget{Query: &stubRedisQueryer{res: &redisq.QueryResponse{}}}, nil
+			},
+		},
+	})
+
+	tok := loginAndGetToken(t, r, "alice", "pw")
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 3, "key": "user:1:name"})
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
+	}
+	if factoryCalled {
+		t.Error("鉴权失败时不应构造 Redis 连接")
+	}
+}
+
+// 工厂返回的 db 必须与请求一致：拿着 db A 的授权去连 db B 是串库，宁可 500。
+func TestRedisQuery_FactoryDbMismatchIsServerError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}}, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Redis: &RedisHandler{
+			Enforcer: &recordingEnforcer{allowed: true},
+			// 鉴权按请求 db 37 放行，工厂却连到了 db 0
+			Factory: func(context.Context, int64, int) (*RedisTarget, error) {
+				return &RedisTarget{Query: &stubRedisQueryer{res: &redisq.QueryResponse{}}}, nil
+			},
+		},
+	})
+
+	tok := loginAndGetToken(t, r, "alice", "pw")
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 37, "key": "user:1:name"})
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// Queryer 是可替换接口：替身 / 未来的实现返回 (nil, nil) 时 handler 不能
+// 因为给 res.DB 赋值而 panic——gin 的 Recovery 会把它变成 500，但那说明
+// 我们没自己处理；而且审计里会留下一条 panic 而不是明确的原因。
+func TestRedisQuery_NilResultIsServerError(t *testing.T) {
+	r := redisRouter(t, true, &stubRedisQueryer{})
+	tok := loginAndGetToken(t, r, "alice", "pw")
+	w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "key": "user:1:name"})
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "no result") {
+		t.Errorf("应返回明确的「没有结果」错误，实际 %s", w.Body.String())
 	}
 }

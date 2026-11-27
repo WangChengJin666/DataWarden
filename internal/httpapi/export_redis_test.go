@@ -3,6 +3,7 @@ package httpapi
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -132,9 +133,48 @@ func TestExportRedis_DeveloperGateUsesRequestDbNumber(t *testing.T) {
 	}
 }
 
+// 导出路径的 key 级鉴权对象必须含请求里的 db。
+//
+// 查询与导出共用 enforceRedisKey，但导出侧要有自己的断言：闸门那一级
+// （CanExportDatabase）不看 key，若有人把导出的 key 级判定改成自己拼对象，
+// 只测查询侧不会红。
+func TestExportRedis_KeyAuthObjectIncludesRequestDb(t *testing.T) {
+	// 两个 db 都批了导出：拒绝只能来自 key 级判定
+	grants := &fakeExportGrants{allowed: map[string]bool{grantKey(2, "36"): true, grantKey(2, "37"): true}}
+	enf := &prefixEnforcer{policy: "ds:2:36:user:1001:*"}
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{Exact: true, Items: []*redisq.KeyValue{
+		{Key: "user:1001:name", Type: "string", Value: "alice"},
+	}}}
+	h := redisExportHandler(grants, enf, q)
+
+	w := doExportRedis(t, h, string(model.RoleDeveloper), map[string]any{"db": 36, "key": "user:1001:name"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("持 db 36 的前缀授权导出 db 36 应放行，status = %d, body=%s", w.Code, w.Body.String())
+	}
+	if len(enf.calls) == 0 || !strings.HasPrefix(enf.calls[0], "ds:2:36:") {
+		t.Fatalf("key 级鉴权对象应以请求的 db 开头，实际 %v", enf.calls)
+	}
+
+	enf.calls = nil
+	q.called = false
+	w = doExportRedis(t, h, string(model.RoleDeveloper), map[string]any{"db": 37, "key": "user:1001:name"})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("前缀授权只在 db 36，导出 db 37 应拒绝，status = %d, body=%s", w.Code, w.Body.String())
+	}
+	if q.called {
+		t.Error("被拒绝的请求不应执行 Redis 查询")
+	}
+	for _, obj := range enf.calls {
+		if strings.HasPrefix(obj, "ds:2:36:") {
+			t.Errorf("鉴权对象用了别的 db：%q（应按请求的 db 37 拼）", obj)
+		}
+	}
+}
+
 // 导出闸门只到 db，查询权限却可以细到 key 前缀。key 级判定必须是闸门：
 // 持 "37:user:1001" 前缀授权的人能查 user:1001:*，但 db 级的导出闸门
 // 对它是放行的——少了这一级，他就能导出 db 37 里的任意 key。
+// db 37 在这里是任意值（闸门已放行），拒绝完全来自 key 级判定。
 func TestExportRedis_KeyOutsideGrantPrefixDenied(t *testing.T) {
 	grants := &fakeExportGrants{allowed: map[string]bool{grantKey(2, "37"): true}}
 	q := &stubRedisQueryer{}
@@ -250,6 +290,52 @@ func TestExportRedis_NotConfigured(t *testing.T) {
 	w := doExportRedis(t, h, string(model.RoleSuperAdmin), map[string]any{"key": "user:1"})
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// 两级闸门都必须在建连接**之前**：db 号进工厂前就是已知的 req.DB，
+// 先连再判等于让任何登录用户都能让服务端对任意数据源、任意 db 发起连接。
+//
+// 两个子用例分别覆盖闸门的两级：db 级（没批导出）与 key 级（批了导出、key 不在授权前缀内）。
+// 只测一级的话，另一级挪到工厂后面不会红。
+func TestExportRedis_DeniedDoesNotOpenConnection(t *testing.T) {
+	cases := []struct {
+		name   string
+		grants ExportStore
+		enf    ExportDenier
+	}{
+		{"db 级：未批导出", &fakeExportGrants{allowed: map[string]bool{}}, fakeEnforcer{allow: true}},
+		{"key 级：key 不在授权范围", &fakeExportGrants{allowed: map[string]bool{grantKey(2, "37"): true}}, fakeEnforcer{allow: false}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			factoryCalled := false
+			h := redisExportHandler(c.grants, c.enf, &stubRedisQueryer{})
+			h.RedisFactory = func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
+				factoryCalled = true
+				return &RedisTarget{Query: &stubRedisQueryer{}, Database: db}, nil
+			}
+			w := doExportRedis(t, h, string(model.RoleDeveloper), map[string]any{"db": 37, "key": "user:1"})
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
+			}
+			if factoryCalled {
+				t.Error("闸门拒绝时不应构造 Redis 连接")
+			}
+		})
+	}
+}
+
+// 工厂返回的 db 必须与请求一致：闸门按 req.DB 判、连接却落在别的 db，
+// 等于拿着 db A 的导出授权去导 db B。
+func TestExportRedis_FactoryDbMismatchIsServerError(t *testing.T) {
+	h := redisExportHandler(&fakeExportGrants{}, fakeEnforcer{allow: true}, &stubRedisQueryer{})
+	h.RedisFactory = func(_ context.Context, _ int64, _ int) (*RedisTarget, error) {
+		return &RedisTarget{Query: &stubRedisQueryer{}}, nil // Database 留 0，请求的是 37
+	}
+	w := doExportRedis(t, h, string(model.RoleSuperAdmin), map[string]any{"db": 37, "key": "user:1"})
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
 	}
 }
 
