@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -10,12 +11,15 @@ import (
 	"github.com/opensourceprj/datawarden/internal/model"
 )
 
-// seedTicket 建一个用户、一个数据源和一张 pending 工单，返回工单 id。
+// seedTicket 建一个用户、一个数据源和一张 pending 工单（n 条语句），返回父单 id。
 //
 // 每张工单各建一对用户 / 数据源：用户名与数据源名都唯一，
 // 一个用例里建两张工单时复用同一对会撞唯一键。
-func seedTicket(t *testing.T, pool *pgxpool.Pool, s *ChangeTicketStore, n int) int64 {
+func seedTicket(t *testing.T, pool *pgxpool.Pool, s *ChangeTicketStore, n int, sqls ...string) int64 {
 	t.Helper()
+	if len(sqls) == 0 {
+		sqls = []string{"UPDATE a SET x = 1"}
+	}
 	ctx := context.Background()
 	var uid, dsID int64
 	if err := pool.QueryRow(ctx,
@@ -30,14 +34,107 @@ func seedTicket(t *testing.T, pool *pgxpool.Pool, s *ChangeTicketStore, n int) i
 	).Scan(&dsID); err != nil {
 		t.Fatalf("seed datasource: %v", err)
 	}
-	id, err := s.Create(ctx, &model.ChangeTicket{
+	tk := &model.ChangeTicket{
 		UserID: uid, DatasourceID: dsID, Database: "shop",
-		Title: "t", SQLText: "UPDATE a SET x = 1", RollbackSQL: "UPDATE a SET x = 0",
-	})
+		Title: "t", SQLText: strings.Join(sqls, ";\n"),
+	}
+	for _, sql := range sqls {
+		tk.Items = append(tk.Items, model.ChangeTicketItem{SQLText: sql, RollbackSQL: "UPDATE a SET x = 0"})
+	}
+	id, err := s.CreateTicket(ctx, tk)
 	if err != nil {
 		t.Fatalf("create ticket: %v", err)
 	}
 	return id
+}
+
+// ---------- 准备 / 断言辅助 ----------
+//
+// 「本该成功」的准备步骤一律走这些 helper：出错当场失败并带上 id，
+// 而不是在离根因很远的地方以「状态不对」失败。故意期望被拒的调用不经过它们。
+
+// mustGet 读父单（含子单），出错即失败。
+func mustGet(t *testing.T, s *ChangeTicketStore, id int64) *model.ChangeTicket {
+	t.Helper()
+	got, err := s.Get(context.Background(), id)
+	if err != nil {
+		t.Fatalf("get ticket %d: %v", id, err)
+	}
+	return got
+}
+
+// mustItems 按执行顺序列出子单，出错即失败。
+func mustItems(t *testing.T, s *ChangeTicketStore, id int64) []model.ChangeTicketItem {
+	t.Helper()
+	items, err := s.ListItems(context.Background(), id)
+	if err != nil {
+		t.Fatalf("list items of ticket %d: %v", id, err)
+	}
+	return items
+}
+
+// mustBegin 断言一次占位成功。
+func mustBegin(t *testing.T, ok bool, err error, what string) {
+	t.Helper()
+	if err != nil || !ok {
+		t.Fatalf("%s: ok = %v, err = %v", what, ok, err)
+	}
+}
+
+// mustDone 断言一次本该成功的调用没有报错。
+func mustDone(t *testing.T, err error, what string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+}
+
+// mustExec 直接改库造状态（模拟崩溃残留等），失败即报，免得下游断言指向别处。
+func mustExec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), sql, args...); err != nil {
+		t.Fatalf("exec %q: %v", sql, err)
+	}
+}
+
+// execItem 占位并落一条子单的执行结果（affected / execErr / unknown 见 FinishItemExecute）。
+func execItem(t *testing.T, s *ChangeTicketStore, itemID int64, affected int64, execErr string, unknown bool) {
+	t.Helper()
+	ok, err := s.BeginItemExecute(context.Background(), itemID)
+	mustBegin(t, ok, err, fmt.Sprintf("BeginItemExecute item %d", itemID))
+	mustDone(t, s.FinishItemExecute(context.Background(), itemID, affected, 1, execErr, unknown),
+		fmt.Sprintf("FinishItemExecute item %d", itemID))
+}
+
+// approveAndBegin 审批并占住父单执行权：pending → approved → executing。
+func approveAndBegin(t *testing.T, s *ChangeTicketStore, id int64) {
+	t.Helper()
+	ctx := context.Background()
+	mustDone(t, s.Approve(ctx, id, 7, ""), "approve")
+	ok, err := s.BeginTicketExecute(ctx, id)
+	mustBegin(t, ok, err, "BeginTicketExecute")
+}
+
+// runAll 把一张工单从头跑到全部执行成功：
+// Approve → BeginTicketExecute → 逐条 Begin/FinishItemExecute → FinishTicketExecute。
+// 每条子单都按 affected 落结果。
+func runAll(t *testing.T, s *ChangeTicketStore, id int64, items []model.ChangeTicketItem, affected int64) {
+	t.Helper()
+	approveAndBegin(t, s, id)
+	for _, it := range items {
+		execItem(t, s, it.ID, affected, "", false)
+	}
+	mustDone(t, s.FinishTicketExecute(context.Background(), id), "FinishTicketExecute")
+}
+
+// soleItem 返回工单唯一一条子单的 id（只用于确定是单语句的工单；多语句工单用 mustItems）。
+func soleItem(t *testing.T, s *ChangeTicketStore, id int64) int64 {
+	t.Helper()
+	items := mustItems(t, s, id)
+	if len(items) != 1 {
+		t.Fatalf("ticket %d has %d items, want 1", id, len(items))
+	}
+	return items[0].ID
 }
 
 // 审批通过后能执行；执行中再点一次被拒；结果落列。
@@ -50,23 +147,27 @@ func TestChangeTicketStore_ExecuteOnce(t *testing.T) {
 	if err := s.Approve(ctx, id, 7, "ok"); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	ok, err := s.BeginExecute(ctx, id)
+	ok, err := s.BeginTicketExecute(ctx, id)
 	if err != nil || !ok {
-		t.Fatalf("first BeginExecute = %v, %v", ok, err)
+		t.Fatalf("BeginTicketExecute = %v, %v", ok, err)
+	}
+	ok, err = s.BeginItemExecute(ctx, soleItem(t, s, id))
+	if err != nil || !ok {
+		t.Fatalf("first BeginItemExecute = %v, %v", ok, err)
 	}
 	// 执行中再点一次：抢占失败，不会执行第二遍
-	ok, err = s.BeginExecute(ctx, id)
+	ok, err = s.BeginItemExecute(ctx, soleItem(t, s, id))
 	if err != nil || ok {
-		t.Fatalf("second BeginExecute must fail, got %v, %v", ok, err)
+		t.Fatalf("second BeginItemExecute must fail, got %v, %v", ok, err)
 	}
-	if err := s.FinishExecute(ctx, id, 12, 34, "", false); err != nil {
+	if err := s.FinishItemExecute(ctx, soleItem(t, s, id), 12, 34, "", false); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
-	got, err := s.Get(ctx, id)
-	if err != nil {
-		t.Fatalf("get: %v", err)
+	if err := s.FinishTicketExecute(ctx, id); err != nil {
+		t.Fatalf("finish ticket: %v", err)
 	}
-	if got.Status != model.TicketExecuted || got.AffectedRows != 12 || got.ExecutedAt == nil {
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketExecuted || got.Items[0].AffectedRows != 12 || got.Items[0].ExecutedAt == nil {
 		t.Fatalf("unexpected ticket: %+v", got)
 	}
 }
@@ -77,29 +178,35 @@ func TestChangeTicketStore_RollbackOnce(t *testing.T) {
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
 	id := seedTicket(t, pool, s, 0)
+	items := mustItems(t, s, id)
 
 	// 未执行不能回滚
-	ok, err := s.BeginRollback(ctx, id, 7)
+	ok, err := s.BeginItemRollback(ctx, items[0].ID, 7)
 	if err != nil || ok {
 		t.Fatalf("rollback before execute must fail, got %v, %v", ok, err)
 	}
 
-	_ = s.Approve(ctx, id, 7, "")
-	_, _ = s.BeginExecute(ctx, id)
-	_ = s.FinishExecute(ctx, id, 1, 1, "", false)
+	runAll(t, s, id, items, 1)
 
-	ok, err = s.BeginRollback(ctx, id, 7)
+	ok, err = s.BeginTicketRollback(ctx, id, 7)
 	if err != nil || !ok {
-		t.Fatalf("first BeginRollback = %v, %v", ok, err)
+		t.Fatalf("first BeginTicketRollback = %v, %v", ok, err)
 	}
-	ok, err = s.BeginRollback(ctx, id, 8)
+	ok, err = s.BeginItemRollback(ctx, items[0].ID, 7)
+	if err != nil || !ok {
+		t.Fatalf("first BeginItemRollback = %v, %v", ok, err)
+	}
+	ok, err = s.BeginItemRollback(ctx, items[0].ID, 8)
 	if err != nil || ok {
-		t.Fatalf("second BeginRollback must fail, got %v, %v", ok, err)
+		t.Fatalf("second BeginItemRollback must fail, got %v, %v", ok, err)
 	}
-	if err := s.FinishRollback(ctx, id, 7, 3, ""); err != nil {
+	if err := s.FinishItemRollback(ctx, items[0].ID, 7, 3, ""); err != nil {
 		t.Fatalf("finish rollback: %v", err)
 	}
-	got, _ := s.Get(ctx, id)
+	if err := s.FinishTicketRollback(ctx, id, 7, 3, ""); err != nil {
+		t.Fatalf("finish ticket rollback: %v", err)
+	}
+	got := mustGet(t, s, id)
 	if got.Status != model.TicketRolledBack || got.RollbackAffectedRows != 3 {
 		t.Fatalf("unexpected ticket: %+v", got)
 	}
@@ -113,11 +220,11 @@ func TestChangeTicketStore_FailureAndStateErrors(t *testing.T) {
 	id := seedTicket(t, pool, s, 0)
 
 	// pending 状态不能执行
-	ok, err := s.BeginExecute(ctx, id)
+	ok, err := s.BeginItemExecute(ctx, soleItem(t, s, id))
 	if err != nil || ok {
-		t.Fatalf("BeginExecute on pending must fail, got %v, %v", ok, err)
+		t.Fatalf("BeginItemExecute on pending must fail, got %v, %v", ok, err)
 	}
-	if err := s.FinishExecute(ctx, id, 0, 5, "boom", false); !errors.Is(err, ErrTicketState) {
+	if err := s.FinishItemExecute(ctx, soleItem(t, s, id), 0, 5, "boom", false); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("want ErrTicketState, got %v", err)
 	}
 	if err := s.Cancel(ctx, id, 999); !errors.Is(err, ErrTicketState) {
@@ -129,131 +236,25 @@ func TestChangeTicketStore_FailureAndStateErrors(t *testing.T) {
 
 	// 执行失败保留错误原文
 	id2 := seedTicket(t, pool, s, 1)
-	_ = s.Approve(ctx, id2, 7, "")
-	_, _ = s.BeginExecute(ctx, id2)
-	if err := s.FinishExecute(ctx, id2, 0, 5, "Error 1064: syntax", false); err != nil {
-		t.Fatalf("finish failed: %v", err)
-	}
-	got, err := s.Get(ctx, id2)
-	if err != nil {
-		t.Fatalf("get after failure: %v", err)
-	}
-	if got.Status != model.TicketFailed || got.ExecError != "Error 1064: syntax" {
+	item2 := soleItem(t, s, id2)
+	approveAndBegin(t, s, id2)
+	execItem(t, s, item2, 0, "Error 1064: syntax", false)
+	mustDone(t, s.FinishTicketExecute(ctx, id2), "FinishTicketExecute")
+	got := mustGet(t, s, id2)
+	if got.Status != model.TicketFailed || got.Items[0].ExecError != "Error 1064: syntax" {
 		t.Fatalf("unexpected ticket: %+v", got)
 	}
 
-	// 启动恢复：executing → approved
-	_, _ = pool.Exec(ctx, `UPDATE change_ticket SET status = 'executing' WHERE id = $1`, id2)
+	// 启动恢复：子单 executing → approved，父单按子单重算成 failed
+	mustExec(t, pool, `UPDATE change_ticket_item SET status = 'executing' WHERE id = $1`, item2)
+	mustExec(t, pool, `UPDATE change_ticket SET status = 'executing' WHERE id = $1`, id2)
 	n, err := s.RecoverStuck(ctx)
 	if err != nil || n != 1 {
 		t.Fatalf("RecoverStuck = %d, %v", n, err)
 	}
-	got, err = s.Get(ctx, id2)
-	if err != nil {
-		t.Fatalf("get after recover: %v", err)
-	}
-	if got.Status != model.TicketApproved {
-		t.Fatalf("after recover status = %s", got.Status)
-	}
-}
-
-// 批次：一个事务建出 N 张，共用 batch_id、seq 递增；前一张没执行成功，后一张不能执行。
-func TestChangeTicketStore_BatchOrder(t *testing.T) {
-	pool := setupPool(t)
-	s := NewChangeTicketStore(pool)
-	ctx := context.Background()
-
-	// 先建一张单张工单，顺便拿到可用的用户与数据源，再造一个批次
-	seedID := seedTicket(t, pool, s, 0)
-	var uid, dsID int64
-	if err := pool.QueryRow(ctx, `SELECT user_id, datasource_id FROM change_ticket WHERE id = $1`, seedID).Scan(&uid, &dsID); err != nil {
-		t.Fatalf("seed lookup: %v", err)
-	}
-	mk := func(sql string) model.ChangeTicket {
-		return model.ChangeTicket{UserID: uid, DatasourceID: dsID, Database: "shop", Title: "t", SQLText: sql, RollbackSQL: "SELECT 1"}
-	}
-	ids, batchID, err := s.CreateBatch(ctx, []model.ChangeTicket{mk("CREATE TABLE a (id INT)"), mk("INSERT INTO a VALUES (1)"), mk("UPDATE a SET id = 2")})
-	if err != nil {
-		t.Fatalf("create batch: %v", err)
-	}
-	if batchID == "" {
-		t.Fatal("multi-ticket batch must return a batch id")
-	}
-	first, _ := s.Get(ctx, ids[0])
-	if first.BatchID != batchID || first.Seq != 1 {
-		t.Fatalf("first = batch %q seq %d, want batch %q / seq 1", first.BatchID, first.Seq, batchID)
-	}
-	// 单张工单的 batch_id 为空
-	single, _ := s.Get(ctx, seedID)
-	if single.BatchID != "" || single.Seq != 1 {
-		t.Fatalf("single ticket batch=%q seq=%d, want empty batch", single.BatchID, single.Seq)
-	}
-
-	batch, err := s.ListByBatch(ctx, first.BatchID)
-	if err != nil || len(batch) != 3 || batch[2].Seq != 3 || batch[2].ID != ids[2] {
-		t.Fatalf("ListByBatch = %d items, err %v", len(batch), err)
-	}
-
-	for _, id := range ids {
-		_ = s.Approve(ctx, id, 7, "")
-	}
-	// 第 2 张先点执行：前一张未执行，抢占失败
-	ok, err := s.BeginExecute(ctx, ids[1])
-	if err != nil || ok {
-		t.Fatalf("seq 2 before seq 1 must fail, got %v, %v", ok, err)
-	}
-	// 第 1 张执行成功后，第 2 张可以执行
-	ok, _ = s.BeginExecute(ctx, ids[0])
-	if !ok {
-		t.Fatal("seq 1 must begin")
-	}
-	if err := s.FinishExecute(ctx, ids[0], 0, 1, "", false); err != nil {
-		t.Fatalf("finish seq 1: %v", err)
-	}
-	ok, _ = s.BeginExecute(ctx, ids[1])
-	if !ok {
-		t.Fatal("seq 2 must begin after seq 1 executed")
-	}
-	// 第 2 张仍生效时，第 1 张不能回滚（必须逆序）
-	_ = s.FinishExecute(ctx, ids[1], 1, 1, "", false)
-	ok, _ = s.BeginRollback(ctx, ids[0], 7)
-	if ok {
-		t.Fatal("seq 1 must not roll back while seq 2 is still in effect")
-	}
-	if ok, _ = s.BeginRollback(ctx, ids[1], 7); !ok {
-		t.Fatal("seq 2 (the last in effect) must be able to roll back")
-	}
-	_ = s.FinishRollback(ctx, ids[1], 7, 0, "")
-	if ok, _ = s.BeginRollback(ctx, ids[0], 7); !ok {
-		t.Fatal("seq 1 must roll back once seq 2 is rolled back")
-	}
-	_ = s.FinishRollback(ctx, ids[0], 7, 0, "")
-	ok, _ = s.BeginExecute(ctx, ids[2])
-	if ok {
-		t.Fatal("seq 3 must not run after seq 1 rolled back")
-	}
-	// 轮不到执行的 approved 工单要能由申请人撤掉，否则会一直挂在列表里
-	if err := s.Cancel(ctx, ids[2], uid+999); !errors.Is(err, ErrTicketState) {
-		t.Fatalf("cancel by others = %v, want ErrTicketState", err)
-	}
-	if err := s.Cancel(ctx, ids[2], uid); err != nil {
-		t.Fatalf("approved ticket must be cancelable by its owner: %v", err)
-	}
-	got, _ := s.Get(ctx, ids[2])
-	if got.Status != model.TicketCanceled {
-		t.Fatalf("status = %s, want canceled", got.Status)
-	}
-
-	// 后序正在 executing 时，前序不能回滚
-	ids2, _, _ := s.CreateBatch(ctx, []model.ChangeTicket{mk("UPDATE a SET x = 1"), mk("UPDATE b SET y = 2")})
-	_ = s.Approve(ctx, ids2[0], 7, "")
-	_ = s.Approve(ctx, ids2[1], 7, "")
-	_, _ = s.BeginExecute(ctx, ids2[0])
-	_ = s.FinishExecute(ctx, ids2[0], 1, 1, "", false)
-	_, _ = s.BeginExecute(ctx, ids2[1]) // 停在 executing
-	ok, _ = s.BeginRollback(ctx, ids2[0], 7)
-	if ok {
-		t.Fatal("seq 1 must not roll back while seq 2 is executing")
+	got = mustGet(t, s, id2)
+	if got.Status != model.TicketFailed || got.Items[0].Status != model.TicketApproved {
+		t.Fatalf("after recover parent = %s item = %s", got.Status, got.Items[0].Status)
 	}
 }
 
@@ -263,45 +264,53 @@ func TestChangeTicketStore_RollbackRetry(t *testing.T) {
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
 	id := seedTicket(t, pool, s, 0)
-	_ = s.Approve(ctx, id, 7, "")
-	_, _ = s.BeginExecute(ctx, id)
-	_ = s.FinishExecute(ctx, id, 1, 1, "", false)
+	items := mustItems(t, s, id)
+	it := items[0].ID
+	runAll(t, s, id, items, 1)
 
 	// 第一次回滚失败
-	ok, _ := s.BeginRollback(ctx, id, 7)
-	if !ok {
-		t.Fatal("first rollback must begin")
-	}
-	if ok, _ := s.BeginRollback(ctx, id, 8); ok {
+	ok, err := s.BeginTicketRollback(ctx, id, 7)
+	mustBegin(t, ok, err, "first BeginTicketRollback")
+	ok, err = s.BeginItemRollback(ctx, it, 7)
+	mustBegin(t, ok, err, "first BeginItemRollback")
+	if ok, _ := s.BeginItemRollback(ctx, it, 8); ok {
+		s.unlockRollback(it)
 		t.Fatal("concurrent rollback must be rejected")
 	}
-	if err := s.FinishRollback(ctx, id, 7, 0, "Error 1451: foreign key"); err != nil {
+	if err := s.FinishItemRollback(ctx, it, 7, 0, "Error 1451: foreign key"); err != nil {
 		t.Fatalf("finish rollback: %v", err)
 	}
-	got, _ := s.Get(ctx, id)
-	if got.Status != model.TicketRollbackFailed || got.RollbackError == "" {
+	if err := s.FinishTicketRollback(ctx, id, 7, 0, "Error 1451: foreign key"); err != nil {
+		t.Fatalf("finish ticket rollback: %v", err)
+	}
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketRollbackFailed || got.RollbackError == "" ||
+		got.Items[0].Status != model.TicketRollbackFailed || got.Items[0].RollbackError == "" {
 		t.Fatalf("unexpected ticket: %+v", got)
 	}
 
 	// 重试成功
-	ok, _ = s.BeginRollback(ctx, id, 8)
-	if !ok {
-		t.Fatal("rollback_failed must be retryable")
-	}
+	ok, err = s.BeginTicketRollback(ctx, id, 8)
+	mustBegin(t, ok, err, "BeginTicketRollback on rollback_failed")
+	ok, err = s.BeginItemRollback(ctx, it, 8)
+	mustBegin(t, ok, err, "BeginItemRollback on rollback_failed item")
 	// 占位未释放时，另一个人的重试会被进程内占位挡住（rollback_at 已写、
 	// 数据库条件拦不住，只能靠 rollbackBusy）
-	if ok, _ := s.BeginRollback(ctx, id, 9); ok {
-		s.unlockRollback(id)
+	if ok, _ := s.BeginItemRollback(ctx, it, 9); ok {
+		s.unlockRollback(it)
 		t.Fatal("rollback in flight must not be taken by another caller")
 	}
 	// 落结果只认本次占位人（8），拿 7 去落会被状态校验挡下
-	if err := s.FinishRollback(ctx, id, 7, 3, ""); !errors.Is(err, ErrTicketState) {
+	if err := s.FinishItemRollback(ctx, it, 7, 3, ""); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("finish by non-claimant: want ErrTicketState, got %v", err)
 	}
-	if err := s.FinishRollback(ctx, id, 8, 3, ""); err != nil {
+	if err := s.FinishItemRollback(ctx, it, 8, 3, ""); err != nil {
 		t.Fatalf("finish retry: %v", err)
 	}
-	got, _ = s.Get(ctx, id)
+	if err := s.FinishTicketRollback(ctx, id, 8, 3, ""); err != nil {
+		t.Fatalf("finish ticket rollback: %v", err)
+	}
+	got = mustGet(t, s, id)
 	if got.Status != model.TicketRolledBack || got.RollbackAffectedRows != 3 || got.RollbackError != "" {
 		t.Fatalf("unexpected ticket after retry: %+v", got)
 	}
@@ -309,10 +318,13 @@ func TestChangeTicketStore_RollbackRetry(t *testing.T) {
 		t.Fatalf("rollback_by must be the retrying operator, got %+v", got.RollbackBy)
 	}
 	// 已回滚的不能再回滚；占位已释放（不会因为残留锁而误报 busy）
-	ok, _ = s.BeginRollback(ctx, id, 8)
-	if ok {
-		t_, _ := s.Get(ctx, id)
-		t.Fatalf("rolled_back must not roll back again: %+v", t_)
+	ok, err = s.BeginItemRollback(ctx, it, 8)
+	if err != nil || ok {
+		t.Fatalf("rolled_back must not roll back again: ok = %v, err = %v, ticket %+v", ok, err, mustGet(t, s, id))
+	}
+	ok, err = s.BeginTicketRollback(ctx, id, 8)
+	if err != nil || ok {
+		t.Fatalf("rolled_back parent must not be claimable again: ok = %v, err = %v", ok, err)
 	}
 }
 
@@ -323,30 +335,39 @@ func TestChangeTicketStore_RollbackReclaimAfterPersistFailure(t *testing.T) {
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
 	id := seedTicket(t, pool, s, 0)
-	_ = s.Approve(ctx, id, 7, "")
-	_, _ = s.BeginExecute(ctx, id)
-	_ = s.FinishExecute(ctx, id, 1, 1, "", false)
+	items := mustItems(t, s, id)
+	it := items[0].ID
+	runAll(t, s, id, items, 1)
 
-	if ok, _ := s.BeginRollback(ctx, id, 7); !ok {
-		t.Fatal("first rollback must begin")
-	}
+	ok, err := s.BeginTicketRollback(ctx, id, 7)
+	mustBegin(t, ok, err, "first BeginTicketRollback")
+	ok, err = s.BeginItemRollback(ctx, it, 7)
+	mustBegin(t, ok, err, "first BeginItemRollback")
 	// 已取消的 ctx：落库在触库前就失败，等价于「语句跑完、结果没记上」
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := s.FinishRollback(cctx, id, 7, 0, ""); err == nil {
+	if err := s.FinishItemRollback(cctx, it, 7, 0, ""); err == nil {
 		t.Fatal("finish with canceled ctx must fail")
 	}
-	got, _ := s.Get(ctx, id)
-	if got.Status != model.TicketExecuted || got.RollbackAt != nil {
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketExecuted || got.Items[0].RollbackAt != nil {
 		t.Fatalf("ticket must stay executed with rollback_at NULL: %+v", got)
 	}
-	if ok, _ := s.BeginRollback(ctx, id, 8); !ok {
-		t.Fatal("must be reclaimable after persist failure")
+	// 父单落结果也失败：rollback_at 同样为空，仍可再次占位
+	if err := s.FinishTicketRollback(cctx, id, 7, 0, ""); err == nil {
+		t.Fatal("finish ticket with canceled ctx must fail")
 	}
-	if err := s.FinishRollback(ctx, id, 8, 3, ""); err != nil {
+	ok, err = s.BeginTicketRollback(ctx, id, 8)
+	mustBegin(t, ok, err, "BeginTicketRollback after persist failure")
+	ok, err = s.BeginItemRollback(ctx, it, 8)
+	mustBegin(t, ok, err, "BeginItemRollback after persist failure")
+	if err := s.FinishItemRollback(ctx, it, 8, 3, ""); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	got, _ = s.Get(ctx, id)
+	if err := s.FinishTicketRollback(ctx, id, 8, 3, ""); err != nil {
+		t.Fatalf("retry ticket rollback: %v", err)
+	}
+	got = mustGet(t, s, id)
 	if got.Status != model.TicketRolledBack || got.RollbackBy == nil || *got.RollbackBy != 8 {
 		t.Fatalf("unexpected: %+v", got)
 	}
@@ -359,64 +380,74 @@ func TestChangeTicketStore_RollbackUnknownOutcome(t *testing.T) {
 	ctx := context.Background()
 
 	plain := seedTicket(t, pool, s, 0)
-	_ = s.Approve(ctx, plain, 7, "")
-	if ok, _ := s.BeginExecute(ctx, plain); !ok {
-		t.Fatal("begin execute")
-	}
-	if err := s.FinishExecute(ctx, plain, 0, 5, "Error 1064", false); err != nil {
-		t.Fatalf("finish: %v", err)
-	}
-	if got, _ := s.Get(ctx, plain); got.ExecUnknown {
+	plainItem := soleItem(t, s, plain)
+	approveAndBegin(t, s, plain)
+	execItem(t, s, plainItem, 0, "Error 1064", false)
+	mustDone(t, s.FinishTicketExecute(ctx, plain), "FinishTicketExecute")
+	if got := mustGet(t, s, plain); got.Items[0].ExecUnknown {
 		t.Fatalf("plain failure must not be flagged unknown: %+v", got)
 	}
-	if ok, _ := s.BeginRollback(ctx, plain, 7); ok {
-		s.unlockRollback(plain)
-		t.Fatal("plain failed must not roll back")
+	// 父单 failed 且没有结果未定的子单：整单不可回滚；子单也不可
+	if ok, err := s.BeginTicketRollback(ctx, plain, 7); err != nil || ok {
+		s.unlockClaim(plain)
+		t.Fatalf("plain failed parent must not roll back: ok = %v, err = %v", ok, err)
+	}
+	if ok, err := s.BeginItemRollback(ctx, plainItem, 7); err != nil || ok {
+		s.unlockRollback(plainItem)
+		t.Fatalf("plain failed must not roll back: ok = %v, err = %v", ok, err)
 	}
 
 	unknown := seedTicket(t, pool, s, 1)
-	_ = s.Approve(ctx, unknown, 7, "")
-	if ok, _ := s.BeginExecute(ctx, unknown); !ok {
-		t.Fatal("begin execute")
-	}
-	if err := s.FinishExecute(ctx, unknown, 0, 5, "context deadline exceeded", true); err != nil {
-		t.Fatalf("finish: %v", err)
-	}
-	got, _ := s.Get(ctx, unknown)
-	if got.Status != model.TicketFailed || !got.ExecUnknown {
+	unknownItem := soleItem(t, s, unknown)
+	approveAndBegin(t, s, unknown)
+	execItem(t, s, unknownItem, 0, "context deadline exceeded", true)
+	mustDone(t, s.FinishTicketExecute(ctx, unknown), "FinishTicketExecute")
+	got := mustGet(t, s, unknown)
+	if got.Status != model.TicketFailed || !got.Items[0].ExecUnknown {
 		t.Fatalf("want failed + exec_unknown, got %+v", got)
 	}
-	if ok, _ := s.BeginRollback(ctx, unknown, 7); !ok {
-		t.Fatal("unknown-outcome failure must be rollback-able")
-	}
-	if err := s.FinishRollback(ctx, unknown, 7, 2, ""); err != nil {
+	ok, err := s.BeginTicketRollback(ctx, unknown, 7)
+	mustBegin(t, ok, err, "BeginTicketRollback on unknown-outcome failure")
+	ok, err = s.BeginItemRollback(ctx, unknownItem, 7)
+	mustBegin(t, ok, err, "BeginItemRollback on unknown-outcome item")
+	if err := s.FinishItemRollback(ctx, unknownItem, 7, 2, ""); err != nil {
 		t.Fatalf("finish rollback: %v", err)
 	}
-	if got, _ = s.Get(ctx, unknown); got.Status != model.TicketRolledBack {
+	if err := s.FinishTicketRollback(ctx, unknown, 7, 2, ""); err != nil {
+		t.Fatalf("finish ticket rollback: %v", err)
+	}
+	if got = mustGet(t, s, unknown); got.Status != model.TicketRolledBack {
 		t.Fatalf("want rolled_back, got %+v", got)
 	}
 }
 
-// 不存在的工单：返回 false 而不是 error（占位 UPDATE 0 行的同一口径）。
-// LockBatch 对同一批次互斥，UnlockBatch 后可再次占位。
-func TestChangeTicketStore_MissingAndBatchLock(t *testing.T) {
+// 不存在的工单 / 子单：返回 false 而不是 error（占位 UPDATE 0 行的同一口径）。
+// LockTicket 对同一张工单互斥，UnlockTicket 后可再次占位。
+func TestChangeTicketStore_MissingAndLockTicket(t *testing.T) {
 	pool := setupPool(t)
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
-	if ok, err := s.BeginExecute(ctx, 999999); ok || err != nil {
-		t.Fatalf("nonexistent execute = %v, %v", ok, err)
+	if ok, err := s.BeginTicketExecute(ctx, 999999); ok || err != nil {
+		t.Fatalf("nonexistent ticket execute = %v, %v", ok, err)
 	}
-	if ok, err := s.BeginRollback(ctx, 999999, 7); ok || err != nil {
-		t.Fatalf("nonexistent rollback = %v, %v", ok, err)
+	if ok, err := s.BeginItemExecute(ctx, 999999); ok || err != nil {
+		t.Fatalf("nonexistent item execute = %v, %v", ok, err)
+	}
+	if ok, err := s.BeginTicketRollback(ctx, 999999, 7); ok || err != nil {
+		t.Fatalf("nonexistent ticket rollback = %v, %v", ok, err)
+	}
+	if ok, err := s.BeginItemRollback(ctx, 999999, 7); ok || err != nil {
+		t.Fatalf("nonexistent item rollback = %v, %v", ok, err)
 	}
 
-	if !s.LockBatch("b1") || s.LockBatch("b1") {
-		t.Fatal("same batch must be mutually exclusive")
+	if !s.LockTicket(1) || s.LockTicket(1) {
+		t.Fatal("same ticket must be mutually exclusive")
 	}
-	s.UnlockBatch("b1")
-	if !s.LockBatch("b1") {
+	s.UnlockTicket(1)
+	if !s.LockTicket(1) {
 		t.Fatal("lock must be reusable after unlock")
 	}
+	s.UnlockTicket(1)
 }
 
 // persistRetry：存储层故障用全新 ctx 再试一次；取消 / 状态不符 / 不存在不重试。
@@ -455,10 +486,22 @@ func TestChangeTicketStore_PersistRetry(t *testing.T) {
 		}
 	}
 
-	// 两次都失败：返回第一次的错误
+	// 第一次是存储错误、重试时得到状态不符：那是真实结论，返回它而不是第一次的错误
 	first := errors.New("first")
-	calls = 0
 	err := persistRetry(context.Background(), func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return first
+		}
+		return ErrTicketState
+	})
+	if !errors.Is(err, ErrTicketState) {
+		t.Fatalf("retry ending in ErrTicketState: err = %v", err)
+	}
+
+	// 两次都失败：返回第一次的错误
+	calls = 0
+	err = persistRetry(context.Background(), func(context.Context) error {
 		calls++
 		if calls == 1 {
 			return first
@@ -472,162 +515,442 @@ func TestChangeTicketStore_PersistRetry(t *testing.T) {
 
 // 停在 executing 的运行期出口：本进程还在执行时不能重置；结果落库失败后可以，
 // 推回 approved 并留下「可能已经生效」的提示，之后能再执行。
-func TestChangeTicketStore_RecoverOne(t *testing.T) {
+func TestChangeTicketStore_RecoverItem(t *testing.T) {
 	pool := setupPool(t)
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
 	id := seedTicket(t, pool, s, 0)
-	_ = s.Approve(ctx, id, 7, "")
-	if ok, _ := s.BeginExecute(ctx, id); !ok {
-		t.Fatal("begin execute")
-	}
+	it := soleItem(t, s, id)
+	approveAndBegin(t, s, id)
+	ok, err := s.BeginItemExecute(ctx, it)
+	mustBegin(t, ok, err, "BeginItemExecute")
 
 	// 有人在执行：不重置
-	if ok, err := s.RecoverOne(ctx, id); err != nil || ok {
+	if ok, err := s.RecoverItem(ctx, it); err != nil || ok {
 		t.Fatalf("recover while executing: ok = %v, err = %v", ok, err)
 	}
 	// 落库失败（ctx 取消，不会重试）：状态停在 executing
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := s.FinishExecute(cctx, id, 1, 1, "", false); err == nil {
+	if err := s.FinishItemExecute(cctx, it, 1, 1, "", false); err == nil {
 		t.Fatal("finish with cancelled ctx must fail")
 	}
-	got, _ := s.Get(ctx, id)
-	if got.Status != model.TicketExecuting {
-		t.Fatalf("status = %s, want executing", got.Status)
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketExecuting || got.Items[0].Status != model.TicketExecuting {
+		t.Fatalf("parent = %s item = %s, want executing", got.Status, got.Items[0].Status)
 	}
-
-	if ok, err := s.RecoverOne(ctx, id); err != nil || !ok {
-		t.Fatalf("recover: ok = %v, err = %v", ok, err)
-	}
-	got, _ = s.Get(ctx, id)
-	if got.Status != model.TicketApproved || !strings.Contains(got.ExecError, "结果未定") {
-		t.Fatalf("recovered = %+v", got)
-	}
-	// 已有的历史报错要留着（追加而不是覆盖）；不在 executing 的再点返回 false
-	if _, err := pool.Exec(ctx, `UPDATE change_ticket SET status = 'executing', exec_error = $1 WHERE id = $2`, "已有说明", id); err != nil {
+	// 执行遍历到此结束，handler 解除 BeginTicketExecute 的占位（子单仍卡在 executing）
+	if err := s.FinishTicketExecute(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := s.RecoverOne(ctx, id); !ok {
-		t.Fatal("recover again")
+
+	ok, err = s.RecoverItem(ctx, it)
+	mustBegin(t, ok, err, "RecoverItem")
+	got = mustGet(t, s, id)
+	if got.Status != model.TicketFailed || got.Items[0].Status != model.TicketApproved ||
+		!strings.Contains(got.Items[0].ExecError, "结果未定") {
+		t.Fatalf("recovered = %s %+v", got.Status, got.Items)
 	}
-	// E'\n' 会落成反斜杠 + n 两个字符（verifier 的转义），这里按那个字面量断言
-	if got, _ = s.Get(ctx, id); !strings.Contains(got.ExecError, "结果未定") ||
-		!strings.Contains(got.ExecError, "已有说明") || got.ExecError == "已有说明" {
-		t.Fatalf("recovered note must keep the old error too, got %q", got.ExecError)
+	// 已有的历史报错要留着（追加而不是覆盖）；不在 executing 的再点返回 false
+	mustExec(t, pool, `UPDATE change_ticket_item SET status = 'executing', exec_error = $1 WHERE id = $2`, "已有说明", it)
+	ok, err = s.RecoverItem(ctx, it)
+	mustBegin(t, ok, err, "RecoverItem again")
+	if got = mustGet(t, s, id); !strings.Contains(got.Items[0].ExecError, "结果未定") ||
+		!strings.Contains(got.Items[0].ExecError, "已有说明") || got.Items[0].ExecError == "已有说明" {
+		t.Fatalf("recovered note must keep the old error too, got %q", got.Items[0].ExecError)
 	}
-	if ok, err := s.RecoverOne(ctx, id); err != nil || ok {
+	if ok, err := s.RecoverItem(ctx, it); err != nil || ok {
 		t.Fatalf("recover non-executing: ok = %v, err = %v", ok, err)
 	}
-	if ok, err := s.RecoverOne(ctx, 999999); err != nil || ok {
+	if ok, err := s.RecoverItem(ctx, 999999); err != nil || ok {
 		t.Fatalf("recover missing: ok = %v, err = %v", ok, err)
 	}
-	// 推回后可以再执行
-	if ok, _ := s.BeginExecute(ctx, id); !ok {
-		t.Fatal("re-execute after recover")
-	}
-	_ = s.FinishExecute(ctx, id, 1, 1, "", false)
+	// 推回后父单 failed，可以续跑（failed 的子单被推回 approved，再执行）
+	ok, err = s.BeginTicketExecute(ctx, id)
+	mustBegin(t, ok, err, "BeginTicketExecute after recover")
+	execItem(t, s, it, 1, "", false)
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
 }
 
-// 「核实未生效、无需回滚」：只认前向结果未定的 failed / rollback_failed，
-// 标成 rolled_back 后批次里的前序才能回滚。
-func TestChangeTicketStore_SkipRollback(t *testing.T) {
+// RecoverItem 的父单顺手重算：父单停在 executing、recover 后已没有 executing 的子单时，
+// 父单按子单重算（这里 [executed, approved] → partial_failed），不用等 handler 再调 FinishTicketExecute。
+func TestChangeTicketStore_RecoverItemRecalculatesParent(t *testing.T) {
 	pool := setupPool(t)
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
-	seedID := seedTicket(t, pool, s, 0)
-	var uid, dsID int64
-	if err := pool.QueryRow(ctx, `SELECT user_id, datasource_id FROM change_ticket WHERE id = $1`, seedID).Scan(&uid, &dsID); err != nil {
-		t.Fatalf("seed lookup: %v", err)
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items := mustItems(t, s, id)
+	approveAndBegin(t, s, id)
+	execItem(t, s, items[0].ID, 1, "", false)
+	ok, err := s.BeginItemExecute(ctx, items[1].ID)
+	mustBegin(t, ok, err, "BeginItemExecute item 2")
+	// 第 2 条跑完但结果没记上：子单停在 executing，父单还停在 executing
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.FinishItemExecute(cctx, items[1].ID, 1, 1, "", false); err == nil {
+		t.Fatal("finish with cancelled ctx must fail")
 	}
-	mk := func(sql string) model.ChangeTicket {
-		return model.ChangeTicket{UserID: uid, DatasourceID: dsID, Database: "shop", Title: "t", SQLText: sql, RollbackSQL: "SELECT 1"}
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketExecuting || got.Items[1].Status != model.TicketExecuting {
+		t.Fatalf("before recover parent = %s item = %s, want executing", got.Status, got.Items[1].Status)
 	}
-	ids, _, err := s.CreateBatch(ctx, []model.ChangeTicket{mk("UPDATE a SET x = 1"), mk("ALTER TABLE cfg ADD COLUMN c INT")})
-	if err != nil {
-		t.Fatal(err)
+
+	ok, err = s.RecoverItem(ctx, items[1].ID)
+	mustBegin(t, ok, err, "RecoverItem")
+	got = mustGet(t, s, id)
+	if got.Status != model.TicketPartialFailed || got.Items[1].Status != model.TicketApproved ||
+		!strings.Contains(got.Items[1].ExecError, "结果未定") {
+		t.Fatalf("after recover parent = %s items = %+v", got.Status, got.Items)
 	}
-	for _, id := range ids {
-		_ = s.Approve(ctx, id, 7, "")
+	// 执行遍历结束：handler 一定调 FinishTicketExecute 解除占位（父单已被重算成 partial_failed，
+	// 这次调用本身会返回 ErrTicketState，只起解锁作用）
+	if err := s.FinishTicketExecute(ctx, id); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("FinishTicketExecute after recalculation = %v, want ErrTicketState", err)
 	}
-	// 第 1 张执行成功；第 2 张超时、结果未定
-	if ok, _ := s.BeginExecute(ctx, ids[0]); !ok {
-		t.Fatal("begin seq 1")
+	// 重算后照常续跑
+	ok, err = s.BeginTicketExecute(ctx, id)
+	mustBegin(t, ok, err, "BeginTicketExecute after recover")
+	execItem(t, s, items[1].ID, 1, "", false)
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
+	if got = mustGet(t, s, id); got.Status != model.TicketExecuted {
+		t.Fatalf("status after resume = %s, want executed", got.Status)
 	}
-	_ = s.FinishExecute(ctx, ids[0], 1, 1, "", false)
-	if ok, _ := s.BeginExecute(ctx, ids[1]); !ok {
-		t.Fatal("begin seq 2")
+}
+
+// RefreshStatus 只动 executing 的父单：有 executing 子单 → executing；没有 → 按子单重算；
+// 非 executing 的父单返回 false 且不改。
+func TestChangeTicketStore_RefreshStatus(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items := mustItems(t, s, id)
+
+	// 非 executing（pending）：不改、返回 false
+	ok, err := s.RefreshStatus(ctx, id)
+	if err != nil || ok {
+		t.Fatalf("refresh pending ticket: ok = %v, err = %v", ok, err)
 	}
-	_ = s.FinishExecute(ctx, ids[1], 0, 1, "context deadline exceeded", true)
+	if got := mustGet(t, s, id); got.Status != model.TicketPending {
+		t.Fatalf("pending ticket must stay pending, got %s", got.Status)
+	}
+
+	approveAndBegin(t, s, id)
+	execItem(t, s, items[0].ID, 1, "", false)
+	// 第 2 条跑完但结果没记上：停在 executing
+	ok, err = s.BeginItemExecute(ctx, items[1].ID)
+	mustBegin(t, ok, err, "BeginItemExecute item 2")
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.FinishItemExecute(cctx, items[1].ID, 1, 1, "", false); err == nil {
+		t.Fatal("finish with cancelled ctx must fail")
+	}
+
+	// 还有 executing 的子单：父单保持 executing
+	ok, err = s.RefreshStatus(ctx, id)
+	mustBegin(t, ok, err, "RefreshStatus with executing item")
+	if got := mustGet(t, s, id); got.Status != model.TicketExecuting {
+		t.Fatalf("parent = %s, want executing", got.Status)
+	}
+
+	// 子单结果落了（失败），父单仍停在 executing：重算成 partial_failed
+	if err := s.FinishItemExecute(ctx, items[1].ID, 0, 1, "boom", false); err != nil {
+		t.Fatalf("finish item 2: %v", err)
+	}
+	ok, err = s.RefreshStatus(ctx, id)
+	mustBegin(t, ok, err, "RefreshStatus without executing item")
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketPartialFailed {
+		t.Fatalf("parent = %s, want partial_failed", got.Status)
+	}
+
+	// 已不是 executing：返回 false 且状态不变
+	ok, err = s.RefreshStatus(ctx, id)
+	if err != nil || ok {
+		t.Fatalf("refresh non-executing ticket: ok = %v, err = %v", ok, err)
+	}
+	if got = mustGet(t, s, id); got.Status != model.TicketPartialFailed {
+		t.Fatalf("status = %s, want partial_failed", got.Status)
+	}
+}
+
+// FinishTicketExecute 只在父单仍是 executing 时写：其它状态返回 ErrTicketState。
+func TestChangeTicketStore_FinishTicketExecuteGuard(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0)
+
+	if err := s.FinishTicketExecute(ctx, id); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("finish non-executing ticket: want ErrTicketState, got %v", err)
+	}
+	if got := mustGet(t, s, id); got.Status != model.TicketPending {
+		t.Fatalf("status = %s, want pending", got.Status)
+	}
+	// 不存在的父单同样是 0 行，按「不存在」报
+	if err := s.FinishTicketExecute(ctx, 999999); !errors.Is(err, ErrTicketNotFound) {
+		t.Fatalf("finish missing ticket: want ErrTicketNotFound, got %v", err)
+	}
+
+	// 占位之后才能落：子单都还是 approved（一条没跑）→ failed
+	approveAndBegin(t, s, id)
+	if err := s.FinishTicketExecute(ctx, id); err != nil {
+		t.Fatalf("finish executing ticket: %v", err)
+	}
+	if got := mustGet(t, s, id); got.Status != model.TicketFailed {
+		t.Fatalf("status = %s, want failed", got.Status)
+	}
+}
+
+// 「核实未生效、无需回滚」：只认前向结果未定的 failed / rollback_failed，
+// 标成 rolled_back 后工单里的前序才能回滚。
+func TestChangeTicketStore_SkipItemRollback(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	// 一张两条语句的工单：第 1 条执行成功；第 2 条超时、结果未定
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "ALTER TABLE cfg ADD COLUMN c INT")
+	items := mustItems(t, s, id)
+	if len(items) != 2 {
+		t.Fatalf("list items = %d, want 2", len(items))
+	}
+	approveAndBegin(t, s, id)
+	execItem(t, s, items[0].ID, 1, "", false)
+	execItem(t, s, items[1].ID, 0, "context deadline exceeded", true)
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
 
 	// 已执行成功的不能标记；不存在的 404 口径
-	if err := s.SkipRollback(ctx, ids[0], 7, "x"); !errors.Is(err, ErrTicketState) {
+	if err := s.SkipItemRollback(ctx, items[0].ID, 7, "x"); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("skip executed: %v", err)
 	}
-	if err := s.SkipRollback(ctx, 999999, 7, "x"); !errors.Is(err, ErrTicketNotFound) {
+	if err := s.SkipItemRollback(ctx, 999999, 7, "x"); !errors.Is(err, ErrTicketNotFound) {
 		t.Fatalf("skip missing: %v", err)
 	}
 	// 后序结果未定，前序回滚不了
-	if ok, _ := s.BeginRollback(ctx, ids[0], 7); ok {
-		t.Fatal("seq 1 must not roll back while seq 2 is unknown")
+	if ok, err := s.BeginItemRollback(ctx, items[0].ID, 7); err != nil || ok {
+		s.unlockRollback(items[0].ID)
+		t.Fatalf("seq 1 must not roll back while seq 2 is unknown: ok = %v, err = %v", ok, err)
 	}
-	if err := s.SkipRollback(ctx, ids[1], 7, "查过，列不存在"); err != nil {
+	if err := s.SkipItemRollback(ctx, items[1].ID, 7, "查过，列不存在"); err != nil {
 		t.Fatalf("skip: %v", err)
 	}
-	got, _ := s.Get(ctx, ids[1])
-	if got.Status != model.TicketRolledBack || !strings.Contains(got.RollbackError, "无需回滚") ||
-		!strings.Contains(got.RollbackError, "查过") || got.RollbackBy == nil || *got.RollbackBy != 7 {
-		t.Fatalf("ticket = %+v", got)
+	got := mustGet(t, s, id)
+	if got.Items[1].Status != model.TicketRolledBack || !strings.Contains(got.Items[1].RollbackError, "无需回滚") ||
+		!strings.Contains(got.Items[1].RollbackError, "查过") || got.Items[1].RollbackBy == nil || *got.Items[1].RollbackBy != 7 {
+		t.Fatalf("item = %+v", got.Items[1])
 	}
 	// 重复标记：状态已变
-	if err := s.SkipRollback(ctx, ids[1], 7, "x"); !errors.Is(err, ErrTicketState) {
+	if err := s.SkipItemRollback(ctx, items[1].ID, 7, "x"); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("skip twice: %v", err)
 	}
-	if ok, _ := s.BeginRollback(ctx, ids[0], 7); !ok {
-		t.Fatal("seq 1 must roll back after seq 2 is skipped")
+	ok, err := s.BeginItemRollback(ctx, items[0].ID, 7)
+	mustBegin(t, ok, err, "BeginItemRollback seq 1 after skip")
+	if err := s.FinishItemRollback(ctx, items[0].ID, 7, 0, ""); err != nil {
+		t.Fatalf("finish rollback seq 1: %v", err)
 	}
-	_ = s.FinishRollback(ctx, ids[0], 7, 0, "")
 
 	// 回滚失败且前向结果未定的也可以标记
-	third, _, err := s.CreateBatch(ctx, []model.ChangeTicket{mk("UPDATE a SET x = 1"), mk("ALTER TABLE cfg ADD COLUMN d INT")})
-	if err != nil {
-		t.Fatal(err)
+	id2 := seedTicket(t, pool, s, 1, "UPDATE a SET x = 1", "ALTER TABLE cfg ADD COLUMN d INT")
+	items2 := mustItems(t, s, id2)
+	approveAndBegin(t, s, id2)
+	execItem(t, s, items2[0].ID, 1, "", false)
+	execItem(t, s, items2[1].ID, 0, "context deadline exceeded", true)
+	mustDone(t, s.FinishTicketExecute(ctx, id2), "FinishTicketExecute")
+	ok, err = s.BeginTicketRollback(ctx, id2, 7)
+	mustBegin(t, ok, err, "BeginTicketRollback")
+	ok, err = s.BeginItemRollback(ctx, items2[1].ID, 7)
+	mustBegin(t, ok, err, "BeginItemRollback seq 2")
+	if err := s.FinishItemRollback(ctx, items2[1].ID, 7, 0, "Error 1091: can't drop"); err != nil {
+		t.Fatalf("finish rollback seq 2: %v", err)
 	}
-	for _, id := range third {
-		_ = s.Approve(ctx, id, 7, "")
+	if err := s.FinishTicketRollback(ctx, id2, 7, 0, "Error 1091: can't drop"); err != nil {
+		t.Fatalf("finish ticket rollback: %v", err)
 	}
-	if ok, _ := s.BeginExecute(ctx, third[0]); !ok {
-		t.Fatal("begin")
-	}
-	_ = s.FinishExecute(ctx, third[0], 1, 1, "", false)
-	if ok, _ := s.BeginExecute(ctx, third[1]); !ok {
-		t.Fatal("begin")
-	}
-	_ = s.FinishExecute(ctx, third[1], 0, 1, "context deadline exceeded", true)
-	if ok, _ := s.BeginRollback(ctx, third[1], 7); !ok {
-		t.Fatal("begin rollback")
-	}
-	_ = s.FinishRollback(ctx, third[1], 7, 0, "Error 1091: can't drop")
-	got, _ = s.Get(ctx, third[1])
-	if got.Status != model.TicketRollbackFailed {
-		t.Fatalf("status = %s", got.Status)
+	got = mustGet(t, s, id2)
+	if got.Items[1].Status != model.TicketRollbackFailed {
+		t.Fatalf("status = %s", got.Items[1].Status)
 	}
 	// 普通 failed（结果确定没生效）不在列
-	plain := seedTicket(t, pool, s, 1)
-	_ = s.Approve(ctx, plain, 7, "")
-	if ok, _ := s.BeginExecute(ctx, plain); !ok {
-		t.Fatal("begin")
-	}
-	_ = s.FinishExecute(ctx, plain, 0, 1, "Error 1064", false)
-	if err := s.SkipRollback(ctx, plain, 7, "x"); !errors.Is(err, ErrTicketState) {
+	plain := seedTicket(t, pool, s, 2)
+	plainItem := soleItem(t, s, plain)
+	approveAndBegin(t, s, plain)
+	execItem(t, s, plainItem, 0, "Error 1064", false)
+	mustDone(t, s.FinishTicketExecute(ctx, plain), "FinishTicketExecute")
+	if err := s.SkipItemRollback(ctx, plainItem, 7, "x"); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("skip plain failed: %v", err)
 	}
-	if err := s.SkipRollback(ctx, third[1], 7, "d 列本来就不存在"); err != nil {
+	if err := s.SkipItemRollback(ctx, items2[1].ID, 7, "d 列本来就不存在"); err != nil {
 		t.Fatalf("skip rollback_failed: %v", err)
 	}
-	if got, _ = s.Get(ctx, third[1]); got.Status != model.TicketRolledBack {
-		t.Fatalf("status = %s", got.Status)
+	if got = mustGet(t, s, id2); got.Items[1].Status != model.TicketRolledBack {
+		t.Fatalf("status = %s", got.Items[1].Status)
 	}
+}
+
+// 续跑拒绝「有子单已回滚」：[executed, failed(unknown)] → 第 2 条被标记无需回滚 →
+// 父单仍是 partial_failed，但回滚过的工单不能再续跑（只能重新提交）。
+func TestChangeTicketStore_ResumeRejectedAfterRollback(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "ALTER TABLE cfg ADD COLUMN c INT")
+	items := mustItems(t, s, id)
+	approveAndBegin(t, s, id)
+	execItem(t, s, items[0].ID, 1, "", false)
+	execItem(t, s, items[1].ID, 0, "context deadline exceeded", true)
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
+	if got := mustGet(t, s, id); got.Status != model.TicketPartialFailed {
+		t.Fatalf("status = %s, want partial_failed", got.Status)
+	}
+	// DBA 到目标库核实：第 2 条没生效，标成无需回滚。父单不动（仍是 partial_failed）
+	if err := s.SkipItemRollback(ctx, items[1].ID, 7, "查过，列不存在"); err != nil {
+		t.Fatalf("skip: %v", err)
+	}
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketPartialFailed || got.Items[1].Status != model.TicketRolledBack {
+		t.Fatalf("after skip parent = %s item = %s", got.Status, got.Items[1].Status)
+	}
+	// 父单状态本身满足续跑条件，但有子单已回滚：必须被拒，且什么都不改
+	ok, err := s.BeginTicketExecute(ctx, id)
+	if err != nil || ok {
+		s.unlockClaim(id)
+		t.Fatalf("ticket with rolled-back item must not resume: ok = %v, err = %v", ok, err)
+	}
+	got = mustGet(t, s, id)
+	if got.Status != model.TicketPartialFailed || got.Items[0].Status != model.TicketExecuted ||
+		got.Items[1].Status != model.TicketRolledBack || got.Items[1].ExecError != "context deadline exceeded" {
+		t.Fatalf("rejected resume must not touch the ticket: %s %+v", got.Status, got.Items)
+	}
+}
+
+// 驳回：pending → rejected，子单保持 pending；非 pending → ErrTicketState；不存在 → ErrTicketNotFound。
+func TestChangeTicketStore_Reject(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items := mustItems(t, s, id)
+
+	if err := s.Reject(ctx, id, 7, "风险太大"); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketRejected || got.ReviewerID == nil || *got.ReviewerID != 7 ||
+		got.ReviewComment != "风险太大" || got.ReviewedAt == nil {
+		t.Fatalf("after reject = %+v", got)
+	}
+	if len(got.Items) != len(items) {
+		t.Fatalf("items = %+v", got.Items)
+	}
+	for i, it := range got.Items {
+		if it.Status != model.TicketPending || it.ID != items[i].ID {
+			t.Fatalf("item %d after reject = %+v, want pending / unchanged", i+1, it)
+		}
+	}
+	// 驳回后不能再审批、不能执行
+	if err := s.Approve(ctx, id, 8, ""); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("approve rejected ticket = %v, want ErrTicketState", err)
+	}
+	if ok, err := s.BeginTicketExecute(ctx, id); err != nil || ok {
+		t.Fatalf("rejected ticket must not execute: ok = %v, err = %v", ok, err)
+	}
+	// 已不是 pending：ErrTicketState
+	if err := s.Reject(ctx, id, 8, "again"); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("reject twice = %v, want ErrTicketState", err)
+	}
+	// 不存在：ErrTicketNotFound
+	if err := s.Reject(ctx, 999999, 7, "x"); !errors.Is(err, ErrTicketNotFound) {
+		t.Fatalf("reject missing = %v, want ErrTicketNotFound", err)
+	}
+}
+
+// ListByStatus / ListByUser：子单一次取齐后按父单归位，状态过滤与用户过滤生效；
+// 没有子单时 Items 是空切片而不是 nil。
+func TestChangeTicketStore_ListTickets(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	idA := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	idB := seedTicket(t, pool, s, 1)
+	uidA := mustGet(t, s, idA).UserID
+	uidB := mustGet(t, s, idB).UserID
+
+	// find 在列表里按 id 找父单，找不到即失败。
+	find := func(list []model.ChangeTicket, id int64) model.ChangeTicket {
+		t.Helper()
+		for _, tk := range list {
+			if tk.ID == id {
+				return tk
+			}
+		}
+		t.Fatalf("ticket %d not in list of %d", id, len(list))
+		return model.ChangeTicket{}
+	}
+	checkItems := func(tk model.ChangeTicket, want int) {
+		t.Helper()
+		if len(tk.Items) != want || tk.Items == nil {
+			t.Fatalf("ticket %d items = %+v, want %d", tk.ID, tk.Items, want)
+		}
+		for i, it := range tk.Items {
+			if it.TicketID != tk.ID || it.Seq != i+1 {
+				t.Fatalf("ticket %d item %d = %+v, not attached to its parent", tk.ID, i+1, it)
+			}
+		}
+	}
+
+	// 全部：两张都在，各自子单归位（2 条 / 1 条，不能挂反）
+	all, err := s.ListByStatus(ctx, "")
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListByStatus(\"\") = %d tickets, err %v", len(all), err)
+	}
+	checkItems(find(all, idA), 2)
+	checkItems(find(all, idB), 1)
+
+	// 状态过滤
+	pending, err := s.ListByStatus(ctx, string(model.TicketPending))
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("ListByStatus(pending) = %d tickets, err %v", len(pending), err)
+	}
+	if none, err := s.ListByStatus(ctx, string(model.TicketApproved)); err != nil || len(none) != 0 || none == nil {
+		t.Fatalf("ListByStatus(approved) = %+v, %v, want empty non-nil", none, err)
+	}
+	if err := s.Approve(ctx, idA, 7, ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	approved, err := s.ListByStatus(ctx, string(model.TicketApproved))
+	if err != nil || len(approved) != 1 || approved[0].ID != idA {
+		t.Fatalf("ListByStatus(approved) = %+v, err %v", approved, err)
+	}
+	checkItems(approved[0], 2)
+	pending, err = s.ListByStatus(ctx, string(model.TicketPending))
+	if err != nil || len(pending) != 1 || pending[0].ID != idB {
+		t.Fatalf("ListByStatus(pending) after approve = %+v, err %v", pending, err)
+	}
+
+	// 用户过滤
+	mine, err := s.ListByUser(ctx, uidA)
+	if err != nil || len(mine) != 1 || mine[0].ID != idA || mine[0].UserID != uidA {
+		t.Fatalf("ListByUser(A) = %+v, err %v", mine, err)
+	}
+	checkItems(mine[0], 2)
+	mine, err = s.ListByUser(ctx, uidB)
+	if err != nil || len(mine) != 1 || mine[0].ID != idB {
+		t.Fatalf("ListByUser(B) = %+v, err %v", mine, err)
+	}
+	checkItems(mine[0], 1)
+	mine, err = s.ListByUser(ctx, 999999)
+	if err != nil || len(mine) != 0 || mine == nil {
+		t.Fatalf("ListByUser(nobody) = %+v, %v, want empty non-nil", mine, err)
+	}
+
+	// 没有子单的父单（手工删掉）：Items 是 [] 而不是 nil
+	mustExec(t, pool, `DELETE FROM change_ticket_item WHERE ticket_id = $1`, idB)
+	all, err = s.ListByStatus(ctx, "")
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListByStatus(\"\") = %d tickets, err %v", len(all), err)
+	}
+	checkItems(find(all, idB), 0)
+	checkItems(find(all, idA), 2)
 }
 
 // 快照与回滚来源能落库、能读回；执行成功后可以补写（INSERT 的主键只有执行后才知道）。
@@ -635,58 +958,379 @@ func TestChangeTicketStore_SnapshotAndGeneratedRollback(t *testing.T) {
 	pool := setupPool(t)
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
-	id := seedTicket(t, pool, s, 6)
 
 	// 提交时带上快照（JSONB）与来源标记
 	snap := []byte(`{"kind":"sql","meta":{"table":"a","key":["id"]}}`)
 	var uid, dsID int64
-	if err := pool.QueryRow(ctx, `SELECT user_id, datasource_id FROM change_ticket WHERE id = $1`, id).Scan(&uid, &dsID); err != nil {
-		t.Fatalf("read ids: %v", err)
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO app_user (username, password_hash, role) VALUES ('tkt_snap_u', 'x', 'developer') RETURNING id`,
+	).Scan(&uid); err != nil {
+		t.Fatalf("seed user: %v", err)
 	}
-	ids, _, err := s.CreateBatch(ctx, []model.ChangeTicket{{
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO datasource (name, type, host, port, db_name, password) VALUES ('tkt_snap_ds', 'mysql', 'h', 1, '', '') RETURNING id`,
+	).Scan(&dsID); err != nil {
+		t.Fatalf("seed datasource: %v", err)
+	}
+	id, err := s.CreateTicket(ctx, &model.ChangeTicket{
 		UserID: uid, DatasourceID: dsID, Database: "shop", Title: "t2",
-		SQLText: "INSERT INTO a (v) VALUES (1)", RollbackSource: model.RollbackNone, Snapshot: snap,
-	}})
+		SQLText: "INSERT INTO a (v) VALUES (1)",
+		Items: []model.ChangeTicketItem{{
+			SQLText: "INSERT INTO a (v) VALUES (1)", RollbackSQL: "SELECT 1",
+			RollbackSource: model.RollbackNone, Snapshot: snap,
+		}},
+	})
 	if err != nil {
 		t.Fatalf("create with snapshot: %v", err)
 	}
-	got, err := s.Get(ctx, ids[0])
-	if err != nil {
-		t.Fatalf("get: %v", err)
-	}
+	it := soleItem(t, s, id)
+	got := mustGet(t, s, id)
 	// JSONB 会被规范化（键序、空格），只校验语义
-	if got.RollbackSource != model.RollbackNone || !strings.Contains(string(got.Snapshot), `"kind"`) ||
-		!strings.Contains(string(got.Snapshot), `"sql"`) {
-		t.Fatalf("ticket = %+v snapshot=%s", got, got.Snapshot)
+	if got.Items[0].RollbackSource != model.RollbackNone || !strings.Contains(string(got.Items[0].Snapshot), `"kind"`) ||
+		!strings.Contains(string(got.Items[0].Snapshot), `"sql"`) {
+		t.Fatalf("item = %+v snapshot=%s", got.Items[0], got.Items[0].Snapshot)
 	}
 
 	// 未执行（pending）时不允许补写回滚：那时还没有主键可删
-	if err := s.UpdateRollback(ctx, ids[0], "DELETE FROM a WHERE id = 1", model.RollbackAuto, nil); !errors.Is(err, ErrTicketState) {
+	if err := s.UpdateItemRollback(ctx, it, "DELETE FROM a WHERE id = 1", model.RollbackAuto, nil); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("pending must reject update rollback, got %v", err)
 	}
 
 	// 执行成功之后补写
-	if err := s.Approve(ctx, ids[0], 7, "ok"); err != nil {
-		t.Fatalf("approve: %v", err)
-	}
-	if ok, err := s.BeginExecute(ctx, ids[0]); err != nil || !ok {
-		t.Fatalf("begin execute: %v %v", ok, err)
-	}
-	if err := s.FinishExecute(ctx, ids[0], 1, 5, "", false); err != nil {
-		t.Fatalf("finish execute: %v", err)
-	}
-	if err := s.UpdateRollback(ctx, ids[0], "DELETE FROM a WHERE id = 11", model.RollbackAuto, nil); err != nil {
+	approveAndBegin(t, s, id)
+	execItem(t, s, it, 1, "", false)
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
+	if err := s.UpdateItemRollback(ctx, it, "DELETE FROM a WHERE id = 11", model.RollbackAuto, nil); err != nil {
 		t.Fatalf("update rollback: %v", err)
 	}
-	got, err = s.Get(ctx, ids[0])
-	if err != nil {
-		t.Fatalf("get after: %v", err)
-	}
-	if got.RollbackSource != model.RollbackAuto || got.RollbackSQL != "DELETE FROM a WHERE id = 11" {
-		t.Fatalf("after update: %+v", got)
+	got = mustGet(t, s, id)
+	if got.Items[0].RollbackSource != model.RollbackAuto || got.Items[0].RollbackSQL != "DELETE FROM a WHERE id = 11" {
+		t.Fatalf("after update: %+v", got.Items[0])
 	}
 	// 快照不会被空值覆盖
-	if len(got.Snapshot) == 0 {
+	if len(got.Items[0].Snapshot) == 0 {
 		t.Fatal("snapshot must be kept")
 	}
+}
+
+// 多语句工单：一张父单 + N 条子单， seq 从 1 起；前一条没执行成功，后一条不能执行；逆序回滚。
+func TestChangeTicketStore_TicketOrder(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET id = 1", "UPDATE b SET id = 2", "UPDATE c SET id = 3")
+
+	got, err := s.Get(ctx, id)
+	if err != nil || len(got.Items) != 3 || got.Items[0].Seq != 1 || got.Items[2].Seq != 3 {
+		t.Fatalf("ticket items = %+v, err %v", got.Items, err)
+	}
+	if got.SQLText != "UPDATE a SET id = 1;\nUPDATE b SET id = 2;\nUPDATE c SET id = 3" {
+		t.Fatalf("parent sql_text = %q", got.SQLText)
+	}
+	if got.Items[1].TicketID != id {
+		t.Fatalf("item ticket_id = %d, want %d", got.Items[1].TicketID, id)
+	}
+
+	if err := s.Approve(ctx, id, 7, ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	got = mustGet(t, s, id)
+	for i, it := range got.Items {
+		if it.Status != model.TicketApproved {
+			t.Fatalf("after approve item %d status = %s", i+1, it.Status)
+		}
+	}
+
+	ok, err := s.BeginTicketExecute(ctx, id)
+	mustBegin(t, ok, err, "BeginTicketExecute on approved ticket")
+	if ok, err := s.BeginItemExecute(ctx, got.Items[1].ID); err != nil || ok {
+		t.Fatalf("item 2 must not execute before item 1: ok = %v, err = %v", ok, err)
+	}
+	for i := range got.Items {
+		execItem(t, s, got.Items[i].ID, 1, "", false)
+	}
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
+	got = mustGet(t, s, id)
+	if got.Status != model.TicketExecuted {
+		t.Fatalf("parent status = %s, want executed", got.Status)
+	}
+
+	ok, err = s.BeginTicketRollback(ctx, id, 7)
+	mustBegin(t, ok, err, "BeginTicketRollback on executed ticket")
+	if ok, err := s.BeginItemRollback(ctx, got.Items[0].ID, 7); err != nil || ok {
+		t.Fatalf("item 1 must not roll back while item 2 is still in effect: ok = %v, err = %v", ok, err)
+	}
+	for i := 2; i >= 0; i-- {
+		ok, err := s.BeginItemRollback(ctx, got.Items[i].ID, 7)
+		mustBegin(t, ok, err, fmt.Sprintf("BeginItemRollback item %d", i+1))
+		if err := s.FinishItemRollback(ctx, got.Items[i].ID, 7, 1, ""); err != nil {
+			t.Fatalf("item %d finish rollback: %v", i+1, err)
+		}
+	}
+	if err := s.FinishTicketRollback(ctx, id, 7, 3, ""); err != nil {
+		t.Fatalf("finish ticket rollback: %v", err)
+	}
+	got = mustGet(t, s, id)
+	if got.Status != model.TicketRolledBack || got.RollbackAffectedRows != 3 {
+		t.Fatalf("parent = %s affected %d, want rolled_back / 3", got.Status, got.RollbackAffectedRows)
+	}
+	if ok, err := s.BeginTicketExecute(ctx, id); err != nil || ok {
+		t.Fatalf("rolled_back ticket must not resume: ok = %v, err = %v", ok, err)
+	}
+}
+
+// 逆序回滚的后序检查：后序子单是 rollback_failed 或 executing 时，前序都不可回滚。
+func TestChangeTicketStore_RollbackBlockedByLaterItem(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items := mustItems(t, s, id)
+	runAll(t, s, id, items, 1)
+
+	ok, err := s.BeginTicketRollback(ctx, id, 7)
+	mustBegin(t, ok, err, "BeginTicketRollback")
+	// 第 2 条回滚失败：它仍是 rollback_failed，第 1 条不能回滚
+	ok, err = s.BeginItemRollback(ctx, items[1].ID, 7)
+	mustBegin(t, ok, err, "BeginItemRollback item 2")
+	if err := s.FinishItemRollback(ctx, items[1].ID, 7, 0, "Error 1451: foreign key"); err != nil {
+		t.Fatalf("finish rollback item 2: %v", err)
+	}
+	if ok, err := s.BeginItemRollback(ctx, items[0].ID, 7); err != nil || ok {
+		s.unlockRollback(items[0].ID)
+		t.Fatalf("item 1 must not roll back while item 2 is rollback_failed: ok = %v, err = %v", ok, err)
+	}
+	// 后序是 executing（占着「可能正在生效」）：同样不可回滚
+	mustExec(t, pool, `UPDATE change_ticket_item SET status = 'executing' WHERE id = $1`, items[1].ID)
+	if ok, err := s.BeginItemRollback(ctx, items[0].ID, 7); err != nil || ok {
+		s.unlockRollback(items[0].ID)
+		t.Fatalf("item 1 must not roll back while item 2 is executing: ok = %v, err = %v", ok, err)
+	}
+	if got := mustGet(t, s, id); got.Items[0].Status != model.TicketExecuted || got.Items[0].RollbackAt != nil {
+		t.Fatalf("item 1 must be untouched: %+v", got.Items[0])
+	}
+}
+
+// 中途失败 → 父单 partial_failed；继续执行把失败的推回 approved，已执行的跳过；第一条就失败 → failed。
+func TestChangeTicketStore_ResumeAfterPartialFailure(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items := mustItems(t, s, id)
+	approveAndBegin(t, s, id)
+	execItem(t, s, items[0].ID, 1, "", false)
+	execItem(t, s, items[1].ID, 0, "boom", false)
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketPartialFailed {
+		t.Fatalf("status = %s, want partial_failed", got.Status)
+	}
+
+	ok, err := s.BeginTicketExecute(ctx, id)
+	mustBegin(t, ok, err, "BeginTicketExecute resume on partial_failed")
+	got = mustGet(t, s, id)
+	if got.Items[0].Status != model.TicketExecuted || got.Items[1].Status != model.TicketApproved ||
+		!strings.Contains(got.Items[1].ExecError, "[续跑]") {
+		t.Fatalf("after resume items = %+v", got.Items)
+	}
+	execItem(t, s, items[1].ID, 1, "", false)
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
+	got = mustGet(t, s, id)
+	if got.Status != model.TicketExecuted {
+		t.Fatalf("status after resume = %s, want executed", got.Status)
+	}
+
+	id2 := seedTicket(t, pool, s, 1, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items2 := mustItems(t, s, id2)
+	approveAndBegin(t, s, id2)
+	execItem(t, s, items2[0].ID, 0, "boom", false)
+	mustDone(t, s.FinishTicketExecute(ctx, id2), "FinishTicketExecute")
+	if got = mustGet(t, s, id2); got.Status != model.TicketFailed {
+		t.Fatalf("status = %s, want failed", got.Status)
+	}
+}
+
+// 审批 / 撤销作用在父单上并联动子单；executing 时拒绝。
+func TestChangeTicketStore_ApproveCancelTicket(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	got := mustGet(t, s, id)
+	uid := got.UserID
+	items := got.Items
+
+	if err := s.Cancel(ctx, id, 999); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("cancel by others = %v, want ErrTicketState", err)
+	}
+	if ok, err := s.BeginTicketExecute(ctx, id); err != nil || ok {
+		t.Fatalf("pending ticket must not execute: ok = %v, err = %v", ok, err)
+	}
+	if err := s.Approve(ctx, id, 7, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	got = mustGet(t, s, id)
+	if got.Status != model.TicketApproved || got.ReviewerID == nil || *got.ReviewerID != 7 ||
+		got.Items[1].Status != model.TicketApproved {
+		t.Fatalf("after approve = %+v", got)
+	}
+	if err := s.Approve(ctx, id, 8, ""); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("second approve = %v", err)
+	}
+	ok, err := s.BeginTicketExecute(ctx, id)
+	mustBegin(t, ok, err, "BeginTicketExecute")
+	ok, err = s.BeginItemExecute(ctx, items[0].ID)
+	mustBegin(t, ok, err, "BeginItemExecute item 1")
+	if err := s.Cancel(ctx, id, uid); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("cancel while executing = %v, want ErrTicketState", err)
+	}
+	if ok, err := s.BeginTicketExecute(ctx, id); err != nil || ok {
+		t.Fatalf("executing ticket must not be claimed again: ok = %v, err = %v", ok, err)
+	}
+	if err := s.FinishItemExecute(ctx, items[0].ID, 1, 1, "", false); err != nil {
+		t.Fatalf("finish item 1: %v", err)
+	}
+	// 没占位就落结果：状态不符（executing 守卫）
+	if err := s.FinishItemExecute(ctx, items[1].ID, 0, 0, "boom", false); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("finish without claim: want ErrTicketState, got %v", err)
+	}
+	if err := s.FinishTicketExecute(ctx, id); err != nil {
+		t.Fatalf("finish ticket: %v", err)
+	}
+	if got = mustGet(t, s, id); got.Status != model.TicketPartialFailed || got.Items[1].Status != model.TicketApproved {
+		t.Fatalf("after partial run = %s %+v", got.Status, got.Items)
+	}
+
+	// pending 可以撤
+	id2 := seedTicket(t, pool, s, 1)
+	got2 := mustGet(t, s, id2)
+	if err := s.Cancel(ctx, id2, got2.UserID); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	got2 = mustGet(t, s, id2)
+	if got2.Status != model.TicketCanceled || got2.Items[0].Status != model.TicketCanceled {
+		t.Fatalf("after cancel = %+v", got2)
+	}
+	if ok, err := s.BeginTicketExecute(ctx, id2); err != nil || ok {
+		t.Fatalf("canceled ticket must not execute: ok = %v, err = %v", ok, err)
+	}
+
+	// approved 也可以撤：审批已落库但还没执行
+	id3 := seedTicket(t, pool, s, 2, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	if err := s.Approve(ctx, id3, 7, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	got3 := mustGet(t, s, id3)
+	if err := s.Cancel(ctx, id3, got3.UserID); err != nil {
+		t.Fatalf("cancel approved: %v", err)
+	}
+	got3 = mustGet(t, s, id3)
+	if got3.Status != model.TicketCanceled {
+		t.Fatalf("after cancel approved = %s", got3.Status)
+	}
+	for i, it := range got3.Items {
+		if it.Status != model.TicketCanceled {
+			t.Fatalf("item %d after cancel approved = %s, want canceled", i+1, it.Status)
+		}
+	}
+	// 撤销后不能执行，也不能再撤
+	if ok, err := s.BeginTicketExecute(ctx, id3); err != nil || ok {
+		t.Fatalf("canceled ticket must not execute: ok = %v, err = %v", ok, err)
+	}
+	if err := s.Cancel(ctx, id3, got3.UserID); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("cancel twice = %v, want ErrTicketState", err)
+	}
+}
+
+// 整单回滚：中途停下 → rollback_failed，可重试；全部撤回 → rolled_back。
+// 子单状态必须跟着变：只改父单状态（比如 BeginItemRollback 退化成永远不占位）必须被抓住。
+func TestChangeTicketStore_TicketRollbackRetry(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items := mustItems(t, s, id)
+	runAll(t, s, id, items, 1)
+
+	ok, err := s.BeginTicketRollback(ctx, id, 9)
+	mustBegin(t, ok, err, "BeginTicketRollback")
+	// 逆序：第 2 条回滚失败
+	ok, err = s.BeginItemRollback(ctx, items[1].ID, 9)
+	mustBegin(t, ok, err, "BeginItemRollback item 2")
+	if err := s.FinishItemRollback(ctx, items[1].ID, 9, 0, "dependency"); err != nil {
+		t.Fatalf("finish rollback item 2: %v", err)
+	}
+	if err := s.FinishTicketRollback(ctx, id, 9, 0, "第 2 条未完成"); err != nil {
+		t.Fatalf("finish ticket rollback: %v", err)
+	}
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketRollbackFailed || got.RollbackError == "" {
+		t.Fatalf("parent = %s %q", got.Status, got.RollbackError)
+	}
+	if got.Items[1].Status != model.TicketRollbackFailed || got.Items[1].RollbackError != "dependency" {
+		t.Fatalf("item 2 must be rollback_failed with its error: %+v", got.Items[1])
+	}
+	if got.Items[0].Status != model.TicketExecuted || got.Items[0].RollbackAt != nil {
+		t.Fatalf("item 1 must be untouched while item 2 is not rolled back: %+v", got.Items[0])
+	}
+
+	ok, err = s.BeginTicketRollback(ctx, id, 9)
+	mustBegin(t, ok, err, "BeginTicketRollback on rollback_failed")
+	// 第 2 条还没撤回：第 1 条不能回滚
+	if ok, err := s.BeginItemRollback(ctx, items[0].ID, 9); err != nil || ok {
+		s.unlockRollback(items[0].ID)
+		t.Fatalf("item 1 must not roll back while item 2 is rollback_failed: ok = %v, err = %v", ok, err)
+	}
+	ok, err = s.BeginItemRollback(ctx, items[1].ID, 9)
+	mustBegin(t, ok, err, "BeginItemRollback item 2 retry")
+	if err := s.FinishItemRollback(ctx, items[1].ID, 9, 1, ""); err != nil {
+		t.Fatalf("finish rollback item 2: %v", err)
+	}
+	ok, err = s.BeginItemRollback(ctx, items[0].ID, 9)
+	mustBegin(t, ok, err, "BeginItemRollback item 1")
+	if err := s.FinishItemRollback(ctx, items[0].ID, 9, 1, ""); err != nil {
+		t.Fatalf("finish rollback item 1: %v", err)
+	}
+	if err := s.FinishTicketRollback(ctx, id, 9, 2, ""); err != nil {
+		t.Fatalf("finish ticket rollback: %v", err)
+	}
+	got = mustGet(t, s, id)
+	if got.Status != model.TicketRolledBack || got.RollbackAffectedRows != 2 {
+		t.Fatalf("parent = %s affected %d", got.Status, got.RollbackAffectedRows)
+	}
+	for i := range got.Items {
+		if got.Items[i].Status != model.TicketRolledBack || got.Items[i].RollbackAffectedRows != 1 || got.Items[i].RollbackAt == nil {
+			t.Fatalf("item %d after rollback = %+v, want rolled_back / affected 1", i+1, got.Items[i])
+		}
+	}
+	if ok, err := s.BeginTicketRollback(ctx, id, 10); err != nil || ok {
+		t.Fatalf("rolled_back ticket must not be claimable: ok = %v, err = %v", ok, err)
+	}
+}
+
+// RecoverStuck：子单 executing → approved，父单按子单重算成 partial_failed，可续跑。
+func TestChangeTicketStore_RecoverStuckParent(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items := mustItems(t, s, id)
+	approveAndBegin(t, s, id)
+	execItem(t, s, items[0].ID, 1, "", false)
+	ok, err := s.BeginItemExecute(ctx, items[1].ID) // 停在这里（模拟进程崩溃）
+	mustBegin(t, ok, err, "BeginItemExecute item 2")
+	// 遍历结束解除占位
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
+	n, err := s.RecoverStuck(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("RecoverStuck = %d, %v", n, err)
+	}
+	got := mustGet(t, s, id)
+	if got.Status != model.TicketPartialFailed || got.Items[1].Status != model.TicketApproved ||
+		!strings.Contains(got.Items[1].ExecError, "[结果未定]") {
+		t.Fatalf("after recover = %s %+v", got.Status, got.Items)
+	}
+	ok, err = s.BeginTicketExecute(ctx, id)
+	mustBegin(t, ok, err, "BeginTicketExecute after RecoverStuck")
 }

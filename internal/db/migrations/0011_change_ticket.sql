@@ -59,5 +59,13 @@ COMMENT ON COLUMN change_ticket.status IS
     'pending / approved / executing / executed / failed / rolled_back / rollback_failed / rejected / canceled';
 COMMENT ON COLUMN change_ticket.sql_text IS
     '待执行的变更语句，一张工单一条。禁止 DROP TABLE / DROP DATABASE / DROP SCHEMA / TRUNCATE。';
-COMMENT ON COLUMN change_ticket.rollback_sql IS
-    '申请人填写的回滚语句。允许 DROP TABLE（CREATE TABLE 的回滚只能是它），禁止 DROP DATABASE。';
+-- rollback_sql 只存在于旧形态的 change_ticket（迁移 0015 把它改名成 change_ticket_item 并去掉了这一列）。
+-- db.Migrate 每次启动都重跑本脚本：父表上没有这一列时不能 COMMENT，否则启动失败。
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'change_ticket' AND column_name = 'rollback_sql') THEN
+        COMMENT ON COLUMN change_ticket.rollback_sql IS
+            '申请人填写的回滚语句。允许 DROP TABLE（CREATE TABLE 的回滚只能是它），禁止 DROP DATABASE。';
+    END IF;
+END $$;

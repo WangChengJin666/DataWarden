@@ -364,19 +364,10 @@ type GrantRequest struct {
 	CreatedAt      time.Time          `json:"created_at"`
 }
 
-// ChangeTicketStatus 是数据更新工单的状态。
+// ChangeTicketStatus 是数据更新工单（父单）与子单共用的状态集。
 //
-// 状态机：
-//
-//	pending → approved → executing → executed → rolled_back
-//	   │          │           │            └─(失败)→ rollback_failed
-//	   │          │           └─(失败)→ failed
-//	   │          └─(进程在执行途中崩溃：停在 approved 或 executing，DBA 可手动执行)
-//	   ├─→ rejected
-//	   └─→ canceled
-//
-// 每一次流转都是「条件更新」（UPDATE ... WHERE status = 旧值），
-// 并发两次点通过/执行只有一次能成功，不需要额外的锁。
+// 父单多一个 partial_failed：至少一条语句生效、且有语句未成功。
+// 子单的状态集与单语句时代完全相同。
 type ChangeTicketStatus string
 
 const (
@@ -384,6 +375,7 @@ const (
 	TicketApproved       ChangeTicketStatus = "approved"
 	TicketExecuting      ChangeTicketStatus = "executing"
 	TicketExecuted       ChangeTicketStatus = "executed"
+	TicketPartialFailed  ChangeTicketStatus = "partial_failed"
 	TicketFailed         ChangeTicketStatus = "failed"
 	TicketRolledBack     ChangeTicketStatus = "rolled_back"
 	TicketRollbackFailed ChangeTicketStatus = "rollback_failed"
@@ -402,41 +394,53 @@ const (
 	RollbackNone = "none"
 )
 
-// Valid 判断状态值是否合法（读取侧校验用）。
+// Valid 判断状态值是否合法（列表按状态筛选用）。
 func (s ChangeTicketStatus) Valid() bool {
 	switch s {
-	case TicketPending, TicketApproved, TicketExecuting, TicketExecuted, TicketFailed,
-		TicketRolledBack, TicketRollbackFailed, TicketRejected, TicketCanceled:
+	case TicketPending, TicketApproved, TicketExecuting, TicketExecuted, TicketPartialFailed,
+		TicketFailed, TicketRolledBack, TicketRollbackFailed, TicketRejected, TicketCanceled:
 		return true
 	}
 	return false
 }
 
-// ChangeTicket 是一张数据更新工单：审批通过后自动执行的变更语句。
+// ChangeTicket 是一张数据更新工单（父单）：用户眼里的那一张单子。
 //
-// 一张工单**一条语句**。回滚语句由平台在执行前采集原值后自动生成
-// 一律由平台生成，不接受人工输入；生成不了的语句在提交时被拒绝。
-// 一次提交多条语句时拆成一个批次（BatchID 相同、Seq 递增）：
-// 每张各自审批与执行，但执行必须按序——前一张没执行成功，后一张不能执行。
-// 执行结果与回滚结果直接落在各自的列上：一个工单最多执行一次、回滚一次，
-// 拆成子表只会让看结果多一次 JOIN。
+// 一次提交多条语句时，每条语句是 Items 里的一行（ChangeTicketItem），按 Seq 顺序执行。
+// 单语句工单也是「父 + 1 子」——代码里没有单语句 / 多语句两个分支。
 type ChangeTicket struct {
-	ID           int64              `json:"id"`
-	UserID       int64              `json:"user_id"`
-	Username     string             `json:"username,omitempty"` // 列表展示用，非表字段
-	DatasourceID int64              `json:"datasource_id"`
-	DatasourceName string           `json:"datasource_name,omitempty"`
+	ID             int64  `json:"id"`
+	UserID         int64  `json:"user_id"`
+	Username       string `json:"username,omitempty"` // 列表展示用，非表字段
+	DatasourceID   int64  `json:"datasource_id"`
+	DatasourceName string `json:"datasource_name,omitempty"`
 	// Database 是目标库。MySQL 用它在专用连接上 USE；PostgreSQL 的这个值
 	// 是 schema，只用于鉴权，SQL 里的表名需要自己带 schema 前缀。
-	Database     string             `json:"database"`
-	// BatchID 是批次 ID：一次提交拆出的多张工单共用，空串表示单张。
-	// Seq 是批次内的执行顺序（从 1 起），前一张执行成功之前后一张不能执行。
-	BatchID      string             `json:"batch_id,omitempty"`
-	Seq          int                `json:"seq"`
-	Title        string             `json:"title"`
-	Reason       string             `json:"reason"`
-	SQLText      string             `json:"sql_text"`
-	RollbackSQL  string             `json:"rollback_sql"`
+	Database      string             `json:"database"`
+	Title         string             `json:"title"`
+	Reason        string             `json:"reason"`
+	SQLText       string             `json:"sql_text"`
+	Status        ChangeTicketStatus `json:"status"`
+	ReviewerID    *int64             `json:"reviewer_id,omitempty"`
+	ReviewComment string             `json:"review_comment"`
+	ReviewedAt    *time.Time         `json:"reviewed_at,omitempty"`
+	// 回滚结果
+	RollbackAt           *time.Time `json:"rollback_at,omitempty"`
+	RollbackBy           *int64     `json:"rollback_by,omitempty"`
+	RollbackAffectedRows int64      `json:"rollback_affected_rows"`
+	RollbackError        string     `json:"rollback_error,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+	// Items 是子单（按 Seq 升序）。列表与详情都带；Snapshot 不序列化。
+	Items []ChangeTicketItem `json:"items"`
+}
+
+// ChangeTicketItem 是工单的一条语句（子单）：执行 / 快照 / 回滚的粒度都是它。
+type ChangeTicketItem struct {
+	ID             int64              `json:"id"`
+	TicketID       int64              `json:"ticket_id"`
+	Seq            int                `json:"seq"`
+	SQLText        string             `json:"sql_text"`
+	RollbackSQL    string             `json:"rollback_sql"`
 	// RollbackSource 说明回滚语句从哪来：auto（平台自动生成）/ none（暂无，
 	// 例如 INSERT 要等执行后才知道主键）/ manual（历史数据）。
 	RollbackSource string `json:"rollback_source"`
@@ -445,24 +449,20 @@ type ChangeTicket struct {
 	RollbackWarning string `json:"rollback_warning,omitempty"`
 	// Snapshot 是执行前采集的前置状态（JSONB）。不序列化给前端：
 	// 它是回滚推导的中间产物，条目可能上千行，展示既无意义也拖慢列表。
-	Snapshot json.RawMessage `json:"-"`
-	Status       ChangeTicketStatus `json:"status"`
-	ReviewerID   *int64             `json:"reviewer_id,omitempty"`
-	ReviewComment string            `json:"review_comment"`
-	ReviewedAt   *time.Time         `json:"reviewed_at,omitempty"`
+	Snapshot      json.RawMessage    `json:"-"`
+	Status        ChangeTicketStatus `json:"status"`
 	// 执行结果
-	ExecutedAt     *time.Time `json:"executed_at,omitempty"`
-	ExecElapsedMs  int64      `json:"exec_elapsed_ms"`
-	AffectedRows   int64      `json:"affected_rows"`
-	ExecError      string     `json:"exec_error,omitempty"`
-	// ExecUnknown：执行超时 / 被取消，语句可能已在目标库生效（状态仍是 failed）。这类工单允许回滚。
+	ExecutedAt    *time.Time `json:"executed_at,omitempty"`
+	ExecElapsedMs int64      `json:"exec_elapsed_ms"`
+	AffectedRows  int64      `json:"affected_rows"`
+	ExecError     string     `json:"exec_error,omitempty"`
+	// ExecUnknown：执行超时 / 被取消，语句可能已在目标库生效（状态仍是 failed）。这类子单允许回滚。
 	ExecUnknown bool `json:"exec_unknown,omitempty"`
 	// 回滚结果
 	RollbackAt           *time.Time `json:"rollback_at,omitempty"`
 	RollbackBy           *int64     `json:"rollback_by,omitempty"`
 	RollbackAffectedRows int64      `json:"rollback_affected_rows"`
 	RollbackError        string     `json:"rollback_error,omitempty"`
-	CreatedAt            time.Time  `json:"created_at"`
 }
 
 // 登录失败的分类错误。

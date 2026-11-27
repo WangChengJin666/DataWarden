@@ -97,22 +97,18 @@ func NewRouter(d Deps) *gin.Engine {
 		// 数据更新工单：所有角色都能提交与看自己的；审批 / 执行 / 回滚在 handler 内限 DBA
 		if d.Change != nil {
 			authed.POST("/change-tickets", d.Change.Create)
-			// /mine 必须写在任何 /:id 形态的路由之前（当前没有 GET /:id，提前说明以免后人加错位置）
+			// /mine 必须在 /:id 之前：否则 mine 会被当成 id。
 			authed.GET("/change-tickets/mine", d.Change.ListMine)
 			authed.GET("/change-tickets", d.Change.List)
+			authed.GET("/change-tickets/:id", d.Change.Get)
 			authed.POST("/change-tickets/:id/approve", d.Change.Approve)
 			authed.POST("/change-tickets/:id/reject", d.Change.Reject)
 			authed.POST("/change-tickets/:id/cancel", d.Change.Cancel)
 			authed.POST("/change-tickets/:id/execute", d.Change.Execute)
 			authed.POST("/change-tickets/:id/rollback", d.Change.Rollback)
-			authed.POST("/change-tickets/:id/recover", d.Change.Recover)
-			authed.POST("/change-tickets/:id/skip-rollback", d.Change.SkipRollback)
-
-			// 批次：多条语句拆成的多张工单。用独立前缀而不是 /change-tickets/batch/...，
-			// 避免与 /change-tickets/:id/... 的路径参数冲突。
-			authed.GET("/change-batches/:batchId", d.Change.ListBatch)
-			authed.POST("/change-batches/:batchId/approve", d.Change.ApproveBatch)
-			authed.POST("/change-batches/:batchId/rollback", d.Change.RollbackBatch)
+			// 子单的运维出口：seq 是工单内的执行顺序（从 1 起）。
+			authed.POST("/change-tickets/:id/items/:seq/recover", d.Change.RecoverItem)
+			authed.POST("/change-tickets/:id/items/:seq/skip-rollback", d.Change.SkipItemRollback)
 		}
 
 		// 已生效授权的查看与回收（仅 DBA / superadmin）

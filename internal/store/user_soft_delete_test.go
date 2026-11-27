@@ -353,6 +353,7 @@ func TestUserStore_LastSuperAdmin_Concurrent(t *testing.T) {
 	for i := 0; i < rounds; i++ {
 		// 每轮从干净状态开始，保证「恰好两个 active 超管」这个前提成立
 		for _, stmt := range []string{
+			"DELETE FROM change_ticket_item",
 			"DELETE FROM change_ticket",
 			"DELETE FROM grant_request", "DELETE FROM grant_record",
 			"DELETE FROM datasource", "DELETE FROM app_user",
