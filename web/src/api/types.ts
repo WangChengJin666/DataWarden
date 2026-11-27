@@ -163,12 +163,13 @@ export interface GrantRequest {
   created_at: string
 }
 
-/** 数据更新工单的状态。 */
+/** 数据更新工单的状态。父单多一个 partial_failed（部分成功）；子单不会出现 rejected / canceled 之外的父单专属状态。 */
 export type ChangeTicketStatus =
   | 'pending'
   | 'approved'
   | 'executing'
   | 'executed'
+  | 'partial_failed'
   | 'failed'
   | 'rolled_back'
   | 'rollback_failed'
@@ -176,10 +177,44 @@ export type ChangeTicketStatus =
   | 'canceled'
 
 /**
- * 数据更新工单：审批通过后自动执行的一条变更语句。
+ * 工单的一条语句（子单）：执行 / 快照 / 回滚的粒度都是它。
  *
- * 一张工单一条语句。回滚语句**完全由平台自动生成**（执行前采集原值 + 按主键还原），
- * 申请人不需要也无法填写。执行成功后 DBA 可以直接回滚（不走审批，仅一次）。
+ * 用户眼里只有一张工单；子单只在详情的「执行明细」里可见。
+ */
+export interface ChangeTicketItem {
+  id: number
+  ticket_id: number
+  /** 工单内的执行顺序，从 1 起。 */
+  seq: number
+  sql_text: string
+  /**
+   * 回滚语句完全由平台自动生成（执行前采集原值 + 按主键还原），申请人不需要也无法填写。
+   * rollback_source：auto 平台生成 / none 暂无（INSERT 要等执行后才知道主键）/ manual 仅历史数据。
+   */
+  rollback_sql: string
+  rollback_source?: 'auto' | 'manual' | 'none'
+  /** 为什么暂时还没有回滚语句（例如 INSERT 要等执行后读回主键）。 */
+  rollback_warning?: string
+  status: ChangeTicketStatus
+  executed_at?: string
+  exec_elapsed_ms: number
+  affected_rows: number
+  /** 执行失败的原文。后端保留目标库的报错信息，便于排错。 */
+  exec_error?: string
+  /** 执行超时 / 被取消，没拿到目标库的结果：状态是 failed，但语句可能已生效，这类子单可以回滚。 */
+  exec_unknown?: boolean
+  rollback_at?: string
+  rollback_by?: number
+  rollback_affected_rows: number
+  rollback_error?: string
+}
+
+/**
+ * 数据更新工单（父单）：用户眼里的那一张单子。
+ *
+ * 一次提交多条语句时，每条语句是 items 里的一行，按 seq 顺序执行；
+ * 单语句工单也是「父 + 1 子」。审批一次、回滚一次（整单逆序）。
+ * 回滚语句由平台自动生成；执行成功后 DBA 可以直接回滚（不走审批，仅一次）。
  */
 export interface ChangeTicket {
   id: number
@@ -187,83 +222,67 @@ export interface ChangeTicket {
   username?: string
   datasource_id: number
   datasource_name?: string
-  /**
-   * 目标库。MySQL 是库名；PostgreSQL 是 schema；MongoDB 是库名；Redis 是 db 号。
-   */
+  /** 目标库。MySQL 是库名；PostgreSQL 是 schema；MongoDB 是库名；Redis 是 db 号。 */
   database: string
   title: string
   reason: string
+  /** 用户提交的整段原文；执行的是 items[i].sql_text。 */
   sql_text: string
-  rollback_sql: string
-  /**
-   * 回滚语句来源：
-   * - auto：平台按执行前采集的原值自动生成；
-   * - none：暂无（INSERT 要等执行后才知道主键）；
-   * - manual：仅历史数据（回滚语句曾由申请人填写，现已不再接受）。
-   */
-  rollback_source?: 'auto' | 'manual' | 'none'
-  /** 为什么暂时还没有回滚语句（例如 INSERT 要等执行后读回主键）。 */
-  rollback_warning?: string
   status: ChangeTicketStatus
   reviewer_id?: number
   review_comment: string
   reviewed_at?: string
-  executed_at?: string
-  exec_elapsed_ms: number
-  affected_rows: number
-  /** 执行失败的原文。后端保留目标库的报错信息，便于排错。 */
-  exec_error?: string
-  /** 执行超时 / 被取消，没拿到目标库的结果：状态是 failed，但语句可能已生效，这类工单可以回滚。 */
-  exec_unknown?: boolean
+  /** 整单回滚的结果：rollback_affected_rows 是各子单合计。 */
   rollback_at?: string
   rollback_by?: number
   rollback_affected_rows: number
   rollback_error?: string
   created_at: string
-  /** 批次 ID。多条语句一次提交时拆成的多张工单共享同一个批次；单张为空。 */
-  batch_id?: string
-  /** 批次内的执行顺序，从 1 起。单张工单为 1。 */
-  seq: number
+  /** 子单（按 seq 升序）。列表与详情都带。 */
+  items: ChangeTicketItem[]
 }
 
-/** 审批 / 执行 / 回滚接口的返回：操作之后工单的最终状态。 */
-export interface ChangeTicketResult {
-  ticket_id: number
+/** 一条子单的执行 / 回滚结果。 */
+export interface ChangeItemResult {
+  item_id?: number
   seq?: number
-  /** 批次里请求级失败（没抢到 / 状态不符）的项没有 status，只有 error。 */
+  /** 请求级失败（没抢到 / 状态不符）的项没有 status 变化，只有 error。 */
   status?: ChangeTicketStatus
   affected_rows?: number
   elapsed_ms?: number
   error?: string
-  /** 语句已在目标库执行，但工单状态没写进去：刷新确认，不要立即重试（重试会再执行一次）。 */
+  /** 语句已在目标库执行，但子单状态没写进去：刷新确认，不要立即重试（重试会再执行一次）。 */
   persist_failed?: boolean
-  /** 前向执行结果未定且已落库（status 为 failed）：可以回滚，见 ChangeTicket.exec_unknown。回滚接口不返回它。 */
+  /** 前向执行结果未定且已落库（status 为 failed）：可以回滚。 */
   exec_unknown?: boolean
   /**
    * 回滚语句超时 / 被取消（status 为 rollback_failed）：撤回可能已生效也可能没有。
-   * 与 exec_unknown 分开——它不是「给回滚入口」，而是「再次回滚前先到目标库核实」。
+   * 它不是「给回滚入口」，而是「再次回滚前先到目标库核实」。
    */
   rollback_unknown?: boolean
-  /** 审批已生效但本次没有执行（批次顺序 / 批次被占）：status 为 approved，原因在 error 里。 */
-  deferred?: boolean
-  /** 批次操作里表示这一张被跳过（已执行 / 已回滚 / 未生效过），没有实际处理。 */
+  /** 这一条被跳过（已执行 / 已回滚 / 未生效过），没有实际处理。 */
   skipped?: boolean
 }
 
-/** 整批通过 / 整批回滚的返回：每张工单的结果 + 是否中途停止。 */
-export interface ChangeBatchResult {
-  batch_id: string
-  /** true 表示遇到失败停下来了，后面的工单没有处理。 */
+/** 审批 / 执行 / 回滚接口的返回：整张工单的结果。 */
+export interface ChangeTicketResult {
+  ticket_id: number
+  /** 操作之后父单的最终状态（deferred 时为 approved）。 */
+  status?: ChangeTicketStatus
+  /** true 表示遇到失败停下来了，后面的语句没有处理。 */
   stopped: boolean
   message: string
-  /** 通过按 seq 升序，回滚按 seq 降序。 */
-  results: ChangeTicketResult[]
-}
-
-/** 一个批次的全部工单。 */
-export interface ChangeBatch {
-  batch_id: string
-  items: ChangeTicket[]
+  /** 执行按 seq 升序，回滚按 seq 降序。 */
+  results: ChangeItemResult[]
+  /** 各子单影响行数合计。 */
+  affected_rows?: number
+  /** 父单状态没有记上：刷新确认，不要立即重试。 */
+  persist_failed?: boolean
+  /** 有一条子单的回滚结果未定：再次回滚前先到目标库核实。 */
+  rollback_unknown?: boolean
+  /** 审批已生效但本次没有执行（工单被占）：status 为 approved，原因在 error 里。 */
+  deferred?: boolean
+  error?: string
 }
 
 export interface QueryResult {

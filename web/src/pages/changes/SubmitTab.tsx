@@ -1,0 +1,205 @@
+import { useEffect, useMemo, useState } from 'react'
+import { Alert, AutoComplete, Button, Form, Input, message, Select, Space, Tag } from 'antd'
+import { EditorView } from '@codemirror/view'
+import { sql } from '@codemirror/lang-sql'
+import CodeMirror from '@uiw/react-codemirror'
+import { createChangeTicket, listDatabases, listMyDatasources } from '@/api/client'
+import type { DatasourceBrief, DatasourceType } from '@/api/types'
+import { splitStatements } from '@/sql/parse'
+import type { SqlDialect } from '@/sql/parse'
+import {
+  CHANGE_SUPPORTED,
+  MAX_STATEMENTS,
+  TARGET_HINT,
+  issueAlerts,
+  localIssues,
+  splittableSql,
+  sqlInputHint,
+  textLabelOf,
+} from './shared'
+
+interface SubmitProps {
+  onSubmitted: () => void
+}
+
+/**
+ * 提交工单表单：一个编辑器，点提交直接走。
+ *
+ * 多条语句**不再确认顺序**：它们属于同一张工单，按书写顺序执行，用户无需感知拆分。
+ * 这里只做两件事：实时提示「将按 N 条顺序执行」、逐条做本地预校验（禁用关键字 / 无 WHERE 的写操作）。
+ */
+export default function SubmitTab({ onSubmitted }: SubmitProps) {
+  const [form] = Form.useForm()
+  const [datasources, setDatasources] = useState<DatasourceBrief[]>([])
+  const [dbOptions, setDbOptions] = useState<string[]>([])
+  const [submitting, setSubmitting] = useState(false)
+
+  const sqlText: string = Form.useWatch('sql_text', form) ?? ''
+  // `#` 到行尾是否算注释取决于目标库（仅 MySQL），拆分与校验都要按所选数据源的方言来
+  const datasourceId: number | undefined = Form.useWatch('datasource_id', form)
+  const dsType = datasources.find((d) => d.id === datasourceId)?.type as DatasourceType | undefined
+  // Redis / MongoDB 的「语句」不是 SQL：不拆分、不做 SQL 词法校验，由后端按命令白名单校验。
+  const isSQL = splittableSql(dsType)
+  const dialect: SqlDialect | undefined = isSQL ? (dsType as SqlDialect) : undefined
+
+  // 拆分只认代码部分的分号（字符串 / 注释里的不算），结果就是将要提交的子单与执行顺序。
+  // dialect 换了（改选数据源）要重算：`#` 在 MySQL 里是注释、在 PostgreSQL 里是操作符。
+  const stmts = useMemo(
+    () => (isSQL ? splitStatements(sqlText ?? '', dialect) : (sqlText ?? '').trim() ? [(sqlText ?? '').trim()] : []),
+    [sqlText, dialect, isSQL],
+  )
+  const tooMany = stmts.length > MAX_STATEMENTS
+  // 每条各自校验，提示里带上序号：后端拒绝时也是按「第几条」说的
+  const issues = useMemo(
+    () => stmts.flatMap((s, i) => localIssues(s, dialect).map((x) => ({ ...x, text: stmts.length > 1 ? `第 ${i + 1} 条：${x.text}` : x.text }))),
+    [stmts, dialect],
+  )
+  const hasError = tooMany || issues.some((i) => i.level === 'error')
+
+  useEffect(() => {
+    listMyDatasources()
+      .then((items) => setDatasources(items.filter((d) => CHANGE_SUPPORTED.includes(d.type))))
+      .catch((e) => message.error((e as Error).message))
+  }, [])
+
+  const loadDatabases = async (id: number) => {
+    form.setFieldValue('database', undefined)
+    try {
+      setDbOptions(await listDatabases(id))
+    } catch {
+      // 库列表拉不到不影响手填：目标库允许直接输入
+      setDbOptions([])
+    }
+  }
+
+  const submit = async () => {
+    // 校验是异步的，期间按钮还没进入 loading：没有这道门闩，连点会建出两份工单
+    // （后端建单不做幂等）。
+    if (submitting) return
+    setSubmitting(true)
+    const values = await form.validateFields(['datasource_id', 'database', 'title', 'reason', 'sql_text']).then(
+      (v) => v,
+      () => null,
+    )
+    if (!values) {
+      setSubmitting(false)
+      return
+    }
+    try {
+      // 只提交变更语句：回滚语句由平台在执行前采集原值后生成，不接受用户输入。
+      // 后端不拆分——顺序就是这里给出的顺序。
+      await createChangeTicket({
+        datasource_id: values.datasource_id as number,
+        database: (values.database as string).trim(),
+        title: (values.title as string).trim(),
+        reason: (values.reason as string).trim(),
+        statements: stmts.map((s) => ({ sql_text: s })),
+      })
+      message.success(
+        stmts.length > 1 ? `工单已提交（${stmts.length} 条语句将按顺序执行），等待 DBA 审批` : '工单已提交，等待 DBA 审批',
+      )
+      form.resetFields()
+      setDbOptions([])
+      onSubmitted()
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const editorExtensions = useMemo(() => [sql(), EditorView.lineWrapping], [])
+
+  return (
+    <Form form={form} layout="vertical" style={{ maxWidth: 960 }} requiredMark="optional">
+      <Space size={16} align="start" style={{ display: 'flex' }}>
+        <Form.Item
+          label="数据源"
+          name="datasource_id"
+          rules={[{ required: true, message: '请选择数据源' }]}
+          style={{ width: 280 }}
+        >
+          <Select
+            placeholder="选择数据源"
+            options={datasources.map((d) => ({
+              value: d.id,
+              label: `${d.name}（${d.type}）`,
+            }))}
+            onChange={(v) => void loadDatabases(v)}
+          />
+        </Form.Item>
+        <Form.Item
+          label="目标库"
+          name="database"
+          extra={dsType ? TARGET_HINT[dsType] : '先选择数据源，这里会提示该填什么。'}
+          rules={[{ required: true, whitespace: true, message: '请选择或填写目标库' }]}
+          style={{ width: 280 }}
+        >
+          <AutoComplete
+            placeholder="选择或直接输入"
+            options={dbOptions.map((d) => ({ value: d }))}
+            filterOption={(input, opt) => String(opt?.value ?? '').includes(input)}
+          />
+        </Form.Item>
+      </Space>
+      <Form.Item
+        label="标题"
+        name="title"
+        rules={[{ required: true, whitespace: true, message: '请填写标题' }]}
+        style={{ maxWidth: 600 }}
+      >
+        <Input placeholder="一句话说明这次变更做什么" maxLength={100} />
+      </Form.Item>
+      <Form.Item
+        label="变更原因"
+        name="reason"
+        rules={[{ required: true, whitespace: true, message: '请填写变更原因' }]}
+      >
+        <Input.TextArea rows={2} maxLength={2000} placeholder="为什么要改、影响范围、是否已通知业务方" />
+      </Form.Item>
+      <Form.Item
+        label={isSQL ? '变更语句' : textLabelOf(dsType)}
+        name="sql_text"
+        extra={sqlInputHint(dsType)}
+        rules={[{ required: true, whitespace: true, message: '请填写变更语句' }]}
+      >
+        <CodeMirror height="200px" theme="light" extensions={editorExtensions} basicSetup={{ lineNumbers: true }} />
+      </Form.Item>
+
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 16, maxWidth: 960 }}
+        message="回滚语句由平台自动生成"
+        description="提交时平台会读取这次变更将要改动的数据，按主键生成撤销语句，并与变更语句一起交给审批人。你不需要填写回滚语句。"
+      />
+
+      {stmts.length > 1 && !tooMany && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 8, maxWidth: 960 }}
+          message={
+            <span>
+              将按 <Tag color="blue">{stmts.length}</Tag> 条语句顺序执行：它们属于同一张工单，一次审批、一次回滚；
+              某一条失败则停止，后面的不会执行。
+            </span>
+          }
+        />
+      )}
+      {tooMany && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 8, maxWidth: 960 }}
+          message={`一张工单最多包含 ${MAX_STATEMENTS} 条语句，当前有 ${stmts.length} 条。请删掉一些或分两次提交。`}
+        />
+      )}
+      {issueAlerts(issues)}
+
+      <Button type="primary" onClick={submit} loading={submitting} disabled={hasError}>
+        提交工单
+      </Button>
+    </Form>
+  )
+}

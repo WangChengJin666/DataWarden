@@ -2,8 +2,6 @@ import axios, { AxiosError } from 'axios'
 import { message } from 'antd'
 import type {
   ApplyableDatasource,
-  ChangeBatch,
-  ChangeBatchResult,
   ChangeTicket,
   ChangeTicketStatus,
   ChangeTicketResult,
@@ -583,79 +581,34 @@ export async function deleteUser(id: number): Promise<void> {
 
 // ---------- 数据更新工单 ----------
 
-/** 执行类请求的超时：审批通过会在请求内同步等语句执行完，回滚同理。 */
+/** 执行类请求的超时：审批通过会在请求内同步等全部语句执行完，回滚同理。 */
 const CHANGE_TICKET_HTTP_TIMEOUT_MS = 10 * 60 * 1000
 
+/** 后端一次最多返回的工单条数（见 store.list 的 limit 200）：超出部分不会返回，UI 要明说。 */
+export const CHANGE_LIST_LIMIT = 200
+
 /**
- * 提交数据更新工单。
+ * 提交数据更新工单：一张工单 + N 条语句。
  *
- * 每张工单只能一条语句，回滚语句必填。`statements` 按执行顺序给出：
- * 一项是单张工单，多项会建成多张工单并绑成一个批次，由 DBA 整批按序审批执行。
- * 后端会先逐条校验语句形态、再确认数据源账号有写权限，任何一步不过都会以 400
- * 拒绝并把原因放在 error 里。
+ * `statements` 按执行顺序给出，所有语句属于同一张工单，后端**不拆分**。
+ * 后端会先逐条校验语句形态、再确认数据源账号有写权限、再为每条生成回滚语句，
+ * 任何一步不过都会以 400 拒绝（指明第几条）并且一张都不建。
  */
-export async function createChangeTickets(payload: {
+export async function createChangeTicket(payload: {
   datasource_id: number
   database: string
   title: string
   reason: string
   /** 只提交变更语句：回滚语句由平台生成，接口不再接收。 */
   statements: { sql_text: string }[]
-}): Promise<{ ids: number[]; batch_id: string }> {
-  const { data } = await http.post<{ ids: number[]; batch_id: string }>('/change-tickets', payload)
-  return { ids: data?.ids ?? [], batch_id: data?.batch_id ?? '' }
+}): Promise<{ id: number }> {
+  const { data } = await http.post<{ id: number }>('/change-tickets', payload)
+  return { id: data.id }
 }
 
-/** 一个批次的全部工单（按执行顺序）。申请人自己或 DBA 可查。 */
-export async function listChangeBatch(batchId: string): Promise<ChangeBatch> {
-  const { data } = await http.get<ChangeBatch>(`/change-batches/${batchId}`)
-  return { batch_id: data?.batch_id ?? batchId, items: data?.items ?? [] }
-}
-
-/**
- * 整批通过：后端按 seq 依次审批并执行，遇到失败即停（后面的保持 pending）。
- *
- * 请求会等到跑完为止：每张的上限是 CHANGE_EXEC_TIMEOUT_SEC（默认 300 秒），
- * 所以超时按「单张超时 × 条数」给。超时断开不代表没执行——后端用的是独立 ctx，
- * 语句照跑、状态照落库，刷新批次即可看到进度。
- */
-export async function approveChangeBatch(
-  batchId: string,
-  comment: string,
-  count: number,
-): Promise<ChangeBatchResult> {
-  const { data } = await http.post<ChangeBatchResult>(
-    `/change-batches/${batchId}/approve`,
-    { comment },
-    { timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS * Math.max(1, count) },
-  )
-  return data
-}
-
-/** 整批逆序回滚：从最后一条生效的开始，遇到失败即停。已回滚 / 未生效的跳过，失败的可重试。 */
-export async function rollbackChangeBatch(batchId: string, count: number): Promise<ChangeBatchResult> {
-  const { data } = await http.post<ChangeBatchResult>(`/change-batches/${batchId}/rollback`, undefined, {
-    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS * Math.max(1, count),
-  })
-  return data
-}
-
-/**
- * 把停在「执行中」的工单放回待执行。仅 DBA / 超管。
- * 场景只有一个：语句跑完了、结果没能写进工单表——此时执行、回滚、整批操作都停在它这里。
- * 推回时后端会在 exec_error 里留言：这条语句可能已经生效，重新执行就是再跑一遍。
- */
-export async function recoverChangeTicket(id: number): Promise<{ ticket_id: number; status: ChangeTicketStatus }> {
-  const { data } = await http.post(`/change-tickets/${id}/recover`)
-  return data
-}
-
-/**
- * 标记「前向语句核实未生效、无需回滚」：仅限前向结果未定的 failed / rollback_failed。
- * 用于回滚语句本来就不适用、卡住整批逆序回滚的工单；note 是 DBA 的核实说明（必填）。
- */
-export async function skipChangeRollback(id: number, note: string): Promise<{ ticket_id: number; status: ChangeTicketStatus }> {
-  const { data } = await http.post(`/change-tickets/${id}/skip-rollback`, { comment: note })
+/** 一张工单的详情（父单 + 全部子单）。申请人本人或 DBA 可查，其余 404。 */
+export async function getChangeTicket(id: number): Promise<ChangeTicket> {
+  const { data } = await http.get<ChangeTicket>(`/change-tickets/${id}`)
   return data
 }
 
@@ -665,9 +618,6 @@ export async function listMyChangeTickets(): Promise<ChangeTicket[]> {
 }
 
 /** DBA 按状态查看工单。status 为空表示全部。 */
-/** 后端一次最多返回的工单条数（见 store.list 的 limit 200）：超出部分不会返回，UI 要明说。 */
-export const CHANGE_LIST_LIMIT = 200
-
 export async function listChangeTickets(status = 'pending'): Promise<ChangeTicket[]> {
   const { data } = await http.get<{ items: ChangeTicket[] }>('/change-tickets', {
     params: { status },
@@ -676,18 +626,17 @@ export async function listChangeTickets(status = 'pending'): Promise<ChangeTicke
 }
 
 /**
- * 审批通过。通过即自动执行，返回的是**执行后**的状态：
- * status 可能是 executed，也可能是 failed（error 里是目标库的报错原文）。
- * 改表结构可能跑很久，这个请求会一直等到语句执行结束。
+ * 审批通过。通过即自动执行全部语句，请求会等到跑完为止：
+ * 每条语句的上限是 CHANGE_EXEC_TIMEOUT_SEC（默认 300 秒），所以超时按「单条超时 × 条数」给。
+ * 超时断开不代表没执行——后端用的是独立 ctx，语句照跑、状态照落库，刷新即可看到进度。
  */
 export async function approveChangeTicket(
   id: number,
   comment: string,
+  count: number,
 ): Promise<ChangeTicketResult> {
-  // 默认 60 秒超时装不下一条大表 DDL：后端上限是 CHANGE_EXEC_TIMEOUT_SEC（默认 300 秒），
-  // 这里给 10 分钟，宁可多等也不能在前端先放弃——放弃之后语句仍在目标库跑着。
   const { data } = await http.post<ChangeTicketResult>(`/change-tickets/${id}/approve`, { comment }, {
-    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS,
+    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS * Math.max(1, count),
   })
   return data
 }
@@ -700,18 +649,48 @@ export async function cancelChangeTicket(id: number): Promise<void> {
   await http.post(`/change-tickets/${id}/cancel`)
 }
 
-/** 手动执行一张 approved 的工单（正常流程用不到，审批通过即自动执行）。 */
-export async function executeChangeTicket(id: number): Promise<ChangeTicketResult> {
+/**
+ * 执行整张工单：approved 的首跑，或 failed / partial_failed 的「继续执行」
+ * （从失败的那一条重跑，已执行的跳过）。
+ */
+export async function executeChangeTicket(id: number, count: number): Promise<ChangeTicketResult> {
   const { data } = await http.post<ChangeTicketResult>(`/change-tickets/${id}/execute`, undefined, {
-    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS,
+    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS * Math.max(1, count),
   })
   return data
 }
 
-/** 回滚。仅 DBA / 超管，工单必须是 executed，且只能回滚一次。 */
-export async function rollbackChangeTicket(id: number): Promise<ChangeTicketResult> {
+/** 整单逆序回滚：从最后一条生效的开始，遇失败即停。已回滚 / 未生效的跳过，失败的可重试。仅 DBA / 超管。 */
+export async function rollbackChangeTicket(id: number, count: number): Promise<ChangeTicketResult> {
   const { data } = await http.post<ChangeTicketResult>(`/change-tickets/${id}/rollback`, undefined, {
-    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS,
+    timeout: CHANGE_TICKET_HTTP_TIMEOUT_MS * Math.max(1, count),
   })
+  return data
+}
+
+/**
+ * 把工单里某一条停在「执行中」的语句放回待执行。仅 DBA / 超管。
+ * 场景只有一个：语句跑完了、结果没能写进工单表——此时执行、回滚都停在它这里。
+ * 推回时后端会在 exec_error 里留言：这条语句可能已经生效，重新执行就是再跑一遍。
+ * seq 是工单内的执行顺序（从 1 起）。
+ */
+export async function recoverChangeItem(
+  id: number,
+  seq: number,
+): Promise<{ ticket_id: number; seq: number; status: ChangeTicketStatus }> {
+  const { data } = await http.post(`/change-tickets/${id}/items/${seq}/recover`)
+  return data
+}
+
+/**
+ * 标记工单里某一条语句「前向核实未生效、无需回滚」：仅限前向结果未定的 failed / rollback_failed。
+ * 用于回滚语句本来就不适用、卡住整单逆序回滚的语句；note 是 DBA 的核实说明（必填）。
+ */
+export async function skipItemRollback(
+  id: number,
+  seq: number,
+  note: string,
+): Promise<{ ticket_id: number; seq: number; status: ChangeTicketStatus }> {
+  const { data } = await http.post(`/change-tickets/${id}/items/${seq}/skip-rollback`, { comment: note })
   return data
 }

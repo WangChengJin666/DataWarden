@@ -1,0 +1,384 @@
+import { Alert, Button, Modal, Popconfirm, Space, Table, Tag, Typography, message } from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import type {
+  ChangeItemResult,
+  ChangeTicket,
+  ChangeTicketItem,
+  ChangeTicketResult,
+  ChangeTicketStatus,
+  DatasourceType,
+} from '@/api/types'
+import { isUnconditionalWrite, startsWithKeyword } from '@/sql/parse'
+import type { SqlDialect } from '@/sql/parse'
+
+const { Text } = Typography
+
+// 四种数据源都支持变更工单。语句形态不同：SQL 方言 / Redis 命令清单 / MongoDB 操作文档，
+// 后端按类型分别校验，前端只按类型换输入提示与是否按分号拆语句。
+export const CHANGE_SUPPORTED: DatasourceType[] = ['mysql', 'postgresql', 'mongodb', 'redis']
+
+/** 该类型的内容是不是「多条 SQL 语句」：只有 SQL 才按分号拆成多条子单；Redis 是一段命令清单、MongoDB 是一条命令。 */
+export function splittableSql(type?: DatasourceType) {
+  return type === 'mysql' || type === 'postgresql'
+}
+
+/** 变更语句输入框在非 SQL 数据源下的标题。 */
+export function textLabelOf(type?: DatasourceType) {
+  switch (type) {
+    case 'redis':
+    case 'mongodb':
+      return '变更命令'
+    default:
+      return '变更语句'
+  }
+}
+
+/**
+ * 输入框下方的填写提示。
+ *
+ * 多条语句属于**同一张工单**：一次审批、按书写顺序执行、一次整单回滚，不再拆成多张。
+ */
+export function sqlInputHint(type?: DatasourceType) {
+  switch (type) {
+    case 'redis':
+      return '一行一条命令（SET / HSET / DEL 等），不支持只读命令与 FLUSHALL / CONFIG。全部命令属于同一张工单，按书写顺序逐条执行。'
+    case 'mongodb':
+      return '写一条 mongosh 风格的命令：db.<集合>.insertOne / updateOne / updateMany / deleteOne / deleteMany / drop。'
+    case 'mysql':
+    case 'postgresql':
+      return '多条语句用分号分隔，它们属于同一张工单，按书写顺序逐条执行；每条的回滚语句由平台自动生成。'
+    default:
+      return '先选择数据源。'
+  }
+}
+
+/** 目标库字段在不同数据源下的含义，直接显示给用户，避免填错。 */
+export const TARGET_HINT: Record<DatasourceType, string> = {
+  mysql: 'MySQL 填库名；SQL 里的表名可直接写裸表名。',
+  postgresql: 'PostgreSQL 填 schema（如 public）；SQL 里的表名请自行带上前缀。',
+  mongodb: 'MongoDB 填库名。命令形如 db.users.updateOne({"_id": ...}, {"$set": {...}})。',
+  redis: 'Redis 填 db 号（如 0）。变更命令写 SET / HSET / DEL 等，一行一条。',
+}
+
+// 一张工单最多包含的语句数（与后端 maxChangeBatch 一致）。
+export const MAX_STATEMENTS = 20
+
+// 工单表格每页行数。
+export const PAGE_SIZE = 20
+
+/**
+ * 整单可以回滚：已执行、部分成功、回滚失败（可重试）；
+ * 「执行失败」只有在某条语句结果未定（可能已生效）时才能回滚——普通失败一定没生效。
+ */
+export function canRollback(t: ChangeTicket) {
+  if (t.status === 'executed' || t.status === 'partial_failed' || t.status === 'rollback_failed') return true
+  return t.status === 'failed' && t.items.some((i) => i.exec_unknown)
+}
+
+/**
+ * 可以「继续执行」：执行失败 / 部分成功，且没有任何一条已回滚。
+ * 回滚过的工单不能续跑（后端同样拒绝）：续跑会把刚撤掉的改动再做一遍。
+ */
+export function canResume(t: ChangeTicket) {
+  if (t.status !== 'failed' && t.status !== 'partial_failed') return false
+  return !t.items.some((i) => i.rollback_at)
+}
+
+/** 续跑的起点：第一条没成功的语句（已执行的跳过）。 */
+export function resumeFrom(t: ChangeTicket): ChangeTicketItem | undefined {
+  return t.items.find((i) => i.status !== 'executed' && i.status !== 'rolled_back')
+}
+
+/** 前向结果未定的失败：回滚语句可能本来就不适用，DBA 核实后可标记「无需回滚」。 */
+export function canSkipRollback(it: ChangeTicketItem) {
+  return !!it.exec_unknown && (it.status === 'failed' || it.status === 'rollback_failed')
+}
+
+/** 有需要人看一眼的语句：停在执行中、执行失败、回滚失败。详情里的「执行明细」对这类工单默认展开。 */
+export function hasTrouble(t: ChangeTicket) {
+  return t.items.some((i) => i.status === 'executing' || i.status === 'failed' || i.status === 'rollback_failed')
+}
+
+const statusMeta: Record<ChangeTicketStatus, { color: string; label: string }> = {
+  pending: { color: 'processing', label: '待审批' },
+  approved: { color: 'cyan', label: '待执行' },
+  executing: { color: 'processing', label: '执行中' },
+  executed: { color: 'success', label: '已执行' },
+  partial_failed: { color: 'warning', label: '部分成功' },
+  failed: { color: 'error', label: '执行失败' },
+  rolled_back: { color: 'purple', label: '已回滚' },
+  rollback_failed: { color: 'magenta', label: '回滚失败' },
+  rejected: { color: 'error', label: '已驳回' },
+  canceled: { color: 'default', label: '已撤销' },
+}
+
+export function statusTag(status: ChangeTicketStatus, unknown?: boolean) {
+  // 执行超时、结果未定的 failed：语句可能已经生效，不能只显示成「执行失败」
+  if (status === 'failed' && unknown) return <Tag color="warning">结果未定</Tag>
+  const meta = statusMeta[status] ?? { color: 'default', label: status }
+  return <Tag color={meta.color}>{meta.label}</Tag>
+}
+
+/** 状态筛选项（「全部工单」页）。 */
+export const statusOptions: { value: string; label: string }[] = [
+  { value: 'pending', label: '待审批' },
+  { value: 'approved', label: '待执行' },
+  { value: 'executing', label: '执行中' },
+  { value: 'executed', label: '已执行' },
+  { value: 'partial_failed', label: '部分成功' },
+  { value: 'failed', label: '执行失败' },
+  { value: 'rolled_back', label: '已回滚' },
+  { value: 'rollback_failed', label: '回滚失败' },
+  { value: 'rejected', label: '已驳回' },
+  { value: '', label: '全部' },
+]
+
+// 后端禁止的语句：它们的回滚语句恢复不了数据。
+const DENIED_KEYWORDS = ['DROP TABLE', 'DROP DATABASE', 'DROP SCHEMA', 'TRUNCATE']
+
+/**
+ * 提交前的本地校验（**一条语句**），返回给用户看的问题列表；为空表示没有问题。
+ *
+ * 只校验变更语句本身：回滚语句由平台生成，用户不需要（也无法）填写。
+ * 「一张工单里有几条」不在这里判，提交页对整段内容单独算。
+ */
+export function localIssues(sqlText: string, dialect?: SqlDialect): { level: 'warning' | 'error'; text: string }[] {
+  const issues: { level: 'warning' | 'error'; text: string }[] = []
+  const denied = DENIED_KEYWORDS.find((kw) => startsWithKeyword(sqlText, kw, dialect))
+  if (denied) {
+    issues.push({ level: 'error', text: `工单不允许执行 ${denied}：这类语句执行后无法恢复数据。` })
+  }
+  if (isUnconditionalWrite(sqlText, dialect)) {
+    issues.push({
+      level: 'warning',
+      text: '这条 UPDATE / DELETE 没有 WHERE 条件，会作用于整张表。确认这确实是想要的结果再提交。',
+    })
+  }
+  return issues
+}
+
+export const issueAlerts = (
+  issues: { level: 'warning' | 'error'; text: string }[],
+  style?: React.CSSProperties,
+) => issues.map((i, idx) => <Alert key={idx} type={i.level} showIcon message={i.text} style={{ marginTop: 8, ...style }} />)
+
+export const preStyle: React.CSSProperties = {
+  background: '#fafafa',
+  border: '1px solid #f0f0f0',
+  borderRadius: 6,
+  padding: 12,
+  margin: '6px 0 0',
+  whiteSpace: 'pre-wrap',
+  wordBreak: 'break-all',
+  fontSize: 13,
+  maxHeight: 260,
+  overflow: 'auto',
+}
+
+const cellPre: React.CSSProperties = { ...preStyle, margin: 0, padding: 6, maxHeight: 120 }
+
+export function SqlBlock({ title, value }: { title: string; value: string }) {
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <Text strong>{title}</Text>
+      <pre style={preStyle}>{value}</pre>
+    </div>
+  )
+}
+
+/** 回滚语句标题：说明它是平台怎么得到的。 */
+export function rollbackTitle(it: ChangeTicketItem) {
+  return it.rollback_source === 'auto' ? '回滚语句（平台按执行前的原值自动生成）' : '回滚语句'
+}
+
+/** 回滚语句正文：没有时给出原因，不显示一个空白框。 */
+export function rollbackText(it: ChangeTicketItem) {
+  if (it.rollback_sql.trim()) return it.rollback_sql
+  return it.rollback_warning
+    ? `（暂时没有回滚语句）${it.rollback_warning}`
+    : '（还没有回滚语句：执行成功后平台会按插入结果补上）'
+}
+
+export interface ItemColumnHandlers {
+  isDBA: boolean
+  busy: boolean
+  onRecover: (it: ChangeTicketItem) => void
+  onSkip: (it: ChangeTicketItem) => void
+}
+
+/**
+ * 「执行明细」表的列：一条子单一行。recover / 无需回滚只在这张表里出现。
+ * 申请人看到的是只读版（没有操作列）。
+ */
+export function itemColumns(h: ItemColumnHandlers): ColumnsType<ChangeTicketItem> {
+  const cols: ColumnsType<ChangeTicketItem> = [
+    { title: '序号', dataIndex: 'seq', width: 56 },
+    { title: '变更语句', dataIndex: 'sql_text', width: 240, render: (v: string) => <pre style={cellPre}>{v}</pre> },
+    {
+      title: '回滚语句',
+      dataIndex: 'rollback_sql',
+      width: 240,
+      render: (_: unknown, r) => <pre style={cellPre}>{rollbackText(r)}</pre>,
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: 130,
+      render: (v: ChangeTicketStatus, r) => (
+        <Space size={4} wrap>
+          {statusTag(v, r.exec_unknown)}
+          {v === 'rollback_failed' && r.exec_unknown ? <Text type="secondary">前向结果未定</Text> : null}
+        </Space>
+      ),
+    },
+    { title: '影响行数', dataIndex: 'affected_rows', width: 84, render: (v: number, r) => (r.executed_at ? v : '—') },
+    {
+      title: '说明',
+      render: (_, r) => (
+        <>
+          {r.exec_error ? <pre style={{ ...cellPre, border: 'none', background: 'transparent' }}>{r.exec_error}</pre> : null}
+          {r.rollback_error ? (
+            <pre style={{ ...cellPre, border: 'none', background: 'transparent' }}>{r.rollback_error}</pre>
+          ) : null}
+        </>
+      ),
+    },
+  ]
+  if (h.isDBA) {
+    cols.push({
+      title: '操作',
+      width: 170,
+      render: (_, r) => (
+        <Space size={4} wrap>
+          {r.status === 'executing' ? (
+            <Popconfirm
+              title="重置为待执行？"
+              description="仅在确认没有人在执行它时使用（语句跑完了、结果没记上）。它会回到「待执行」并带上「可能已经生效」的提示。"
+              onConfirm={() => h.onRecover(r)}
+            >
+              <Button size="small" loading={h.busy}>
+                重置为待执行
+              </Button>
+            </Popconfirm>
+          ) : null}
+          {canSkipRollback(r) ? (
+            <Button size="small" onClick={() => h.onSkip(r)}>
+              无需回滚
+            </Button>
+          ) : null}
+        </Space>
+      ),
+    })
+  }
+  return cols
+}
+
+/**
+ * 审批 / 执行 / 回滚的结果：一条语句一行，中途停止时说明停在哪。
+ *
+ * `persist_failed`（语句跑了、状态没记上）与 `rollback_unknown`（回滚结果未定）都用 warning 弹窗：
+ * 前者要「先刷新确认、不要重试」，后者要「先到目标库核实」，都不能当成功报。
+ */
+export function showRunResult(label: string, res: ChangeTicketResult) {
+  if (res.deferred) {
+    Modal.warning({
+      title: '已审批通过，但本次没有执行',
+      width: 720,
+      content: <pre style={{ whiteSpace: 'pre-wrap' }}>{res.error}</pre>,
+    })
+    return
+  }
+  const persistFailed = !!res.persist_failed || res.results.some((r) => r.persist_failed)
+  const rollbackUnknown = !!res.rollback_unknown || res.results.some((r) => r.rollback_unknown)
+  const cols: ColumnsType<ChangeItemResult> = [
+    { title: '序号', dataIndex: 'seq', width: 60, render: (v: number | undefined) => v ?? '—' },
+    {
+      title: '结果',
+      width: 130,
+      render: (_, r) =>
+        r.persist_failed ? (
+          <Tag color="warning">结果未记上</Tag>
+        ) : r.skipped ? (
+          <Tag>跳过</Tag>
+        ) : r.status === 'rollback_failed' && r.rollback_unknown ? (
+          <Tag color="warning">回滚结果未定</Tag>
+        ) : r.status ? (
+          statusTag(r.status, r.exec_unknown)
+        ) : (
+          <Tag color="error">未处理</Tag>
+        ),
+    },
+    { title: '影响行数', dataIndex: 'affected_rows', width: 90, render: (v: number | undefined) => v ?? '—' },
+    {
+      title: '说明',
+      render: (_, r) => (r.error ? <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontSize: 12 }}>{r.error}</pre> : ''),
+    },
+  ]
+  const modal = persistFailed || rollbackUnknown || res.stopped ? Modal.warning : Modal.info
+  modal({
+    title: (
+      <span>
+        {label}
+        {persistFailed
+          ? '（有语句的结果未记上，请刷新确认）'
+          : rollbackUnknown
+            ? '（有回滚结果未定，请先到目标库核实）'
+            : res.stopped
+              ? '（中途停止）'
+              : '（全部完成）'}
+      </span>
+    ),
+    width: 820,
+    content: (
+      <>
+        {persistFailed && (
+          <Alert
+            type="warning"
+            showIcon
+            message="有语句已经在目标库执行，但状态没有写进工单表。请刷新确认工单的当前状态；确认之前不要重试，重试会让语句再执行一次。"
+            style={{ margin: '8px 0 12px' }}
+          />
+        )}
+        {rollbackUnknown && (
+          <Alert
+            type="warning"
+            showIcon
+            message="有回滚语句没有得到目标库的结果，撤回可能已经生效，也可能没有。核实之前不要再次回滚——再次回滚会让回滚语句再执行一遍。"
+            style={{ margin: '8px 0 12px' }}
+          />
+        )}
+        <Alert
+          type={persistFailed || rollbackUnknown || res.stopped ? 'warning' : 'success'}
+          showIcon
+          message={res.message}
+          style={{ margin: '8px 0 12px' }}
+        />
+        <Table
+          rowKey={(r) => String(r.seq ?? r.item_id ?? '')}
+          size="small"
+          pagination={false}
+          columns={cols}
+          dataSource={res.results}
+        />
+      </>
+    ),
+  })
+}
+
+/** 请求没有得到响应（超时 / 断网）：语句可能已经在目标库执行，不能提示成普通的失败。 */
+export function isNoResponse(err: unknown) {
+  const code = (err as { code?: string } | null)?.code
+  return code === 'ECONNABORTED' || code === 'ETIMEDOUT' || code === 'ERR_NETWORK'
+}
+
+export function noResponseWarning(label: string) {
+  Modal.warning({
+    title: `${label}没有得到执行结果`,
+    content: '等待后端响应超时或网络已断开，不代表没有执行。请刷新列表查看工单的当前状态，不要立即重复操作。',
+  })
+}
+
+/** 「重置为待执行」成功后的提示：这句话必须带「可能已经生效」，否则 DBA 会直接再执行。 */
+export function recoveredMessage(t: ChangeTicket, it: ChangeTicketItem) {
+  message.success(`工单 #${t.id} 第 ${it.seq} 条已放回待执行；重新执行之前请先到目标库核实`)
+}
