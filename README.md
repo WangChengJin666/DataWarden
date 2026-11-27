@@ -155,17 +155,17 @@ NaN/Inf 也做了处理，否则 Excel 直接判文件损坏。
 | POST | `/grant/requests/:id/approve` | dba / superadmin | 审批通过 |
 | POST | `/grant/requests/:id/reject` | dba / superadmin | 驳回（必须填原因） |
 | POST | `/grant/requests/:id/cancel` | 申请人本人 | 撤销待审申请 |
-| POST | `/change-tickets` | 已登录（开发者需目标库授权） | 提交数据更新工单：`statements` 数组按序每项一条语句（`sql_text`），**不接收回滚语句**（回滚由平台生成，生成不了返回 400 并说明原因）；多条时返回 `{ids, batch_id}` |
-| GET | `/change-tickets/mine` | 已登录 | 我提交的工单 |
-| GET | `/change-tickets?status=` | dba / superadmin | 按状态列出工单（默认 pending） |
-| GET | `/change-batches/:batchId` | 申请人或 dba / superadmin | 一个批次的全部工单（按 `seq`） |
-| POST | `/change-batches/:batchId/approve` | dba / superadmin（批次内无本人） | 整批通过：按 `seq` 逐张审批并执行，遇失败即停，后面的保持 pending |
-| POST | `/change-batches/:batchId/rollback` | dba / superadmin | 整批逆序回滚，遇失败即停，已回滚的跳过，回滚失败的可重试 |
-| POST | `/change-tickets/:id/approve` | dba / superadmin（非本人） | 审批通过并**同步执行**，返回执行结果 |
+| POST | `/change-tickets` | 已登录（开发者需目标库授权） | 提交数据更新工单：`statements` 数组按序每项一条语句（`sql_text`），全部属于**同一张工单**（上限 20 条，按书写顺序执行）；**不接收回滚语句**（回滚由平台生成，生成不了返回 400 并指明第几条）；返回 `{id}` |
+| GET | `/change-tickets/mine` | 已登录 | 我提交的工单（每行带 `items[]`） |
+| GET | `/change-tickets?status=` | dba / superadmin | 按状态列出工单（默认 pending，每行带 `items[]`） |
+| GET | `/change-tickets/:id` | 申请人或 dba / superadmin | 一张工单的详情（父单 + 全部子单），其余人 404 |
+| POST | `/change-tickets/:id/approve` | dba / superadmin（非本人） | 审批通过并**同步执行**全部语句，返回每条语句的结果 |
 | POST | `/change-tickets/:id/reject` | dba / superadmin（非本人） | 驳回（必须填原因） |
 | POST | `/change-tickets/:id/cancel` | 申请人本人 | 撤销待审工单 |
-| POST | `/change-tickets/:id/execute` | dba / superadmin | 手动执行 `approved` 的工单（审批通过会自动执行，这里只用于崩溃后的恢复） |
-| POST | `/change-tickets/:id/rollback` | dba / superadmin | 执行回滚语句（不走审批，仅 `executed` 且仅一次） |
+| POST | `/change-tickets/:id/execute` | dba / superadmin | 执行整张工单：`approved` 首跑；`failed / partial_failed` 时是「继续执行」（从失败的那一条重跑，已成功的跳过） |
+| POST | `/change-tickets/:id/rollback` | dba / superadmin | 整单逆序回滚（不走审批，仅一次；回滚失败可重试） |
+| POST | `/change-tickets/:id/items/:seq/recover` | dba / superadmin | 把停在「执行中」的一条语句放回待执行（语句跑完了、结果没记上时用） |
+| POST | `/change-tickets/:id/items/:seq/skip-rollback` | dba / superadmin | 标记一条「结果未定」的语句无需回滚（必须填核实说明） |
 | GET | `/users` | **superadmin** | 用户列表（默认在用 + 已停用，可筛选已删除） |
 | POST | `/users` | **superadmin** | 新建用户，返回一次性初始密码 |
 | PUT | `/users/:id` | **superadmin** | 改邮箱 / 角色 / 所属组（用户名不可改） |
@@ -457,8 +457,8 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 
 | 约束 | 说明 |
 |---|---|
-| 语句数量 | SQL 一张工单**一条语句**（前端实时提示条数，后端返回「当前包含 N 条」）；MongoDB 一条命令；Redis 一段命令清单（一行一条，逐条执行） |
-| 多条语句 | SQL 一次提交里有多条时，前端拆成多张工单并绑成一个**批次**（`batch_id` + `seq`），提交前让用户确认执行顺序；后端上限 20 条。批次按序执行、可整批逆序回滚，见下文 |
+| 语句数量 | 一张工单可含多条语句（SQL 用分号分隔，上限 20 条），按书写顺序执行、一次审批、一次回滚。MongoDB 一条命令；Redis 一段命令清单（一行一条，逐条执行） |
+| 执行顺序 | 遇错即停：某一条失败则后面的不执行。DBA 可「继续执行」从失败的那一条重跑（已成功的不会重跑），或整单逆序回滚，见下文 |
 | 允许的语句 | SQL DML：`UPDATE` / `DELETE`（含 `LIMIT`）/ `INSERT`（含 `INSERT ... SELECT`）。MongoDB：`insertOne` / `insertMany` / `updateOne` / `updateMany` / `deleteOne` / `deleteMany` / `drop`。Redis：`SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` 等白名单命令（见 `internal/redisq/write.go`） |
 | 禁止的语句 | **一律是「平台生成不了回滚」的那一类**（提交时就被拒，并说明为什么）：SQL 的 DDL（`ALTER` / `CREATE` / `DROP` / `TRUNCATE`，结构无法从语句反推）、`INSERT ... ON DUPLICATE KEY UPDATE`、多表 `DELETE ... JOIN`、命中行超过 1000 条的批量改动；MongoDB 的 `aggregate` / `bulkWrite`、空条件的 `updateMany` / `deleteMany`、不带 `_id` 的插入；Redis 的只读命令、`FLUSHALL` / `CONFIG` / `EVAL`、以及 `MSET` / `SETBIT` / `PFADD` 这类「改哪个 key 说不清或还原不了」的命令 |
 | 回滚语句 | **平台自动生成，没有任何人填写**：SQL 按主键（没有主键时按整行所有列值）还原被改动的行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL。`INSERT` 要等执行后读到自增主键才补上（MySQL / PostgreSQL 记自增起点，MongoDB 要求文档自带 `_id`） |
@@ -466,16 +466,16 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 | 谁能提交 | 开发者需对目标库有查询授权；DBA / 超管免授权 |
 | 账号权限 | 复用数据源现有账号，**不新增写账号**。提交时探测：账号只有查询权限则直接拒绝并提示 |
 | 谁能审批 | 仅 DBA / 超管，不能审批自己提交的工单 |
-| 谁能回滚 | 仅 DBA / 超管，不走审批，每张工单仅一次 |
+| 谁能回滚 | 仅 DBA / 超管，不走审批，整张工单仅一次（逆序） |
 | 执行超时 | `CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒 |
 
 状态流转：`pending → approved → executing → executed → rolled_back`，
-失败分别落 `failed` / `rollback_failed`；审批前可 `rejected` / `canceled`。
+执行失败落 `partial_failed`（部分语句已生效）或 `failed`，回滚失败落 `rollback_failed`；审批前可 `rejected` / `canceled`。
 
 几个不显然的设计点：
 
 - **回滚是自动推导出来的**：提交工单时平台按语句解析出「要改哪些行」，把它们的原值整行取出来
-  （快照，`change_ticket.snapshot`），再用主键拼出撤销语句。所以：
+  （快照，`change_ticket_item.snapshot`），再用主键拼出撤销语句。所以：
   `UPDATE` → 按主键写回原值；`DELETE` → 按原值 `INSERT`；`INSERT` → 执行后读回生成的主键再 `DELETE`；
   MongoDB 按 `_id` `replaceOne` / `insertOne` / 重建集合；Redis 按 key 的 `SET` / `HSET` / `RPUSH` 重建 + 恢复 TTL。
   快照上限 1000 行 / 文档 / 元素——超过就如实告警「无法自动回滚」，不生成半截恢复命令。
@@ -484,43 +484,40 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
   执行用独立的 ctx，审批人关掉页面不会中断一条正在跑的 DDL。
 - **防双执行靠条件更新**：`approved → executing` 是一条 `UPDATE ... WHERE status = 'approved'`，
   并发两次只有一个能成功，不需要锁。
-- **进程在执行途中崩溃**：工单停在 `executing`，下次启动时由 `RecoverStuck` 推回 `approved`，
-  DBA 可以在「全部工单」里手动执行。语句是否已经部分生效（MySQL 的 DDL 会隐式提交）
+- **进程在执行途中崩溃**：子单停在 `executing`，下次启动时由 `RecoverStuck` 推回 `approved`、父单按子单重算状态，
+  DBA 可以在「全部工单」里点「继续执行」。语句是否已经部分生效（MySQL 的 DDL 会隐式提交）
   平台无法分辨，必须由 DBA 判断。
 - **执行失败不是 500**：语句已经在目标库跑过，接口返回 200 + 工单的最终状态与目标库报错原文。
   回 500 只会让人以为「没执行」而再点一次。
-- **批次不是事务**：一个批次里的多条语句各自是独立工单，第 3 条失败时前 2 条已经生效。
-  所以整批通过遇失败即停（后面的多半依赖前面的结果），由 DBA 决定「整批逆序回滚」
-  还是修正后继续。逆序是强制的：第 2 条引用了第 1 条建的表，先回滚第 1 条会让第 2 条的回滚报错，
-  因此 store 拒绝在后序仍生效时回滚前序。回滚失败的工单可以再点「整批回滚」重试；
-  已通过但还没轮到执行的（例如前面失败后停在 pending 的）可以撤销后重新提交。
+- **一张工单不是事务**：多条语句逐条执行，第 3 条失败时前 2 条已经生效，工单显示为「部分成功」。
+  所以遇失败即停（后面的多半依赖前面的结果），由 DBA 决定「继续执行」「整单逆序回滚」
+  还是放弃。逆序是强制的：第 2 条引用了第 1 条建的表，先回滚第 1 条会让第 2 条的回滚报错，
+  因此 store 拒绝在后序仍生效时回滚前序。回滚失败可以再点「重试回滚」；
+  已回滚过的工单不能续跑，需要的话重新提交。
 - **语句跑了、但工单状态没写进去**（元数据库瞬时故障等）：接口仍返回 200，并带
   `persist_failed: true` 与「[结果未记上]」说明，前端用警告弹窗而不是成功提示。
   这时工单表里的状态还是旧的，**请先刷新确认，不要立即重试**——重试会让语句再执行一次。
-  整批通过 / 回滚遇到这种情况会立刻停下并说明原因，其余工单保持未处理。
-  执行路径停下时这张显示为「执行中」：在它落定之前，执行、回滚、整批操作都会停在它这里。
-  确认没有人在执行它之后，DBA 可以点「重置为待执行」把它放回待执行（工单上会带上
-  「可能已经执行过」的提示），再先到目标库核实、决定是否重新执行。
+  执行 / 回滚遇到这种情况会立刻停下并说明原因，后面的语句保持未处理。
+  那一条在落定之前显示为「执行中」：审批、继续执行、回滚、撤销都会被拒绝。
+  确认没有人在执行它之后，DBA 可以在详情的「执行明细」里对它点「重置为待执行」（会带上
+  「可能已经执行过」的提示），再先到目标库核实、决定是否继续执行。
 - **回滚语句本身超时**：撤回可能已生效也可能没有，接口带 `rollback_unknown`，工单记为回滚失败。
   请先到目标库核实再决定是否再次回滚——再次回滚会让回滚语句再执行一遍，不幂等的回滚会改坏数据。
 - **没连上目标库**：错误文本以「[没有执行]」开头，语句一条都没发出去——先去查数据源配置与库是否存在，
   不用到目标库核实效果。
 - **前向语句结果未定、回滚语句跑不通**：执行超时的工单其实没有生效时，回滚语句要撤的东西根本不存在，
-  整批回滚会停在它这里，前面的工单也撤不掉。DBA 到目标库核实后可以点「无需回滚」（必须填写核实说明），
+  整单回滚会停在它这里，前面的语句也撤不掉。DBA 到目标库核实后可以在「执行明细」里对它点「无需回滚」（必须填写核实说明），
   工单记为已回滚并注明「由 DBA 核实未生效」，前面的工单才能继续回滚。
 - **回滚语句不接受任何人工输入**：提交接口的 `rollback_sql` 字段仍可传（兼容旧调用方），但会被忽略。
   平台生成不了回滚的语句在**提交时**就被拒绝，不会出现「执行了却撤不回来」的工单。
   唯一的例外是 `INSERT`：回滚要等执行后读到自增主键，提交时先空着，执行成功后自动补上
   （`rollback_source` 从 `none` 变成 `auto`）。
-- **看不到别人的批次**：批次接口对非申请人、非 dba / superadmin 返回 404，避免泄露工单内容。
+- **看不到别人的工单**：工单详情对非申请人、非 dba / superadmin 返回 404，避免泄露工单内容。
 - **语句执行超时 / 被取消**：平台没有拿到目标库的结果，改动可能已经生效（MySQL 的 DDL 会隐式提交）。
-  工单记为「结果未定」（状态仍是执行失败，但带 `exec_unknown` 标记），**可以回滚**；整批回滚不会跳过它。
+  工单记为「结果未定」（状态仍是执行失败，但带 `exec_unknown` 标记），**可以回滚**；整单回滚不会跳过它。
   请先到目标库核实，确认改动已生效且需要撤回时再回滚——没生效的话回滚语句可能改坏原有数据。
-- **已审批通过但没有执行**：单独审批批次里前序还没执行完的工单，或该批次正有工单在执行 / 回滚时，
-  审批会生效，接口返回「已审批通过，但本次没有执行」并说明原因。等前面的处理完后点「整批通过」
-  会从这张继续，**不需要重新提交**。
-- 整批按钮在列表里只出现在该批当前页序号最小的一行上；按状态筛选（默认「待审批」）可能把那一行藏起来，
-  此时打开任意一张同批工单的「查看」，「同批工单」下方也有整批通过 / 整批回滚。
+- **已审批通过但没有执行**：审批生效时这张工单正被执行 / 回滚，审批会落库，接口返回「已审批通过，但本次没有执行」
+  并说明原因。等当前处理完后在列表里点「执行」，**不需要重新提交**。
 
 ## 技术栈
 

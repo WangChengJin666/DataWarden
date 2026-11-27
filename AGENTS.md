@@ -137,8 +137,9 @@ docs/superpowers/         # plans / specs，内部设计资料
 
 ## 数据更新工单
 
-- **一张工单一条语句**，含改表结构；禁止 `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`
-  （回滚语句恢复不了数据）。回滚语句由申请人填写，放宽允许 `DROP TABLE`，仍禁止 `DROP DATABASE`。
+- **允许的语句**：含改表结构；禁止 `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`
+  （回滚语句恢复不了数据）。回滚语句由平台生成（提交时传的 `rollback_sql` 被忽略），生成的回滚
+  放宽允许 `DROP TABLE`（建表类工单的回滚只能是它），仍禁止 `DROP DATABASE`。
   前后端各有一份词法实现（`web/src/sql/parse.ts` 的 `countStatements` / `splitStatements` / `startsWithKeyword`、
   `internal/changesvc`），改规则时两边都要改。
   `web/src/sql/parse.ts` 的 `maskLiterals` 是补全与拆分共用的字面量遮罩：默认模式只遮 `'…'`
@@ -150,79 +151,85 @@ docs/superpowers/         # plans / specs，内部设计资料
   提交页按所选数据源类型给）。`#>` / `#>>` 是 PG 操作符，两边都不算；补全的默认模式不认 `#`。
   不认的话 `UPDATE user SET status = 1 # x` 换行接 `WHERE` 会被拆成不带 WHERE 的全表更新；
   反过来对 PG 认 `#` 会把 `SET a = 1 # 2; WHERE` 的后半截当注释吞掉。**前端调用这些函数、且知道目标库类型时必须传 `dialect`**。
-- **多条语句 = 批次，不是多语句工单**：前端 `splitStatements` 拆分并让用户确认顺序后，按
-  `statements` 数组提交；后端逐条校验、`CreateBatch` 单事务建出多张工单（`batch_id` / `seq`，
-  上限 20）。**后端不拆分语句**。顺序约束写在 store 的 `BeginExecute` / `BeginRollback` 的同一条
-  UPDATE 里（`NOT EXISTS` 前序未执行 / 后序仍生效），不要改成先查再改。
-  批次不是事务：某条失败即停，靠「整批逆序回滚」撤回已生效部分。
-  `rollback_failed` 可重试（`BeginRollback` 放行它；无 DB 占位字段，用 store 内 `rollbackBusy`
-  进程内占位，依赖单实例前提）；`Cancel` 放行 `pending / approved`，批次里轮不到执行的后序才有出口。
-  列表页的整批按钮只挂在该批在**当前页** `seq` 最小的工单上（`batchAgg`，分页受控 `allPage`），
-  别改回每行都渲染；详情弹窗的「同批工单」里另有一份——状态筛选会把入口行藏起来。
-  单张操作（通过 / 执行 / 回滚）遇到无响应（`isNoResponse`）要关弹窗 + 提示「不代表没有执行」+ 刷新，
-  回滚弹窗尤其必须关（再点一次回滚语句会重跑）。
-- **整批是单个 HTTP 请求串行执行**：前端超时按「单张上限 × 条数」给，超时只提示
-  「不代表未执行，请刷新」，不要改成前端逐张循环（顺序由后端 store 保证）。
+- **一张工单 = 一个父单 + N 条子单（迁移 0015）**：`change_ticket` 是父单（用户眼里的那一张单子：
+  标题 / 原因 / 审批 / 整体状态 / 整单回滚），`change_ticket_item` 是子单（一条语句：执行 / 快照 / 回滚的粒度）。
+  **所有工单都是「父 + N 子」，N=1 是常态，代码里没有单语句 / 多语句两个分支。** 前端一个编辑器直接提交，
+  不拆单、不确认顺序；`statements` 数组按书写顺序给出，**后端不拆分**，`CreateTicket` 单事务建父单 + 全部子单，
+  上限 20 条。父单 `sql_text` 是整段原文（展示与审计），执行的是子单的 `sql_text`。
+  子单顺序约束写在 store 的 `BeginItemExecute` / `BeginItemRollback` 的同一条 UPDATE 里
+  （`NOT EXISTS` 前序未 executed 不能执行 / 后序仍生效不能回滚 → **整单回滚必须逆序**），不要改成先查再改。
+  一张工单不是事务：某条失败即停，靠「整单逆序回滚」撤回已生效部分。
+  父单状态由 `ticketDerivedStatus`（SQL 表达式）从子单重算：有 failed 子单时按「有没有 executed 子单」落
+  `partial_failed` / `failed`，全部 executed 才是 `executed`；重算只在**没有子单处于 executing** 时做。
+  `rollback_failed` 可重试（`BeginTicketRollback` 放行它）；`Cancel` 放行父单 `pending / approved` 并同事务取消子单。
+  「继续执行」= `BeginTicketExecute` 续跑分支：父单 `failed / partial_failed`、没有任何子单已回滚、无 executing 子单，
+  同事务把失败的那一条推回 `approved` 并在 `exec_error` 追加 `resumeNote`。已回滚过的工单不能续跑（重做一遍撤掉的改动）。
+  列表一行一张父单；子单只在详情的「执行明细」折叠表里出现（`itemColumns`），recover / 无需回滚的按钮也只在那里。
+  操作遇到无响应（`isNoResponse`）要关弹窗 + 提示「不代表没有执行」+ 刷新，回滚弹窗尤其必须关（再点一次回滚语句会重跑）。
+- **整张工单是单个 HTTP 请求串行执行**：前端超时按「单条上限 × 条数」给（`approveChangeTicket` 等的 `count` 参数），
+  超时只提示「不代表未执行，请刷新」，不要改成前端逐条循环（顺序由后端 store 保证）。
 - **复用数据源账号，不新增写账号**：提交时用 `adapter.WriteProber` 探测（MySQL 解析 `SHOW GRANTS`，
   PG 查 `pg_roles` / `role_table_grants`），只读账号直接 400。探测是尽力而为，执行失败才是最终裁决。
 - **变更语句走 `adapter.Executer`，永远不走 `Query`**：Query 会加 LIMIT / 包子查询，会改写语句语义。
   权限判定在 handler，不在 adapter。
-- **防双执行靠 store 的条件更新**：`BeginExecute` 只认 `approved → executing`，`BeginRollback`
-  用 `rollback_by IS NULL` 占位。不要在运行期把 `executing` 改回 `approved`——
-  只有启动时的 `RecoverStuck` 可以（单实例下进程起来了就说明没有执行者在跑）。
+- **防双执行靠 store 的条件更新**：`BeginItemExecute` 只认子单 `approved → executing`，
+  `BeginTicketExecute` 只认父单 `approved`（首跑）或 `failed / partial_failed`（续跑）→ `executing`；
+  `BeginItemRollback` 用 `rollback_by IS NULL` 占位，`BeginTicketRollback` 对父单同理。
+  不要在运行期把 `executing` 改回 `approved`——只有启动时的 `RecoverStuck`（子单推回 approved、父单重算）可以
+  （单实例下进程起来了就说明没有执行者在跑）；运行期的出口是 `RecoverItem`（见下）。
 - **执行失败返回 200 + 工单最终状态**，不是 500：语句已经在目标库跑过，
   500 会让人以为没执行而再点一次。
 - **无授权 / 自审不用 403**：前端把 403 当成「权限被改」会强制重新登录，分别用 400 / 409。
 - 审批请求会同步等语句执行完（`CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒），前端执行类请求超时放宽到 10 分钟。
-- **占位与执行期互斥是两回事**：`execOrdered`（事务 + 批次咨询锁 `pg_advisory_xact_lock` + 占位 UPDATE）
-  只保证占位时刻同一批次串行；语句真正执行的整段时间由 handler 持有 `LockBatch/UnlockBatch`
-  （进程内，执行与回滚共用），堵「A 正在回滚 seq1 时 B 占位 seq2 成功」的窗口。依赖单实例部署。
-- **`run` 里三个 ctx 分开**：执行用 `execTimeout`、落库用 `changePersistTimeout`（30s）、
-  审计用 `changeAuditTimeout`（10s，**写审计前才建**）。审计 ctx 不能在 run 开头建——语句超 10s
-  审计必丢；整批审批每张各建 ctx，不能整批共用一个。
-- **`persist_failed` 必须明说、批次必须立刻停**：语句跑了但落库失败时，响应加 `persist_failed:true`，
-  error 追加「[结果未记上]…不要重试」且**不回 persistErr 原文**（含 SQLSTATE）。此时表里这张仍是
-  `executing / executed`，下一张必被顺序约束拦下并显示成「工单已被处理」——所以整批接口遇
-  `persist_failed` 直接以 `batchPersistStopped` 收尾，前端用 warning 弹窗。
-- **他人的批次回 404，不是 403**（`ListBatch`，403 会被前端当掉线强制重登）；`requirePrivileged`
+- **占位与执行期互斥是两回事**：`ordered`（事务 + 咨询锁 `pg_advisory_xact_lock(hashtext('change_ticket'), key)` + 占位 UPDATE）
+  只保证占位时刻同一工单串行；语句真正执行的整段时间由 handler 持有 `LockTicket/UnlockTicket`
+  （进程内，执行与回滚共用），堵「A 正在回滚第 1 条时 B 占位第 2 条成功」的窗口。依赖单实例部署。
+  进程内占位集合分四个 map：`claimBusy`（父单审批 / 续跑 / 回滚占位）、`execBusy` / `rollbackBusy`（子单）、
+  `runBusy`（`LockTicket`）——父单与子单 id 都是 int64，混在一个 map 里会串。
+- **`runItem` 里三个 ctx 分开**：执行用 `execTimeout`、落库用 `changePersistTimeout`（30s）、
+  审计用 `changeAuditTimeout`（10s，**写审计前才建**）。审计 ctx 不能在开头建——语句超 10s
+  审计必丢；审批通过自动执行时每条子单各建 ctx，不能整单共用一个。
+- **`persist_failed` 必须明说、整单必须立刻停**：语句跑了但落库失败时，该子单结果加 `persist_failed:true`，
+  error 追加「[结果未记上]…不要重试」且**不回 persistErr 原文**（含 SQLSTATE）。此时表里这条仍是
+  `executing / executed`，下一条必被顺序约束拦下并显示成「工单已被处理」——所以 `runTicket` 遇
+  `persist_failed` 直接以 `ticketPersistStopped` 收尾，前端 `showRunResult` 用 warning 弹窗。
+- **他人的工单回 404，不是 403**（`Get`，403 会被前端当掉线强制重登）；`requirePrivileged`
   的 403 是刻意的。**工单表操作的非哨兵错误走 `writeChangeStoreError`**（500 + 通用提示，原文只进日志），
   不要经 `writeChangeError` 的 default——那条为了保留目标库排错信息会把原文以 400 回给前端。
 - **执行超时 / 取消 = 结果未定**（迁移 0013 `exec_unknown`）：`changesvc.Result.OutcomeUnknown`
   （`errors.Is` ctx 错误，或返回时预算已用完）→ `failed` + `exec_unknown`，错误文本以「[结果未定]」开头。
-  这类 failed 允许回滚（`BeginRollback` / `FinishRollback` 放行，`RollbackBatch` 不跳过）；
+  这类 failed 允许回滚（`BeginItemRollback` / `FinishItemRollback` 放行，整单回滚不跳过）；
   普通 failed 一定没生效，仍然不许回滚。
-- **审批已落库但没执行要明说**：`run` 的 `runMode` 区分 `runExecute / runAfterApprove / runRollback`。
-  `runAfterApprove` 下没占到（批次顺序约束 / `LockBatch` 失败）回 200 + `approved` + `deferred` + 原因，
-  不能回 409「工单已被处理」（会让人以为没批上、再点通过永远 409）。整批遇 `deferred` 以
-  `batchApproveStopped` 收尾。
+- **审批已落库但没执行要明说**：`runMode` 区分 `runExecute / runAfterApprove / runRollback`。
+  `runAfterApprove` 下没占到（父单 `BeginTicketExecute` 失败 / `LockTicket` 没占到）回 200 + `approved` + `deferred` + 原因
+  （`deferredTicketTaken` / `deferredTicketBusy`），不能回 409「工单已被处理」（会让人以为没批上、再点通过永远 409）。
 - **占位用独立的短 ctx，报错后复核**：Begin* 走 `changePersistTimeout`；UPDATE 报错时 store 重新 `Get`，
   已是占位状态就继续，否则释放并返回错误（handler 回 503「本次没有执行」，不是 500）。
-  **只有 COMMIT 阶段的错误才复核**（`execOrdered` 的 `uncertain`），复核用 `context.Background()` + `recheckTimeout`
+  **只有 COMMIT 阶段的错误才复核**（`ordered` 的 `uncertain`），复核用 `context.Background()` + `recheckTimeout`
   （原 ctx 多半已到期）；回滚占位不改变 status，复核还要同时满足「可回滚状态」且 `rollback_by == 本次操作人`。
-  `BeginExecute` 另有进程内按工单占位 `execBusy`（`FinishExecute` 解除），单实例下保证复核到的
+  `BeginItemExecute` 另有进程内按子单占位 `execBusy`（`FinishItemExecute` 解除），单实例下保证复核到的
   占位只可能是自己的。handler 侧的复读（`takenRun` / `freshGet`）同样用独立 ctx。
 - **没连上目标库 ≠ 执行失败**：`adapter.ErrTargetDatabase`（MySQL 建连后显式 Ping、未填目标库）
-  由 `run` 翻成「[没有执行] 没能连上目标库」，不要落成普通 failed 让人去核实效果。
+  由 `runItem` 翻成「[没有执行] 没能连上目标库」，不要落成普通 failed 让人去核实效果。
 - **落结果失败会重试一次**（`store.persistRetry`）：语句已经在目标库跑过，这是唯一还能挽回的一步，
   用全新的 Background ctx 再写一次；取消、状态不符、不存在不重试，两次都失败才算 `persist_failed`。
   重试发生在进程内占位的保护之下，中间插不进别人。
-- **停在 `executing` 有运行期出口**：`RecoverOne`（路由 `POST /change-tickets/:id/recover`，DBA）在
+- **子单停在 `executing` 有运行期出口**：`RecoverItem`（路由 `POST /change-tickets/:id/items/:seq/recover`，DBA）在
   本进程没有它的 `execBusy` 时把它推回 `approved`，并在 `exec_error` 留 `recoveredNote`
-  （与 `RecoverStuck` 同一句话：可能已经生效，重新执行就是再跑一遍）。前端在 `executed_at` 为空却有
-  `exec_error` 时把这句话显示出来。`takenRun` 对 executing 的 409 文案要指向这个入口，批次里的
-  executing 行也一样——不能提示「可整批回滚」，照做只会得到「正在执行中」。
-- **批次的 `persist_failed` 判定先于「没成功」判定**：语句失败 + 状态没记上时表里是 executing，
-  按执行失败提示「可整批回滚」是误导。通过用 `batchPersistStopped`，回滚用 `batchRollbackPersistStopped`
+  （与 `RecoverStuck` 同一句话：可能已经生效，重新执行就是再跑一遍）。父单若停在 `executing` 且已无 executing 子单，
+  `RefreshStatus` 重算。前端在子单 `executed_at` 为空却有 `exec_error` 时把这句话显示出来（「执行明细」表的说明列）。
+  `takenRun` 对 executing 的 409 文案要指向这个入口——不能提示「可回滚」，照做只会得到「正在执行中」。
+- **`persist_failed` 判定先于「没成功」判定**：语句失败 + 状态没记上时表里是 executing，
+  按执行失败提示「可整单回滚」是误导。执行用 `ticketPersistStopped`，回滚用 `ticketRollbackPersistStopped`
   （表里是 executed），文案说清「先落定、不要重试」。
-- **回滚超时用独立字段与文案**：`run` 在回滚路径返回 `rollback_unknown`（不是 `exec_unknown`），
+- **回滚超时用独立字段与文案**：`runItem` 在回滚路径返回 `rollback_unknown`（不是 `exec_unknown`），
   错误文本是「撤回可能已生效也可能没有…再次回滚会让回滚语句再执行一遍」，不能沿用前向的「可点回滚」。
-  前端 `showResult(..., rollback_unknown)` 用 warning 弹窗。
-- **「无需回滚」解开卡死的批次**（`SkipRollback`，路由 `POST /change-tickets/:id/skip-rollback`，DBA，必填核实说明）：
-  仅 `exec_unknown` 且 status ∈ {failed, rollback_failed} → `rolled_back`，说明写进 `rollback_error`
-  （前缀 `[无需回滚]`，前端据此显示「由 DBA 核实」而不是回滚成功）。用于前向语句其实没生效、回滚语句
-  必然跑不通的工单：此前每次整批回滚都停在它这里，前序也撤不掉。`RollbackBatch` 遇「回滚失败 + 前向结果未定」
-  用 `batchRollbackNotApplicable`。它**不让批次继续往下执行**（rolled_back 的前序照样拦 `ApproveBatch`）。
-  普通 executed 不能标记；审计 `change.skip_rollback` / `change.recover`。
+  前端 `showRunResult` 对 `rollback_unknown` 用 warning 弹窗。
+- **「无需回滚」解开卡死的整单回滚**（`SkipItemRollback`，路由 `POST /change-tickets/:id/items/:seq/skip-rollback`，DBA，必填核实说明）：
+  仅 `exec_unknown` 且 status ∈ {failed, rollback_failed} 的子单 → `rolled_back`，说明写进 `rollback_error`
+  （前缀 `[无需回滚]`）。用于前向语句其实没生效、回滚语句必然跑不通的语句：此前每次整单回滚都停在它这里，前序也撤不掉。
+  `runTicket` 的回滚路径遇「回滚失败 + 前向结果未定」用 `ticketRollbackNotApplicable`。
+  它**不让工单继续往下执行**（父单仍要等 DBA「继续执行」或回滚）。普通 executed 不能标记；审计 `change.skip_rollback` / `change.recover`。
 
 ## 自检清单
 
