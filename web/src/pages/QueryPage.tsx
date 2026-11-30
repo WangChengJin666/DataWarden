@@ -1587,7 +1587,13 @@ export default function QueryPage() {
                   setRedisDetail(null)
                 }}
                 options={redisDbOptions}
-                filterOption={(input, opt) => String(opt?.value ?? '').startsWith(input.trim())}
+                filterOption={(input, opt) => {
+                  const q = input.trim()
+                  // 输入框里是默认值 / 已选中的 db 时不算搜索词，否则默认 "0" 会把下拉
+                  // 过滤得只剩 0（候选是 "0".."63"，以 "0" 开头的只有它自己）。
+                  if (q === '' || q === redisDB.trim()) return true
+                  return String(opt?.value ?? '').startsWith(q)
+                }}
                 placeholder="db 号，例如 0"
                 style={{ width: 220 }}
               />

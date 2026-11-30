@@ -37,6 +37,7 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
   const sqlText: string = Form.useWatch('sql_text', form) ?? ''
   // `#` 到行尾是否算注释取决于目标库（仅 MySQL），拆分与校验都要按所选数据源的方言来
   const datasourceId: number | undefined = Form.useWatch('datasource_id', form)
+  const databaseValue: string | undefined = Form.useWatch('database', form)
   const dsType = datasources.find((d) => d.id === datasourceId)?.type as DatasourceType | undefined
   // Redis / MongoDB 的「语句」不是 SQL：不拆分、不做 SQL 词法校验，由后端按命令白名单校验。
   const isSQL = splittableSql(dsType)
@@ -159,7 +160,13 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
           <AutoComplete
             placeholder={dsType === 'redis' ? 'db 号，例如 0；可从列表选' : '选择或直接输入'}
             options={dbOptions}
-            filterOption={(input, opt) => String(opt?.value ?? '').includes(input)}
+            filterOption={(input, opt) => {
+              const q = input.trim()
+              // 输入框里是默认值 / 已选中的库时不算搜索词：Redis 默认 "0" 否则会把下拉
+              // 过滤成 0 / 10 / 20 …，看不到 1–9。
+              if (q === '' || q === (databaseValue ?? '').trim()) return true
+              return String(opt?.value ?? '').includes(q)
+            }}
           />
         </Form.Item>
       </Space>
