@@ -633,58 +633,59 @@ func TestMetadata_ListDatabases_RedisListsDbNumbers(t *testing.T) {
 	}
 }
 
-// 逐 db 过滤：只批了 db 3 的人只看得到 3，非空标记也不能泄露别的 db 有数据。
-func TestMetadata_ListDatabases_RedisFiltersByDbGrant(t *testing.T) {
+// Redis 的 db 候选**不按授权过滤**：只批了 db 0（或还没授权）的人也要能看到全部 db，
+// 否则候选列表等于没有。真正的闸门在查询 / 导出 / 提交时。
+//
+// 用**真实 Casbin** 配一条库级策略 `ds:<id>:0:*`，验证它不会再把列表裁成只剩 0
+// ——第一版就是这样裁的，用户只看得到 db 0。
+func TestMetadata_ListDatabases_RedisNotFilteredByGrant(t *testing.T) {
+	enforcer, err := authz.NewEnforcer()
+	if err != nil {
+		t.Fatalf("new enforcer: %v", err)
+	}
+	if err := enforcer.SyncGrants([]authz.GrantPolicy{
+		{UserID: 1, DatasourceID: 2, Scope: "0:*", Action: "read"},
+	}); err != nil {
+		t.Fatalf("sync grants: %v", err)
+	}
 	h, _ := redisMetadataHandler(&stubDBLister{info: &redisq.DBInfo{
 		Count: 16, NonEmpty: []int{0, 3},
-	}}, partialAuthz{allowObj: "ds:2:3:*"}, nil)
+	}}, enforcer, nil)
 
 	code, resp := getRedisDatabases(t, h)
 	if code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", code)
 	}
-	if strings.Join(resp.Items, ",") != "3" || strings.Join(resp.NonEmpty, ",") != "3" {
-		t.Fatalf("只批 db 3 时 items/non_empty = %v/%v", resp.Items, resp.NonEmpty)
+	if len(resp.Items) != 16 || resp.Items[15] != "15" {
+		t.Fatalf("只批 db 0 时也应列出全部 db，实际 %v", resp.Items)
+	}
+	if strings.Join(resp.NonEmpty, ",") != "0,3" {
+		t.Errorf("non_empty = %v, want [0 3]", resp.NonEmpty)
 	}
 
-	// 整源授权 ds:<id>:*:* 经 keyMatch 命中每个 db 的库级判定，应全量可见。
-	// 用**真实 Casbin**验证：靠的是 keyMatch，不是 handler 里的特判。
-	// 顺带验证存量库级写法 "3:*" 对 Redis 就是 db 级。
-	for _, c := range []struct {
-		scope string
-		want  string
-	}{
-		{authz.ScopeAllDatabases, "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"},
-		{"3:*", "3"},
-	} {
-		enforcer, err := authz.NewEnforcer()
-		if err != nil {
-			t.Fatalf("new enforcer: %v", err)
-		}
-		if err := enforcer.SyncGrants([]authz.GrantPolicy{
-			{UserID: 1, DatasourceID: 2, Scope: c.scope, Action: "read"},
-		}); err != nil {
-			t.Fatalf("sync grants: %v", err)
-		}
-		h.Enforcer = enforcer
-		if _, resp = getRedisDatabases(t, h); strings.Join(resp.Items, ",") != c.want {
-			t.Errorf("scope %q 应看到 [%s]，实际 %v", c.scope, c.want, resp.Items)
-		}
+	// 完全没授权（工单页申请人的常态）同样全量
+	h.Enforcer = denyAll{}
+	if _, resp = getRedisDatabases(t, h); len(resp.Items) != 16 {
+		t.Errorf("无授权时也应列出全部 db，实际 %v", resp.Items)
 	}
 }
 
-// CONFIG 被禁（ACL / 托管服务）时只有非空 db 能列出来：空库无法区分，不编造。
-func TestMetadata_ListDatabases_RedisConfigDeniedListsNonEmptyOnly(t *testing.T) {
+// CONFIG 被禁时 Count 来自 SELECT 探测（见 redisq.probeDBCount），列表仍是全量；
+// 非空 db 超出 Count 的部分丢弃而不是补进候选（Count 才是「可用」的权威答案）。
+func TestMetadata_ListDatabases_RedisConfigDeniedStillListsAll(t *testing.T) {
 	h, _ := redisMetadataHandler(&stubDBLister{info: &redisq.DBInfo{
-		ConfigDenied: true, NonEmpty: []int{2, 37},
+		ConfigDenied: true, Count: 40, NonEmpty: []int{2, 37, 99},
 	}}, allowAll{}, nil)
 
 	code, resp := getRedisDatabases(t, h)
 	if code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", code)
 	}
-	if strings.Join(resp.Items, ",") != "2,37" || strings.Join(resp.NonEmpty, ",") != "2,37" {
-		t.Fatalf("CONFIG 不可用时 items/non_empty = %v/%v, want [2 37]", resp.Items, resp.NonEmpty)
+	if len(resp.Items) != 40 || resp.Items[39] != "39" {
+		t.Fatalf("探测出 40 个 db 应全部列出，实际 %d 个：%v", len(resp.Items), resp.Items)
+	}
+	if strings.Join(resp.NonEmpty, ",") != "2,37" {
+		t.Errorf("non_empty = %v, want [2 37]（99 越界应丢弃）", resp.NonEmpty)
 	}
 }
 

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // parseKeyspaceDBs 只认 `db<N>:` 开头的行，且升序去重。
@@ -78,8 +80,9 @@ func TestClient_ListDBs_Integration(t *testing.T) {
 	if info.Count < 1 {
 		t.Fatalf("Count = %d, want >= 1", info.Count)
 	}
-	if info.ConfigDenied && info.Count != len(info.NonEmpty) {
-		t.Errorf("CONFIG 不可用时候选应恰好是非空 db：Count=%d NonEmpty=%v", info.Count, info.NonEmpty)
+	// CONFIG 不可用时 Count 来自 SELECT 探测，必须覆盖所有非空 db
+	if info.Count <= lastNonEmpty(info.NonEmpty) {
+		t.Errorf("Count=%d 没有覆盖非空 db %v", info.Count, info.NonEmpty)
 	}
 	for i, n := range info.NonEmpty {
 		if n >= info.Count {
@@ -94,4 +97,63 @@ func TestClient_ListDBs_Integration(t *testing.T) {
 	}
 	t.Logf("db info: count=%d nonEmpty=%v cluster=%v configDenied=%v",
 		info.Count, info.NonEmpty, info.Cluster, info.ConfigDenied)
+
+	// CONFIG 可用时，SELECT 探测必须给出同一个数量：CONFIG 被禁的实例就靠它兜底
+	if !info.ConfigDenied && !info.Cluster {
+		if got := probeDBCount(ctx, c.rdb.Options(), info.NonEmpty); got != info.Count {
+			t.Errorf("SELECT 探测 = %d, CONFIG = %d，两者应一致", got, info.Count)
+		}
+	}
+}
+
+func lastNonEmpty(ns []int) int {
+	last := -1
+	for _, n := range ns {
+		if n > last {
+			last = n
+		}
+	}
+	return last
+}
+
+// probeDBCount 逐个探测、在第一个越界处停下，且至少覆盖 INFO 已知的 db。
+func TestProbeDBCount(t *testing.T) {
+	orig := probeSelect
+	defer func() { probeSelect = orig }()
+	available := 4
+	var probed []int
+	probeSelect = func(_ context.Context, _ *redis.Options, db int) bool {
+		probed = append(probed, db)
+		return db < available
+	}
+	opts := &redis.Options{Addr: "unused"}
+
+	if got := probeDBCount(context.Background(), opts, nil); got != 4 {
+		t.Errorf("probeDBCount = %d, want 4", got)
+	}
+	// db 0 不探（总存在），从 1 探到第一个越界的 4 为止
+	if len(probed) != 4 || probed[0] != 1 || probed[3] != 4 {
+		t.Errorf("应探测 1..4 并在 4 处停下，实际 %v", probed)
+	}
+
+	// INFO 已知 db 37 有数据：37 以下的不再逐个探测（已知存在），结果至少 38
+	probed = nil
+	if got := probeDBCount(context.Background(), opts, []int{0, 37}); got != 38 {
+		t.Errorf("probeDBCount(known 37) = %d, want 38", got)
+	}
+	if len(probed) != 1 || probed[0] != 38 {
+		t.Errorf("已知 db 37 存在时应只探 38 并停下，实际 %v", probed)
+	}
+
+	// 只有 db 0 可用：探 1 即越界，结果 1，不返回 0
+	available = 1
+	if got := probeDBCount(context.Background(), opts, nil); got != 1 {
+		t.Errorf("probeDBCount(只有 db 0) = %d, want 1", got)
+	}
+
+	// 探测全部成功时受上限约束，不能无限探下去
+	available = 1 << 30
+	if got := probeDBCount(context.Background(), opts, nil); got != probeMaxCount {
+		t.Errorf("probeDBCount(超大实例) = %d, want %d", got, probeMaxCount)
+	}
 }

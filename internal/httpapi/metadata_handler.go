@@ -63,8 +63,8 @@ const catalogTimeout = 8 * time.Second
 // 这不是特例分支：放行范围完全由 Casbin 策略表决定，
 // 加角色分支反而会出现「策略说能、代码说不」的第二套事实。
 //
-// Redis 数据源返回的是 db 号（"0" / "1" …），候选来自实例探测
-// （见 redisq.DBInfo），同样逐个按 ds:<id>:<db>:* 过滤；响应多一个 non_empty。
+// Redis 数据源返回的是实例上全部 db 号（"0" / "1" …，见 redisq.DBInfo），
+// **不按授权过滤**——理由见 redisDatabasesFor；响应多一个 non_empty。
 func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	if h.Factory == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "metadata not configured"})
@@ -95,7 +95,7 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	var names []string
 	var nonEmpty []string
 	if ds.Type == model.TypeRedis {
-		names, nonEmpty, err = h.redisDatabasesFor(ctx, ds, uid)
+		names, nonEmpty, err = h.redisDatabasesFor(ctx, ds)
 	} else {
 		names, err = h.databasesFor(ctx, ds, uid)
 	}
@@ -124,15 +124,19 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	c.JSON(http.StatusOK, body)
 }
 
-// redisDatabasesFor 列出用户在 Redis 数据源上有权访问的 db 号，以及其中非空的。
+// redisDatabasesFor 列出 Redis 实例上全部可用的 db 号，以及其中非空的。
 //
-// 候选 = 0..Count-1（CONFIG 可用时）∪ 当前非空的 db，再逐个按 ds:<id>:<db>:* 过滤——
-// 与 SQL 库名同一口径：哪个 db 有数据本身就是信息，不能让只批了 db 3 的人
-// 看到全部 db。CONFIG 不可用时只有非空 db，空库列不出来（见 redisq.DBInfo）。
+// 候选 = 0..Count-1（实例配置的数量；CONFIG 不可用时由 SELECT 探测得出），
+// **不按授权过滤**，与 SQL 的库列表不同，理由：
+//   - db 号只是一个 0..N 的小整数，不是库名，泄露不了业务信息；
+//   - 「按授权过滤」在 Redis 上的实际效果是：旧口径授权 ds:<id>:0:* 的人
+//     只看得到 db 0，候选列表等于没有；而工单页的申请人根本还没授权，
+//     列表永远为空——恰恰是最需要它来选 db 的人看不到。
+//   - 真正的闸门在查询 / 导出 / 工单提交时按 ds:<id>:<db>:* 判，这里只是辅助选择。
 //
 // 连接用 db 0：INFO / CONFIG 是实例级命令，与 SELECT 到哪个 db 无关，
 // 拿 db 0 的连接正好命中查询页默认连接的缓存。
-func (h *MetadataHandler) redisDatabasesFor(ctx context.Context, ds *model.Datasource, uid int64) ([]string, []string, error) {
+func (h *MetadataHandler) redisDatabasesFor(ctx context.Context, ds *model.Datasource) ([]string, []string, error) {
 	if h.RedisFactory == nil {
 		return nil, nil, errRedisNotConfigured
 	}
@@ -149,33 +153,15 @@ func (h *MetadataHandler) redisDatabasesFor(ctx context.Context, ds *model.Datas
 		return nil, nil, err
 	}
 
-	candidates := map[int]bool{}
+	items := make([]string, 0, info.Count)
 	for n := 0; n < info.Count; n++ {
-		candidates[n] = true
+		items = append(items, strconv.Itoa(n))
 	}
+	nonEmpty := make([]string, 0, len(info.NonEmpty))
 	for _, n := range info.NonEmpty {
-		candidates[n] = true
-	}
-
-	ids := make([]int, 0, len(candidates))
-	for n := range candidates {
-		ids = append(ids, n)
-	}
-	sort.Ints(ids)
-
-	items := make([]string, 0, len(ids))
-	nonEmpty := []string{}
-	for _, n := range ids {
-		s := strconv.Itoa(n)
-		if !h.allowed(uid, ds.ID, s, "*") {
-			continue
-		}
-		items = append(items, s)
-		for _, ne := range info.NonEmpty {
-			if ne == n {
-				nonEmpty = append(nonEmpty, s)
-				break
-			}
+		// 非空 db 一定在 0..Count-1 内（ListDBs 已保证），越界的丢弃而不是补进候选
+		if n < info.Count {
+			nonEmpty = append(nonEmpty, strconv.Itoa(n))
 		}
 	}
 	return items, nonEmpty, nil

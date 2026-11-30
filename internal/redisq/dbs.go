@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // DBInfo 描述一个 Redis 实例的 db 情况，供前端把「手填 db 号」换成可选列表。
@@ -13,10 +16,10 @@ import (
 //   - INFO server  → cluster_enabled：集群模式只有 db 0，其他号一律 SELECT 失败
 //   - INFO keyspace → 当前**非空**的 db；空库不会出现，key 过期后会「消失」
 //   - CONFIG GET databases → 实例配置的 db 数量（默认 16）；ACL 收掉 config 权限、
-//     rename-command / 托管服务禁用时会失败，此时 Count 为 0 且 ConfigDenied 为 true
+//     rename-command / 托管服务禁用时会失败，此时改用逐 db SELECT 探测（见 probeDBCount）
 //
-// 因此 Count 未知时只能给出非空 db，**空库无法区分「存在但空」和「不存在」**。
-// 前端据此做成「可选可填」，不能做成纯下拉。
+// 因此 Count 始终是「可用的 db 数量」，NonEmpty 是其中当前有数据的那些。
+// 前端据此做成「可选可填」：探测有上限，不能做成只能选的下拉。
 type DBInfo struct {
 	// Count 是实例配置的 db 数量；拿不到时为 0（见 ConfigDenied）。
 	Count int
@@ -24,7 +27,7 @@ type DBInfo struct {
 	NonEmpty []int
 	// Cluster 表示集群模式实例：只有 db 0 可用。
 	Cluster bool
-	// ConfigDenied 表示 CONFIG GET 不可用，Count 不可信。
+	// ConfigDenied 表示 CONFIG GET 不可用，Count 来自 SELECT 探测。
 	ConfigDenied bool
 }
 
@@ -67,13 +70,60 @@ func (c *Client) ListDBs(ctx context.Context) (*DBInfo, error) {
 		info.Count = n
 	}
 
-	for _, n := range nonEmpty {
+	if info.ConfigDenied {
+		// CONFIG 不可用时不退化成「只列非空 db」：那是把「空库」和「不存在」混在一起，
+		// 用户会以为实例只有这几个 db。改为逐 db SELECT 探测——Redis 对越界 db 返回
+		// "ERR DB index is out of range"，这是唯一不依赖 CONFIG 的权威答案。
+		info.Count = probeDBCount(ctx, c.rdb.Options(), info.NonEmpty)
+	}
+	for _, n := range info.NonEmpty {
 		if n >= info.Count {
 			info.Count = n + 1
 		}
 	}
 	info.NonEmpty = nonEmpty
 	return info, nil
+}
+
+// probeMaxCount 是 SELECT 探测的 db 上限。实例配置超过它的极少（默认 16）；
+// 探测本身对每个 db 建一次连接，不设上限会在异常实例上把请求拖死。
+const probeMaxCount = 256
+
+// probeDBCount 用「新连接 + SELECT n + PING」逐个探测，返回第一个越界的 db 号
+// （即可用的 db 数量）。从 known 中最大的 db 号 + 1 开始探：INFO 已证明它们存在，
+// 跳过能省掉绝大部分建连；下限 1，db 0 总存在。
+//
+// 探测串行：每次成功只是建连 + PING，几毫秒；越界立刻返回，正常实例 16 次就结束。
+func probeDBCount(ctx context.Context, opts *redis.Options, known []int) int {
+	// floor 是返回值的下限：db 0 总是存在（至少 1），INFO 已知有数据的 db 也一定存在
+	floor := 1
+	for _, n := range known {
+		if n+1 > floor {
+			floor = n + 1
+		}
+	}
+	// 从 floor 开始探测：已知存在的 db 不用再探（known 最大的那个以下全在）
+	n := floor
+	for ; n < probeMaxCount; n++ {
+		if !probeSelect(ctx, opts, n) {
+			break
+		}
+	}
+	return n
+}
+
+// probeSelect 是 selectWorks 的可替换入口，便于在单测里伪造「越界」而不连真实实例。
+var probeSelect = selectWorks
+
+// selectWorks 判断 db 号是否可用：建连 → PING（驱动在建连后发 SELECT，越界在此报错）→ 关闭。
+func selectWorks(ctx context.Context, opts *redis.Options, db int) bool {
+	o := *opts
+	o.DB = db
+	c := redis.NewClient(&o)
+	defer c.Close()
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return c.Ping(pctx).Err() == nil
 }
 
 // parseKeyspaceDBs 解析 INFO keyspace 的输出，取出有 key 的 db 号。
