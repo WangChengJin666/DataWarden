@@ -29,6 +29,9 @@ type DBInfo struct {
 	Cluster bool
 	// ConfigDenied 表示 CONFIG GET 不可用，Count 来自 SELECT 探测。
 	ConfigDenied bool
+	// ScanMaxKeys 是模糊查询单次最多返回的 key 数（REDIS_SCAN_MAX_KEYS），
+	// 前端据此给「限 N 行」输入框设上限，免得用户填了 1000 却只拿到 200 以为是 bug。
+	ScanMaxKeys int
 }
 
 // ListDBs 探测实例的 db 情况。
@@ -37,7 +40,7 @@ type DBInfo struct {
 // 调用方用任意 db 的连接都行。INFO 失败直接报错（没有它什么都判断不了）；
 // CONFIG 失败只记在 ConfigDenied 里，不算错误。
 func (c *Client) ListDBs(ctx context.Context) (*DBInfo, error) {
-	info := &DBInfo{NonEmpty: []int{}}
+	info := &DBInfo{NonEmpty: []int{}, ScanMaxKeys: c.maxKeys}
 
 	if srv, err := c.rdb.Info(ctx, "server").Result(); err == nil {
 		info.Cluster = parseInfoField(srv, "cluster_enabled") == "1"

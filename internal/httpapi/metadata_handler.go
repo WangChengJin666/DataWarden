@@ -92,10 +92,10 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	// 用户看到空下拉时无从判断是没授权、账号权限被回收，
 	// 还是配置写错了。让它在出错时报错，是唯一能保住这个语义的做法。
 	// Redis 没有「库」的概念，列表是 db 号（字符串），单独一条路径。
-	var names []string
-	var nonEmpty []string
+	var names, nonEmpty []string
+	var scanMaxKeys int
 	if ds.Type == model.TypeRedis {
-		names, nonEmpty, err = h.redisDatabasesFor(ctx, ds)
+		names, nonEmpty, scanMaxKeys, err = h.redisDatabasesFor(ctx, ds)
 	} else {
 		names, err = h.databasesFor(ctx, ds, uid)
 	}
@@ -118,8 +118,10 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	})
 	body := gin.H{"items": names}
 	if ds.Type == model.TypeRedis {
-		// non_empty：当前有数据的 db 号（已按授权过滤），前端用来标注「有数据」。
+		// non_empty：当前有数据的 db 号，前端用来标注「有数据」；
+		// scan_max_keys：模糊查询最多返回多少 key，前端据此给「限 N 行」设上限。
 		body["non_empty"] = nonEmpty
+		body["scan_max_keys"] = scanMaxKeys
 	}
 	c.JSON(http.StatusOK, body)
 }
@@ -136,21 +138,21 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 //
 // 连接用 db 0：INFO / CONFIG 是实例级命令，与 SELECT 到哪个 db 无关，
 // 拿 db 0 的连接正好命中查询页默认连接的缓存。
-func (h *MetadataHandler) redisDatabasesFor(ctx context.Context, ds *model.Datasource) ([]string, []string, error) {
+func (h *MetadataHandler) redisDatabasesFor(ctx context.Context, ds *model.Datasource) ([]string, []string, int, error) {
 	if h.RedisFactory == nil {
-		return nil, nil, errRedisNotConfigured
+		return nil, nil, 0, errRedisNotConfigured
 	}
 	target, err := h.RedisFactory(ctx, ds.ID, 0)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	lister, ok := target.Query.(redisDBLister)
 	if !ok {
-		return nil, nil, errRedisNotConfigured
+		return nil, nil, 0, errRedisNotConfigured
 	}
 	info, err := lister.ListDBs(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	items := make([]string, 0, info.Count)
@@ -164,7 +166,7 @@ func (h *MetadataHandler) redisDatabasesFor(ctx context.Context, ds *model.Datas
 			nonEmpty = append(nonEmpty, strconv.Itoa(n))
 		}
 	}
-	return items, nonEmpty, nil
+	return items, nonEmpty, info.ScanMaxKeys, nil
 }
 
 // ListTables 列出指定库下的表 / 集合。

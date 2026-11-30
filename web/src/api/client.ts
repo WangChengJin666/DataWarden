@@ -246,13 +246,22 @@ export async function listDatabases(datasourceId: number): Promise<string[]> {
  * CONFIG 被禁时只返回非空 db；空库无法区分「存在但空」和「不存在」，
  * 所以前端只能拿它做候选，不能据此拒绝手填。
  */
-export async function listDatabasesWithMeta(
-  datasourceId: number,
-): Promise<{ items: string[]; nonEmpty: string[] }> {
-  const { data } = await http.get<{ items: string[]; non_empty?: string[] }>(
-    `/datasources/${datasourceId}/databases`,
-  )
-  return { items: data.items ?? [], nonEmpty: data.non_empty ?? [] }
+export async function listDatabasesWithMeta(datasourceId: number): Promise<{
+  items: string[]
+  nonEmpty: string[]
+  scanMaxKeys: number
+}> {
+  const { data } = await http.get<{
+    items: string[]
+    non_empty?: string[]
+    scan_max_keys?: number
+  }>(`/datasources/${datasourceId}/databases`)
+  return {
+    items: data.items ?? [],
+    nonEmpty: data.non_empty ?? [],
+    // Redis 模糊查询单次最多返回多少 key（REDIS_SCAN_MAX_KEYS）；非 Redis 数据源没有，给 0
+    scanMaxKeys: data.scan_max_keys ?? 0,
+  }
 }
 
 /** 列出指定库下当前用户可见的表 / 集合。 */

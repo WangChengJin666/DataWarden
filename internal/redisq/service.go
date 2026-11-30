@@ -80,7 +80,15 @@ func (s *QueryService) ListDBs(ctx context.Context) (*DBInfo, error) {
 	if s == nil || s.Client == nil {
 		return nil, errors.New("redis client not configured")
 	}
-	return s.Client.ListDBs(ctx)
+	info, err := s.Client.ListDBs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 以服务层的 MaxKeys 为准（它才是 Query 实际封顶用的值）
+	if s.MaxKeys > 0 {
+		info.ScanMaxKeys = s.MaxKeys
+	}
+	return info, nil
 }
 
 // Query 执行查询。精确与模糊二选一，都填或都不填都报错。
@@ -113,12 +121,15 @@ func (s *QueryService) Query(ctx context.Context, req QueryRequest) (*QueryRespo
 		return nil, err
 	}
 
+	// limit 是本次最多返回多少个 key（RowLimit 只对模糊查询有意义：精确 key 恒为 1 条，
+	// 集合内的元素数另由 maxItemsPerCollection 限制）。封顶 MaxKeys（REDIS_SCAN_MAX_KEYS），
+	// 并在 SCAN 循环里生效，不是扫满再切。
 	limit := req.RowLimit
 	if limit <= 0 || limit > s.MaxKeys {
 		limit = s.MaxKeys
 	}
 
-	keys, truncated, err := s.Client.Scan(ctx, pattern)
+	keys, truncated, err := s.Client.ScanLimit(ctx, pattern, limit)
 	if err != nil {
 		return nil, err
 	}

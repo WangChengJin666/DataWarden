@@ -498,6 +498,9 @@ export default function QueryPage() {
   // 候选 db：后端探测实例（CONFIG 给出的范围 ∪ 当前非空的 db）并按授权过滤。
   // 只是辅助选择——CONFIG 被禁时只有非空 db、没有授权时为空，都可以手填。
   const [redisDbOptions, setRedisDbOptions] = useState<{ value: string; label: string }[]>([])
+  // Redis 模糊查询单次最多返回多少 key（后端 REDIS_SCAN_MAX_KEYS，随候选 db 一起返回）。
+  // 拿到前用后端默认值 200，避免首屏把输入框上限算成 0。
+  const [redisScanMaxKeys, setRedisScanMaxKeys] = useState(200)
   const [redisResult, setRedisResult] = useState<RedisQueryResult | null>(null)
   // Redis 值详情弹窗：集合（list/set/zset）与二进制（bitmap/HLL）共用，
   // 存被点开的那一条，null 表示关闭
@@ -685,8 +688,9 @@ export default function QueryPage() {
   const loadRedisDatabases = async (ds: DatasourceBrief) => {
     const seq = ++redisDbReqSeq.current
     try {
-      const { items, nonEmpty } = await listDatabasesWithMeta(ds.id)
+      const { items, nonEmpty, scanMaxKeys } = await listDatabasesWithMeta(ds.id)
       if (seq !== redisDbReqSeq.current) return
+      if (scanMaxKeys > 0) setRedisScanMaxKeys(scanMaxKeys)
       setRedisDbOptions(
         items.map((d) =>
           nonEmpty.includes(d) ? { value: d, label: `db ${d}（有数据）` } : { value: d, label: `db ${d}` },
@@ -1600,6 +1604,23 @@ export default function QueryPage() {
               <Text type="secondary" style={{ fontSize: 12 }}>
                 要查的 db 号，可从列表选（「有数据」= 当前有 key），也可以直接填。授权按数据源批，
                 整源授权下所有 db 都能查；若只批了某个 db，换到别的 db 会被拒绝。
+              </Text>
+            </Space>
+            {/* Redis 的「行」是 key 的条数：模糊查询（SCAN）最多返回这么多 key，精确 key 恒为 1 条
+                （集合内的元素数另有限制，不归这个输入框管）。上限是服务端 REDIS_SCAN_MAX_KEYS，
+                超出会被后端夹回去——输入框先按真实上限封顶，免得填了 1000 却只拿到 200 以为是 bug。 */}
+            <Space size="middle" style={{ marginBottom: 12 }} align="start">
+              <InputNumber
+                min={1}
+                max={Math.min(QUERY_MAX_ROWS, redisScanMaxKeys)}
+                value={Math.min(rowLimit, redisScanMaxKeys)}
+                onChange={(v) => setRowLimit(v ?? 100)}
+                addonBefore="限"
+                addonAfter="行"
+                style={{ width: 170 }}
+              />
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                模糊查询最多返回这么多 key（服务端上限 {redisScanMaxKeys}），结果超出时卡片上标「结果已截断」。
               </Text>
             </Space>
             <Tabs

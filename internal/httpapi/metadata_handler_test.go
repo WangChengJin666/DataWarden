@@ -587,8 +587,9 @@ func redisMetadataHandler(lister *stubDBLister, enf querysvcEnforcer, factoryErr
 }
 
 type dbListResp struct {
-	Items    []string `json:"items"`
-	NonEmpty []string `json:"non_empty"`
+	Items       []string `json:"items"`
+	NonEmpty    []string `json:"non_empty"`
+	ScanMaxKeys int      `json:"scan_max_keys"`
 }
 
 func getRedisDatabases(t *testing.T, h *MetadataHandler) (int, dbListResp) {
@@ -611,7 +612,7 @@ func getRedisDatabases(t *testing.T, h *MetadataHandler) (int, dbListResp) {
 // 用 16 个 db 是为了验证数值排序："10" 必须排在 "2" 之后，字符串排序会反过来。
 func TestMetadata_ListDatabases_RedisListsDbNumbers(t *testing.T) {
 	h, gotDBs := redisMetadataHandler(&stubDBLister{info: &redisq.DBInfo{
-		Count: 16, NonEmpty: []int{0, 3, 10},
+		Count: 16, NonEmpty: []int{0, 3, 10}, ScanMaxKeys: 200,
 	}}, allowAll{}, nil)
 
 	code, resp := getRedisDatabases(t, h)
@@ -626,6 +627,9 @@ func TestMetadata_ListDatabases_RedisListsDbNumbers(t *testing.T) {
 	}
 	if strings.Join(resp.NonEmpty, ",") != "0,3,10" {
 		t.Errorf("non_empty = %v, want [0 3 10]", resp.NonEmpty)
+	}
+	if resp.ScanMaxKeys != 200 {
+		t.Errorf("scan_max_keys = %d, want 200（前端据此给「限 N 行」设上限）", resp.ScanMaxKeys)
 	}
 	// INFO / CONFIG 是实例级命令，用 db 0 的连接即可（也正好命中默认连接的缓存）
 	if len(*gotDBs) != 1 || (*gotDBs)[0] != 0 {

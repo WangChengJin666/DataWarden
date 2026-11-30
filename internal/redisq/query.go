@@ -158,11 +158,22 @@ func (c *Client) Fetch(ctx context.Context, key string) (*KeyValue, error) {
 	return kv, nil
 }
 
-// Scan 用 SCAN 游标模糊匹配 key，达到上限即截断。
+// Scan 用 SCAN 游标模糊匹配 key，达到 maxKeys 即截断。
 // 绝不使用 KEYS 命令。
-func (c *Client) Scan(ctx context.Context, pattern string) (keys []string, truncated bool, err error) {
+func (c *Client) Scan(ctx context.Context, pattern string) ([]string, bool, error) {
+	return c.ScanLimit(ctx, pattern, c.maxKeys)
+}
+
+// ScanLimit 同 Scan，但按调用方给的 limit 截断（仍不超过 maxKeys）。
+//
+// limit 在扫描循环里生效，而不是先扫满 maxKeys 再切：用户只要 20 个 key 时，
+// 没必要把 200 个都扫出来。limit <= 0 按 maxKeys。
+func (c *Client) ScanLimit(ctx context.Context, pattern string, limit int) (keys []string, truncated bool, err error) {
 	if err := ValidatePattern(pattern); err != nil {
 		return nil, false, err
+	}
+	if limit <= 0 || limit > c.maxKeys {
+		limit = c.maxKeys
 	}
 
 	var cursor uint64
@@ -172,7 +183,7 @@ func (c *Client) Scan(ctx context.Context, pattern string) (keys []string, trunc
 			return nil, false, fmt.Errorf("scan %s: %w", pattern, err)
 		}
 		for _, k := range batch {
-			if len(keys) >= c.maxKeys {
+			if len(keys) >= limit {
 				return keys, true, nil
 			}
 			keys = append(keys, k)

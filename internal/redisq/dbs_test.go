@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/opensourceprj/datawarden/internal/testutil"
 )
 
 // parseKeyspaceDBs 只认 `db<N>:` 开头的行，且升序去重。
@@ -97,6 +99,13 @@ func TestClient_ListDBs_Integration(t *testing.T) {
 	}
 	t.Logf("db info: count=%d nonEmpty=%v cluster=%v configDenied=%v",
 		info.Count, info.NonEmpty, info.Cluster, info.ConfigDenied)
+	if info.ScanMaxKeys != 10 {
+		t.Errorf("ScanMaxKeys = %d, want 10（NewClient 的 maxKeys）", info.ScanMaxKeys)
+	}
+	svc := NewQueryService(c, 0)
+	if got, _ := svc.ListDBs(ctx); got == nil || got.ScanMaxKeys != 200 {
+		t.Errorf("QueryService.ListDBs 的 ScanMaxKeys 应取服务层的 MaxKeys（默认 200），实际 %+v", got)
+	}
 
 	// CONFIG 可用时，SELECT 探测必须给出同一个数量：CONFIG 被禁的实例就靠它兜底
 	if !info.ConfigDenied && !info.Cluster {
@@ -155,5 +164,59 @@ func TestProbeDBCount(t *testing.T) {
 	available = 1 << 30
 	if got := probeDBCount(context.Background(), opts, nil); got != probeMaxCount {
 		t.Errorf("probeDBCount(超大实例) = %d, want %d", got, probeMaxCount)
+	}
+}
+
+// ScanLimit 按调用方的 limit 截断，且不超过 maxKeys；Query 的 RowLimit 走的就是它。
+// 对真实实例播种 dwtest: 前缀的 key，用完由 testutil 清理。
+func TestScanLimit_Integration(t *testing.T) {
+	addr := testutil.RedisAddr(t)
+	testutil.CleanTestKeys(t, addr)
+	t.Cleanup(func() { testutil.CleanTestKeys(t, addr) })
+	ctx := context.Background()
+	c, err := NewClient(addr, "", testutil.RedisPassword(), testutil.RedisDB(t), 4)
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer c.Close()
+	svc := NewQueryService(c, 4)
+	for i := 1; i <= 3; i++ {
+		if err := c.SetRaw(ctx, testutil.TestKeyPrefix+"lim:"+strconv.Itoa(i), "v", 0); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	pattern := testutil.TestKeyPrefix + "lim:*"
+
+	cases := []struct {
+		name     string
+		limit    int
+		wantKeys int
+		wantTrun bool
+	}{
+		{"只要 1 个", 1, 1, true},
+		{"恰好全量", 3, 3, false},
+		{"超过实际数量", 10, 3, false},
+		{"0 按服务端上限", 0, 3, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := svc.Query(ctx, QueryRequest{Pattern: pattern, RowLimit: tc.limit})
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			if len(res.Items) != tc.wantKeys || res.Truncated != tc.wantTrun {
+				t.Errorf("RowLimit=%d → %d keys truncated=%v, want %d/%v", tc.limit, len(res.Items), res.Truncated, tc.wantKeys, tc.wantTrun)
+			}
+		})
+	}
+
+	// 直接调 ScanLimit：limit 超过 maxKeys（4）时按 maxKeys 截断
+	keys, truncated, err := c.ScanLimit(ctx, pattern, 5000)
+	if err != nil || len(keys) != 3 || truncated {
+		t.Errorf("ScanLimit(5000) = %d keys truncated=%v err=%v，应不超过实际 3 个且不截断", len(keys), truncated, err)
+	}
+	// limit 小于匹配数时在扫描循环里就停：只要 1 个
+	if keys, truncated, _ = c.ScanLimit(ctx, pattern, 1); len(keys) != 1 || !truncated {
+		t.Errorf("ScanLimit(1) = %d keys truncated=%v", len(keys), truncated)
 	}
 }

@@ -140,7 +140,9 @@ docs/superpowers/         # plans / specs，内部设计资料
   按授权过滤会让旧口径 `ds:<id>:0:*` 的人只看到 db 0、未授权的申请人永远为空。闸门在查询 / 导出 / 提交时）。
   数据来自 `redisq.Client.ListDBs`：`INFO server`（cluster → 只有 db 0）、`INFO keyspace`（非空 db）、
   `CONFIG GET databases`（数量；被 ACL / rename-command 禁掉时改用 `probeDBCount` 逐 db `SELECT` 探测，
-  上限 256）。前端做 AutoComplete（可选可填）是因为探测有上限。
+  上限 256）。响应还带 `scan_max_keys`（REDIS_SCAN_MAX_KEYS）：Redis 的「限 N 行」= 模糊查询最多返回的
+  key 数，前端输入框按它封顶；精确 key 恒为 1 条。`Client.ScanLimit` 让 limit 在 SCAN 循环里生效，
+  不是扫满再切。前端做 AutoComplete（可选可填）是因为探测有上限。
   redisq 包里**不能出现名为 `Keys` 的方法调用**（`safety_test` 按方法名扫，解析 keyspace 用字符串处理）。
 - **Redis 前缀授权向下覆盖**：对目标 key 逐级向上生成候选，任一命中即放行；`redisq/safety_test.go`
   通过解析源码强制"不使用 `KEYS`"，有人写了会直接测试失败。
