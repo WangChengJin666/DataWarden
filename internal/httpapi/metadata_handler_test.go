@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/authz"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/redisq"
 )
 
 // --- 测试替身 ---
@@ -541,5 +543,203 @@ func TestMetadata_UnknownDatasourceIs404(t *testing.T) {
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/999/databases", nil))
 	if w.Code != http.StatusNotFound {
 		t.Errorf("status = %d, want 404, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// stubDBLister 是 Redis 目标的替身：既能当 Queryer，也能给出固定的 db 探测结果。
+type stubDBLister struct {
+	info   *redisq.DBInfo
+	err    error
+	called int
+}
+
+func (s *stubDBLister) Query(context.Context, redisq.QueryRequest) (*redisq.QueryResponse, error) {
+	return nil, errors.New("not used")
+}
+
+func (s *stubDBLister) ListDBs(context.Context) (*redisq.DBInfo, error) {
+	s.called++
+	return s.info, s.err
+}
+
+// redisMetadataHandler 装配 Redis 数据源（id=2）的元数据链路：
+// Adapter 工厂一被调用就失败（Redis 列 db 不该走它）。
+func redisMetadataHandler(lister *stubDBLister, enf querysvcEnforcer, factoryErr error) (*MetadataHandler, *[]int) {
+	gotDBs := &[]int{}
+	h := &MetadataHandler{
+		Store:    seedDS(),
+		Enforcer: enf,
+		Factory: func(id int64) (adapter.Adapter, error) {
+			return nil, errors.New("adapter factory must not be called for redis")
+		},
+	}
+	if factoryErr == nil && lister != nil {
+		h.RedisFactory = func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
+			*gotDBs = append(*gotDBs, db)
+			return &RedisTarget{Query: lister, Database: db}, nil
+		}
+	} else if factoryErr != nil {
+		h.RedisFactory = func(context.Context, int64, int) (*RedisTarget, error) {
+			return nil, factoryErr
+		}
+	}
+	return h, gotDBs
+}
+
+type dbListResp struct {
+	Items    []string `json:"items"`
+	NonEmpty []string `json:"non_empty"`
+}
+
+func getRedisDatabases(t *testing.T, h *MetadataHandler) (int, dbListResp) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	newMetadataRouter(t, h).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/2/databases", nil))
+	var resp dbListResp
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if resp.Items == nil {
+		resp.Items = []string{}
+	}
+	if resp.NonEmpty == nil {
+		resp.NonEmpty = []string{}
+	}
+	return w.Code, resp
+}
+
+// Redis 数据源列出的是 db 号：CONFIG 给出的 0..N-1 全列，非空的单独标出。
+//
+// 用 16 个 db 是为了验证数值排序："10" 必须排在 "2" 之后，字符串排序会反过来。
+func TestMetadata_ListDatabases_RedisListsDbNumbers(t *testing.T) {
+	h, gotDBs := redisMetadataHandler(&stubDBLister{info: &redisq.DBInfo{
+		Count: 16, NonEmpty: []int{0, 3, 10},
+	}}, allowAll{}, nil)
+
+	code, resp := getRedisDatabases(t, h)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	if len(resp.Items) != 16 || resp.Items[0] != "0" || resp.Items[15] != "15" {
+		t.Fatalf("items = %v, want 0..15", resp.Items)
+	}
+	if strings.Join(resp.Items[2:11], ",") != "2,3,4,5,6,7,8,9,10" {
+		t.Errorf("db 号必须按数值排序，实际 %v", resp.Items)
+	}
+	if strings.Join(resp.NonEmpty, ",") != "0,3,10" {
+		t.Errorf("non_empty = %v, want [0 3 10]", resp.NonEmpty)
+	}
+	// INFO / CONFIG 是实例级命令，用 db 0 的连接即可（也正好命中默认连接的缓存）
+	if len(*gotDBs) != 1 || (*gotDBs)[0] != 0 {
+		t.Errorf("工厂应以 db 0 被调用一次，实际 %v", *gotDBs)
+	}
+}
+
+// 逐 db 过滤：只批了 db 3 的人只看得到 3，非空标记也不能泄露别的 db 有数据。
+func TestMetadata_ListDatabases_RedisFiltersByDbGrant(t *testing.T) {
+	h, _ := redisMetadataHandler(&stubDBLister{info: &redisq.DBInfo{
+		Count: 16, NonEmpty: []int{0, 3},
+	}}, partialAuthz{allowObj: "ds:2:3:*"}, nil)
+
+	code, resp := getRedisDatabases(t, h)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	if strings.Join(resp.Items, ",") != "3" || strings.Join(resp.NonEmpty, ",") != "3" {
+		t.Fatalf("只批 db 3 时 items/non_empty = %v/%v", resp.Items, resp.NonEmpty)
+	}
+
+	// 整源授权 ds:<id>:*:* 经 keyMatch 命中每个 db 的库级判定，应全量可见。
+	// 用**真实 Casbin**验证：靠的是 keyMatch，不是 handler 里的特判。
+	// 顺带验证存量库级写法 "3:*" 对 Redis 就是 db 级。
+	for _, c := range []struct {
+		scope string
+		want  string
+	}{
+		{authz.ScopeAllDatabases, "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"},
+		{"3:*", "3"},
+	} {
+		enforcer, err := authz.NewEnforcer()
+		if err != nil {
+			t.Fatalf("new enforcer: %v", err)
+		}
+		if err := enforcer.SyncGrants([]authz.GrantPolicy{
+			{UserID: 1, DatasourceID: 2, Scope: c.scope, Action: "read"},
+		}); err != nil {
+			t.Fatalf("sync grants: %v", err)
+		}
+		h.Enforcer = enforcer
+		if _, resp = getRedisDatabases(t, h); strings.Join(resp.Items, ",") != c.want {
+			t.Errorf("scope %q 应看到 [%s]，实际 %v", c.scope, c.want, resp.Items)
+		}
+	}
+}
+
+// CONFIG 被禁（ACL / 托管服务）时只有非空 db 能列出来：空库无法区分，不编造。
+func TestMetadata_ListDatabases_RedisConfigDeniedListsNonEmptyOnly(t *testing.T) {
+	h, _ := redisMetadataHandler(&stubDBLister{info: &redisq.DBInfo{
+		ConfigDenied: true, NonEmpty: []int{2, 37},
+	}}, allowAll{}, nil)
+
+	code, resp := getRedisDatabases(t, h)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	if strings.Join(resp.Items, ",") != "2,37" || strings.Join(resp.NonEmpty, ",") != "2,37" {
+		t.Fatalf("CONFIG 不可用时 items/non_empty = %v/%v, want [2 37]", resp.Items, resp.NonEmpty)
+	}
+}
+
+// 集群实例只有 db 0。
+func TestMetadata_ListDatabases_RedisClusterOnlyDbZero(t *testing.T) {
+	h, _ := redisMetadataHandler(&stubDBLister{info: &redisq.DBInfo{
+		Cluster: true, Count: 1, NonEmpty: []int{0},
+	}}, allowAll{}, nil)
+
+	code, resp := getRedisDatabases(t, h)
+	if code != http.StatusOK || strings.Join(resp.Items, ",") != "0" {
+		t.Fatalf("status = %d, items = %v, want [0]", code, resp.Items)
+	}
+}
+
+// 没装配 / 工厂失败 / 探测失败 / 工厂返回的 Queryer 不能列 db：
+// 都是故障，必须报错而不是空列表（空列表要能确定表达「没有」）。
+func TestMetadata_ListDatabases_RedisFailuresAreReported(t *testing.T) {
+	cases := []struct {
+		name       string
+		lister     *stubDBLister
+		factoryErr error
+		want       int
+	}{
+		{"未装配", nil, nil, http.StatusServiceUnavailable},
+		{"工厂失败", &stubDBLister{}, errors.New("dial tcp: connection refused"), http.StatusBadGateway},
+		{"探测失败", &stubDBLister{err: errors.New("NOPERM INFO")}, nil, http.StatusBadGateway},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var h *MetadataHandler
+			if c.name == "未装配" {
+				h = &MetadataHandler{Store: seedDS(), Enforcer: allowAll{}}
+			} else {
+				h, _ = redisMetadataHandler(c.lister, allowAll{}, c.factoryErr)
+			}
+			code, resp := getRedisDatabases(t, h)
+			if code != c.want {
+				t.Fatalf("status = %d, want %d", code, c.want)
+			}
+			if len(resp.Items) != 0 {
+				t.Errorf("出错时不该返回任何 db，实际 %v", resp.Items)
+			}
+		})
+	}
+
+	// 工厂返回的 Queryer 不是 QueryService（测试替身 / 装配错误）→ 503
+	h := &MetadataHandler{
+		Store: seedDS(), Enforcer: allowAll{},
+		Factory: func(int64) (adapter.Adapter, error) { return &okAdapter{}, nil },
+		RedisFactory: func(context.Context, int64, int) (*RedisTarget, error) {
+			return &RedisTarget{Query: &stubRedisQueryer{}}, nil
+		},
+	}
+	if code, _ := getRedisDatabases(t, h); code != http.StatusServiceUnavailable {
+		t.Errorf("Queryer 不能列 db 时 status = %d, want 503", code)
 	}
 }

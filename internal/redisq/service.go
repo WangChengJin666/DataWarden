@@ -2,6 +2,7 @@ package redisq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -72,6 +73,14 @@ func NewQueryService(c *Client, maxKeys int) *QueryService {
 		maxKeys = 200
 	}
 	return &QueryService{Client: c, MaxKeys: maxKeys}
+}
+
+// ListDBs 探测实例的 db 情况（见 Client.ListDBs），HTTP 层经 RedisTarget.Query 调用。
+func (s *QueryService) ListDBs(ctx context.Context) (*DBInfo, error) {
+	if s == nil || s.Client == nil {
+		return nil, errors.New("redis client not configured")
+	}
+	return s.Client.ListDBs(ctx)
 }
 
 // Query 执行查询。精确与模糊二选一，都填或都不填都报错。

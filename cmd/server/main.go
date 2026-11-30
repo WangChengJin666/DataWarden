@@ -180,6 +180,8 @@ func main() {
 			Store:    metadataStore{ds: dsStore, grants: grantStore},
 			Factory:  makeAdapterFactory(ctx, dsStore),
 			Enforcer: enforcer,
+			// Redis 不走 Adapter：列 db 号要直接连实例跑 INFO / CONFIG
+			RedisFactory: makeRedisTargetFactory(ctx, dsStore, cfg),
 		},
 		Group: &httpapi.GroupHandler{Store: groupStore},
 		// 「修改自己的密码」对所有角色开放。不传 OnPasswordChange：

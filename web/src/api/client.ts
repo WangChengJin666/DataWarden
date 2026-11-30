@@ -239,6 +239,22 @@ export async function listDatabases(datasourceId: number): Promise<string[]> {
   return data.items ?? []
 }
 
+/**
+ * 同 listDatabases，但带回 nonEmpty（仅 Redis 数据源有：当前有 key 的 db 号）。
+ *
+ * Redis 的「库」是 db 号：后端探测实例（CONFIG 给出的范围 ∪ 非空 db）并按授权过滤。
+ * CONFIG 被禁时只返回非空 db；空库无法区分「存在但空」和「不存在」，
+ * 所以前端只能拿它做候选，不能据此拒绝手填。
+ */
+export async function listDatabasesWithMeta(
+  datasourceId: number,
+): Promise<{ items: string[]; nonEmpty: string[] }> {
+  const { data } = await http.get<{ items: string[]; non_empty?: string[] }>(
+    `/datasources/${datasourceId}/databases`,
+  )
+  return { items: data.items ?? [], nonEmpty: data.non_empty ?? [] }
+}
+
 /** 列出指定库下当前用户可见的表 / 集合。 */
 export async function listTables(datasourceId: number, db: string): Promise<string[]> {
   const { data } = await http.get<{ items: string[] }>(

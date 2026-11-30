@@ -135,6 +135,13 @@ docs/superpowers/         # plans / specs，内部设计资料
   工单的 `database`（字符串，提交时校验非负整数）。`RedisTargetFactory(ctx, id, db)`，
   连接缓存 key 是 `(数据源, db)`（一个 client `SELECT` 后固定在一个 db，按 id 缓存会串库）。
   鉴权对象 `ds:<id>:<db>:<key>` 的 db 段必须用请求里的 db，不能用别的值回落。
+- **Redis 的 db 候选列表**：`GET /datasources/:id/databases` 对 Redis 返回 db 号字符串
+  （`"0"` / `"1"`…，按数值排序）加 `non_empty`，**逐 db 按 `ds:<id>:<db>:*` 过滤**，不走 Adapter。
+  数据来自 `redisq.Client.ListDBs`：`INFO server`（cluster → 只有 db 0）、`INFO keyspace`（非空 db）、
+  `CONFIG GET databases`（数量；被 ACL / rename-command 禁掉时 `ConfigDenied`，此时只列非空 db）。
+  **空库无法区分「存在但空」和「不存在」**，所以前端只能是 AutoComplete（可选可填），不能做成纯下拉。
+  工单提交页申请人往往还没授权，候选为空是常态。redisq 包里**不能出现名为 `Keys` 的方法调用**
+  （`safety_test` 按方法名扫，解析 keyspace 用字符串处理）。
 - **Redis 前缀授权向下覆盖**：对目标 key 逐级向上生成候选，任一命中即放行；`redisq/safety_test.go`
   通过解析源码强制"不使用 `KEYS`"，有人写了会直接测试失败。
 - **MongoDB 用白名单而非黑名单**校验命令，`$out`/`$merge` 在解析阶段拒绝。

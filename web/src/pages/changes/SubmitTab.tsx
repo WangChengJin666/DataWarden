@@ -3,7 +3,7 @@ import { Alert, AutoComplete, Button, Form, Input, message, Select, Space, Tag }
 import { EditorView } from '@codemirror/view'
 import { sql } from '@codemirror/lang-sql'
 import CodeMirror from '@uiw/react-codemirror'
-import { createChangeTicket, listDatabases, listMyDatasources } from '@/api/client'
+import { createChangeTicket, listDatabasesWithMeta, listMyDatasources } from '@/api/client'
 import type { DatasourceBrief, DatasourceType } from '@/api/types'
 import { splitStatements } from '@/sql/parse'
 import type { SqlDialect } from '@/sql/parse'
@@ -31,7 +31,7 @@ interface SubmitProps {
 export default function SubmitTab({ onSubmitted }: SubmitProps) {
   const [form] = Form.useForm()
   const [datasources, setDatasources] = useState<DatasourceBrief[]>([])
-  const [dbOptions, setDbOptions] = useState<string[]>([])
+  const [dbOptions, setDbOptions] = useState<{ value: string; label: string }[]>([])
   const [submitting, setSubmitting] = useState(false)
 
   const sqlText: string = Form.useWatch('sql_text', form) ?? ''
@@ -65,18 +65,22 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
   }, [])
 
   const loadDatabases = async (id: number) => {
-    // Redis 的目标库是 db 号，数据源不绑定 db：没有库列表可拉，给个默认值 0，
-    // 用户按需改成别的 db。
+    // Redis 的目标库是 db 号，数据源不绑定 db：默认值 0，用户按需改成别的 db。
     const isRedis = datasources.find((d) => d.id === id)?.type === 'redis'
     form.setFieldValue('database', isRedis ? '0' : undefined)
-    if (isRedis) {
-      setDbOptions([])
-      return
-    }
     try {
-      setDbOptions(await listDatabases(id))
+      const { items, nonEmpty } = await listDatabasesWithMeta(id)
+      // Redis 的候选是探测出的 db 号（按授权过滤），非空的标一下；
+      // 申请人往往还没有该数据源的授权，候选为空是常态，手填即可。
+      setDbOptions(
+        isRedis
+          ? items.map((d) =>
+              nonEmpty.includes(d) ? { value: d, label: `db ${d}（有数据）` } : { value: d, label: `db ${d}` },
+            )
+          : items.map((d) => ({ value: d, label: d })),
+      )
     } catch {
-      // 库列表拉不到不影响手填：目标库允许直接输入
+      // 列表拉不到不影响手填：目标库 / db 号允许直接输入
       setDbOptions([])
     }
   }
@@ -153,8 +157,8 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
           style={{ width: 280 }}
         >
           <AutoComplete
-            placeholder={dsType === 'redis' ? '例如 0' : '选择或直接输入'}
-            options={dbOptions.map((d) => ({ value: d }))}
+            placeholder={dsType === 'redis' ? 'db 号，例如 0；可从列表选' : '选择或直接输入'}
+            options={dbOptions}
             filterOption={(input, opt) => String(opt?.value ?? '').includes(input)}
           />
         </Form.Item>

@@ -57,7 +57,7 @@ export const TARGET_HINT: Record<DatasourceType, string> = {
   mysql: 'MySQL 填库名；SQL 里的表名可直接写裸表名。',
   postgresql: 'PostgreSQL 填 schema（如 public）；SQL 里的表名请自行带上前缀。',
   mongodb: 'MongoDB 填库名。命令形如 db.users.updateOne({"_id": ...}, {"$set": {...}})。',
-  redis: '填要变更的 Redis db 号（非负整数，默认 0）。数据源不绑定 db，一张工单只落在这一个 db 上。变更命令写 SET / HSET / DEL 等，一行一条。',
+  redis: '填要变更的 Redis db 号（非负整数，默认 0），可从列表选。数据源不绑定 db，一张工单只落在这一个 db 上。变更命令写 SET / HSET / DEL 等，一行一条。',
 }
 
 // 一张工单最多包含的语句数（与后端 maxChangeBatch 一致）。

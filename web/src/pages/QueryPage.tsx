@@ -38,6 +38,7 @@ import {
   getCurrentUser,
   getSchema,
   listDatabases,
+  listDatabasesWithMeta,
   listMyDatasources,
   listTables,
   saveBlob,
@@ -103,6 +104,15 @@ function validateRedisInput(mode: 'exact' | 'scan', raw: string): string | null 
     }
   }
   return null
+}
+
+/**
+ * 解析 Redis db 号的输入：只接受非负整数的十进制写法，其余返回 null。
+ * 与后端 normalizeTicketRedisDB 同口径——候选下拉可选可填，手填的内容在这里统一判定。
+ */
+export function parseRedisDB(raw: string): number | null {
+  const s = raw.trim()
+  return /^\d+$/.test(s) ? Number(s) : null
 }
 
 /**
@@ -482,8 +492,12 @@ export default function QueryPage() {
   const [redisMode, setRedisMode] = useState<'exact' | 'scan'>('exact')
   const [redisKey, setRedisKey] = useState('')
   // Redis 的 db 号：数据源不绑定 db（一个数据源覆盖整个实例），查询时自己选。
-  // 不传按 0，这里显式给出默认值，让用户一眼看到当前查的是哪个 db。
-  const [redisDB, setRedisDB] = useState(0)
+  // 存字符串而不是数字：候选下拉可选可填，用户敲到一半的 "1a" 也要能原样显示，
+  // 提交前再统一解析（parseRedisDB）。不传按 0，默认值让用户一眼看到当前查的是哪个 db。
+  const [redisDB, setRedisDB] = useState('0')
+  // 候选 db：后端探测实例（CONFIG 给出的范围 ∪ 当前非空的 db）并按授权过滤。
+  // 只是辅助选择——CONFIG 被禁时只有非空 db、没有授权时为空，都可以手填。
+  const [redisDbOptions, setRedisDbOptions] = useState<{ value: string; label: string }[]>([])
   const [redisResult, setRedisResult] = useState<RedisQueryResult | null>(null)
   // Redis 值详情弹窗：集合（list/set/zset）与二进制（bitmap/HLL）共用，
   // 存被点开的那一条，null 表示关闭
@@ -605,8 +619,14 @@ export default function QueryPage() {
     setMongoFilter('{}')
     setMongoCommand('')
 
-    if (!current || current.type === 'redis') {
+    if (!current) {
       setDbOptions([])
+      return
+    }
+    if (current.type === 'redis') {
+      setDbOptions([])
+      setRedisDB('0')
+      void loadRedisDatabases(current)
       return
     }
     void loadDatabases(current)
@@ -655,6 +675,25 @@ export default function QueryPage() {
       setDbError((e as Error).message)
     } finally {
       if (seq === dbReqSeq.current) setDbLoading(false)
+    }
+  }
+
+  // Redis 的候选 db 号。与 loadDatabases 的区别：拉不到**不报错**——
+  // 它只是辅助，手填永远可用；CONFIG 被禁、没有授权、实例连不上都会到这里，
+  // 弹一个红条反而会把人引向「是不是没权限」。同样用自增序号丢弃过期响应。
+  const redisDbReqSeq = useRef(0)
+  const loadRedisDatabases = async (ds: DatasourceBrief) => {
+    const seq = ++redisDbReqSeq.current
+    try {
+      const { items, nonEmpty } = await listDatabasesWithMeta(ds.id)
+      if (seq !== redisDbReqSeq.current) return
+      setRedisDbOptions(
+        items.map((d) =>
+          nonEmpty.includes(d) ? { value: d, label: `db ${d}（有数据）` } : { value: d, label: `db ${d}` },
+        ),
+      )
+    } catch {
+      if (seq === redisDbReqSeq.current) setRedisDbOptions([])
     }
   }
 
@@ -792,9 +831,9 @@ export default function QueryPage() {
         message.warning(redisError)
         return
       }
-      // min={0} 只在失焦时收拢，输入过程中仍可能是负数，提交前再挡一次
-      if (redisDB < 0) {
-        message.warning('db 号不能是负数')
+      // 下拉可选可填：手填的内容提交前再统一校验（与后端 normalizeTicketRedisDB 同口径）
+      if (parseRedisDB(redisDB) === null) {
+        message.warning('db 号必须是非负整数，例如 0')
         return
       }
     }
@@ -809,7 +848,12 @@ export default function QueryPage() {
         // 带上限：与导出用同一个「限 N 行」，页面上看到多少个 key、
         // 导出就是多少个（后端 Redis 服务另有扫描上限，超出会被截断）。
         // db 号随请求走：后端按它 SELECT 并拼鉴权对象，不看数据源配置。
-        const base = { datasource_id: datasourceId, db: redisDB, row_limit: queryRowLimit }
+        // 到这里已过 parseRedisDB 校验，?? 0 只为类型收窄。
+        const base = {
+          datasource_id: datasourceId,
+          db: parseRedisDB(redisDB) ?? 0,
+          row_limit: queryRowLimit,
+        }
         const payload =
           redisMode === 'exact'
             ? { ...base, key: redisKey.trim() }
@@ -913,16 +957,23 @@ export default function QueryPage() {
         message.warning(redisError)
         return
       }
-      // min={0} 只在失焦时收拢，输入过程中仍可能是负数，提交前再挡一次
-      if (redisDB < 0) {
-        message.warning('db 号不能是负数')
+      // 与 run() 共用同一份校验：手填的 db 号提交前统一解析
+      const dbNo = parseRedisDB(redisDB)
+      if (dbNo === null) {
+        message.warning('db 号必须是非负整数，例如 0')
         return
       }
       const subject = redisKey.trim()
       // 文件名带上 db 号与 key / 模式本身，模式里的 * 会被后端清洗成下划线。
       // 不带 db 的话，同一个 key 在两个 db 各导一次，两个文件名一样分不清。
-      const filename = `${current?.name ?? 'redis'}_db${redisDB}_${subject}`
-      const redisBase = { datasource_id: datasourceId, type: 'redis' as const, db: redisDB, row_limit: rowLimit, filename }
+      const filename = `${current?.name ?? 'redis'}_db${dbNo}_${subject}`
+      const redisBase = {
+        datasource_id: datasourceId,
+        type: 'redis' as const,
+        db: dbNo,
+        row_limit: rowLimit,
+        filename,
+      }
       payload = redisMode === 'exact' ? { ...redisBase, key: subject } : { ...redisBase, pattern: subject }
     } else if (isMongo) {
       if (!database.trim()) {
@@ -1522,26 +1573,27 @@ export default function QueryPage() {
         ) : isRedis ? (
           <Card size="small" type="inner" title="Redis 查询">
             {/* db 号在数据源里不配置：一个 Redis 数据源覆盖整个实例，查询时自己选。
-                不做成 0–15 的下拉：databases 数量可配置，写死上限会误拒合法的 db。 */}
+                候选来自后端探测（CONFIG 给出的范围 ∪ 非空 db，按授权过滤），
+                可选可填：不写死 0–15，CONFIG 被禁 / 没授权时候选为空也能手填。 */}
             <Space size="middle" style={{ marginBottom: 12 }} align="start">
-              <InputNumber
-                min={0}
-                precision={0}
+              <AutoComplete
                 value={redisDB}
                 onChange={(v) => {
-                  setRedisDB(v ?? 0)
+                  setRedisDB(String(v ?? ''))
                   // 结果卡片与导出都对应「查询那一刻」的 db。改了 db 旧结果就不再可信，
                   // 导出按钮挂在结果卡片上，带着旧 db 的标签去导新 db 的数据会误导人，
                   // 所以直接清掉旧结果，让用户按新 db 重新查。
                   setRedisResult(null)
                   setRedisDetail(null)
                 }}
-                addonBefore="db"
-                style={{ width: 160 }}
+                options={redisDbOptions}
+                filterOption={(input, opt) => String(opt?.value ?? '').startsWith(input.trim())}
+                placeholder="db 号，例如 0"
+                style={{ width: 220 }}
               />
               <Text type="secondary" style={{ fontSize: 12 }}>
-                要查的 db 号。授权按数据源批，整源授权下所有 db 都能查；
-                若只批了某个 db，换到别的 db 会被拒绝。
+                要查的 db 号，可从列表选（「有数据」= 当前有 key），也可以直接填。授权按数据源批，
+                整源授权下所有 db 都能查；若只批了某个 db，换到别的 db 会被拒绝。
               </Text>
             </Space>
             <Tabs

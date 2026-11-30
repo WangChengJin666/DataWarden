@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -12,7 +13,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/redisq"
 )
+
+// errRedisNotConfigured：没装配 Redis 连接工厂，或工厂返回的 Queryer 不能列 db。
+// 调用方回 503 而不是空列表（见 ListDatabases 的注释：空列表必须能确定表达「没有」）。
+var errRedisNotConfigured = errors.New("redis metadata not configured")
 
 // MetadataHandler 暴露库 / 表 / 字段元数据，供查询页做下拉与编辑器补全。
 //
@@ -28,6 +34,15 @@ type MetadataHandler struct {
 	// Enforcer 用于过滤：只返回当前用户有读权限的库表。
 	// 为 nil 时不作过滤（仅用于测试）。
 	Enforcer querysvcEnforcer
+	// RedisFactory 按「数据源 + db 号」构造 Redis 目标；只给 Redis 数据源列 db 号用。
+	// Redis 不走 Adapter.Factory，所以单独注入。
+	RedisFactory RedisTargetFactory
+}
+
+// redisDBLister 是 Redis 目标列出 db 的最小接口，便于在测试里注入替身。
+// 生产环境由 *redisq.QueryService 实现。
+type redisDBLister interface {
+	ListDBs(ctx context.Context) (*redisq.DBInfo, error)
 }
 
 // querysvcEnforcer 是权限判定的最小接口，避免此处依赖整个 querysvc 包的类型。
@@ -47,6 +62,9 @@ const catalogTimeout = 8 * time.Second
 // dba / superadmin 命中内置策略 ds:*:*:*，因此这里对他们是全量放行。
 // 这不是特例分支：放行范围完全由 Casbin 策略表决定，
 // 加角色分支反而会出现「策略说能、代码说不」的第二套事实。
+//
+// Redis 数据源返回的是 db 号（"0" / "1" …），候选来自实例探测
+// （见 redisq.DBInfo），同样逐个按 ds:<id>:<db>:* 过滤；响应多一个 non_empty。
 func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	if h.Factory == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "metadata not configured"})
@@ -73,8 +91,19 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	// 一旦把权限失败也变成空列表，这两种情况就再也分不开——
 	// 用户看到空下拉时无从判断是没授权、账号权限被回收，
 	// 还是配置写错了。让它在出错时报错，是唯一能保住这个语义的做法。
-	names, err := h.databasesFor(ctx, ds, uid)
+	// Redis 没有「库」的概念，列表是 db 号（字符串），单独一条路径。
+	var names []string
+	var nonEmpty []string
+	if ds.Type == model.TypeRedis {
+		names, nonEmpty, err = h.redisDatabasesFor(ctx, ds, uid)
+	} else {
+		names, err = h.databasesFor(ctx, ds, uid)
+	}
 	if err != nil {
+		if errors.Is(err, errRedisNotConfigured) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+			return
+		}
 		auditEvent(c, uid, username, "datasource.databases", id, map[string]any{
 			"error": err.Error(),
 		})
@@ -87,7 +116,69 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	auditEvent(c, uid, username, "datasource.databases", id, map[string]any{
 		"count": len(names),
 	})
-	c.JSON(http.StatusOK, gin.H{"items": names})
+	body := gin.H{"items": names}
+	if ds.Type == model.TypeRedis {
+		// non_empty：当前有数据的 db 号（已按授权过滤），前端用来标注「有数据」。
+		body["non_empty"] = nonEmpty
+	}
+	c.JSON(http.StatusOK, body)
+}
+
+// redisDatabasesFor 列出用户在 Redis 数据源上有权访问的 db 号，以及其中非空的。
+//
+// 候选 = 0..Count-1（CONFIG 可用时）∪ 当前非空的 db，再逐个按 ds:<id>:<db>:* 过滤——
+// 与 SQL 库名同一口径：哪个 db 有数据本身就是信息，不能让只批了 db 3 的人
+// 看到全部 db。CONFIG 不可用时只有非空 db，空库列不出来（见 redisq.DBInfo）。
+//
+// 连接用 db 0：INFO / CONFIG 是实例级命令，与 SELECT 到哪个 db 无关，
+// 拿 db 0 的连接正好命中查询页默认连接的缓存。
+func (h *MetadataHandler) redisDatabasesFor(ctx context.Context, ds *model.Datasource, uid int64) ([]string, []string, error) {
+	if h.RedisFactory == nil {
+		return nil, nil, errRedisNotConfigured
+	}
+	target, err := h.RedisFactory(ctx, ds.ID, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	lister, ok := target.Query.(redisDBLister)
+	if !ok {
+		return nil, nil, errRedisNotConfigured
+	}
+	info, err := lister.ListDBs(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	candidates := map[int]bool{}
+	for n := 0; n < info.Count; n++ {
+		candidates[n] = true
+	}
+	for _, n := range info.NonEmpty {
+		candidates[n] = true
+	}
+
+	ids := make([]int, 0, len(candidates))
+	for n := range candidates {
+		ids = append(ids, n)
+	}
+	sort.Ints(ids)
+
+	items := make([]string, 0, len(ids))
+	nonEmpty := []string{}
+	for _, n := range ids {
+		s := strconv.Itoa(n)
+		if !h.allowed(uid, ds.ID, s, "*") {
+			continue
+		}
+		items = append(items, s)
+		for _, ne := range info.NonEmpty {
+			if ne == n {
+				nonEmpty = append(nonEmpty, s)
+				break
+			}
+		}
+	}
+	return items, nonEmpty, nil
 }
 
 // ListTables 列出指定库下的表 / 集合。
