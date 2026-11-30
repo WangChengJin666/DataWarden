@@ -6,7 +6,7 @@
 Go + Gin 单体后端（`cmd/server`）+ React SPA 前端（`web/`），元数据库为 PostgreSQL。
 
 当前状态：阶段一（地基 + 只读查询 + Redis 通道）已交付；阶段二的数据更新工单（审批通过自动执行、
-申请人填写回滚语句、DBA 可回滚）已交付；临时账号**尚未开始**。
+回滚语句由平台按执行前快照自动生成、DBA 可回滚）已交付；临时账号**尚未开始**。
 
 不显然的依赖：
 
@@ -207,14 +207,65 @@ docs/superpowers/         # plans / specs，内部设计资料
   （值里带 `;` 不拆），只剩注释的段落丢弃（零命中的回滚就是一条 `-- 说明`，发给 MySQL 报 1065）。
   不支持分批的 adapter（测试替身）退回整段一次 `ExecChange`。**`execSQL` 必须收到带超时的 `execCtx`**，传父 ctx 会让单条超时失效。
 - **多表 UPDATE / DELETE 可回滚（MySQL + PG）**：`plan.Joined=true` 时 `Tables` 是语句里全部表、`Modified` 是被改表下标、
-  `From` / `Where` 是**原文片段**（`clauses` 按 `maskLiterals` 等长遮罩找顶层关键字截取）。不要用 sqlparser 回写 WHERE /
+  `From` / `Where` / `OrderBy` 是**原文片段**（`clauses` 按 `maskLiterals` 等长遮罩找顶层关键字截取，`clauses.code` 用
+  `maskComments` 剥掉片段尾部的行注释——`-- x` 后的换行被 TrimSpace 吃掉会让后面拼的 LIMIT 被注释吞掉；`c.end` 以 WHERE
+  为边界只能用于 FROM 清单，`clauseSpans` 取 WHERE / ORDER BY 时要用 `endBefore`，否则片段起止同一点、静默为空）。不要用 sqlparser 回写 WHERE /
   FROM——它会丢标识符引号、把 PG 的 `#` 当注释（`#>` 会被截断）。PG 的 `UPDATE ... FROM` sqlparser 解析不了，走
-  `parsePostgresJoin` 自写解析（清单只认逗号分隔具名表 + 别名）；PG `DELETE FROM t USING u` 会被 sqlparser 误解析成
-  「从 u 里删」，`parseDelete` 按「目标是否在清单里」判别。快照 `Snapshot.Tables` 每张被改表一份
-  （`SELECT DISTINCT 别名.列... FROM <From 原文> <Where 原文>`，DISTINCT 去掉 JOIN 放大的重复行，并让 LIMIT 作用在去重后）；
-  别名限定符：PG 路径用 `RawAlias` 原文（`AS X` 与 `AS "X"` 不是一回事），sqlparser 路径按方言加引号。多表删除要求每张被删表有主键
-  （否则无法去重）。`BuildSQLRollback` 多表分支按 `Modified` 顺序逐表拼、每表前加一行 `-- 表 x（n 行）` 注释，注释与第一条语句
-  连在一起（单独成段的注释会被 `SplitSQLStatements` 丢掉，`注释;` 又会拆出空语句）。
+  `parsePostgresJoin` 自写解析（清单只认逗号分隔具名表 + 别名，`ONLY` 被 `dropOnly` 剥掉）；PG `DELETE FROM t USING u` 会被 sqlparser 误解析成
+  「从 u 里删」，`parseDelete` 按「目标是否是清单别名」判别（`findAlias` 只按别名、不回退到表名，否则
+  `DELETE FROM t USING t AS t2` 会被误判成 MySQL 形态）。sqlparser 不认目标表的修饰词：能解析时把它当**表名**、真表名当别名
+  （`stripTargetModifier`，用 `clauses.word` 从原文核实，引号包住的真表名不会被误剥）；解析失败的形态
+  （`UPDATE LOW_PRIORITY db.t`、`UPDATE ONLY public.cfg`、`DELETE FROM ONLY t`）sqlparser 直接解析失败，走
+  `withoutTargetModifiers` 切掉修饰词后重解析（**先于**自写 PG 路径：`DELETE FROM ONLY t1, t2 USING t1 JOIN t2` 的 USING 清单带 JOIN，自写路径不支持，切掉 ONLY 后 sqlparser 本来就能解析）；
+  `DELETE LOW_PRIORITY FROM t` / `DELETE FROM t USING ONLY u` 能解析（修饰词进了 targets / 被当表名），在 `parseDelete` 里按原文核实后丢掉；
+  USING 清单的 FROM 起点用 `skipModifiers` 在遮罩上定位（`USING /* x */ ONLY u` / `USING only.u` 都不能按词长切 `code()` 的返回值）。
+  **修饰词后面必须紧跟另一个标识符，且那个标识符不是子句关键字**（`startsTableRef` / `clauseWord`：set / where / order / limit / returning / on / join / as；
+  不能含 from / using，`DELETE LOW_PRIORITY QUICK IGNORE FROM quick` 要靠它们逐层剥）：`only.t` 的 `only` 是库名、`USING ONLY quick WHERE` 的 `quick` 是表名，都不是修饰词。
+  **剥修饰词一律按方言与语句**（`isModifierFor`：PG 只认 `ONLY`、MySQL 排除 ONLY；`isUpdateModifier`：UPDATE 侧 MySQL 再排除 QUICK——它只在 DELETE 里；
+  `isUsingModifier`：USING 清单只有 PG 的 ONLY，MySQL `DELETE FROM t USING quick u` 的 quick 是表名；
+  `withoutTargetModifiers` / `skipModifiers` / `stripTargetModifier` 都接收 isMod 判定函数）：`UPDATE ONLY quick u SET`（表 quick 起裸别名 u）
+  不能把 quick 剥成表 u；MySQL `UPDATE only u SET` / `USING only u` / `UPDATE QUICK t` 不能把表 only / quick 剥成别名。
+  **sqlparser 解析成功后，切过一趟的不再剥**：`withoutTargetModifiers` 切过后经 `parseChangeSQLStripped(sql, d, stripped=true)` 重解析，
+  `parseUpdate` 跳过 `stripTargetModifier`、FROM 起点不 `skipModifiers`；PG 的 `parsePGRefOpt` / `parsePGRefListOpt`（含 `parseDelete` 里的独立目标）
+  传 drop=false 不 `dropOnly`——MySQL `UPDATE IGNORE low_priority u SET` 切掉 IGNORE 后 low_priority 是表名，PG `UPDATE ONLY only u` 切掉后 only 是表名。
+  **sqlparser 仍失败时**：PG 不再进 `withoutTargetModifiers`（只剩一个 ONLY）；MySQL 会递归再切，每趟切最前面一个
+  （`DELETE LOW_PRIORITY QUICK IGNORE` 切三趟），此时能被切的词要么是 sqlparser 不认的 `IGNORE`（保留字，不可能是裸表名，
+  `UPDATE LOW_PRIORITY ignore u` 只能读成修饰词 + 表 u），要么是 sqlparser 已能当表名 / 修饰词解析的非保留字、到不了这一步。
+  `skipModifiers` 自己记 `skipped`：同一个词不剥第二次、MySQL 的 LOW_PRIORITY 只能排最前（`LOW_PRIORITY IGNORE low_priority u`）。
+  sqlparser 不认 `DELETE FROM t u` 的**裸别名**（要 AS）：`DELETE IGNORE FROM quick u` 这类切完仍失败的照旧拒绝，是已知限制。
+  `parseDelete` 对 sqlparser 给的目标名：能在 FROM 清单里按表名 / 别名对上的是真目标（`DELETE quick, v FROM quick u JOIN v`），不剥；
+  sqlparser 已把修饰词当目标吃掉，**FROM 后不再剥**（否则双重剥）；`withoutTargetModifiers` 的 FROM 位置只对 PG 检查。
+  不带方言的 `isModifier` 只是词表。`startsTableRef` 在原文上逐字符走
+  （空白跳、遮罩为空白且原文是注释开头就跳过注释、是引号就是表引用），不在遮罩上 `skipSpaces`——那会把引号包住的表名整个跳过。
+  `skipModifiers` 开头是引号直接返回（遮罩把引号内容抹成了空白）；跳空白用 `skipBlank`（在原文上逐字符走、注释按原文跳到结束），
+  **不能 `skipSpaces(遮罩)`**：引号包住的表名在遮罩里也是空白，`UPDATE LOW_PRIORITY \`Orders\` JOIN u` 的 FROM 会从 JOIN 开始。
+  PG `DELETE FROM t1, t2 USING ...` 的多目标（`parsePGDeleteUsing`）：目标按**别名**（没起别名时就是表名）在 USING 清单里找，全在就按清单引用全部删，
+  有一个不在则拒绝；`DELETE FROM t USING ONLY t AS t2` 里目标 t 独立于读表 t2，两张表各拍一份（自写路径的 FROM 保留 ONLY，PG 下合法且不影响命中行）；
+  MySQL 方言没有独立目标，别名匹配不上再按表名匹配。`DELETE ... USING ONLY u JOIN v AS y` 不拒（AS 在后面的表上，sqlparser 解析正确）。
+  MySQL 的 `--` 必须后随空白才是注释。子查询判定统一用 `hasKeyword`（整词、跳过字符串 / 注释），
+  不要 `Contains(upper, "SELECT")`——`selected_at`、`'SELECT'` 会误拒。快照 `Snapshot.Tables` 每张被改表一份
+  （`SELECT DISTINCT 别名.列... FROM <From 原文> <Where 原文>`，DISTINCT 去掉 JOIN 放大的重复行并让 LIMIT 作用在去重后；
+  DISTINCT 报错且错误是 PG 的「could not identify an equality operator」（42883，json 列）时才退到 `GROUP BY 主键`，其他错误不退、退路失败也报原错。**不能反过来**：GROUP BY 只在 PG 成立，MySQL 没有 ONLY_FULL_GROUP_BY 时会把行并掉），**查询在工单目标库 db 上执行**（FROM 原文里没写库的表按
+  会话库解析，在表所在库跑会拍到另一个库的同名表）；别名限定符：PG 路径用 `RawAlias` 原文（`AS X` 与 `AS "X"` 不是一回事），
+  sqlparser 路径按方言加引号。带 JOIN 的删除（含只删一张）要求被删表有主键（否则无法去重）。
+  `BuildSQLRollback` 多表分支按**快照表清单逆序**逐表拼（不是 `Modified`：重解析后它可能与快照表数不等；用户通常子表写在前面，逆序就是父表先插回；这不是保证，
+  约束失败时回滚事务整体失败、不留半截）、每表前加一行 `-- 表 x（n 行）` 注释，注释与第一条语句
+  连在一起（单独成段的注释会被 `SplitSQLStatements` 丢掉，`注释;` 又会拆出空语句）；某表有行却生成失败则整体为空（不回滚一半），
+  不再校验 `len(Tables)==len(Modified)`（重解析后 `Modified` 可能只含带限定符的 SET 列，与快照表数不等）。
+- **无主键表的 UPDATE 回滚要排除 SET 列**：按整行值定位时用被改的列找原值永远找不到（`rowPredicate(exclude)`）；
+  单表用 `plan.Columns`，多表用 `TableSnapshot.SetColumns`（随快照落库，另一条请求生成回滚也要它）；全部列都在 SET 里时
+  提交即拒（`checkRowLocatable`）；排除后两行谓词相同（无法区分）也拒（`checkRowsDistinct`）；谓词里只剩 `IS NULL`
+  （未改列在该行全是 NULL，`hasNonNullColumn` 按列值判——不能看谓词是否以 `IS NULL` 结尾，`k = 1 AND n IS NULL` 有确定取值）也拒。
+  `checkRowsDistinct` 只查快照内的行，快照外同谓词的行回滚会一并命中（`locatorRow` 固有精度）。
+  **存量多表快照（`TableSnapshot.SetColumns` 落库之前）**：该表有行且不是每行都能按键定位（`allRowsKeyed`）时回滚返回空串（= 无法回滚，
+  handler 有兜底文案；不设 Warning），不能按整行定位带上被改列生成一段永远匹配不到的 UPDATE；有键表不受影响。
+  **回滚语句在提交时生成并落库、回滚时原样执行**（不重生成），所以这次修复之前的存量工单若是无主键 UPDATE，回滚仍是空操作。
+  `DELETE ... LIMIT n`（**仅 MySQL**，PG 在 `parseDelete` 解析期拒绝）必须带只按主键列排序的 `ORDER BY`（可带表限定符，`orderByColumns` → `trimDotSpaces` 先丢掉点号两侧空白（`t . id`）、其他空白一律原样保留 → `trimQualifier` 剥掉，只剥尾部 ASC / DESC——`NULLS FIRST` / `COLLATE` 之类与主键不等即拒）、不支持 OFFSET / 占位符，快照按 `WHERE + ORDER BY + LIMIT n` 取且要求主键。
+  **「这一行能不能按键定位」只有一个判定 `usesKeyLocator`**（定位方式是 key、键值个数与表结构一致、不含 NULL）：`rowPredicate` 拼回滚 WHERE、
+  `dedupRows` 去重、`checkRowsDistinct` 查重都用它，口径不一致就会出现「提交时按键跳过查重、回滚时却按整行定位」。
+  **适配器只把 NOT NULL 的单列唯一索引当键**（`adapter.dropNullableKey`：键列可空**或不在列清单里**都清空；PG 选键 SQL 带 `attnotnull AND attnum > 0`；`ColumnMeta.Nullable` 读 `is_nullable`，读不到按 NOT NULL，否则会把真主键也清掉）：可空唯一索引的 NULL 行按 `=` 定位不到。`snapshotByPrimary` 对可空键再拒一次（兜替身），`rowPredicate` 遇到键值为 NULL 退化整行定位**且排除值为 NULL 的键列**（`nullKeyColumns`；`v IS NULL` 命中的是所有键为 NULL 的行），退化后一列不剩由 `checkRowsDistinct` 提交时拒绝。
+  JOIN 路径的 `dedupRows`：键值是 NULL 的两行 Key 都是 `["NULL"]`，不能按 Key 并；UPDATE 按整行值去重（原值相同一条语句都还原），DELETE **不去重**交给 `checkRowsReinsertable`（重插一行一条，并掉就少一行；分不清 JOIN 放大与真有两行相同时拒绝）。
+  PG `UPDATE ... FROM` 的 `SET (a, b) = (...)` 多列赋值被拒（pgSetColumns 取不出单列名）。
 - **占位与执行期互斥是两回事**：`ordered`（事务 + 咨询锁 `pg_advisory_xact_lock(hashtext('change_ticket'), key)` + 占位 UPDATE）
   只保证占位时刻同一工单串行；语句真正执行的整段时间由 handler 持有 `LockTicket/UnlockTicket`
   （进程内，执行与回滚共用），堵「A 正在回滚第 1 条时 B 占位第 2 条成功」的窗口。依赖单实例部署。

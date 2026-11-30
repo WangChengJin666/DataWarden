@@ -106,7 +106,10 @@ func IsInsertStatement(sqlText string) bool {
 //
 // 为什么在提交时做而不是执行时：回滚语句要跟变更语句一起给审批人看，
 // 而且执行阶段必须尽快结束（它跑在审批请求里）。代价是快照与执行之间
-// 有一个时间窗口——见 mergeSnapshots 的说明（执行时会再取一次并合并）。
+// 有一个时间窗口：快照取的是提交那一刻的原值，审批期间这些行若被别人改过，
+// 回滚会把它们还原成提交时的样子（而不是执行前一瞬间的样子）。这是「按命中行的前置
+// 快照还原」的固有代价，不是行镜像（README 开头的说明）：执行阶段**不**重新取值合并
+// （重取会把执行后的现状当成原值）。
 func (s *Service) SnapshotChange(ctx context.Context, t Target, b *Backend, sqlText string) (*Snapshot, string) {
 	snapCtx, cancel := context.WithTimeout(ctx, s.snapshotTimeout())
 	defer cancel()

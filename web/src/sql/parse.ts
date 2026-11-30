@@ -78,10 +78,15 @@ export function maskLiterals(sql: string, opts: MaskOptions = {}): string {
     const c = sql[i]
     const next = sql[i + 1]
 
-    // 行注释。MySQL 要求 `--` 后跟空白，`a--1` 实际是 a - (-1)；这里按 MySQL 也当注释处理，
-    // 与后端 changesvc.maskLiterals 保持一致——前后端不一致会让拆分与校验打架，
-    // 而「把运算当注释」最多只会让 isUnconditionalWrite 多报一条提醒（方向偏安全）。
-    if (c === '-' && next === '-') {
+    // 行注释。MySQL 要求 `--` 后跟空白才是注释，`a--1` 是 a - (-1)：工单链路且目标库是 MySQL 时
+    // （mysqlHash，与后端 changesvc.maskLiterals 的 hashComment 同口径）按这条规则判——
+    // 否则 `SET a = 1--1 WHERE id = 2; ...` 的后半截被当注释吞掉，前端数的条数与后端不一致。
+    // 其他路径（补全、PG）沿用「-- 即注释」：补全只是少提示一点，PG 的 `--` 本就不要求空白。
+    // 空白集合与后端 isSpaceByte 一致（空格 / 制表 / 回车 / 换行），不用 \s：它还匹配 \f、
+    // 控制字符与 NBSP，而后端不认，前后端会把同一行判成「注释 / 代码」两种结果。
+    const dashIsComment =
+      c === '-' && next === '-' && !(opts.mysqlHash && i + 2 < n && !/[ \t\r\n]/.test(sql[i + 2]))
+    if (dashIsComment) {
       let end = sql.indexOf('\n', i)
       if (end < 0) end = n
       out += blank(sql.slice(i, end))

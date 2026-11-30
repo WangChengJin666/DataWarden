@@ -92,12 +92,13 @@ type plan struct {
 	// Where 是原文里的 WHERE 片段（含 WHERE 关键字，不含 ORDER / LIMIT）。
 	// 空表示无条件（作用于全表）。
 	Where string
+	// OrderBy 是原文里的 ORDER BY 片段（含关键字），只在 DELETE ... ORDER BY ... LIMIT n 时
+	// 有用：快照必须按同样的顺序取前 n 行，否则还原的不是被删掉的那几行。
+	OrderBy string
 	// Columns 是 UPDATE 的 SET 列 / INSERT 的列清单（只做展示与审计）。
 	Columns []string
 	// SetClause 保留 UPDATE 的 SET 原文片段（只做提醒，不参与回滚生成）。
 	SetClause string
-	// NeedsKey 表示这条语句的自动回滚要求表上有可定位行的主键。
-	NeedsKey bool
 	// DeletedRows 非 nil 表示 DELETE ... LIMIT n 的 n：回滚只需要还原这次删掉的那 n 行。
 	// 不截取的话，整表快照可能超上限，工单就回滚不了。
 	DeletedRows *int
@@ -134,13 +135,29 @@ func parseChangeSQL(sql string, dialect ...Dialect) (*plan, error) {
 	if len(dialect) > 0 {
 		d = dialect[0]
 	}
+	return parseChangeSQLStripped(sql, d, false)
+}
+
+// parseChangeSQLStripped 与 parseChangeSQL 相同，只是 stripped=true 表示 sql 已被
+// withoutTargetModifiers 切掉过开头的修饰词（`DELETE LOW_PRIORITY QUICK IGNORE` 这类会切多趟）。
+// 此时 sqlparser 给出的第一张表就是真表：parseUpdate 不能再把「长得像修饰词的表名」
+// （`UPDATE IGNORE low_priority u` 切掉 IGNORE 后）当修饰词剥掉，PG 的 parsePGRef 也不再剥 ONLY。
+func parseChangeSQLStripped(sql string, d Dialect, stripped bool) (*plan, error) {
+	sql = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(sql), ";"))
 	hashComment := d == DialectMySQL
 	c := newClauses(sql, hashComment)
 
 	stmt, err := sqlparser.Parse(sql)
 	if err != nil {
+		// sqlparser 不认 `UPDATE LOW_PRIORITY db.t` / `UPDATE ONLY public.cfg` / `DELETE FROM ONLY t`
+		// 这类带修饰词的形态：把修饰词从原文里切掉再解析一次（片段位置全部相对切掉后的文本）。
+		// 先于自写路径：`DELETE FROM ONLY t1, t2 USING t1 JOIN t2` 自写路径不支持 JOIN 清单，
+		// 切掉 ONLY 后 sqlparser 本来就能解析；切掉后仍解析不了的会再进自写路径。
+		if next, ok := withoutTargetModifiers(sql, hashComment, stripped); ok {
+			return parseChangeSQLStripped(next, d, true)
+		}
 		// PostgreSQL 的 UPDATE ... FROM 不在 sqlparser 的语法里，自写解析（见 parsePostgresJoin）
-		if p, perr := parsePostgresJoin(sql, c); p != nil || perr != nil {
+		if p, perr := parsePostgresJoin(sql, c, stripped); p != nil || perr != nil {
 			if p != nil {
 				p.Dialect = d
 			}
@@ -152,14 +169,14 @@ func parseChangeSQL(sql string, dialect ...Dialect) (*plan, error) {
 	p := &plan{}
 	switch s := stmt.(type) {
 	case *sqlparser.Update:
-		p, err := parseUpdate(sql, s, c)
+		p, err := parseUpdate(sql, s, c, stripped)
 		if err != nil {
 			return nil, err
 		}
 		p.Dialect = d
 		return p, nil
 	case *sqlparser.Delete:
-		p, err := parseDelete(sql, s, c)
+		p, err := parseDelete(sql, s, c, stripped)
 		if err != nil {
 			return nil, err
 		}
@@ -199,13 +216,16 @@ func parseChangeSQL(sql string, dialect ...Dialect) (*plan, error) {
 }
 
 // parseUpdate 解析单表与多表（JOIN / FROM）更新。
-func parseUpdate(sql string, s *sqlparser.Update, c clauses) (*plan, error) {
-	p := &plan{Action: actUpdate, NeedsKey: true}
+func parseUpdate(sql string, s *sqlparser.Update, c clauses, stripped bool) (*plan, error) {
+	p := &plan{Action: actUpdate}
 	tables, joined, err := collectTables(s.TableExprs)
 	if err != nil {
 		return nil, err
 	}
-	if p.Where, err = whereSpan(sql, c); err != nil {
+	if !stripped {
+		stripTargetModifier(tables, c.word(c.after("UPDATE")), c.hash, isUpdateModifier)
+	}
+	if p.Where, _, err = clauseSpans(sql, c); err != nil {
 		return nil, err
 	}
 	var parts []string
@@ -231,7 +251,12 @@ func parseUpdate(sql string, s *sqlparser.Update, c clauses) (*plan, error) {
 	}
 	p.Joined = true
 	p.Tables = tables
-	p.From = strings.TrimSpace(sql[c.after("UPDATE"):setIdx])
+	fromStart := skipBlank(c.after("UPDATE"), c)
+	if !stripped {
+		// 切过一趟后 sqlparser 已成功，剩下的第一个词就是表（`UPDATE IGNORE low_priority u JOIN v`）
+		fromStart = skipModifiers(fromStart, c, isUpdateModifier)
+	}
+	p.From = c.code(fromStart, setIdx)
 	// 写了表名 / 别名的 SET 列在解析阶段就能归属；没写的等读到表结构再定（resolveModified）。
 	for _, sc := range p.SetColumns {
 		if sc.Qualifier == "" {
@@ -254,13 +279,23 @@ func parseUpdate(sql string, s *sqlparser.Update, c clauses) (*plan, error) {
 //	DELETE t1, t2 FROM t1 JOIN t2 ON ... [WHERE ...]  MySQL：目标是 FROM 里表的引用
 //	DELETE FROM t1, t2 USING t1 JOIN t2 [WHERE ...]   MySQL：目标是 USING 里表的引用
 //	DELETE FROM t USING u, v [WHERE ...]              两种方言都有：目标独立于清单，只删 t
-func parseDelete(sql string, s *sqlparser.Delete, c clauses) (*plan, error) {
-	p := &plan{Action: actDelete, NeedsKey: true}
+func parseDelete(sql string, s *sqlparser.Delete, c clauses, stripped bool) (*plan, error) {
+	p := &plan{Action: actDelete}
 	tables, joined, err := collectTables(s.TableExprs)
 	if err != nil {
 		return nil, err
 	}
-	if p.Where, err = whereSpan(sql, c); err != nil {
+	// `DELETE LOW_PRIORITY FROM t`：sqlparser 把修饰词当成第一个目标。目标名能在 FROM 清单里按
+	// 表名 / 别名对上的是真目标（`DELETE quick FROM quick u JOIN v`、`DELETE only, v FROM only u JOIN v`），不剥。
+	// sqlparser 已把修饰词当目标吃掉，FROM 后不会再有修饰词，这里不要再剥 FROM 侧（否则双重剥）。
+	if len(s.Targets) > 0 && isModifierFor(s.Targets[0].Name.String(), c.hash) && isModifierFor(c.word(c.after("DELETE")), c.hash) {
+		name := s.Targets[0].Name.String()
+		// findTable 先按别名、再按表名找
+		if _, isTarget := findTable(tables, name); !isTarget {
+			s.Targets = s.Targets[1:]
+		}
+	}
+	if p.Where, p.OrderBy, err = clauseSpans(sql, c); err != nil {
 		return nil, err
 	}
 
@@ -271,13 +306,30 @@ func parseDelete(sql string, s *sqlparser.Delete, c clauses) (*plan, error) {
 		p.Joined = true
 		if usingIdx := c.index("USING", 0); usingIdx >= 0 {
 			usingStart := c.after("USING")
-			p.From = strings.TrimSpace(sql[usingStart:c.end(usingStart)])
+			// `DELETE FROM t USING ONLY u`：sqlparser 把 ONLY 当成表名、u 当成别名（同 FROM 后的修饰词），
+			// 按原文核实后剥掉。FROM 的起点用 skipModifiers 在遮罩上定位（注释在遮罩里是空白），
+			// 不能对 code() 的返回值按词长切：原文以注释开头时切掉的是注释的前几个字符，
+			// 而 only.u 的 only 是库名不是修饰词，由 startsTableRef 守住不跳。
+			fromStart := skipModifiers(usingStart, c, isUsingModifier)
+			p.From = c.code(fromStart, c.end(fromStart))
 			targetsText := strings.TrimSpace(sql[c.after("FROM"):usingIdx])
-			// 目标全在 USING 清单里 → MySQL 形态（目标是清单里表的引用）；
+			if fromStart > usingStart {
+				w := c.word(usingStart)
+				for i := range tables {
+					stripTargetModifier(tables[i:], w, c.hash, isUsingModifier)
+				}
+			}
+			// 目标全在 USING 清单里 → MySQL 形态（目标是清单里表的引用，按别名匹配：
+			// PostgreSQL 的 `DELETE FROM t USING t AS t2` 目标 t 不是清单里的任何别名）；
 			// 否则只能是一个独立于清单的目标（PostgreSQL 形态，清单只是定位行的读表）
 			allIn := true
 			for _, tg := range s.Targets {
-				if _, ok := findTable(tables, tg.Name.String()); !ok {
+				_, ok := findAlias(tables, tg.Name.String())
+				// MySQL 没有独立目标：`USING t1 x` 的目标 t1 按表名也能对上（同 parsePGDeleteUsing）
+				if !ok && c.hash {
+					_, ok = findTable(tables, tg.Name.String())
+				}
+				if !ok {
 					allIn = false
 				}
 			}
@@ -286,18 +338,19 @@ func parseDelete(sql string, s *sqlparser.Delete, c clauses) (*plan, error) {
 					return nil, fmt.Errorf("DELETE 的目标表 %s 不在 USING 的表里，平台不能确定要删哪张表",
 						strings.TrimSpace(targetsText))
 				}
-			target, err := parsePGRef(targetsText, "DELETE 的目标表")
-			if err != nil {
-				return nil, err
-			}
-			p.Tables = append([]tableRef{target}, tables...)
+				// 切过一趟后剩下的 only 是表名，不能再剥（与 parsePGDeleteUsing 同一规则）
+				target, err := parsePGRefOpt(targetsText, "DELETE 的目标表", !stripped)
+				if err != nil {
+					return nil, err
+				}
+				p.Tables = append([]tableRef{target}, tables...)
 				p.Modified = []int{0}
 				p.From = targetsText + ", " + p.From
 				return p, nil
 			}
 		} else {
 			fromStart := c.after("FROM")
-			p.From = strings.TrimSpace(sql[fromStart:c.end(fromStart)])
+			p.From = c.code(fromStart, c.end(fromStart))
 		}
 		p.Tables = tables
 		for _, tg := range s.Targets {
@@ -317,11 +370,203 @@ func parseDelete(sql string, s *sqlparser.Delete, c clauses) (*plan, error) {
 	p.Table = tables[0]
 	// DELETE ... LIMIT n：只删 n 行，回滚也只还原这 n 行（见 DeletedRows）。
 	if s.Limit != nil {
-		if n, ok := intValue(s.Limit.Rowcount); ok {
-			p.DeletedRows = &n
+		if !c.hash {
+			// PostgreSQL 的 DELETE 没有 LIMIT（要限行只能用 ctid 子查询），别等快照 SELECT 到库里报语法错
+			return nil, fmt.Errorf("PostgreSQL 不支持 DELETE ... LIMIT：平台无法按同样的行数取前 n 行做快照，请改成按主键条件删除")
 		}
+		// `LIMIT m, n` / `LIMIT n OFFSET m` 跳过的 m 行平台取不到：快照按前 n 行拍，删的却是第 m+1..m+n 行
+		if s.Limit.Offset != nil {
+			return nil, fmt.Errorf("DELETE ... LIMIT 不支持 OFFSET（含 `LIMIT m, n` 写法）：平台只能按顺序取前 n 行做快照，" +
+				"跳过的 m 行会让快照与实际删掉的行对不上；请把要跳过的行换进 WHERE 条件后分批提交")
+		}
+		if p.OrderBy == "" {
+			return nil, fmt.Errorf("DELETE ... LIMIT n 必须带 ORDER BY：没有顺序时删哪 n 行由数据库自己选，" +
+				"平台取到的快照不保证就是被删的那几行；请加 ORDER BY（通常是主键）后提交")
+		}
+		n, ok := intValue(s.Limit.Rowcount)
+		if !ok || n < 0 {
+			// 占位符 / 表达式在执行前不知道取几行，快照没法按同样的行数截取；负数 MySQL 不接受，别留给数据库报错
+			return nil, fmt.Errorf("DELETE ... LIMIT 的行数必须是整数字面量（不支持占位符或表达式）：快照要按同样的行数取前 n 行")
+		}
+		p.DeletedRows = &n
 	}
 	return p, nil
+}
+
+// findAlias 只按别名找表（不回退到表名）。
+func findAlias(tables []tableRef, name string) (int, bool) {
+	for i, t := range tables {
+		if strings.EqualFold(t.Alias, name) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// updateModifiers 是 UPDATE / DELETE 目标表前可带的修饰词。
+//
+// sqlparser 不认它们，而是把它们当成**表名**、把真正的表名当成别名：
+// `UPDATE LOW_PRIORITY cfg SET ...` → 表 low_priority 别名 cfg；
+// `UPDATE LOW_PRIORITY t1 JOIN t2 ...` → 第一张表 low_priority 别名 t1。
+// 不剥掉的话读结构会去找 only / low_priority 这张不存在的表。
+var updateModifiers = map[string]bool{"only": true, "low_priority": true, "ignore": true, "quick": true}
+
+func isModifier(word string) bool {
+	return updateModifiers[strings.ToLower(word)]
+}
+
+// isModifierFor 按方言收紧 isModifier：PostgreSQL 的目标表前只有 ONLY 一个修饰词，
+// LOW_PRIORITY / IGNORE / QUICK 在 PG 里只是普通表名；MySQL 则没有 ONLY（only 可裸做表名）。
+// 剥修饰词的地方必须用它——否则 `UPDATE ONLY quick u SET ...`（表 quick 起裸别名 u）会把 quick
+// 当第二个修饰词剥掉，MySQL 的 `UPDATE only u SET ...` 会把表 only 剥成表 u，快照落到另一张表上；
+// 而 `UPDATE IGNORE QUICK LOW_PRIORITY t1 JOIN t2` 与它们在语法上无法区分，只能按方言判。
+// 不带方言的 isModifier 只用于 sqlparser 已经成功解析出「表 low_priority 别名 cfg」的形态核对。
+func isModifierFor(word string, hash bool) bool {
+	if !isModifier(word) {
+		return false
+	}
+	only := strings.EqualFold(word, "only")
+	return only != hash
+}
+
+// isUsingModifier 是 DELETE ... USING 清单的表前可带的修饰词：只有 PG 的 ONLY。
+// MySQL 的 USING 清单不带任何修饰词，quick / low_priority 在这里是真表名。
+func isUsingModifier(word string, hash bool) bool {
+	return !hash && strings.EqualFold(word, "only")
+}
+
+// isUpdateModifier 是 UPDATE 目标表前可带的修饰词：MySQL 只有 LOW_PRIORITY / IGNORE
+// （QUICK 只在 DELETE / LOAD DATA 里有，`UPDATE QUICK t SET` 是更新表 quick）；PG 只有 ONLY。
+// DELETE / USING 侧用 isModifierFor。
+func isUpdateModifier(word string, hash bool) bool {
+	if !hash {
+		return strings.EqualFold(word, "only")
+	}
+	return isModifierFor(word, hash) && !strings.EqualFold(word, "quick")
+}
+
+// stripTargetModifier 把目标表前的修饰词剥掉：表名取回别名、别名 = 表名（与 collectTableExpr
+// 对没别名的表的默认一致，语句里本来就没起别名）。
+//
+// rawWord 是原文里 UPDATE 之后那个**代码部分**的词（clauses.word）：被反引号 / 双引号包住的
+// 真表名在遮罩里是空白、取不出来，所以 UPDATE `low_priority` lp（反引号包住的真表名）不会被误剥——
+// 只看 sqlparser 给的表名会把这种真叫修饰词的表当成修饰词。
+// 真正叫 only 的表没起别名时 Table == Alias，剥离是空操作，结果不变。
+// 修饰词按方言与语句判（isMod）：MySQL 没有 ONLY、UPDATE 没有 QUICK，表叫 only / quick 起别名 u 时不能剥成表 u。
+func stripTargetModifier(tables []tableRef, rawWord string, hash bool, isMod func(string, bool) bool) {
+	if len(tables) == 0 {
+		return
+	}
+	t := &tables[0]
+	if t.Database == "" && t.Alias != "" && isMod(t.Table, hash) && isMod(rawWord, hash) {
+		t.Table, t.RawAlias = t.Alias, ""
+	}
+}
+
+// withoutTargetModifiers 把 UPDATE / DELETE（及其 FROM）之后的第一个修饰词从原文里切掉，
+// 返回切掉后的语句；没有修饰词时返回 ("", false)。
+//
+// 只在 sqlparser 解析失败时兜底（`UPDATE LOW_PRIORITY db.t` / `UPDATE ONLY public.cfg` /
+// `DELETE FROM ONLY t` / `DELETE LOW_PRIORITY FROM t`）。按遮罩取词：引号包住的真表名取不出词，
+// 不会被切。每趟只切第一处，多修饰词叠加靠递归多趟（`DELETE LOW_PRIORITY QUICK IGNORE` 切三趟）。
+//
+// PG 切过一趟后不再切：只有 ONLY 一个修饰词，剩下的 only 是表名（`DELETE FROM ONLY only u USING v`）。
+// MySQL 切过一趟后还可能要切排在其后的修饰词，sqlparser 不认 `UPDATE IGNORE t`、`DELETE IGNORE FROM t`；
+// 此时首词若非保留字（low_priority / quick），sqlparser 要么已能把它当表名 / 修饰词解析、根本到不了这里，
+// 要么语句本身非法（`UPDATE LOW_PRIORITY ignore u`：ignore 是保留字不可能是表名，只能是修饰词、u 才是表），
+// 不会把合法语句的真表名切掉。
+func withoutTargetModifiers(sql string, hashComment, stripped bool) (string, bool) {
+	if stripped && !hashComment {
+		return "", false
+	}
+	c := newClauses(sql, hashComment)
+	isMod := isModifierFor
+	var pos []int
+	switch strings.ToUpper(c.word(0)) {
+	case "UPDATE":
+		isMod = isUpdateModifier
+		pos = []int{c.after("UPDATE")}
+	case "DELETE":
+		pos = []int{c.after("DELETE")}
+		if i := c.index("FROM", 0); i >= 0 && !hashComment {
+			// 修饰词只出现在 MySQL DELETE 的 FROM 之前；FROM 之后的只有 PG 的 ONLY（`DELETE FROM ONLY t`）
+			pos = append(pos, c.after("FROM"))
+		}
+	default:
+		return "", false
+	}
+	for _, p := range pos {
+		w := c.word(p)
+		if !isMod(w, c.hash) {
+			continue
+		}
+		start := skipSpaces(c.masked, p)
+		end := start + len(w)
+		if !strings.EqualFold(sql[start:end], w) || !startsTableRef(c, end) {
+			continue
+		}
+		return sql[:start] + sql[end:], true
+	}
+	return "", false
+}
+
+// skipModifiers 跳过 i 处开始的 UPDATE 修饰词（LOW_PRIORITY / IGNORE / ONLY），返回表名起点。
+// i 与返回值都是原文下标（遮罩与原文等长，两边的下标通用）。
+// isMod 按方言与语句判这个词是不是修饰词（UPDATE 用 isUpdateModifier，DELETE 目标用 isModifierFor，
+// USING 清单用 isUsingModifier）。跳过的词记在 skipped 里：同一个词不剥第二次。
+func skipModifiers(i int, c clauses, isMod func(string, bool) bool) int {
+	var skipped []string
+	for {
+		if i >= len(c.sql) || c.sql[i] == '`' || c.sql[i] == '"' {
+			// 带引号的表名不可能是修饰词。必须在跳遮罩空白之前判：
+			// 遮罩把引号里的内容也抹成了空白，`"Orders" as o` 会被跳到 as 上。
+			return i
+		}
+		// 跳过空白与注释：skipBlank 在原文上逐字符走、注释按原文跳到结束——不能 skipSpaces 遮罩，
+		// 引号包住的表名在遮罩里也是空白，会被整个跳过去
+		i = skipBlank(i, c)
+		w := c.word(i)
+		if w == "" || !isMod(w, c.hash) || !startsTableRef(c, i+len(w)) || containsFold(skipped, w) ||
+			(c.hash && strings.EqualFold(w, "low_priority") && len(skipped) > 0) {
+			// 同一个修饰词不会出现两次、MySQL 的 LOW_PRIORITY 只能排在最前：
+			// `IGNORE low_priority u` / `LOW_PRIORITY IGNORE low_priority u` 里的 low_priority 是表名
+			return i
+		}
+		skipped = append(skipped, w)
+		i += len(w)
+	}
+}
+
+// clauseWord 是修饰词后面若出现就说明它不是修饰词、而是真叫 quick / low_priority 的表名的关键字。
+// 不能含 from / using：`DELETE LOW_PRIORITY QUICK IGNORE FROM quick` 要靠它们逐层剥掉修饰词。
+var clauseWord = map[string]bool{
+	"set": true, "where": true, "order": true, "limit": true, "returning": true,
+	"on": true, "join": true, "as": true,
+}
+
+// startsTableRef 判断 i 处（跳过空白后）是不是一个表引用的开头：裸标识符或引号包住的标识符。
+// 不是（`only.t` 的点号、语句结束、子句关键字）说明前面的词不是修饰词而是库名 / 表名。
+func startsTableRef(c clauses, i int) bool {
+	for i < len(c.sql) {
+		ch := c.sql[i]
+		switch {
+		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
+			i++
+		// 遮罩里是空白而原文不是：要么是注释（跳过），要么是引号包住的标识符 / 字符串（看第一个字符）
+		case c.masked[i] == ' ' && (ch == '/' || ch == '-' || ch == '#'):
+			i = skipSpaces(c.masked, i)
+		case c.masked[i] == ' ' && (ch == '"' || ch == '`'):
+			return true
+		default:
+			if !isIdentByte(ch) {
+				return false
+			}
+			// 子句关键字（`USING ONLY quick WHERE ...` 的 quick 是表名）：按裸词看它是不是
+			w := c.word(i)
+			return w == "" || !clauseWord[strings.ToLower(w)]
+		}
+	}
+	return false
 }
 
 // collectTables 展开 UPDATE / DELETE 的表表达式：每张表（含别名）与「是否多表」。
@@ -360,7 +605,7 @@ func collectTableExpr(te sqlparser.TableExpr, out *[]tableRef) error {
 		if t.Condition.Using != nil {
 			return fmt.Errorf("JOIN ... USING 请改成 ON 等值条件：平台按原文重放 JOIN 来取快照，USING 需要自己拼等值条件，拼错会漏行")
 		}
-		if t.Condition.On != nil && strings.Contains(strings.ToUpper(sqlparser.String(t.Condition.On)), "SELECT") {
+		if t.Condition.On != nil && hasKeyword(sqlparser.String(t.Condition.On), "SELECT", false) {
 			return fmt.Errorf("JOIN 的 ON 条件含子查询：子查询会随数据变化重新求值，执行前取不到准确的行")
 		}
 		if err := collectTableExpr(t.LeftExpr, out); err != nil {
@@ -415,20 +660,32 @@ func containsInt(xs []int, v int) bool {
 	return false
 }
 
-// whereSpan 从原文截取 WHERE 片段（含 WHERE 关键字，不含 ORDER BY / LIMIT）。
+// clauseSpans 从原文截取 WHERE 与 ORDER BY 片段（含关键字，不含 LIMIT）。
 //
 // 不用 sqlparser 回写：回写会去掉标识符引号（`order` 这类列名直接变成语法错），
 // 还把 PostgreSQL 的 `#` 当注释——`WHERE data #> '{a}' = '1'` 会被静默截成 `WHERE data`，
 // 截窄了的快照会让回滚漏行。
-func whereSpan(sql string, c clauses) (string, error) {
+//
+// 片段由 clauses.code 截取：尾部的行注释被剥掉——`WHERE a = 1 -- x` 换行被去空白后
+// 再拼 LIMIT，LIMIT 会被注释吞掉，快照取到全部行、回滚把没删的行也插回去。
+//
+// DELETE ... LIMIT n 必须带 ORDER BY（parseDelete 校验）：没有顺序时删哪 n 行由数据库自己选，
+// 快照取到的前 n 行不保证就是被删的那 n 行。
+func clauseSpans(sql string, c clauses) (where, orderBy string, err error) {
 	if r := c.index("RETURNING", 0); r >= 0 {
-		return "", fmt.Errorf("RETURNING 不是变更工单支持的语法，请去掉后提交")
+		return "", "", fmt.Errorf("RETURNING 不是变更工单支持的语法，请去掉后提交")
 	}
-	i := c.index("WHERE", 0)
-	if i < 0 {
-		return "", nil
+	// 边界不能包含 WHERE：WHERE 片段要从它自己开始，到 ORDER BY / LIMIT 为止；
+	// ORDER BY 片段从自己开始，到 LIMIT 为止（RETURNING 上面已拒绝）
+	end := c.endBefore(0, "ORDER", "LIMIT")
+	if o := c.index("ORDER", 0); o >= 0 {
+		orderBy = c.code(o, c.endBefore(o, "LIMIT"))
+		end = o
 	}
-	return strings.TrimSpace(sql[i:c.end(i+len("WHERE"))]), nil
+	if i := c.index("WHERE", 0); i >= 0 {
+		where = c.code(i, end)
+	}
+	return where, orderBy, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -441,10 +698,32 @@ func whereSpan(sql string, c clauses) (string, error) {
 type clauses struct {
 	sql    string
 	masked string
+	hash   bool
 }
 
 func newClauses(sql string, hashComment bool) clauses {
-	return clauses{sql: sql, masked: maskLiterals(sql, hashComment)}
+	return clauses{sql: sql, masked: maskLiterals(sql, hashComment), hash: hashComment}
+}
+
+// code 返回 sql[from:to] 去掉首尾空白**与尾部注释**后的片段。
+//
+// 行注释到行尾为止：片段末尾若是 `-- x`，TrimSpace 又吃掉了换行，后面拼 LIMIT / WHERE
+// 就被注释吞掉。靠 maskComments 找最后一个代码字符——不能用 maskLiterals，
+// 它把字符串字面量也抹成空白，`WHERE a = 'x'` 的 `'x'` 会被切掉。
+func (c clauses) code(from, to int) string {
+	m := maskComments(c.sql, c.hash)
+	for to > from {
+		switch m[to-1] {
+		case ' ', '\t', '\n', '\r', commentByte:
+			to--
+			continue
+		}
+		break
+	}
+	if to < from {
+		to = from
+	}
+	return strings.TrimSpace(c.sql[from:to])
 }
 
 // index 返回 kw 第一次出现的下标（整词匹配），不存在返回 -1；只看 from 之后。
@@ -494,10 +773,15 @@ func (c clauses) after(kw string) int {
 }
 
 // end 返回 from 之后第一个 ORDER BY / LIMIT / RETURNING / WHERE 之前的下标，
-// 都没有就到语句末尾。
+// 都没有就到语句末尾。用于截 FROM / USING 清单。
 func (c clauses) end(from int) int {
+	return c.endBefore(from, "ORDER", "LIMIT", "RETURNING", "WHERE")
+}
+
+// endBefore 返回 from 之后第一个出现的 kw（任一）之前的下标，都没有就到语句末尾。
+func (c clauses) endBefore(from int, kws ...string) int {
 	end := len(c.sql)
-	for _, kw := range []string{"ORDER", "LIMIT", "RETURNING", "WHERE"} {
+	for _, kw := range kws {
 		if i := c.index(kw, from); i >= 0 && i < end {
 			end = i
 		}
@@ -519,11 +803,245 @@ func isIdentByte(b byte) bool {
 	return b == '_' || b == '$' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
+// skipBlank 从 i 起跳过空白与注释，停在下一个代码字符上。
+//
+// 不能用 skipSpaces(遮罩)：遮罩把引号包住的标识符 / 字符串也抹成了空白，会整个跳过去。
+// 这里在原文上逐字符走：空白跳；遮罩是空白而原文是注释开头（`/*`、`--`、`#`，是否算注释
+// 由 maskSQL 按方言判过）就按原文跳到注释结束；引号是代码字符，停下。
+func skipBlank(i int, c clauses) int {
+	for i < len(c.sql) {
+		ch := c.sql[i]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			i++
+			continue
+		}
+		if c.masked[i] != ' ' {
+			return i
+		}
+		switch {
+		case ch == '/' && i+1 < len(c.sql) && c.sql[i+1] == '*':
+			end := strings.Index(c.sql[i+2:], "*/")
+			if end < 0 {
+				return len(c.sql)
+			}
+			i += end + 4
+		case ch == '-' || ch == '#':
+			end := strings.IndexByte(c.sql[i:], '\n')
+			if end < 0 {
+				return len(c.sql)
+			}
+			i += end
+		default:
+			return i
+		}
+	}
+	return i
+}
+
 func skipSpaces(s string, i int) int {
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
 		i++
 	}
 	return i
+}
+
+// leadingWord 返回 s 开头（跳过空白）的裸词与它之后的下标；开头不是裸词时返回 ""。
+func leadingWord(s string) (string, int) {
+	i := skipSpaces(s, 0)
+	j := i
+	for j < len(s) && isIdentByte(s[j]) {
+		j++
+	}
+	if j == i {
+		return "", 0
+	}
+	return s[i:j], j
+}
+
+// dropOnly 剥掉表引用开头的 ONLY（不包含继承子表），其余原样返回。
+func dropOnly(s string) string {
+	w, next := leadingWord(s)
+	if !strings.EqualFold(w, "only") {
+		return s
+	}
+	rest := strings.TrimSpace(s[next:])
+	// ONLY 后面必须紧跟另一个标识符才是修饰词：`only.t` 的 only 是库名、
+	// `only SET ...` 的 only 是表名（PG 里 ONLY 是保留字，裸写就是修饰词，但 sqlparser
+	// 已经把它当表名解析成功的形态会走到这里）。
+	w2, _ := leadingWord(rest)
+	if w2 == "" {
+		if rest == "" || rest[0] != '"' {
+			return s
+		}
+	} else {
+		switch strings.ToLower(w2) {
+		case "set", "where", "using", "from":
+			return s
+		}
+	}
+	return rest
+}
+
+// orderByColumns 取 ORDER BY 片段里的列名（去掉 ASC / DESC 与引号）；出现表达式 / 位置下标时
+// 该项原样返回（调用方与主键列比较时不相等即拒绝）。
+//
+// DELETE ... LIMIT n 用它要求 ORDER BY 只能是主键列：按非唯一列排序时，取值相同的行谁在前
+// 由数据库决定，快照取到的前 n 行不保证就是被删的那 n 行。
+func orderByColumns(orderBy string) []string {
+	body := orderBy
+	if w, next := leadingWord(orderBy); strings.EqualFold(w, "order") {
+		body = orderBy[next:]
+	}
+	if w, next := leadingWord(body); strings.EqualFold(w, "by") {
+		body = body[next:]
+	}
+	var out []string
+	for _, part := range splitTopLevel(body, ',') {
+		name := strings.TrimSpace(part)
+		// 去掉尾部的 ASC / DESC（整词）。PG 的 NULLS FIRST / LAST 不在这里剥：
+		// sqlparser 根本不认它，带它的语句走不到这里（PG 也不支持 DELETE ... LIMIT）
+		if i := strings.LastIndexAny(name, " \t\n\r"); i > 0 {
+			if tail := name[i+1:]; strings.EqualFold(tail, "ASC") || strings.EqualFold(tail, "DESC") {
+				name = strings.TrimSpace(name[:i])
+			}
+		}
+		// 先剥限定符（限定符与列名之间的空白也算合法写法）。带其他空白的（COLLATE x、COALESCE(..)、
+		// 裸 LAST、带空格的引号列名）是表达式或非法排序项：原样保留，与主键列比较时不相等即拒绝，
+		// 错误里也能看到用户写的原文
+		if compact := trimDotSpaces(name); compact != "" {
+			out = append(out, trimQualifier(compact))
+		} else {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// trimDotSpaces 去掉限定符点号两侧的空白（`t . id` → `t.id`）；引号包住的内容不动。
+// 还有别的空白（表达式 / 带空格的列名）时返回空串，表示不是「限定符.列名」的写法。
+func trimDotSpaces(s string) string {
+	var b strings.Builder
+	inQuote := byte(0)
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '`' || ch == '"' {
+			if inQuote == ch && i+1 < len(s) && s[i+1] == ch {
+				b.WriteByte(ch)
+				i++
+				b.WriteByte(ch)
+				continue
+			}
+			if inQuote == 0 {
+				inQuote = ch
+			} else if inQuote == ch {
+				inQuote = 0
+			}
+			b.WriteByte(ch)
+			continue
+		}
+		if inQuote != 0 || !isSpaceByte(ch) {
+			b.WriteByte(ch)
+			continue
+		}
+		// 空白：只有紧邻点号（前一个非空白字符是 '.'，或后一个非空白字符是 '.'）才丢掉
+		prevDot := b.Len() > 0 && b.String()[b.Len()-1] == '.'
+		nextDot := false
+		for j := i + 1; j < len(s); j++ {
+			if isSpaceByte(s[j]) {
+				continue
+			}
+			nextDot = s[j] == '.'
+			break
+		}
+		if !prevDot && !nextDot {
+			return ""
+		}
+	}
+	return b.String()
+}
+
+// trimQualifier 去掉列名的表 / 库限定符，只留最后一段并剥引号：
+// t.id、t.id（反引号或双引号包住的 t 与 id）、db.t.id 都得到 id。
+//
+// 引号包住的整段是一个标识符，里面的点号不是分隔符（"a.b" 原样是列名 a.b）。
+// 引号里出现 SQL 注释符（--）之类的字符也无妨：ORDER BY 在 clauseSpans 里已剥掉注释。
+func trimQualifier(name string) string {
+	var (
+		segs []string
+		cur  strings.Builder
+	)
+	for i := 0; i < len(name); {
+		switch ch := name[i]; ch {
+		case '.':
+			segs = append(segs, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			i++
+		case ' ', '\t', '\n', '\r':
+			// 限定符与点号之间的空白（`t . id`）直接忽略
+			i++
+		case '"', '`':
+			i++
+			for i < len(name) {
+				if name[i] == ch {
+					// 成对的闭合引号是转义（"" → "），不是结束
+					if i+1 < len(name) && name[i+1] == ch {
+						cur.WriteByte(ch)
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				cur.WriteByte(name[i])
+				i++
+			}
+		default:
+			cur.WriteByte(ch)
+			i++
+		}
+	}
+	segs = append(segs, strings.TrimSpace(cur.String()))
+	return segs[len(segs)-1]
+}
+
+// sameColumnSet 不区分大小写地比较两组列名是否完全一致（不计顺序）。
+func sameColumnSet(a, b []string) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	used := make([]bool, len(b))
+	for _, x := range a {
+		found := false
+		for i, y := range b {
+			if !used[i] && strings.EqualFold(x, y) {
+				used[i], found = true, true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// hasKeyword 判断 sql 的代码部分是否出现整词 kw（字符串 / 注释里的不算，括号里的算）。
+//
+// 不能用 Contains(upper, "SELECT")：列名 selected_at、值 'SELECT' 都会被当成子查询拒掉。
+func hasKeyword(sql, kw string, hashComment bool) bool {
+	m := maskLiterals(sql, hashComment)
+	for i := 0; i+len(kw) <= len(m); i++ {
+		if !isIdentByte(m[i]) {
+			continue
+		}
+		if strings.EqualFold(m[i:i+len(kw)], kw) && (i+len(kw) == len(m) || !isIdentByte(m[i+len(kw)])) {
+			return true
+		}
+		for i < len(m) && isIdentByte(m[i]) {
+			i++
+		}
+	}
+	return false
 }
 
 // isPlainIdent 判断 s 是不是「不加引号也不会变成另一个名字」的标识符：
@@ -559,12 +1077,12 @@ func isPlainIdent(s string) bool {
 // `SELECT t.* FROM t, u, v WHERE ...`。
 //
 // 清单只认逗号分隔的具名表（可带别名）：带 JOIN / 子查询的请用户写成 WHERE 条件。
-func parsePostgresJoin(sql string, c clauses) (*plan, error) {
+func parsePostgresJoin(sql string, c clauses, stripped bool) (*plan, error) {
 	switch strings.ToUpper(c.word(0)) {
 	case "UPDATE":
-		return parsePGUpdateFrom(sql, c)
+		return parsePGUpdateFrom(sql, c, stripped)
 	case "DELETE":
-		return parsePGDeleteUsing(sql, c)
+		return parsePGDeleteUsing(sql, c, stripped)
 	}
 	return nil, nil
 }
@@ -580,7 +1098,7 @@ func rejectTrailing(c clauses) error {
 	return nil
 }
 
-func parsePGUpdateFrom(sql string, c clauses) (*plan, error) {
+func parsePGUpdateFrom(sql string, c clauses, stripped bool) (*plan, error) {
 	setIdx := c.index("SET", 0)
 	if setIdx < 0 {
 		return nil, nil
@@ -592,25 +1110,35 @@ func parsePGUpdateFrom(sql string, c clauses) (*plan, error) {
 	if err := rejectTrailing(c); err != nil {
 		return nil, err
 	}
-	if strings.Contains(strings.ToUpper(c.masked[c.after("SET"):fromIdx]), "SELECT") {
+	if hasKeyword(sql[c.after("SET"):fromIdx], "SELECT", false) {
 		return nil, fmt.Errorf("UPDATE ... FROM 的 SET 里含子查询：平台无法确定回滚范围，请先算好值再更新")
 	}
-	targetText := strings.TrimSpace(sql[c.after("UPDATE"):setIdx])
-	target, err := parsePGRef(targetText, "UPDATE 的目标表")
+	// `SET (a, b) = (...)` 多列赋值：pgSetColumns 取不出单列名，没主键时回滚定位行会漏排除这些列。
+	// 按顶层逗号逐项看：`SET a = 1, (b, c) = (2, 3)` 这种混合写法第一项是单列赋值，
+	// 只看片段开头会漏掉后面的。
+	for _, item := range splitTopLevel(c.masked[c.after("SET"):fromIdx], ',') {
+		eq := strings.IndexByte(item, '=')
+		if eq >= 0 && strings.ContainsRune(item[:eq], '(') {
+			return nil, fmt.Errorf("UPDATE ... FROM 不支持 SET (a, b) = (...) 的多列赋值写法：请拆成 a = ..., b = ... 的单列赋值")
+		}
+	}
+	targetText := c.code(skipBlank(c.after("UPDATE"), c), setIdx)
+	// 已经被 withoutTargetModifiers 切过一趟时，剩下的 only 是表名，不能再剥
+	target, err := parsePGRefOpt(targetText, "UPDATE 的目标表", !stripped)
 	if err != nil {
 		return nil, err
 	}
 	fromStart := c.after("FROM")
-	fromText := strings.TrimSpace(sql[fromStart:c.end(fromStart)])
+	fromText := c.code(fromStart, c.end(fromStart))
 	refs, err := parsePGRefList(fromText, "FROM")
 	if err != nil {
 		return nil, err
 	}
-	where, err := whereSpan(sql, c)
+	where, orderBy, err := clauseSpans(sql, c)
 	if err != nil {
 		return nil, err
 	}
-	p := &plan{Action: actUpdate, NeedsKey: true, Joined: true, Where: where}
+	p := &plan{Action: actUpdate, Joined: true, Where: where, OrderBy: orderBy}
 	p.Tables = append([]tableRef{target}, refs...)
 	p.Modified = []int{0}
 	p.From = targetText + ", " + fromText
@@ -628,11 +1156,13 @@ func pgSetColumns(set string) ([]string, string) {
 		if eq < 0 {
 			continue
 		}
-		name := strings.TrimSpace(part[:eq])
-		if i := strings.LastIndexByte(name, '.'); i >= 0 {
-			name = name[i+1:]
+		// `a := 1` 在 PG 的 SQL 里其实是语法错（:= 是 PL/pgSQL 的写法），语句执行必败、数据不动；
+		// 这里只是防御：不截到冒号前的话取出的是 `a:`，无主键表回滚会漏排除这一列
+		if eq > 0 && m[eq-1] == ':' {
+			eq--
 		}
-		name = strings.Trim(name, `"`)
+		// trimQualifier 剥限定符与引号；引号包住的 `"a.b"` 是一个列名，不按点切
+		name := trimQualifier(strings.TrimSpace(part[:eq]))
 		if name != "" {
 			cols = append(cols, name)
 		}
@@ -640,7 +1170,7 @@ func pgSetColumns(set string) ([]string, string) {
 	return cols, strings.TrimSpace(set)
 }
 
-func parsePGDeleteUsing(sql string, c clauses) (*plan, error) {
+func parsePGDeleteUsing(sql string, c clauses, stripped bool) (*plan, error) {
 	fromIdx := c.index("FROM", 0)
 	if fromIdx < 0 || strings.TrimSpace(c.masked[c.after("DELETE"):fromIdx]) != "" {
 		// `DELETE t1, t2 FROM ...` 是 MySQL 形态，不归这里
@@ -653,34 +1183,85 @@ func parsePGDeleteUsing(sql string, c clauses) (*plan, error) {
 	if err := rejectTrailing(c); err != nil {
 		return nil, err
 	}
-	targetText := strings.TrimSpace(sql[c.after("FROM"):usingIdx])
-	target, err := parsePGRef(targetText, "DELETE 的目标表")
+	// `DELETE FROM ONLY logs` 的 ONLY 不进快照 SELECT（parsePGRef 同样剥掉每一张表前的 ONLY）：
+	// 快照宁可多拍继承子表的行，也不让 ONLY 影响重放。这里剥掉开头的 ONLY 是为了下面
+	// 独立目标拼进 p.From 时不带它（USING 清单的 From 保留原文，见下）。
+	fromText0 := c.code(c.after("FROM"), usingIdx)
+	targetText := fromText0
+	if !stripped {
+		targetText = dropOnly(fromText0)
+	}
+	// 已经被 withoutTargetModifiers 切过一趟时，剩下的 only 是表名，不能再剥
+	targets, err := parsePGRefListOpt(fromText0, "DELETE 的目标表", !stripped)
 	if err != nil {
 		return nil, err
 	}
 	usingStart := c.after("USING")
-	fromText := strings.TrimSpace(sql[usingStart:c.end(usingStart)])
+	// From 取原文：Tables 里的 ONLY 已被 parsePGRef 剥掉，From 里保留（PG 下 `FROM ONLY u, v`
+	// 合法且不影响命中行，只是与 sqlparser 路径的写法不一致）。
+	fromText := c.code(usingStart, c.end(usingStart))
 	refs, err := parsePGRefList(fromText, "USING")
 	if err != nil {
 		return nil, err
 	}
-	where, err := whereSpan(sql, c)
+	where, _, err := clauseSpans(sql, c)
 	if err != nil {
 		return nil, err
 	}
-	p := &plan{Action: actDelete, NeedsKey: true, Joined: true, Where: where}
-	p.Tables = append([]tableRef{target}, refs...)
-	p.Modified = []int{0}
-	p.From = targetText + ", " + fromText
+	p := &plan{Action: actDelete, Joined: true, Where: where}
+	p.Tables = refs
+	p.From = fromText
+	// 目标是 USING 清单里哪张表：只按别名匹配（没起别名时别名就是表名）。按表名匹配会在
+	// `DELETE FROM t USING ONLY t AS t2` 上出错：PG 里目标 t 独立于读表 t2，目标 t 含继承子表、
+	// t2 不含，两张表要各拍一份（与 sqlparser 路径对 `DELETE FROM t USING t AS t2` 的处理一致）。
+	// MySQL 方言没有独立目标（MySQL 多表 DELETE 的每个目标都得在清单里），别名匹配不上再按表名匹配
+	// （`USING t1 x JOIN t2` 的目标 t1）。清单里找不到的是独立于清单的目标（PostgreSQL 形态，
+	// 清单只是定位行的读表），只能有一个，排在 Tables[0]。
+	var independent *tableRef
+	for _, tg := range targets {
+		idx, ok := findAlias(refs, tg.Table)
+		if !ok && c.hash {
+			idx, ok = findTable(refs, tg.Table)
+		}
+		if ok {
+			if !containsInt(p.Modified, idx) {
+				p.Modified = append(p.Modified, idx)
+			}
+			continue
+		}
+		if independent != nil || len(targets) > 1 {
+			return nil, fmt.Errorf("DELETE 的目标表 %s 不在 USING 的表里，平台不能确定要删哪张表", targetText)
+		}
+		cp := tg
+		independent = &cp
+	}
+	if independent != nil {
+		for i := range p.Modified {
+			p.Modified[i]++
+		}
+		p.Tables = append([]tableRef{*independent}, refs...)
+		p.Modified = append([]int{0}, p.Modified...)
+		p.From = targetText + ", " + fromText
+	}
 	return p, nil
 }
 
-// parsePGRef 解析一处表引用：[schema.]table [AS] alias。标识符可带双引号。
+// parsePGRef 解析一处表引用：[ONLY] [schema.]table [AS] alias。标识符可带双引号。
 //
 // 别名保留原文（含引号）供快照 SELECT 限定列名；表名 / 库名不带引号时折成小写——
 // PostgreSQL 就这么存的，读表结构才找得到。
+//
+// `ONLY`（不包含继承子表）被剥掉：快照 SELECT 不带它。表继承极少见，这里宁可多拍几行
+// 也不把 ONLY 当成表名。
 func parsePGRef(s, what string) (tableRef, error) {
+	return parsePGRefOpt(s, what, true)
+}
+
+func parsePGRefOpt(s, what string, drop bool) (tableRef, error) {
 	var ref tableRef
+	if drop {
+		s = dropOnly(s)
+	}
 	raw, name, next := pgIdent(s, 0)
 	if name == "" {
 		return ref, fmt.Errorf("无法解析%s（%q）：多表语句只支持 库.表 [AS] 别名 的写法", what, s)
@@ -714,6 +1295,10 @@ func parsePGRef(s, what string) (tableRef, error) {
 
 // parsePGRefList 解析逗号分隔的表引用清单。返回的引用供读表结构；清单原文由调用方保留。
 func parsePGRefList(s, what string) ([]tableRef, error) {
+	return parsePGRefListOpt(s, what, true)
+}
+
+func parsePGRefListOpt(s, what string, drop bool) ([]tableRef, error) {
 	var out []tableRef
 	for _, part := range splitTopLevel(s, ',') {
 		part = strings.TrimSpace(part)
@@ -724,7 +1309,7 @@ func parsePGRefList(s, what string) ([]tableRef, error) {
 			return nil, fmt.Errorf("%s 清单只支持逗号分隔的表（可带别名），不含子查询 / 括号（%q）；"+
 				"用 JOIN 定位的请把条件写到 WHERE 里", what, part)
 		}
-		ref, err := parsePGRef(part, what+" 清单里的表")
+		ref, err := parsePGRefOpt(part, what+" 清单里的表", drop)
 		if err != nil {
 			return nil, err
 		}

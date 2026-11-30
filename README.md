@@ -18,6 +18,7 @@
 > 变更工单的回滚**不是行镜像**：平台在提交时采集「将被改动的那几行 / 文档 / key」的前置状态
 > （有上限，见下文），据此自动生成撤销语句，审批时与变更语句一并审；执行成功后 DBA 可以直接回滚
 > （不走审批，仅一次）。**回滚语句没有任何人填写**——生成不了回滚的语句在提交时就会被拒绝。
+> 快照取的是**提交那一刻**的原值：审批期间这些行若被别人改过，回滚会把它们还原成提交时的样子（而不是执行前一瞬间的样子）。
 
 ## 已实现能力
 
@@ -462,8 +463,8 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 |---|---|
 | 语句数量 | 一张工单可含多条语句（SQL 用分号分隔，上限 20 条），按书写顺序执行、一次审批、一次回滚。MongoDB 一条命令；Redis 一段命令清单（一行一条，逐条执行） |
 | 执行顺序 | 遇错即停并**自动回滚**：某一条失败则后面的不执行，此前已生效的语句由平台当场逆序回滚，工单落 `rolled_back`，修正后重新提交。自动回滚中途停止（见下文「回滚」）时工单落 `partial_failed`，由 DBA 核实后再次整单回滚 |
-| 允许的语句 | SQL DML：`UPDATE` / `DELETE`（含 `LIMIT`）/ `INSERT`（含 `INSERT ... SELECT`），以及多表更新 / 多表删除：MySQL 的 `UPDATE t1 JOIN t2 ON ... SET t1.a = ..., t2.b = ...`、`DELETE t1, t2 FROM t1 JOIN t2 ON ...`、`DELETE FROM t1, t2 USING ...`；PostgreSQL 的 `UPDATE t SET ... FROM u WHERE ...`、`DELETE FROM t USING u WHERE ...`（多表语句里 JOIN / FROM / USING 只能是具名表 + `ON` 条件，被改的每张表各拍一份快照；多表删除回滚按目标表的书写顺序重插，有外键时把父表写在前面）。MongoDB：`insertOne` / `insertMany` / `updateOne` / `updateMany` / `deleteOne` / `deleteMany` / `drop`。Redis：`SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` 等白名单命令（见 `internal/redisq/write.go`） |
-| 禁止的语句 | **一律是「平台生成不了回滚」的那一类**（提交时就被拒，并说明为什么）：SQL 的 DDL（`ALTER` / `CREATE` / `DROP` / `TRUNCATE`，结构无法从语句反推）、`INSERT ... ON DUPLICATE KEY UPDATE`、多表语句里的子查询与 `JOIN ... USING`（改成 `ON`）、没写表名且无法按表结构归属的 `SET` 列、没写明删哪张表的多表 `DELETE`、多表删除里没有主键的表、带 `RETURNING` 的语句、命中行超过可回滚上限的批量改动（`CHANGE_SNAPSHOT_MAX_ROWS`，默认 50000 行）；MongoDB 的 `aggregate` / `bulkWrite`、空条件的 `updateMany` / `deleteMany`、不带 `_id` 的插入；Redis 的只读命令、`FLUSHALL` / `CONFIG` / `EVAL`、以及 `MSET` / `SETBIT` / `PFADD` 这类「改哪个 key 说不清或还原不了」的命令 |
+| 允许的语句 | SQL DML：`UPDATE` / `DELETE`（含 MySQL 的 `LIMIT`）/ `INSERT`（含 `INSERT ... SELECT`），以及多表更新 / 多表删除：MySQL 的 `UPDATE t1 JOIN t2 ON ... SET t1.a = ..., t2.b = ...`、`DELETE t1, t2 FROM t1 JOIN t2 ON ...`、`DELETE FROM t1, t2 USING ...`；PostgreSQL 的 `UPDATE t SET ... FROM u WHERE ...`、`DELETE FROM t USING u WHERE ...`（多表语句里 JOIN / FROM / USING 只能是具名表 + `ON` 条件，被改的每张表各拍一份快照、各算一次可回滚上限；PostgreSQL 的 `UPDATE ... FROM` 清单只认逗号分隔的具名表，写 `JOIN ... ON` 会被拒，请改成 `FROM a, b WHERE ...`；多表删除的回滚按书写顺序的**逆序**重插，有外键时请把子表写在父表前面）。`DELETE ... LIMIT n`（仅 MySQL）必须带只按主键列排序的 `ORDER BY`，不支持 `OFFSET`（否则删哪 n 行由数据库或并列取值决定，快照不保证就是被删的那几行）。MongoDB：`insertOne` / `insertMany` / `updateOne` / `updateMany` / `deleteOne` / `deleteMany` / `drop`。Redis：`SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` 等白名单命令（见 `internal/redisq/write.go`） |
+| 禁止的语句 | **一律是「平台生成不了回滚」的那一类**（提交时就被拒，并说明为什么）：SQL 的 DDL（`ALTER` / `CREATE` / `DROP` / `TRUNCATE`，结构无法从语句反推）、`INSERT ... ON DUPLICATE KEY UPDATE`、多表语句里的子查询与 `JOIN ... USING`（改成 `ON`）、没写表名且无法按表结构归属的 `SET` 列、没写明删哪张表的多表 `DELETE`、带 JOIN 的删除里没有主键的表（含只删其中一张）、没带 `ORDER BY`（或不是按主键列排序）的 `DELETE ... LIMIT`、带 `OFFSET` 的 `DELETE ... LIMIT`、没有主键的表上的 `DELETE ... LIMIT`、PostgreSQL `UPDATE ... FROM` 里的多列赋值 `SET (a, b) = (...)`、没有主键且全部列都被改的 `UPDATE`（改完后没有任何列能用来定位原来的行）、没有主键且有两行在未被修改的列上取值完全相同的 `UPDATE`（回滚无法区分它们）、没有主键且某行在未被修改的列上全部为 NULL 的 `UPDATE`（回滚只能按 `IS NULL` 定位，会命中所有这样的行）、PostgreSQL 的 `DELETE ... LIMIT`、带 `RETURNING` 的语句、命中行超过可回滚上限的批量改动（`CHANGE_SNAPSHOT_MAX_ROWS`，默认 50000 行）；MongoDB 的 `aggregate` / `bulkWrite`、空条件的 `updateMany` / `deleteMany`、不带 `_id` 的插入；Redis 的只读命令、`FLUSHALL` / `CONFIG` / `EVAL`、以及 `MSET` / `SETBIT` / `PFADD` 这类「改哪个 key 说不清或还原不了」的命令 |
 | 回滚语句 | **平台自动生成，没有任何人填写**：SQL 按主键（没有主键时按整行所有列值）还原被改动的行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL。`INSERT` 要等执行后读到自增主键才补上（MySQL / PostgreSQL 记自增起点，MongoDB 要求文档自带 `_id`）。SQL 的回滚是逐行一条语句，执行时在**一个事务**里分批发送：中途失败整体撤回，可以再次回滚 |
 | 数据源类型 | MySQL / PostgreSQL / MongoDB / Redis |
 | 谁能提交 | 开发者需对目标库有查询授权；DBA / 超管免授权 |
@@ -471,7 +472,7 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 | 谁能审批 | 仅 DBA / 超管，不能审批自己提交的工单 |
 | 谁能回滚 | 仅 DBA / 超管，不走审批，整张工单仅一次（逆序） |
 | 执行超时 | `CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒（每条语句；它的回滚语句整段共用同一个上限） |
-| 可回滚行数 | `CHANGE_SNAPSHOT_MAX_ROWS`，默认 50000：单条语句命中的行超过它就拒绝提交（快照与回滚语句都按行存，上限决定工单的落库大小与回滚耗时）。更大的批量改动请走备份与恢复流程 |
+| 可回滚行数 | `CHANGE_SNAPSHOT_MAX_ROWS`，默认 50000：单条语句命中的行超过它就拒绝提交（快照与回滚语句都按行存，上限决定工单的落库大小与回滚耗时）；多表语句按每张被改表各算一次。更大的批量改动请走备份与恢复流程 |
 
 状态流转：`pending → approved → executing → executed → rolled_back`，
 执行失败后自动回滚：已生效的全部撤回则落 `rolled_back`，撤了一半停下则落 `partial_failed`；

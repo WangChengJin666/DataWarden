@@ -89,7 +89,7 @@ func TestBuildSQLRollback_NoAutomatic(t *testing.T) {
 		{"DDL", "ALTER TABLE cfg ADD COLUMN c INT", &Snapshot{Kind: "sql", Meta: testMeta(),
 			Warning: "结构变更（DDL）的撤销语句无法从变更语句推导"}},
 		{"无主键", "UPDATE cfg SET v = 1", &Snapshot{
-			Meta: &adapter.TableMeta{Qualified: "`shop`.`cfg`", Quote: func(s string) string { return "`" + s + "`" }},
+			Meta:    &adapter.TableMeta{Qualified: "`shop`.`cfg`", Quote: func(s string) string { return "`" + s + "`" }},
 			Warning: "这张表没有主键或唯一索引", Truncated: false,
 		}},
 		{"命中行超限", "DELETE FROM cfg", &Snapshot{Meta: testMeta(), Truncated: true}},
@@ -129,18 +129,8 @@ func TestParseChangeSQL_InsertSpecialForms(t *testing.T) {
 	}
 }
 
-// DELETE ... LIMIT：回滚只还原这次删掉的那几行，所以快照要按 LIMIT 截取。
-func TestParseChangeSQL_DeleteLimit(t *testing.T) {
-	p, err := parseChangeSQL("DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT 5")
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if p.Action != actDelete || p.DeletedRows == nil || *p.DeletedRows != 5 {
-		t.Fatalf("plan = %+v", p)
-	}
-}
-
-// 整行定位：表上没有主键时按「全部列值」定位，NULL 用 IS NULL。
+// 整行定位：表上没有主键时按「全部列值」定位，NULL 用 IS NULL；
+// 被 SET 改过的列（v）必须排除——执行后 `v` 已不是原值，拿它找行永远找不到。
 func TestBuildSQLRollback_NoPrimaryKey(t *testing.T) {
 	meta := &adapter.TableMeta{
 		Schema: "shop", Table: "log", Qualified: "`shop`.`log`",
@@ -162,22 +152,96 @@ func TestBuildSQLRollback_NoPrimaryKey(t *testing.T) {
 		Rows: []RowSnapshot{{Values: map[string]*string{"k": ptr2("'a'"), "v": ptr2("NULL")}}},
 	}
 	got := BuildSQLRollback(p, snap)
-	want := "UPDATE `shop`.`log` SET `k` = 'a', `v` = NULL WHERE `k` = 'a' AND `v` IS NULL"
+	want := "UPDATE `shop`.`log` SET `k` = 'a', `v` = NULL WHERE `k` = 'a'"
 	if got != want {
-		t.Fatalf("got://n%s//nwant://n%s", got, want)
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
 // 快照 SELECT 必须显式列出列名，且只带 WHERE（丢掉 ORDER / LIMIT）。
+// 子查询判定按整词、且跳过字符串与注释：`selected_at` / `'SELECT'` 不能误拒。
 func TestSnapshotSelect(t *testing.T) {
 	meta := testMeta()
-	got := snapshotSelect(meta, "WHERE id = 1")
+	got := snapshotSelect(meta, "WHERE id = 1", false)
 	want := "SELECT `id`, `v`, `n` FROM `shop`.`cfg` WHERE id = 1"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	if got := snapshotSelect(meta, "WHERE id IN (SELECT id FROM o)"); got != "" {
-		t.Fatalf("子查询的 WHERE 不能用来取快照，got %q", got)
+	for _, w := range []string{
+		"WHERE id IN (SELECT id FROM o)",
+		"WHERE id IN (SELECT(id) FROM o)",               // 无空格的子查询
+		"WHERE id = 1 AND id IN (SELECT id FROM o)",     // 子查询不在开头
+		"WHERE id = 1 OR id IN (SELECT id FROM o)",      //
+		"WHERE EXISTS (SELECT 1 FROM o WHERE o.id = 1)", //
+		"WHERE id IN (/* x */ SELECT id FROM o)",        // 注释后面
+	} {
+		if got := snapshotSelect(meta, w, false); got != "" {
+			t.Errorf("子查询的 WHERE 不能用来取快照：%q → %q", w, got)
+		}
+	}
+	for _, w := range []string{
+		"WHERE selected_at > '2020-01-01'",
+		"WHERE v = 'SELECT me' AND n = 1",
+		"WHERE v = '-- SELECT' AND n = 1",
+	} {
+		if got := snapshotSelect(meta, w, false); got == "" {
+			t.Errorf("不是子查询的 WHERE 被误拒：%q", w)
+		}
+	}
+	// MySQL 的 `#` 是注释：注释里的 SELECT 不算；PG 下 `#` 是普通字符，`# SELECT` 后的算关键字
+	if got := snapshotSelect(meta, "WHERE n = 1 # SELECT nothing", true); got == "" {
+		t.Error("MySQL 行注释里的 SELECT 被误判为子查询")
+	}
+	if got := snapshotSelect(meta, "WHERE n = 1 # SELECT nothing", false); got != "" {
+		t.Error("PostgreSQL 下 `#` 不是注释，SELECT 应被判为子查询")
+	}
+}
+
+// DELETE ... ORDER BY ... LIMIT（只有 MySQL 有）：回滚只还原这次删掉的那几行，所以快照要按同样的顺序截取。
+// 没有 ORDER BY 的 LIMIT 必须拒绝：数据库自己选 n 行删，快照取到的不保证是同一批。
+func TestParseChangeSQL_DeleteLimit(t *testing.T) {
+	// PostgreSQL 不支持 DELETE ... LIMIT：解析阶段就拒，不等快照 SELECT 到库里报语法错
+	if _, err := parseChangeSQL("DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT 5", DialectGeneric); err == nil ||
+		!strings.Contains(err.Error(), "PostgreSQL 不支持") {
+		t.Fatalf("PG DELETE ... LIMIT must be rejected: %v", err)
+	}
+	p, err := parseChangeSQL("DELETE FROM cfg WHERE n < 0 ORDER BY id DESC LIMIT 5", DialectMySQL)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if p.Action != actDelete || p.DeletedRows == nil || *p.DeletedRows != 5 {
+		t.Fatalf("plan = %+v", p)
+	}
+	if p.OrderBy != "ORDER BY id DESC" {
+		t.Fatalf("OrderBy = %q", p.OrderBy)
+	}
+	if p.Where != "WHERE n < 0" {
+		t.Fatalf("Where = %q", p.Where)
+	}
+	// 片段尾部的行注释不能被吞进 ORDER BY：`ORDER BY id -- x\nLIMIT 5`
+	p, err = parseChangeSQL("DELETE FROM cfg WHERE n < 0 ORDER BY id -- 按主键\nLIMIT 5", DialectMySQL)
+	if err != nil {
+		t.Fatalf("parse (trailing line comment): %v", err)
+	}
+	if p.OrderBy != "ORDER BY id" || p.Where != "WHERE n < 0" {
+		t.Fatalf("OrderBy = %q Where = %q", p.OrderBy, p.Where)
+	}
+	p, err = parseChangeSQL("DELETE FROM cfg WHERE n < 0 ORDER BY id # 按主键\nLIMIT 5", DialectMySQL)
+	if err != nil {
+		t.Fatalf("parse (mysql hash comment): %v", err)
+	}
+	if p.OrderBy != "ORDER BY id" {
+		t.Fatalf("OrderBy = %q", p.OrderBy)
+	}
+
+	for _, sql := range []string{
+		"DELETE FROM cfg WHERE n < 0 LIMIT 5",
+		"DELETE FROM cfg LIMIT 1",
+	} {
+		_, err := parseChangeSQL(sql, DialectMySQL)
+		if err == nil || !strings.Contains(err.Error(), "ORDER BY") {
+			t.Errorf("%q: 没有 ORDER BY 的 LIMIT 必须被拒绝，got err=%v", sql, err)
+		}
 	}
 }
 
@@ -301,8 +365,27 @@ func TestSnapshotSQL_NoPrimaryKeyUsesWholeRow(t *testing.T) {
 		t.Fatalf("parse: %v", err)
 	}
 	got := BuildSQLRollback(p, restored)
-	if !strings.Contains(got, "WHERE `k` = 'a' AND `v` = 'old'") {
+	// 定位只用没被改的列 k：v 已被 SET 改成 'new'，拿原值 'old' 去找永远找不到
+	if !strings.HasSuffix(got, "WHERE `k` = 'a'") || strings.Contains(got, "AND `v`") {
 		t.Fatalf("rollback = %q", got)
+	}
+	if !strings.Contains(got, "SET `k` = 'a', `v` = 'old'") {
+		t.Fatalf("rollback 应把 v 还原成原值：%q", got)
+	}
+}
+
+// 无主键且全部列都被改：没有任何列能用来定位行，提交时就拒绝并说明原因。
+func TestSnapshotSQL_NoPrimaryKeyAllColumnsSet(t *testing.T) {
+	meta := &adapter.TableMeta{
+		Schema: "shop", Table: "log", Qualified: "`shop`.`log`",
+		Quote:   func(v string) string { return "`" + v + "`" },
+		Columns: []adapter.ColumnMeta{{Name: "k"}, {Name: "v"}},
+	}
+	stub := &snapshotStub{meta: meta}
+	svc := &Service{}
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE log SET k = 'b', v = 'new' WHERE k = 'a'", DialectGeneric)
+	if !strings.Contains(snap.Warning, "没有主键") || stub.query != "" {
+		t.Fatalf("全部列都改时应拒绝且不查库：warning=%q query=%q", snap.Warning, stub.query)
 	}
 }
 
@@ -365,4 +448,139 @@ func mustParse(t *testing.T, sql string) *plan {
 		t.Fatalf("parse %q: %v", sql, err)
 	}
 	return p
+}
+
+// DELETE ... ORDER BY ... LIMIT 的排序必须是主键列：按非唯一列排序时并列取值的顺序由数据库决定。
+func TestSnapshotSQL_DeleteLimitOrderByMustBeKey(t *testing.T) {
+	meta := testMeta() // 主键 id
+	stub := &snapshotStub{meta: meta}
+	svc := &Service{}
+	sql := "DELETE FROM cfg WHERE n < 0 ORDER BY n DESC LIMIT 5"
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", sql, DialectMySQL)
+	if !strings.Contains(snap.Warning, "ORDER BY 只能用主键列") || stub.query != "" {
+		t.Fatalf("warning = %q query = %q", snap.Warning, stub.query)
+	}
+	// 带引号 / 带 ASC / 带表限定符的主键排序都接受，快照 SQL 带 ORDER BY 与 LIMIT
+	for _, orderBy := range []string{"ORDER BY id", "ORDER BY `id` DESC", "ORDER BY id ASC", "ORDER BY cfg.id", "ORDER BY `cfg`.`id`"} {
+		stub := &snapshotStub{meta: meta}
+		snap := svc.SnapshotSQL(context.Background(), stub, "shop", "DELETE FROM cfg WHERE n < 0 "+orderBy+" LIMIT 5", DialectMySQL)
+		if snap.Warning != "" || len(snap.Rows) != 0 {
+			t.Fatalf("%s: warning = %q", orderBy, snap.Warning)
+		}
+		want := "SELECT `id`, `v`, `n` FROM `shop`.`cfg` WHERE n < 0 " + orderBy + " LIMIT 5"
+		if stub.query != want {
+			t.Fatalf("query = %q, want %q", stub.query, want)
+		}
+	}
+	// 没有主键的表直接拒绝
+	noKey := *meta
+	noKey.Key = nil
+	stub = &snapshotStub{meta: &noKey}
+	snap = svc.SnapshotSQL(context.Background(), stub, "shop", "DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT 5", DialectMySQL)
+	if !strings.Contains(snap.Warning, "没有主键") {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	// 键列可空（可空的唯一索引被当成键）：多个 NULL 之间没有顺序，同样拒绝。
+	// 适配器现在不会把可空列选成键，这里兜的是存量快照与测试替身。
+	nullableKey := *meta
+	nullableKey.Columns = []adapter.ColumnMeta{{Name: "id", DataType: "int", Nullable: true}, {Name: "v"}, {Name: "n"}}
+	stub = &snapshotStub{meta: &nullableKey}
+	snap = svc.SnapshotSQL(context.Background(), stub, "shop", "DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT 5", DialectMySQL)
+	if !strings.Contains(snap.Warning, "可空的唯一索引") || stub.query != "" {
+		t.Fatalf("warning = %q query = %q", snap.Warning, stub.query)
+	}
+}
+
+// 键值是 NULL 的行不按键定位（`k = NULL` 匹配不到任何行），退回整行且键列也排除
+// （`v IS NULL` 命中的是所有键为 NULL 的行）；整行也定位不到就提交时拒绝。
+func TestSnapshotSQL_NullKeyFallsBackToRow(t *testing.T) {
+	svc := &Service{}
+	meta := &adapter.TableMeta{
+		Schema: "shop", Table: "cfg", Qualified: "`shop`.`cfg`",
+		Quote:   func(v string) string { return "`" + v + "`" },
+		Key:     []string{"v"},
+		Columns: []adapter.ColumnMeta{{Name: "id", DataType: "int"}, {Name: "v", DataType: "int"}, {Name: "n", DataType: "int"}},
+	}
+	stub := &snapshotStub{meta: meta, rows: [][]any{{[]byte("7"), nil, []byte("1")}}}
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET n = 2 WHERE n < 0", DialectGeneric)
+	if snap.Warning != "" {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	rb := BuildSQLRollback(mustParseD(t, "UPDATE cfg SET n = 2 WHERE n < 0", DialectGeneric), snap)
+	where := rb[strings.Index(rb, "WHERE "):]
+	if where != "WHERE `id` = 7" {
+		t.Fatalf("rollback = %q", rb)
+	}
+	// 两行键值都是 NULL、其余未改列取值相同：整行定位也分不开，拒绝
+	stub2 := &snapshotStub{meta: meta, rows: [][]any{{[]byte("7"), nil, []byte("1")}, {[]byte("7"), nil, []byte("1")}}}
+	snap = svc.SnapshotSQL(context.Background(), stub2, "shop", "UPDATE cfg SET n = 2 WHERE n < 0", DialectGeneric)
+	if !strings.Contains(snap.Warning, "取值完全相同") {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	// 键为 NULL（键列因此被排除）且其余列全被改：整行定位一列不剩，回滚生成不出来——提交时就要拒，不能等执行后
+	stub3 := &snapshotStub{meta: meta, rows: [][]any{{[]byte("7"), nil, []byte("1")}}}
+	snap = svc.SnapshotSQL(context.Background(), stub3, "shop", "UPDATE cfg SET n = 2, id = 3 WHERE n < 0", DialectGeneric)
+	if !strings.Contains(snap.Warning, "主键值是 NULL") {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	if BuildSQLRollback(mustParseD(t, "UPDATE cfg SET n = 2, id = 3 WHERE n < 0", DialectGeneric), snap) != "" {
+		t.Fatal("rejected snapshot must not produce a rollback")
+	}
+}
+
+// 没有主键、且未被修改的列在这一行全是 NULL：回滚只能按「列 IS NULL」定位，会命中所有这些列为
+// NULL 的行（包括快照外的），提交时拒绝。有任意一列有确定取值时按整行定位（固有精度，另见 locatorRow）。
+func TestSnapshotSQL_NoKeyAllNullPredicateRejected(t *testing.T) {
+	svc := &Service{}
+	meta := &adapter.TableMeta{
+		Schema: "shop", Table: "log", Qualified: "`shop`.`log`",
+		Quote:   func(v string) string { return "`" + v + "`" },
+		Columns: []adapter.ColumnMeta{{Name: "k", DataType: "int"}, {Name: "v", DataType: "text"}, {Name: "n", DataType: "int"}},
+	}
+	// k、n 都是 NULL，v 被改：一列确定取值都没有
+	stub := &snapshotStub{meta: meta, rows: [][]any{{nil, []byte("x"), nil}}}
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE log SET v = 'z' WHERE v = 'x'", DialectGeneric)
+	if !strings.Contains(snap.Warning, "全部是 NULL") {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	// k 是 NULL 但 n 有值：谓词 `n = 1` 有确定取值，放行（快照外同为 n = 1 的行会被一并还原，是整行定位的固有精度）
+	stub2 := &snapshotStub{meta: meta, rows: [][]any{{nil, []byte("x"), []byte("1")}}}
+	snap = svc.SnapshotSQL(context.Background(), stub2, "shop", "UPDATE log SET v = 'z' WHERE v = 'x'", DialectGeneric)
+	if snap.Warning != "" {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	rb := BuildSQLRollback(mustParseD(t, "UPDATE log SET v = 'z' WHERE v = 'x'", DialectGeneric), snap)
+	if !strings.HasSuffix(rb, "WHERE `k` IS NULL AND `n` = 1") {
+		t.Fatalf("rollback = %q", rb)
+	}
+	// 谓词以 IS NULL 结尾但有确定取值（k = 1 AND n IS NULL）：不能按结尾误判成「全部是 NULL」
+	stub2b := &snapshotStub{meta: meta, rows: [][]any{{[]byte("1"), []byte("x"), nil}}}
+	snap = svc.SnapshotSQL(context.Background(), stub2b, "shop", "UPDATE log SET v = 'z' WHERE v = 'x'", DialectGeneric)
+	if snap.Warning != "" || !strings.HasSuffix(BuildSQLRollback(mustParseD(t, "UPDATE log SET v = 'z' WHERE v = 'x'", DialectGeneric), snap), "WHERE `k` = 1 AND `n` IS NULL") {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	// 键值是 NULL、其余列也全是 NULL：键列被排除后谓词同样只剩 IS NULL，拒绝
+	keyed := *meta
+	keyed.Key = []string{"k"}
+	stub3 := &snapshotStub{meta: &keyed, rows: [][]any{{nil, nil, nil}}}
+	snap = svc.SnapshotSQL(context.Background(), stub3, "shop", "UPDATE log SET v = 'z'", DialectGeneric)
+	if !strings.Contains(snap.Warning, "全部是 NULL") {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+}
+
+// DELETE ... LIMIT 的 OFFSET / 占位符在解析阶段拒绝：快照取不到跳过的行，也不知道取几行。
+func TestParseChangeSQL_DeleteLimitOffsetAndPlaceholder(t *testing.T) {
+	for _, c := range []struct{ sql, must string }{
+		{"DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT 5 OFFSET 10", "OFFSET"},
+		{"DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT 10, 5", "OFFSET"},
+		{"DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT ?", "整数字面量"},
+		{"DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT 2 + 3", "整数字面量"},
+		{"DELETE FROM cfg WHERE n < 0 ORDER BY id LIMIT -1", "整数字面量"},
+	} {
+		_, err := parseChangeSQL(c.sql, DialectMySQL)
+		if err == nil || !strings.Contains(err.Error(), c.must) {
+			t.Errorf("%s: want error containing %q, got %v", c.sql, c.must, err)
+		}
+	}
 }

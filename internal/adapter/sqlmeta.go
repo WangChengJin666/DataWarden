@@ -20,7 +20,7 @@ import (
 
 // TableMetaReader 读取表的列定义与定位行的键。
 type TableMetaReader interface {
-	// TableMeta 返回 schema.table 的列与主键（没有主键时回落唯一索引）。
+	// TableMeta 返回 schema.table 的列与主键（没有主键时回落 NOT NULL 的单列唯一索引）。
 	// 键为空表示这张表无法逐行定位，自动回滚无从生成。
 	TableMeta(ctx context.Context, schema, table string) (*TableMeta, error)
 }
@@ -31,7 +31,8 @@ type TableMeta struct {
 	Table  string
 	// Columns 按 ordinal_position 排序。
 	Columns []ColumnMeta
-	// Key 是定位行的列（主键优先，其次唯一索引）。为空表示无法逐行定位。
+	// Key 是定位行的列（主键优先，其次 NOT NULL 的单列唯一索引）。为空表示无法逐行定位。
+	// 建在可空列上的唯一索引不算：NULL = NULL 不成立，按它定位不到行。
 	Key []string
 	// Qualified 是带库 / schema 前缀的表名原文（已按方言加引号）。
 	Qualified string
@@ -68,20 +69,6 @@ func (m *TableMeta) ColumnNames() []string {
 	return out
 }
 
-// isNumericType 判断该类型能否按数字字面量写出。
-//
-// 只用于「MySQL 驱动把整数列也回 []byte」的还原：把 b"1" 写成 '1'
-// 在整数列上等价，但在严格模式下的比较与索引使用上有差别，所以数字列保持裸数字。
-func isNumericType(t string) bool {
-	switch strings.ToLower(t) {
-	case "tinyint", "smallint", "mediumint", "int", "integer", "bigint",
-		"int2", "int4", "int8", "serial", "bigserial", "smallserial",
-		"numeric", "decimal", "real", "double", "double precision", "float", "float4", "float8":
-		return true
-	}
-	return false
-}
-
 // PendingQuery 是「在指定库下执行一条带参数的只读查询」的能力。
 //
 // 与 DatabaseQuerier 的区别：那个接受整条 SQL（用户输入），这个只给平台自己的
@@ -103,7 +90,7 @@ func quotePG(s string) string    { return `"` + strings.ReplaceAll(s, `"`, `""`)
 func (a *mysqlAdapter) TableMeta(ctx context.Context, schema, table string) (*TableMeta, error) {
 	meta, err := loadSQLTableMeta(ctx, a, schema, table, quoteMySQL,
 		func(n int) string { return "?" },
-		`SELECT column_name, data_type
+		`SELECT column_name, data_type, is_nullable
 		   FROM information_schema.columns
 		  WHERE table_schema = ? AND table_name = ?
 		  ORDER BY ordinal_position`,
@@ -111,8 +98,11 @@ func (a *mysqlAdapter) TableMeta(ctx context.Context, schema, table string) (*Ta
 	if err != nil {
 		return nil, err
 	}
-	// 唯一索引（含主键）：取 constraint 名，按序数排好第一列做主键
-	// ——MySQL 的 PRIMARY 也算唯一约束。
+	// 唯一约束（含主键）：按约束名分组、列按序数排好，singleColumnKey 取第一个
+	// 只有一列的约束（PRIMARY 优先）当键——MySQL 的 PRIMARY 也算唯一约束。
+	// 列是否可空在 loadSQLTableMeta 里已读到：唯一索引建在可空列上时，
+	// NULL = NULL 不成立，两行 NULL 能同时存在，定位不到「一行」——
+	// singleColumnKey 选出后再由 dropNullableKey 剔除。
 	keys, err := queryWithArgs(ctx, a, "", a.db,
 		`SELECT constraint_name, column_name
 		   FROM information_schema.key_column_usage
@@ -127,6 +117,7 @@ func (a *mysqlAdapter) TableMeta(ctx context.Context, schema, table string) (*Ta
 		return meta, nil
 	}
 	meta.Key = singleColumnKey(keys.Rows)
+	dropNullableKey(meta)
 	return meta, nil
 }
 
@@ -137,7 +128,7 @@ func (a *mysqlAdapter) TableMeta(ctx context.Context, schema, table string) (*Ta
 func (a *pgAdapter) TableMeta(ctx context.Context, schema, table string) (*TableMeta, error) {
 	meta, err := loadSQLTableMeta(ctx, a, schema, table, quotePG,
 		func(n int) string { return fmt.Sprintf("$%d", n) },
-		`SELECT column_name, data_type
+		`SELECT column_name, data_type, is_nullable
 		   FROM information_schema.columns
 		  WHERE table_schema = $1 AND table_name = $2
 		  ORDER BY ordinal_position`,
@@ -145,6 +136,8 @@ func (a *pgAdapter) TableMeta(ctx context.Context, schema, table string) (*Table
 	if err != nil {
 		return nil, err
 	}
+	// attnotnull：唯一索引可以建在可空列上，NULL 行按 = 定位不到，不当键用。
+	// attnum > 0：表达式唯一索引的 indkey[0] 是 0，会连到系统列（ctid）上，排除掉。
 	keys, err := queryWithArgs(ctx, a, "", a.db,
 		`SELECT a.attname::text AS column_name
 		   FROM pg_index i
@@ -152,7 +145,7 @@ func (a *pgAdapter) TableMeta(ctx context.Context, schema, table string) (*Table
 		   JOIN pg_namespace n ON n.oid = c.relnamespace
 		   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
 		  WHERE n.nspname = $1 AND c.relname = $2
-		    AND i.indisunique AND i.indnkeyatts = 1
+		    AND i.indisunique AND i.indnkeyatts = 1 AND a.attnotnull AND a.attnum > 0
 		    AND i.indpred IS NULL
 		  ORDER BY i.indisprimary DESC
 		  LIMIT 1`, []any{schema, table}, 0)
@@ -165,7 +158,24 @@ func (a *pgAdapter) TableMeta(ctx context.Context, schema, table string) (*Table
 			break
 		}
 	}
+	dropNullableKey(meta)
 	return meta, nil
+}
+
+// dropNullableKey 在键列可空（或不在列清单里）时清空 Key。
+//
+// 主键列一定 NOT NULL，所以只会清掉「回落到可空唯一索引」的情形：
+// 唯一索引允许 NULL，两行 NULL 互不冲突，按 k = NULL 又匹配不到任何行，
+// 这种键定位不了行——交给调用方按「没有键」退化成整行定位。
+// 列清单里找不到键列（PG 表达式索引的 indkey[0] 是 0，会连到系统列）同样清空：
+// 拿一个不存在于表结构里的列去定位，只会让回滚语句出错。
+func dropNullableKey(meta *TableMeta) {
+	for _, k := range meta.Key {
+		if c, ok := meta.Column(k); !ok || c.Nullable {
+			meta.Key = nil
+			return
+		}
+	}
 }
 
 // singleColumnKey 从 (constraint_name, column_name) 结果里取第一个单列唯一键。
@@ -218,8 +228,12 @@ func loadSQLTableMeta(ctx context.Context, ad Adapter, schema, table string, quo
 	}
 	for _, row := range res.Rows {
 		name, dtype := cellString(row, 0), cellString(row, 1)
+		// is_nullable 是 information_schema 的 YES / NO。读不到（空：兼容层 / 代理改写了结果）
+		// 按 NOT NULL 处理：若按可空处理，dropNullableKey 会把真主键也清掉，整张表退化成整行定位；
+		// 真遇到可空唯一键当键的情形，changesvc.rowPredicate 的 hasNullKey 还会兜一层。
 		meta.Columns = append(meta.Columns, ColumnMeta{
-			Name: name, DataType: strings.ToLower(dtype), Nullable: true,
+			Name: name, DataType: strings.ToLower(dtype),
+			Nullable: strings.EqualFold(cellString(row, 2), "YES"),
 		})
 	}
 	return meta, nil

@@ -185,13 +185,31 @@ func collapseSpaces(s string) string {
 // 未闭合的字面量视为延伸到结尾：宁可把后面的分号吞掉判成一条，
 // 也不能把一段没写完的字符串当成代码去数分号——前者只是提交后被数据库
 // 报语法错，后者会把「字符串里的分号」误报成多语句。
+//   - `--` 在 MySQL 里必须后随空白才是注释：`n = 1--1` 是减法，当注释会把 WHERE 截窄、快照漏行。
 func maskLiterals(sql string, hashComment bool) string {
+	return maskSQL(sql, hashComment, true, ' ')
+}
+
+// commentByte 是 maskComments 里注释字符的填充值。
+const commentByte = '\x01'
+
+// maskComments 只遮**注释**（字符串 / 标识符 / 美元引用原样保留），注释字符填成 commentByte。
+//
+// 用途是找一段原文「最后一个代码字符」在哪：行注释 `-- x` 到行尾为止，截取的 WHERE /
+// FROM 片段若以它结尾、换行又被 TrimSpace 掉，后面再拼 LIMIT / WHERE 就被注释吞掉。
+// 不能拿 maskLiterals 做这件事：字符串字面量也被它抹成空白，`WHERE a = 'x'` 的 `'x'`
+// 会被当成尾部空白切掉。
+func maskComments(sql string, hashComment bool) string {
+	return maskSQL(sql, hashComment, false, commentByte)
+}
+
+func maskSQL(sql string, hashComment, blankStrings bool, filler byte) string {
 	out := []byte(sql)
 	n := len(sql)
 	blank := func(from, to int) {
 		for i := from; i < to && i < n; i++ {
 			if out[i] != '\n' {
-				out[i] = ' '
+				out[i] = filler
 			}
 		}
 	}
@@ -200,7 +218,7 @@ func maskLiterals(sql string, hashComment bool) string {
 	for i < n {
 		c := sql[i]
 		switch {
-		case c == '-' && i+1 < n && sql[i+1] == '-':
+		case c == '-' && i+1 < n && sql[i+1] == '-' && !(hashComment && i+2 < n && !isSpaceByte(sql[i+2])):
 			end := strings.IndexByte(sql[i:], '\n')
 			if end < 0 {
 				end = n
@@ -247,7 +265,9 @@ func maskLiterals(sql string, hashComment bool) string {
 				}
 				j++
 			}
-			blank(i, j)
+			if blankStrings {
+				blank(i, j)
+			}
 			i = j
 		case c == '$':
 			tag := dollarTag(sql[i:])
@@ -258,7 +278,9 @@ func maskLiterals(sql string, hashComment bool) string {
 				} else {
 					end += i + len(tag) + len(tag)
 				}
-				blank(i, end)
+				if blankStrings {
+					blank(i, end)
+				}
 				i = end
 				continue
 			}
@@ -268,6 +290,10 @@ func maskLiterals(sql string, hashComment bool) string {
 		}
 	}
 	return string(out)
+}
+
+func isSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 // dollarTag 返回 s 开头的 $tag$（tag 可为空），不是则返回空串。
