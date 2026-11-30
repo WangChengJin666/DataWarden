@@ -479,14 +479,22 @@ func (s *ChangeTicketStore) BeginTicketExecute(ctx context.Context, id int64) (b
 //
 //	有子单 executing            → executing
 //	全部 executed               → executed
+//	有已回滚的子单、且没有仍生效的 → rolled_back（执行失败后自动回滚全部撤干净）
 //	有未成功的子单、且已有生效的 → partial_failed
 //	有未成功的子单、一条没生效   → failed
 //
 // pending / approved 的子单也算「未成功」：父单进入 executing 之后它们本该被跑到，
 // 没跑到一定是前面停了。
+//
+// rolled_back 这一条只可能由「执行失败后自动回滚」产生（手动整单回滚走
+// FinishTicketRollback，不经过这里）：已生效的子单全部撤回后，父单报 failed 会让人
+// 以为改动还在库里，报 rolled_back 才是实情。还有 executed 的子单没撤掉时不进这一条，
+// 落 partial_failed，手动整单回滚的入口仍然在。
 const ticketDerivedStatus = `CASE
 	    WHEN EXISTS (SELECT 1 FROM change_ticket_item i WHERE i.ticket_id = change_ticket.id AND i.status = 'executing') THEN 'executing'
 	    WHEN NOT EXISTS (SELECT 1 FROM change_ticket_item i WHERE i.ticket_id = change_ticket.id AND i.status <> 'executed') THEN 'executed'
+	    WHEN EXISTS (SELECT 1 FROM change_ticket_item i WHERE i.ticket_id = change_ticket.id AND i.status = 'rolled_back')
+	         AND NOT EXISTS (SELECT 1 FROM change_ticket_item i WHERE i.ticket_id = change_ticket.id AND i.status = 'executed') THEN 'rolled_back'
 	    WHEN EXISTS (SELECT 1 FROM change_ticket_item i WHERE i.ticket_id = change_ticket.id AND i.status = 'executed') THEN 'partial_failed'
 	    ELSE 'failed'
 	END`

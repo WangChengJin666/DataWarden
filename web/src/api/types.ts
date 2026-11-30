@@ -262,6 +262,11 @@ export interface ChangeItemResult {
   rollback_unknown?: boolean
   /** 这一条被跳过（已执行 / 已回滚 / 未生效过），没有实际处理。 */
   skipped?: boolean
+  /**
+   * 这一行是「执行失败后平台自动回滚」的结果，不是申请人点的整单回滚：
+   * 同一条 seq 会同时有执行行与自动回滚行。
+   */
+  auto_rollback?: boolean
 }
 
 /** 审批 / 执行 / 回滚接口的返回：整张工单的结果。 */
@@ -280,6 +285,8 @@ export interface ChangeTicketResult {
   persist_failed?: boolean
   /** 有一条子单的回滚结果未定：再次回滚前先到目标库核实。 */
   rollback_unknown?: boolean
+  /** 执行失败后平台自动回滚了此前已生效的语句（results 里带 auto_rollback 的行）。 */
+  auto_rollback?: boolean
   /** 审批已生效但本次没有执行（工单被占）：status 为 approved，原因在 error 里。 */
   deferred?: boolean
   error?: string

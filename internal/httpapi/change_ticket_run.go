@@ -298,8 +298,13 @@ const (
 // 整张工单在一个请求里串行跑：每条语句的上限是 execTimeout（runItem 内各自计时），
 // 调用方的 HTTP 超时必须按条数放大（前端已按 10 分钟 × 条数设置）；
 // 即便超时断开，已执行子单的状态与审计都已落库，刷新即可看到进度。
-// 不是事务：第 3 条失败时前 2 条已经在目标库生效。所以策略是**停**而不是继续——
-// 后面的语句多半依赖前面的结果，强行往下跑只会制造更多需要回滚的改动。
+// 不是事务：第 3 条失败时前 2 条已经在目标库生效。所以策略是**停下并自动回滚**
+// 此前已生效的语句（见 rollbackItems 与循环里的 autoRollback）——后面的语句多半依赖
+// 前面的结果，强行往下跑只会制造更多需要回滚的改动；留一张「改了一半」的工单等人
+// 决定，不如当场撤干净，申请人修正后重新提交。
+//
+// 自动回滚只对「确定执行失败」的子单做：占位没确认、状态没记上这两种情况下子单在表里
+// 可能仍是 executing，回滚会被顺序约束挡住，照旧停下并提示手动整单回滚 / 重置。
 func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username string, t *model.ChangeTicket, mode runMode) ticketOutcome {
 	rollback := mode == runRollback
 	if h.Service == nil || h.Factory == nil {
@@ -383,72 +388,19 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 	stopSeq := 0
 	rollbackUnknown := false
 	var total int64
+	autoRolledBack := false
 
 	if rollback {
-		// 逆序是必须的而不是偏好：第 2 条引用了第 1 条建出来的表，先回滚第 1 条
-		// 会让第 2 条的回滚语句报错。已经回滚过的跳过，没执行过的没有可回滚的内容也跳过——
-		// 所以中途失败后再点一次是安全的，不会重复回滚。
-		// 上次回滚失败的会再试一次：失败多半是因为当时后序的改动还在，逆序走到它时通常就能过了。
-		// 执行超时、结果未定的（failed 且 exec_unknown）不跳过：语句可能已经生效，
-		// 跳过它并回「全部完成」会让 DBA 以为整单撤干净了。普通的 failed 才是「没有可回滚的内容」。
-	loop:
-		for i := len(items) - 1; i >= 0; i-- {
-			it := items[i]
-			switch it.Status {
-			case model.TicketRolledBack:
-				results = append(results, itemRow(&it, "skipped", true))
-				continue
-			case model.TicketExecuted, model.TicketRollbackFailed:
-				// 可回滚（后者是重试）。
-			case model.TicketFailed:
-				if !it.ExecUnknown {
-					results = append(results, itemRow(&it, "skipped", true))
-					continue
-				}
-			case model.TicketExecuting:
-				// 正在执行（多半是进程在执行途中崩溃、还没重启）：不是「没有可回滚的内容」，
-				// 而是结果未定。标成跳过并回「全部处理完成」会让人以为整单已经撤干净了。
-				results = append(results, itemErr(&it, fmt.Sprintf(
-					"第 %d 条正在执行中，结果未定，整单回滚已停止；请等它结束，或确认没有人在执行后在「执行明细」里把它「重置为待执行」，再先到目标库核实", it.Seq)))
-				stopped, stoppedMsg, stopSeq = true, ticketRollbackStopped, it.Seq
-				break loop
-			default:
-				results = append(results, itemRow(&it, "skipped", true))
-				continue
-			}
-			o := h.runItem(c, uid, username, cur, &it, runRollback)
-			results = append(results, itemResultRow(&it, o))
-			total += rowAffected(o)
-			switch {
-			case o.code != 0:
-				stopped, stoppedMsg, stopSeq = true, ticketRollbackStopped, it.Seq
-			case o.body["persist_failed"] == true:
-				// 先于「没回滚成功」判断：回滚失败（含超时、结果未定）并且状态没记上时，
-				// 表里这条仍是 executed，序号更小的一定回滚不了，与其让它在下一轮以
-				// 「工单已被处理」停下，不如在这里说明真实原因。
-				stopped, stoppedMsg, stopSeq = true, ticketRollbackPersistStopped, it.Seq
-			case o.body["rollback_unknown"] == true:
-				// 回滚语句超时、结果未定：这不是「回滚语句不适用」，不能引导去点「无需回滚」——
-				// 撤回可能已经生效，标成「无需回滚」会把真实结果盖掉。
-				stopped, stoppedMsg, stopSeq, rollbackUnknown = true, ticketRollbackUnknown, it.Seq, true
-			case o.body["status"] != model.TicketRolledBack:
-				if it.ExecUnknown {
-					// 这条的前向语句结果未定。多半是它其实没生效（超时发生在锁等待阶段），
-					// 回滚语句要删的东西根本不存在——再试多少次都一样，后序却卡在这里撤不掉。
-					stopped, stoppedMsg, stopSeq = true, ticketRollbackNotApplicable, it.Seq
-				} else {
-					stopped, stoppedMsg, stopSeq = true, ticketRollbackStopped, it.Seq
-				}
-			}
-			if stopped {
-				break loop
-			}
-		}
+		rb := h.rollbackItems(c, uid, username, cur, items, &results, false)
+		total, stopped, stoppedMsg, stopSeq, rollbackUnknown =
+			rb.total, rb.stopped, rb.stoppedMsg, rb.stopSeq, rb.rollbackUnknown
 	} else {
 		// 正序：已执行的跳过（续跑 / 上次中途停下后再点），approved 的执行，
 		// 其它状态不会变成 executed，后面的语句就轮不到执行，没有继续的意义。
-		// （标签与上面的逆序循环分开命名：Go 的标签是函数作用域，重名会编译失败。）
-	loopExec:
+		// （标签与 rollbackItems 里的逆序循环分开命名：Go 的标签是函数作用域，重名会编译失败。）
+		// 语句执行失败时停下，**并自动回滚此前已生效的语句**（见下面的 autoRollback）。
+		autoRollback := false
+		loopExec:
 		for i := range items {
 			it := items[i]
 			switch it.Status {
@@ -475,18 +427,42 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 			total += rowAffected(o)
 			switch {
 			case o.code != 0:
+				// 占位没确认 / 状态不符：这条在表里是什么状态不确定，不能盲目去回滚前面的。
 				stopped, stoppedMsg, stopSeq = true, ticketExecStopped, it.Seq
 			case o.body["persist_failed"] == true:
 				// 先于「执行失败」判断：语句失败（或超时、结果未定）**并且**状态没记上时，
-				// 表里这条是 executing 而不是 failed。按执行失败的文案提示「可整单回滚」，
+				// 表里这条是 executing 而不是 failed。此时整单回滚会被它挡住（顺序约束），
+				// 自动回滚同样会被挡，所以只停下、按执行失败的文案提示「可整单回滚」，
 				// DBA 照做会得到「正在执行中」——没有任何人在执行，等不到。
 				stopped, stoppedMsg, stopSeq = true, ticketPersistStopped, it.Seq
 			case o.body["status"] != model.TicketExecuted:
-				// 执行失败：停。后面的语句多半依赖这一条的结果。
+				// 执行失败：停，并把此前已生效的语句自动回滚。
 				stopped, stoppedMsg, stopSeq = true, ticketExecStopped, it.Seq
+				autoRollback = true
 			}
 			if stopped {
 				break loopExec
+			}
+		}
+		if autoRollback {
+			// 自动回滚必须按**表里的真实状态**走：遍历用的 items 是执行前读的，
+			// 刚执行成功的子单在里面还是 approved，拿它判断会被当成「没执行过」跳过。
+			// 读不到就不回滚——回滚半截比不回滚更难收拾，按执行失败的文案引导手动整单回滚。
+			fresh, ferr := h.freshGet(t.ID)
+			if ferr != nil {
+				log.Printf("change ticket %d reload before auto rollback: %v", t.ID, ferr)
+			} else {
+				autoRolledBack = true
+				rb := h.rollbackItems(c, uid, username, fresh, fresh.Items, &results, true)
+				rollbackUnknown = rollbackUnknown || rb.rollbackUnknown
+				if rb.stopped {
+					stoppedMsg = fmt.Sprintf("第 %d 条执行失败，已自动开始回滚此前已生效的语句，但回滚中途停止：%s（停在第 %d 条）。"+
+						"按提示处理后可再次整单回滚（已回滚的会跳过）；后面的语句没有执行，修正后请重新提交",
+						stopSeq, rb.stoppedMsg, rb.stopSeq)
+				} else {
+					stoppedMsg = fmt.Sprintf("第 %d 条执行失败，已自动回滚此前已生效的全部语句（逐条结果已标注「自动回滚」）；"+
+						"后面的语句没有执行。这张工单已回滚、不能「继续执行」，修正后请重新提交", stopSeq)
+				}
 			}
 		}
 	}
@@ -531,6 +507,9 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 		"affected_rows":    total,
 		"persist_failed":   persistErr != nil,
 		"rollback_unknown": rollbackUnknown,
+		// 执行失败后平台自动回滚了此前已生效的语句：前端据此把结果行标成「自动回滚」，
+		// 不与申请人主动点的整单回滚混淆。
+		"auto_rollback": autoRolledBack,
 	}
 	if fin, gerr := h.freshGet(t.ID); gerr == nil {
 		body["status"] = fin.Status
@@ -556,6 +535,91 @@ func itemResultRow(it *model.ChangeTicketItem, o runOutcome) gin.H {
 		row[k] = v
 	}
 	return row
+}
+
+// rollbackSummary 是一轮逆序回滚（rollbackItems）的汇总。
+type rollbackSummary struct {
+	total           int64
+	stopped         bool
+	stoppedMsg      string
+	stopSeq         int
+	rollbackUnknown bool
+}
+
+// rollbackItems 按 seq **逆序**回滚 items 里可回滚的子单，整单回滚与「执行失败后的自动回滚」
+// 共用这一套规则（markAuto 为 true 时结果行带上 auto_rollback 标记）。
+//
+// 逆序是必须的而不是偏好：第 2 条引用了第 1 条建出来的表，先回滚第 1 条
+// 会让第 2 条的回滚语句报错。已经回滚过的跳过，没执行过的没有可回滚的内容也跳过——
+// 所以中途失败后再点一次是安全的，不会重复回滚。
+// 上次回滚失败的会再试一次：失败多半是因为当时后序的改动还在，逆序走到它时通常就能过了。
+// 执行超时、结果未定的（failed 且 exec_unknown）不跳过：语句可能已经生效，
+// 跳过它并回「全部完成」会让 DBA 以为整单撤干净了。普通的 failed 才是「没有可回滚的内容」。
+//
+// 调用方必须传**表里的真实状态**：按执行前的旧快照判断会把刚生效的子单当成「没执行过」。
+func (h *ChangeTicketHandler) rollbackItems(c *gin.Context, uid int64, username string,
+	t *model.ChangeTicket, items []model.ChangeTicketItem, results *[]gin.H, markAuto bool) rollbackSummary {
+	var out rollbackSummary
+	appendRow := func(row gin.H) {
+		if markAuto {
+			row["auto_rollback"] = true
+		}
+		*results = append(*results, row)
+	}
+loop:
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		switch it.Status {
+		case model.TicketRolledBack:
+			appendRow(itemRow(&it, "skipped", true))
+			continue
+		case model.TicketExecuted, model.TicketRollbackFailed:
+			// 可回滚（后者是重试）。
+		case model.TicketFailed:
+			if !it.ExecUnknown {
+				appendRow(itemRow(&it, "skipped", true))
+				continue
+			}
+		case model.TicketExecuting:
+			// 正在执行（多半是进程在执行途中崩溃、还没重启）：不是「没有可回滚的内容」，
+			// 而是结果未定。标成跳过并回「全部处理完成」会让人以为整单已经撤干净了。
+			appendRow(itemErr(&it, fmt.Sprintf(
+				"第 %d 条正在执行中，结果未定，整单回滚已停止；请等它结束，或确认没有人在执行后在「执行明细」里把它「重置为待执行」，再先到目标库核实", it.Seq)))
+			out.stopped, out.stoppedMsg, out.stopSeq = true, ticketRollbackStopped, it.Seq
+			break loop
+		default:
+			appendRow(itemRow(&it, "skipped", true))
+			continue
+		}
+		o := h.runItem(c, uid, username, t, &it, runRollback)
+		appendRow(itemResultRow(&it, o))
+		out.total += rowAffected(o)
+		switch {
+		case o.code != 0:
+			out.stopped, out.stoppedMsg, out.stopSeq = true, ticketRollbackStopped, it.Seq
+		case o.body["persist_failed"] == true:
+			// 先于「没回滚成功」判断：回滚失败（含超时、结果未定）并且状态没记上时，
+			// 表里这条仍是 executed，序号更小的一定回滚不了，与其让它在下一轮以
+			// 「工单已被处理」停下，不如在这里说明真实原因。
+			out.stopped, out.stoppedMsg, out.stopSeq = true, ticketRollbackPersistStopped, it.Seq
+		case o.body["rollback_unknown"] == true:
+			// 回滚语句超时、结果未定：这不是「回滚语句不适用」，不能引导去点「无需回滚」——
+			// 撤回可能已经生效，标成「无需回滚」会把真实结果盖掉。
+			out.stopped, out.stoppedMsg, out.stopSeq, out.rollbackUnknown = true, ticketRollbackUnknown, it.Seq, true
+		case o.body["status"] != model.TicketRolledBack:
+			if it.ExecUnknown {
+				// 这条的前向语句结果未定。多半是它其实没生效（超时发生在锁等待阶段），
+				// 回滚语句要删的东西根本不存在——再试多少次都一样，后序却卡在这里撤不掉。
+				out.stopped, out.stoppedMsg, out.stopSeq = true, ticketRollbackNotApplicable, it.Seq
+			} else {
+				out.stopped, out.stoppedMsg, out.stopSeq = true, ticketRollbackStopped, it.Seq
+			}
+		}
+		if out.stopped {
+			break loop
+		}
+	}
+	return out
 }
 
 func rowAffected(o runOutcome) int64 {

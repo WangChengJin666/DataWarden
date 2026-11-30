@@ -461,7 +461,7 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 | 约束 | 说明 |
 |---|---|
 | 语句数量 | 一张工单可含多条语句（SQL 用分号分隔，上限 20 条），按书写顺序执行、一次审批、一次回滚。MongoDB 一条命令；Redis 一段命令清单（一行一条，逐条执行） |
-| 执行顺序 | 遇错即停：某一条失败则后面的不执行。DBA 可「继续执行」从失败的那一条重跑（已成功的不会重跑），或整单逆序回滚，见下文 |
+| 执行顺序 | 遇错即停并**自动回滚**：某一条失败则后面的不执行，此前已生效的语句由平台当场逆序回滚，工单落 `rolled_back`，修正后重新提交。自动回滚中途停止（见下文「回滚」）时工单落 `partial_failed`，由 DBA 核实后再次整单回滚 |
 | 允许的语句 | SQL DML：`UPDATE` / `DELETE`（含 `LIMIT`）/ `INSERT`（含 `INSERT ... SELECT`）。MongoDB：`insertOne` / `insertMany` / `updateOne` / `updateMany` / `deleteOne` / `deleteMany` / `drop`。Redis：`SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` 等白名单命令（见 `internal/redisq/write.go`） |
 | 禁止的语句 | **一律是「平台生成不了回滚」的那一类**（提交时就被拒，并说明为什么）：SQL 的 DDL（`ALTER` / `CREATE` / `DROP` / `TRUNCATE`，结构无法从语句反推）、`INSERT ... ON DUPLICATE KEY UPDATE`、多表 `DELETE ... JOIN`、命中行超过 1000 条的批量改动；MongoDB 的 `aggregate` / `bulkWrite`、空条件的 `updateMany` / `deleteMany`、不带 `_id` 的插入；Redis 的只读命令、`FLUSHALL` / `CONFIG` / `EVAL`、以及 `MSET` / `SETBIT` / `PFADD` 这类「改哪个 key 说不清或还原不了」的命令 |
 | 回滚语句 | **平台自动生成，没有任何人填写**：SQL 按主键（没有主键时按整行所有列值）还原被改动的行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL。`INSERT` 要等执行后读到自增主键才补上（MySQL / PostgreSQL 记自增起点，MongoDB 要求文档自带 `_id`） |
@@ -473,7 +473,8 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 | 执行超时 | `CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒 |
 
 状态流转：`pending → approved → executing → executed → rolled_back`，
-执行失败落 `partial_failed`（部分语句已生效）或 `failed`，回滚失败落 `rollback_failed`；审批前可 `rejected` / `canceled`。
+执行失败后自动回滚：已生效的全部撤回则落 `rolled_back`，撤了一半停下则落 `partial_failed`；
+回滚失败落 `rollback_failed`；审批前可 `rejected` / `canceled`。
 
 几个不显然的设计点：
 
@@ -492,9 +493,13 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
   平台无法分辨，必须由 DBA 判断。
 - **执行失败不是 500**：语句已经在目标库跑过，接口返回 200 + 工单的最终状态与目标库报错原文。
   回 500 只会让人以为「没执行」而再点一次。
-- **一张工单不是事务**：多条语句逐条执行，第 3 条失败时前 2 条已经生效，工单显示为「部分成功」。
-  所以遇失败即停（后面的多半依赖前面的结果），由 DBA 决定「继续执行」「整单逆序回滚」
-  还是放弃。逆序是强制的：第 2 条引用了第 1 条建的表，先回滚第 1 条会让第 2 条的回滚报错，
+- **一张工单不是事务**：多条语句逐条执行，第 3 条失败时前 2 条已经生效。
+  所以遇失败即停（后面的多半依赖前面的结果），**并由平台自动逆序回滚此前已生效的语句**——
+  留一张「改了一半」的工单等人决定，不如当场撤干净；申请人修正后重新提交。
+  响应里带 `auto_rollback: true`，自动回滚的结果行也带 `auto_rollback`，与手动整单回滚区分。
+  自动回滚只对「确定执行失败」的子单做：占位没确认、状态没记上（`persist_failed`）时子单在表里
+  可能仍是 `executing`，回滚会被顺序约束挡住，照旧停下、提示先重置再手动整单回滚。
+  逆序是强制的：第 2 条引用了第 1 条建的表，先回滚第 1 条会让第 2 条的回滚报错，
   因此 store 拒绝在后序仍生效时回滚前序。回滚失败可以再点「重试回滚」；
   已回滚过的工单不能续跑，需要的话重新提交。
 - **语句跑了、但工单状态没写进去**（元数据库瞬时故障等）：接口仍返回 200，并带

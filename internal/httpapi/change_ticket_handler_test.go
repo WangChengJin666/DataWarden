@@ -78,15 +78,17 @@ func (m *memTickets) UnlockTicket(id int64) {
 	m.mu.Unlock()
 }
 
-// deriveStatus 与 store.ticketDerivedStatus 同口径。
+// deriveStatus 与 store.ticketDerivedStatus 同口径（含「已回滚且没有仍生效的 → rolled_back」）。
 func deriveStatus(t *model.ChangeTicket) model.ChangeTicketStatus {
-	executed, pending := false, false
+	executed, pending, rolledBack := false, false, false
 	for i := range t.Items {
 		switch {
 		case t.Items[i].Status == model.TicketExecuting:
 			return model.TicketExecuting
 		case t.Items[i].Status == model.TicketExecuted:
 			executed = true
+		case t.Items[i].Status == model.TicketRolledBack:
+			rolledBack, pending = true, true
 		default:
 			pending = true
 		}
@@ -94,6 +96,8 @@ func deriveStatus(t *model.ChangeTicket) model.ChangeTicketStatus {
 	switch {
 	case !pending:
 		return model.TicketExecuted
+	case rolledBack && !executed:
+		return model.TicketRolledBack
 	case executed:
 		return model.TicketPartialFailed
 	default:
@@ -631,6 +635,8 @@ type changeStub struct {
 	affected int64
 	// failOn 非 nil 时，语句包含该子串即返回 execErr，用于模拟「第 N 条失败」。
 	failOn string
+	// failAlso 非 nil 时，语句包含该子串同样返回 execErr，但不阻塞（见 ExecInDatabase）。
+	failAlso string
 	// delay 让每次执行阻塞一会儿，用来验证「预算不该在语句之前就开始算」。
 	delay time.Duration
 	got   []string
@@ -715,7 +721,11 @@ func (s *changeStub) ExecInDatabase(ctx context.Context, _, sql string) (int64, 
 			return 0, ctx.Err()
 		}
 	}
-	if s.failOn != "" && !strings.Contains(sql, s.failOn) {
+	// failAlso：也返回 execErr，但**不阻塞**。用来让回滚语句「明确报错」而不是「超时」——
+	// 前向与回滚用同一个 Service.Timeout，都阻塞的话回滚也会变成结果未定。
+	failing := s.failOn == "" || strings.Contains(sql, s.failOn) ||
+		(s.failAlso != "" && strings.Contains(sql, s.failAlso))
+	if !failing {
 		return s.affected, nil
 	}
 	return s.affected, s.execErr
@@ -1286,51 +1296,124 @@ func TestChangeTicket_ReviewAndAutoExecute(t *testing.T) {
 	}
 }
 
-// 审批通过 = 按顺序执行全部语句；中途失败即停，父单 partial_failed，后面的保持 approved。
-func TestChangeTicket_ApproveRunsInOrderAndStopsOnFailure(t *testing.T) {
+// 审批通过 = 按顺序执行全部语句；中途失败即停，并**自动回滚**此前已生效的语句：
+// 父单 rolled_back，后面的保持 approved，结果里带 auto_rollback 标记的行是自动回滚。
+func TestChangeTicket_ApproveRunsInOrderAndAutoRollsBack(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
 	id := seed(f, t, "UPDATE a SET x = 1 WHERE id = 1", "UPDATE b SET y = 2 WHERE id = 1", "UPDATE c SET z = 3 WHERE id = 1")
 	bob := bobToken(f, t)
 	f.stub.failOn, f.stub.execErr = "UPDATE b", errors.New("Error 1054: Unknown column 'y'")
 
 	code, resp := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{"comment":"ok"}`)
-	if code != http.StatusOK || resp["stopped"] != true {
+	if code != http.StatusOK || resp["stopped"] != true || resp["auto_rollback"] != true {
 		t.Fatalf("approve = %d %v", code, resp)
 	}
 	tk := f.tickets.items[id]
-	if tk.Status != model.TicketPartialFailed || tk.ReviewComment != "ok" {
+	if tk.Status != model.TicketRolledBack || tk.ReviewComment != "ok" {
 		t.Fatalf("ticket = %s %q", tk.Status, tk.ReviewComment)
 	}
-	if tk.Items[0].Status != model.TicketExecuted || tk.Items[1].Status != model.TicketFailed || tk.Items[2].Status != model.TicketApproved {
+	if tk.Items[0].Status != model.TicketRolledBack || tk.Items[1].Status != model.TicketFailed || tk.Items[2].Status != model.TicketApproved {
 		t.Fatalf("items = %s / %s / %s", tk.Items[0].Status, tk.Items[1].Status, tk.Items[2].Status)
 	}
 	rs := results(t, resp)
-	if len(rs) != 2 || rs[0]["status"] != "executed" || rs[1]["status"] != "failed" || rs[1]["seq"] != float64(2) {
+	// 执行两行 + 自动回滚三行（逆序：第 3 条没执行跳过、第 2 条没生效跳过、第 1 条撤回）
+	if len(rs) != 5 {
 		t.Fatalf("results = %v", rs)
+	}
+	if rs[0]["status"] != "executed" || rs[1]["status"] != "failed" || rs[1]["seq"] != float64(2) ||
+		rs[0]["auto_rollback"] == true || rs[1]["auto_rollback"] == true {
+		t.Fatalf("exec rows = %v", rs[:2])
 	}
 	if !strings.Contains(rs[1]["error"].(string), "Unknown column") {
 		t.Fatalf("error = %v", rs[1]["error"])
 	}
-	if len(f.stub.got) != 2 {
+	if rs[2]["seq"] != float64(3) || rs[2]["skipped"] != true || rs[2]["auto_rollback"] != true ||
+		rs[3]["seq"] != float64(2) || rs[3]["skipped"] != true || rs[3]["auto_rollback"] != true {
+		t.Fatalf("auto rollback skipped rows = %v", rs[2:4])
+	}
+	if rs[4]["seq"] != float64(1) || rs[4]["status"] != string(model.TicketRolledBack) || rs[4]["auto_rollback"] != true {
+		t.Fatalf("auto rollback row = %v", rs[4])
+	}
+	if msg := resp["message"].(string); !strings.Contains(msg, "第 2 条执行失败") || !strings.Contains(msg, "自动回滚") ||
+		!strings.Contains(msg, "重新提交") {
+		t.Fatalf("message = %q", msg)
+	}
+	// 第 1 条 + 第 2 条的执行，加第 1 条的回滚语句；第 3 条没有执行
+	if len(f.stub.got) != 3 {
 		t.Fatalf("executed %d statements: %v", len(f.stub.got), f.stub.got)
+	}
+	// 已回滚的工单不能续跑、不能再整单回滚，也不能撤销：只能重新提交
+	code, _ = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/execute", id), "")
+	if code != http.StatusConflict {
+		t.Fatalf("resume after auto rollback = %d", code)
+	}
+	code, _ = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), "")
+	if code != http.StatusConflict {
+		t.Fatalf("rollback after auto rollback = %d", code)
+	}
+	if len(f.stub.got) != 3 {
+		t.Fatalf("no statement may run after the ticket is rolled back: %v", f.stub.got)
+	}
+}
+
+// 自动回滚中途停下（前向结果未定的子单回滚跑不通）：文案要说清停在哪、下一步怎么走，
+// 不能报成「已全部撤回」。
+func TestChangeTicket_AutoRollbackStopsOnUnknownItem(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	// seedDirect 直接给回滚语句：第 2 条的回滚要能被 failOn 命中并报错
+	id := seedDirect(t, f.tickets, 1,
+		[2]string{"UPDATE a SET x = 1 WHERE id = 1", "UPDATE a SET x = 0 WHERE id = 1"},
+		[2]string{"UPDATE b SET y = 2 WHERE id = 1", "RESTORE b"})
+	bob := bobToken(f, t)
+	// 第 2 条超时（结果未定）；它的回滚语句（RESTORE b）命中 failAlso，明确报错而不是超时
+	f.handler.Service = &changesvc.Service{Timeout: 50 * time.Millisecond}
+	f.stub.delay = 300 * time.Millisecond
+	f.stub.failOn, f.stub.failAlso = "UPDATE b SET y = 2", "RESTORE b"
+	f.stub.execErr = errors.New("Error 1054: Unknown column 'y'")
+	code, resp := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK || resp["stopped"] != true || resp["auto_rollback"] != true {
+		t.Fatalf("approve = %d %v", code, resp)
+	}
+	tk := f.tickets.items[id]
+	// 第 2 条的回滚没成功：第 1 条被顺序约束挡住，仍是 executed → partial_failed，手动整单回滚的入口还在
+	if tk.Status != model.TicketPartialFailed || tk.Items[0].Status != model.TicketExecuted ||
+		tk.Items[1].Status != model.TicketRollbackFailed {
+		t.Fatalf("ticket = %s, items = %s / %s", tk.Status, tk.Items[0].Status, tk.Items[1].Status)
+	}
+	msg := resp["message"].(string)
+	if !strings.Contains(msg, "第 2 条执行失败") || !strings.Contains(msg, "回滚中途停止") ||
+		!strings.Contains(msg, "再次整单回滚") {
+		t.Fatalf("message = %q", msg)
+	}
+	rs := results(t, resp)
+	if len(rs) != 3 || rs[2]["status"] != string(model.TicketRollbackFailed) || rs[2]["auto_rollback"] != true {
+		t.Fatalf("results = %v", rs)
 	}
 }
 
 // 继续执行：从失败的那一条重跑，已执行的跳过；父单回到 executed。
+// 自动回滚之后已没有「failed 且未回滚」的工单，这个入口服务的是自动回滚没发生过的工单
+// （占位失败停下、历史数据）：这里直接在替身里摆出那个状态。
 func TestChangeTicket_ResumeFromFailure(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
 	id := seed(f, t, "UPDATE a SET x = 1 WHERE id = 1", "UPDATE b SET y = 2 WHERE id = 1", "UPDATE c SET z = 3 WHERE id = 1")
 	bob := bobToken(f, t)
-	f.stub.failOn, f.stub.execErr = "UPDATE b", errors.New("boom")
-	f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
-	f.stub.failOn, f.stub.execErr = "", nil
+	// 摆状态：第 1 条已执行、第 2 条失败、第 3 条待执行，父单 partial_failed
+	f.tickets.mu.Lock()
+	tk := f.tickets.items[id]
+	tk.Status = model.TicketPartialFailed
+	tk.Items[0].Status = model.TicketExecuted
+	tk.Items[1].Status = model.TicketFailed
+	tk.Items[1].ExecError = "boom"
+	tk.Items[2].Status = model.TicketApproved
+	f.tickets.mu.Unlock()
 	f.stub.got = nil
 
 	code, resp := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/execute", id), "")
 	if code != http.StatusOK || resp["stopped"] == true || resp["status"] != string(model.TicketExecuted) {
 		t.Fatalf("resume = %d %v", code, resp)
 	}
-	tk := f.tickets.items[id]
+	tk = f.tickets.items[id]
 	for i, it := range tk.Items {
 		if it.Status != model.TicketExecuted {
 			t.Fatalf("item %d = %s", i+1, it.Status)
@@ -1552,20 +1635,21 @@ func TestChangeTicket_CancelStoppedTicket(t *testing.T) {
 		t.Fatalf("approve = %d %v", code, resp)
 	}
 	tk := f.tickets.items[id]
-	if tk.Status != model.TicketPartialFailed {
-		t.Fatalf("parent = %s, want partial_failed", tk.Status)
+	// 第 2 条失败后已自动回滚第 1 条：父单 rolled_back
+	if tk.Status != model.TicketRolledBack {
+		t.Fatalf("parent = %s, want rolled_back", tk.Status)
 	}
-	if tk.Items[0].Status != model.TicketExecuted || tk.Items[1].Status != model.TicketFailed ||
+	if tk.Items[0].Status != model.TicketRolledBack || tk.Items[1].Status != model.TicketFailed ||
 		tk.Items[2].Status != model.TicketApproved {
 		t.Fatalf("items = %s / %s / %s", tk.Items[0].Status, tk.Items[1].Status, tk.Items[2].Status)
 	}
-	// 第 2 条已失败、第 3 条轮不到执行，但第 1 条已在目标库生效：不能整单撤销
+	// 已回滚的工单不能撤销（撤销只针对还没执行的）
 	code, resp = f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/cancel", id), `{}`)
 	if code != http.StatusConflict {
-		t.Fatalf("cancel partial_failed = %d %v", code, resp)
+		t.Fatalf("cancel rolled_back = %d %v", code, resp)
 	}
-	if f.tickets.items[id].Status != model.TicketPartialFailed {
-		t.Fatalf("parent must stay partial_failed, got %s", f.tickets.items[id].Status)
+	if f.tickets.items[id].Status != model.TicketRolledBack {
+		t.Fatalf("parent must stay rolled_back, got %s", f.tickets.items[id].Status)
 	}
 
 	// 审批已落库但没执行（deferred）：整单撤销，子单一并 canceled
@@ -1853,38 +1937,32 @@ func TestChangeTicket_RollbackRetry(t *testing.T) {
 }
 
 // 整单回滚不跳过「结果未定」的 failed：跳过并回「全部完成」会让 DBA 以为整单撤干净了。
+// 执行失败后平台已自动回滚过一轮，手动走到这里的「结果未定」多是自动回滚没能开始的
+// 工单（执行后重读失败）：这里直接在替身里摆出那个状态。
 func TestChangeTicket_RollbackRetriesUnknownOutcome(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
 	id := seed(f, t, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
 	bob := bobToken(f, t)
-	f.handler.Service = &changesvc.Service{Timeout: 30 * time.Millisecond}
-	f.stub.delay = 150 * time.Millisecond
-	f.stub.failOn = "UPDATE a" // 只有第 1 条会超时
+	// 第 1 条超时失败（结果未定）、第 2 条轮不到执行：一条都没生效，父单 failed
+	f.tickets.mu.Lock()
+	tk := f.tickets.items[id]
+	tk.Status = model.TicketFailed
+	tk.Items[0].Status = model.TicketFailed
+	tk.Items[0].ExecUnknown = true
+	tk.Items[0].ExecError = "[结果未定] context deadline exceeded"
+	tk.Items[1].Status = model.TicketApproved
+	f.tickets.mu.Unlock()
 
-	code, resp := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
-	if code != http.StatusOK || resp["stopped"] != true {
-		t.Fatalf("approve: status = %d, body = %v", code, resp)
-	}
-	first := itemOf(t, f.tickets, id, 1)
-	if first.Status != model.TicketFailed || !first.ExecUnknown {
-		t.Fatalf("first item = %+v", first)
-	}
-	// 一条都没生效（第 1 条超时失败、第 2 条轮不到执行）：父单是 failed 而不是 partial_failed
-	if f.tickets.items[id].Status != model.TicketFailed {
-		t.Fatalf("parent = %s", f.tickets.items[id].Status)
-	}
-
-	f.stub.delay, f.stub.failOn = 0, ""
-	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), "")
+	code, resp := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), "")
 	rs := results(t, resp)
 	if code != http.StatusOK || len(rs) != 2 {
 		t.Fatalf("rollback: status = %d, body = %v", code, resp)
 	}
 	// 逆序：第 2 条没执行过 → 跳过；第 1 条结果未定 → 真的回滚
-	if rs[0]["skipped"] != true || rs[1]["skipped"] == true {
+	if rs[0]["skipped"] != true || rs[1]["skipped"] == true || rs[1]["auto_rollback"] == true {
 		t.Fatalf("results = %v", rs)
 	}
-	if len(f.stub.got) != 2 || itemOf(t, f.tickets, id, 1).Status != model.TicketRolledBack {
+	if len(f.stub.got) != 1 || itemOf(t, f.tickets, id, 1).Status != model.TicketRolledBack {
 		t.Fatalf("executed = %v, first = %s", f.stub.got, itemOf(t, f.tickets, id, 1).Status)
 	}
 	if f.tickets.items[id].Status != model.TicketRolledBack {
@@ -1964,18 +2042,20 @@ func TestChangeTicket_SkipItemRollbackUnblocksRollback(t *testing.T) {
 		[2]string{"ALTER TABLE cfg ADD COLUMN c INT", "ALTER TABLE cfg DROP COLUMN c"},
 		[2]string{"UPDATE c SET z = 3", "ROLLBACK c"})
 	f.handler.Service = &changesvc.Service{Timeout: 30 * time.Millisecond}
-	f.stub.delay, f.stub.failOn = 150*time.Millisecond, "ADD COLUMN"
+	// 第 2 条前向超时（结果未定）；它的回滚语句明确报错（列不存在）而不是超时
+	f.stub.delay, f.stub.failOn, f.stub.failAlso = 150*time.Millisecond, "ADD COLUMN", "DROP COLUMN"
+	f.stub.execErr = errors.New("Error 1091: Can't DROP 'c'; check that column/key exists")
 	if code, body := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`); code != http.StatusOK {
 		t.Fatalf("approve = %d %v", code, body)
 	}
+	// 执行失败后平台已自动回滚过一轮：第 2 条的回滚跑不通（rollback_failed），第 1 条被它挡住
 	mid := itemOf(t, f.tickets, id, 2)
-	if mid.Status != model.TicketFailed || !mid.ExecUnknown || itemOf(t, f.tickets, id, 1).Status != model.TicketExecuted {
+	if mid.Status != model.TicketRollbackFailed || !mid.ExecUnknown || itemOf(t, f.tickets, id, 1).Status != model.TicketExecuted {
 		t.Fatalf("states: %+v / %s", mid, itemOf(t, f.tickets, id, 1).Status)
 	}
 
-	// 回滚语句要删的列不存在
-	f.stub.delay, f.stub.failOn = 0, ""
-	f.stub.execErr = errors.New("Error 1091: Can't DROP 'c'; check that column/key exists")
+	// 再点整单回滚：同样停在第 2 条，提示指向「无需回滚」
+	f.stub.delay, f.stub.failOn, f.stub.failAlso = 0, "", ""
 	code, body := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), `{}`)
 	msg, _ := body["message"].(string)
 	if code != http.StatusOK || body["stopped"] != true || len(results(t, body)) != 2 ||
@@ -2015,8 +2095,8 @@ func TestChangeTicket_SkipItemRollbackUnblocksRollback(t *testing.T) {
 		!strings.Contains(it.RollbackError, "information_schema") || it.ExecUnknown != true {
 		t.Fatalf("item = %+v", it)
 	}
-	if len(f.stub.got) != 3 {
-		t.Fatalf("skip must not touch the target db: %v", f.stub.got)
+	if len(f.stub.got) != 4 {
+		t.Fatalf("skip must not touch the target db（2 次执行 + 自动回滚 1 次 + 手动回滚 1 次）: %v", f.stub.got)
 	}
 
 	// 再点整单回滚：第 3 条没执行过 → 跳过；第 2 条已是 rolled_back → 跳过；第 1 条能撤了
@@ -2079,42 +2159,44 @@ func TestChangeTicket_ExecuteFailureIsRecorded(t *testing.T) {
 }
 
 // 语句执行超时：没拿到目标库的结果，改动可能已生效。子单记 failed + exec_unknown，
-// 错误带「[结果未定]」，并且这条可以回滚。
+// 错误带「[结果未定]」；随后平台自动回滚这条（结果未定的必须撤），父单 rolled_back。
 func TestChangeTicket_ExecuteTimeoutOutcomeUnknown(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
 	alice := loginAndGetToken(t, f.engine, "alice", "correct")
 	f.handler.Service = &changesvc.Service{Timeout: 50 * time.Millisecond}
-	f.stub.delay = 300 * time.Millisecond
+	f.stub.delay, f.stub.failOn = 300*time.Millisecond, "ADD COLUMN" // 只有第 1 条的前向会超时
 	id := seedDirect(t, f.tickets, 2, [2]string{"ALTER TABLE cfg ADD COLUMN c INT", "ALTER TABLE cfg DROP COLUMN c"})
 	p := fmt.Sprintf("/api/v1/change-tickets/%d", id)
 
 	code, body := f.do(t, alice, http.MethodPost, p+"/approve", `{}`)
 	rs := results(t, body)
-	if code != http.StatusOK || body["status"] != string(model.TicketFailed) || rs[0]["exec_unknown"] != true {
+	if code != http.StatusOK || rs[0]["exec_unknown"] != true || body["auto_rollback"] != true {
 		t.Fatalf("status = %d, body = %v", code, body)
 	}
-	if !strings.Contains(rs[0]["error"].(string), "[结果未定]") || !strings.Contains(rs[0]["error"].(string), "回滚") {
+	if !strings.Contains(rs[0]["error"].(string), "[结果未定]") {
 		t.Fatalf("error = %q", rs[0]["error"])
 	}
-	it := itemOf(t, f.tickets, id, 1)
-	if it.Status != model.TicketFailed || !it.ExecUnknown {
+	// 自动回滚：这一条结果未定、回滚语句已执行（工单只有这一条语句）
+	if body["status"] != string(model.TicketRolledBack) || len(rs) != 2 ||
+		rs[1]["status"] != string(model.TicketRolledBack) || rs[1]["auto_rollback"] != true {
+		t.Fatalf("body = %v", body)
+	}
+	if it := itemOf(t, f.tickets, id, 1); it.Status != model.TicketRolledBack || !it.ExecUnknown {
 		t.Fatalf("stored item = %+v", it)
-	}
-
-	// 再点通过：pending 已不在，409 且不重复执行
-	f.stub.delay = 0
-	code, _ = f.do(t, alice, http.MethodPost, p+"/approve", `{}`)
-	if code != http.StatusConflict || len(f.stub.got) != 1 {
-		t.Fatalf("re-approve status = %d, executed = %v", code, f.stub.got)
-	}
-
-	// 结果未定 → 可回滚
-	code, body = f.do(t, alice, http.MethodPost, p+"/rollback", `{}`)
-	if code != http.StatusOK || body["status"] != string(model.TicketRolledBack) {
-		t.Fatalf("rollback status = %d, body = %v", code, body)
 	}
 	if len(f.stub.got) != 2 || !strings.Contains(f.stub.got[1], "DROP COLUMN") {
 		t.Fatalf("executed = %v", f.stub.got)
+	}
+
+	// 再点通过：pending 已不在，409 且不重复执行；整单回滚也不需要了
+	f.stub.delay = 0
+	code, _ = f.do(t, alice, http.MethodPost, p+"/approve", `{}`)
+	if code != http.StatusConflict || len(f.stub.got) != 2 {
+		t.Fatalf("re-approve status = %d, executed = %v", code, f.stub.got)
+	}
+	code, _ = f.do(t, alice, http.MethodPost, p+"/rollback", `{}`)
+	if code != http.StatusConflict || len(f.stub.got) != 2 {
+		t.Fatalf("rollback after auto rollback status = %d, executed = %v", code, f.stub.got)
 	}
 }
 

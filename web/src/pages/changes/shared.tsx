@@ -294,9 +294,10 @@ export function showRunResult(label: string, res: ChangeTicketResult) {
     { title: '序号', dataIndex: 'seq', width: 60, render: (v: number | undefined) => v ?? '—' },
     {
       title: '结果',
-      width: 130,
-      render: (_, r) =>
-        r.persist_failed ? (
+      width: 170,
+      // 执行失败后平台会自动回滚：同一条 seq 既有执行行也有自动回滚行，回滚行标出「自动回滚」
+      render: (_, r) => {
+        const tag = r.persist_failed ? (
           <Tag color="warning">结果未记上</Tag>
         ) : r.skipped ? (
           <Tag>跳过</Tag>
@@ -306,7 +307,16 @@ export function showRunResult(label: string, res: ChangeTicketResult) {
           statusTag(r.status, r.exec_unknown)
         ) : (
           <Tag color="error">未处理</Tag>
-        ),
+        )
+        return r.auto_rollback ? (
+          <Space size={4}>
+            <Tag color="processing">自动回滚</Tag>
+            {tag}
+          </Space>
+        ) : (
+          tag
+        )
+      },
     },
     { title: '影响行数', dataIndex: 'affected_rows', width: 90, render: (v: number | undefined) => v ?? '—' },
     {
@@ -354,7 +364,8 @@ export function showRunResult(label: string, res: ChangeTicketResult) {
           style={{ margin: '8px 0 12px' }}
         />
         <Table
-          rowKey={(r) => String(r.seq ?? r.item_id ?? '')}
+          // 同一条 seq 可能同时有执行行与自动回滚行，rowKey 要把两者分开
+          rowKey={(r) => `${r.seq ?? r.item_id ?? ''}-${r.auto_rollback ? 'rb' : 'exec'}`}
           size="small"
           pagination={false}
           columns={cols}

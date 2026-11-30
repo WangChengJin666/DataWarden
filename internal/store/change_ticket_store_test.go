@@ -702,6 +702,50 @@ func TestChangeTicketStore_FinishTicketExecuteGuard(t *testing.T) {
 	}
 }
 
+// 执行失败后自动回滚：已生效的子单全部撤回、没有 executed 留下时，父单派生成 rolled_back
+// （不是 failed）；还有 executed 没撤掉时仍是 partial_failed。
+func TestChangeTicketStore_DerivedStatusAfterAutoRollback(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, 0, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items := mustItems(t, s, id)
+	approveAndBegin(t, s, id)
+	execItem(t, s, items[0].ID, 1, "", false)
+	execItem(t, s, items[1].ID, 0, "Error 1054: Unknown column 'y'", false)
+
+	// 自动回滚第 1 条（第 2 条普通 failed，没有可回滚的内容）
+	rollbackItem(t, s, items[0].ID)
+	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
+	if got := mustGet(t, s, id); got.Status != model.TicketRolledBack {
+		t.Fatalf("status = %s, want rolled_back", got.Status)
+	}
+
+	// 两条都生效、只撤了一条：partial_failed，手动整单回滚的入口还在
+	id2 := seedTicket(t, pool, s, 1, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	items2 := mustItems(t, s, id2)
+	approveAndBegin(t, s, id2)
+	execItem(t, s, items2[0].ID, 1, "", false)
+	execItem(t, s, items2[1].ID, 1, "", false)
+	rollbackItem(t, s, items2[1].ID)
+	mustDone(t, s.FinishTicketExecute(ctx, id2), "FinishTicketExecute")
+	if got := mustGet(t, s, id2); got.Status != model.TicketPartialFailed {
+		t.Fatalf("status = %s, want partial_failed", got.Status)
+	}
+	// 之后的整单回滚仍可占位（只撤剩下那条）
+	ok, err := s.BeginTicketRollback(ctx, id2, 7)
+	mustBegin(t, ok, err, "BeginTicketRollback after partial auto rollback")
+}
+
+// rollbackItem 占位并落一条子单的回滚结果（成功）。
+func rollbackItem(t *testing.T, s *ChangeTicketStore, itemID int64) {
+	t.Helper()
+	ctx := context.Background()
+	ok, err := s.BeginItemRollback(ctx, itemID, 7)
+	mustBegin(t, ok, err, fmt.Sprintf("BeginItemRollback item %d", itemID))
+	mustDone(t, s.FinishItemRollback(ctx, itemID, 7, 1, ""), fmt.Sprintf("FinishItemRollback item %d", itemID))
+}
+
 // 「核实未生效、无需回滚」：只认前向结果未定的 failed / rollback_failed，
 // 标成 rolled_back 后工单里的前序才能回滚。
 func TestChangeTicketStore_SkipItemRollback(t *testing.T) {

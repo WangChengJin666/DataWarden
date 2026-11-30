@@ -172,9 +172,12 @@ docs/superpowers/         # plans / specs，内部设计资料
   上限 20 条。父单 `sql_text` 是整段原文（展示与审计），执行的是子单的 `sql_text`。
   子单顺序约束写在 store 的 `BeginItemExecute` / `BeginItemRollback` 的同一条 UPDATE 里
   （`NOT EXISTS` 前序未 executed 不能执行 / 后序仍生效不能回滚 → **整单回滚必须逆序**），不要改成先查再改。
-  一张工单不是事务：某条失败即停，靠「整单逆序回滚」撤回已生效部分。
+  一张工单不是事务：某条**确定执行失败**即停，并由平台**自动逆序回滚**此前已生效的子单
+  （`runTicket` 里的 autoRollback，复用 `rollbackItems`，与手动整单回滚同一套规则，结果行带 `auto_rollback`）。
+  占位没确认 / 状态没记上（`persist_failed`）时不自动回滚：子单在表里可能仍是 executing，会被顺序约束挡住。
   父单状态由 `ticketDerivedStatus`（SQL 表达式）从子单重算：有 failed 子单时按「有没有 executed 子单」落
-  `partial_failed` / `failed`，全部 executed 才是 `executed`；重算只在**没有子单处于 executing** 时做。
+  `partial_failed` / `failed`，全部 executed 才是 `executed`；**有 rolled_back 子单且没有 executed 时落 `rolled_back`**
+  （自动回滚撤干净了，报 failed 会让人以为改动还在）；重算只在**没有子单处于 executing** 时做。
   `rollback_failed` 可重试（`BeginTicketRollback` 放行它）；`Cancel` 放行父单 `pending / approved` 并同事务取消子单。
   「继续执行」= `BeginTicketExecute` 续跑分支：父单 `failed / partial_failed`、没有任何子单已回滚、无 executing 子单，
   同事务把失败的那一条推回 `approved` 并在 `exec_error` 追加 `resumeNote`。已回滚过的工单不能续跑（重做一遍撤掉的改动）。
