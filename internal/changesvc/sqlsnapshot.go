@@ -72,6 +72,36 @@ type Snapshot struct {
 	// 而「执行前表计数器 → 执行后 LAST_INSERT_ID」这个区间对两种形态都成立。
 	SeqFrom int64 `json:"seq_from,omitempty"`
 	SeqTo   int64 `json:"seq_to,omitempty"`
+
+	// Tables 是多表语句（JOIN 更新 / 多表删除）里**每张被改表**各自的快照，
+	// 顺序与 plan.Modified 一致（多表删除回滚按这个顺序重插）。
+	// 只在多表语句里填；单表语句用上面的 StoredMeta / Locator / Rows。
+	Tables []TableSnapshot `json:"tables,omitempty"`
+}
+
+// TableSnapshot 是多表语句里一张被改表的快照：表结构 + 行原值 + 定位方式。
+type TableSnapshot struct {
+	StoredMeta *StoredTableMeta `json:"meta,omitempty"`
+	Locator   string            `json:"locator,omitempty"`
+	Rows      []RowSnapshot     `json:"rows,omitempty"`
+	// Name 是给人看的表名（提示用）。
+	Name string `json:"name"`
+
+	Meta *adapter.TableMeta `json:"-"`
+}
+
+// MetaFor 返回可用于生成回滚的表元数据（与 Snapshot.MetaFor 同一规则）。
+func (t *TableSnapshot) MetaFor() *adapter.TableMeta {
+	if t == nil {
+		return nil
+	}
+	if t.Meta != nil {
+		return t.Meta
+	}
+	if t.StoredMeta != nil {
+		return t.StoredMeta.Restore()
+	}
+	return nil
 }
 
 // dialectOfTable 由表元数据反推方言：MySQL 的引号是反引号，PG 是双引号。
@@ -181,8 +211,11 @@ type sqlSnapshotter interface {
 // 「这条 ALTER 之前长什么样」的机器可读快照（列类型、约束、索引、默认值都在里面），
 // 猜出来的撤销语句可能毁数据，比没有更糟。其余情况一律要能回滚：
 // 没有主键时退化成「整行全部列值」定位（见 locator）。
-func (s *Service) SnapshotSQL(ctx context.Context, ad adapter.Adapter, db, sqlText string) *Snapshot {
-	p, err := parseChangeSQL(sqlText)
+//
+// dialect 是语句方言（MySQL 的 `#` 是注释）：决定从原文截 WHERE / FROM 片段时
+// 哪些字符是代码。
+func (s *Service) SnapshotSQL(ctx context.Context, ad adapter.Adapter, db, sqlText string, dialect Dialect) *Snapshot {
+	p, err := parseChangeSQL(sqlText, dialect)
 	if err != nil {
 		return &Snapshot{Kind: "sql", Warning: err.Error()}
 	}
@@ -196,6 +229,9 @@ func (s *Service) SnapshotSQL(ctx context.Context, ad adapter.Adapter, db, sqlTe
 	reader, ok := ad.(adapter.TableMetaReader)
 	if !ok {
 		return &Snapshot{Kind: "sql", Warning: "该数据源不支持读取表结构，无法自动生成回滚"}
+	}
+	if p.Joined {
+		return s.snapshotJoin(ctx, ad, db, p, reader)
 	}
 
 	schema := p.Table.Database
@@ -241,6 +277,185 @@ func qualify(schema, table string) string {
 		return table
 	}
 	return schema + "." + table
+}
+
+// snapshotJoin 采集多表语句（JOIN 更新 / 多表删除 / UPDATE ... FROM、DELETE ... USING）
+// 的快照：被改的每张表各一份。
+//
+// 快照 SELECT 直接重放语句的 FROM / JOIN 原文 + WHERE 原文，只把列清单换成
+// 「被改表的全部列（带表别名限定）」：
+//
+//	UPDATE o JOIN c ON c.oid = o.id SET o.s = 1, c.s = 2 WHERE o.id > 10
+//	→ SELECT `o`.`id`, `o`.`s` ... FROM o JOIN c ON c.oid = o.id WHERE o.id > 10
+//	→ SELECT `c`.`id`, `c`.`oid`, `c`.`s` ... FROM o JOIN c ON ... WHERE o.id > 10
+//
+// JOIN 放大（一行 o 对多行 c）会让同一行出现多次，按行键去重——多表删除回滚是逐行
+// INSERT，重复一次就撞主键。
+//
+// 没写表名的 SET 列按各表结构归属：恰好一张表有这一列才算，否则拒绝（见 resolveModified）。
+func (s *Service) snapshotJoin(ctx context.Context, ad adapter.Adapter, db string, p *plan,
+	reader adapter.TableMetaReader) *Snapshot {
+	metas := make([]*adapter.TableMeta, len(p.Tables))
+	for i, ref := range p.Tables {
+		schema := ref.Database
+		if schema == "" {
+			schema = db
+		}
+		m, err := reader.TableMeta(ctx, schema, ref.Table)
+		if err != nil {
+			return &Snapshot{Kind: "sql", Warning: fmt.Sprintf(
+				"读不到表 %s 的结构（表名写错、库不对，或数据源账号看不到这张表）", qualify(schema, ref.Table))}
+		}
+		metas[i] = m
+	}
+	modified, err := resolveModified(p, metas)
+	if err != nil {
+		return &Snapshot{Kind: "sql", Warning: err.Error()}
+	}
+	if p.Action == actDelete && len(modified) > 1 {
+		// 多表删除：每张表都必须能按主键去重与定位。
+		// 没主键的表删除后回滚是「按整行值 INSERT」，JOIN 放大的重复行分不出来，会把行插两份。
+		for _, idx := range modified {
+			if len(metas[idx].Key) == 0 {
+				return &Snapshot{Kind: "sql", Warning: fmt.Sprintf(
+					"多表删除要求每张被删的表都有主键，表 %s 没有，平台无法去重 JOIN 命中的行；请拆成单表 DELETE", metas[idx].Qualified)}
+			}
+		}
+	}
+	snap := &Snapshot{Kind: "sql"}
+	for _, idx := range modified {
+		ts, w := s.snapshotJoinTable(ctx, ad, p, idx, metas[idx])
+		if w != "" {
+			return &Snapshot{Kind: "sql", Warning: w}
+		}
+		snap.Tables = append(snap.Tables, *ts)
+	}
+	return snap
+}
+
+// resolveModified 决定多表 UPDATE 要改哪些表：写了表名 / 别名的 SET 列直接归属，
+// 没写的按列名在**各表结构里**找——恰好一张表有才算，没有或多张都有都拒绝
+// （数据库会报 ambiguous column，但平台不能等执行了才发现回滚少了哪张表）。
+// DELETE 的被改表在解析阶段已确定，原样返回。
+func resolveModified(p *plan, metas []*adapter.TableMeta) ([]int, error) {
+	if p.Action != actUpdate || len(p.SetColumns) == 0 {
+		// DELETE 的被改表、PostgreSQL UPDATE ... FROM（只改目标表）在解析阶段已确定
+		return p.Modified, nil
+	}
+	var out []int
+	for _, sc := range p.SetColumns {
+		idx := -1
+		if sc.Qualifier != "" {
+			idx, _ = findTable(p.Tables, sc.Qualifier)
+		} else {
+			for i, m := range metas {
+				if _, ok := m.Column(sc.Name); ok {
+					if idx >= 0 {
+						return nil, fmt.Errorf("SET 列 %s 在多张表里都有，请写成 表名或别名.%s 指明改哪张表", sc.Name, sc.Name)
+					}
+					idx = i
+				}
+			}
+			if idx < 0 {
+				return nil, fmt.Errorf("SET 列 %s 不在参与 JOIN 的任何一张表里，请检查列名", sc.Name)
+			}
+		}
+		if idx < 0 {
+			// 解析阶段已拒绝（SET 里的限定符不是参与 JOIN 的表），这里只是兜底
+			return nil, fmt.Errorf("SET 里的 %s 不是参与 JOIN 的表名或别名，平台不能确定要改哪张表", sc.Qualifier)
+		}
+		if !containsInt(out, idx) {
+			out = append(out, idx)
+		}
+	}
+	return out, nil
+}
+
+// snapshotJoinTable 取多表语句里一张被改表的快照。
+func (s *Service) snapshotJoinTable(ctx context.Context, ad adapter.Adapter, p *plan, idx int,
+	meta *adapter.TableMeta) (*TableSnapshot, string) {
+	ts := &TableSnapshot{Name: meta.Qualified, Meta: meta, StoredMeta: storeMeta(meta, dialectOfTable(meta))}
+	ts.Locator = p.locate(meta)
+	selectSQL := snapshotJoinSelect(p, idx, meta)
+	if selectSQL == "" {
+		return nil, "WHERE 里含子查询，执行前无法确定会被改动的行（子查询会随数据变化重新求值）"
+	}
+	res, err := s.querySnapshot(ctx, ad, meta.Schema, selectSQL)
+	if err != nil {
+		return nil, "执行前取表 " + meta.Qualified + " 的原值失败：" + err.Error()
+	}
+	rows := dedupRows(meta, ts.Locator, rowsToSnapshots(meta, res.Columns, res.Rows))
+	if limit := s.snapshotMaxRows(); len(rows) > limit {
+		return nil, fmt.Sprintf("表 %s 命中的行超过 %d 条（单条语句的可回滚上限，由 CHANGE_SNAPSHOT_MAX_ROWS 配置），"+
+			"请缩小 WHERE 范围或分批提交；更大的批量改动请走备份与恢复流程", meta.Qualified, limit)
+	}
+	ts.Rows = rows
+	return ts, ""
+}
+
+// snapshotJoinSelect 拼多表语句里第 idx 张表的取原值 SELECT：
+// 列清单是这张表的全部列（带表 / 别名限定），FROM 是语句原文，WHERE 是语句原文。
+func snapshotJoinSelect(p *plan, idx int, meta *adapter.TableMeta) string {
+	ref := p.Tables[idx]
+	qual := ref.RawAlias
+	if qual == "" {
+		// PostgreSQL 经 sqlparser 解析的形态（DELETE ... USING 带 JOIN）：它丢掉了别名的引号，
+		// 裸的小写别名直接用（PG 把它折成小写，重新加引号反而是另一个名字），其余按方言加引号。
+		if p.Dialect != DialectMySQL && isPlainIdent(ref.Alias) {
+			qual = ref.Alias
+		} else {
+			qual = meta.Quote(ref.Alias)
+		}
+	}
+	cols := make([]string, 0, len(meta.Columns))
+	for _, c := range meta.Columns {
+		cols = append(cols, qual+"."+meta.Quote(c.Name))
+	}
+	if p.From == "" {
+		return ""
+	}
+	// DISTINCT：只列了这一张表的列，去重后就是这张表被命中的行集合，LIMIT（上限 +1）
+	// 也作用在去重之后——否则 JOIN 放大后「原始行超限、去重后没超」会被截断漏行。
+	out := "SELECT DISTINCT " + strings.Join(cols, ", ") + " FROM " + p.From
+	if p.Where != "" {
+		if !hasOnlySimpleWhere(p.Where) {
+			return ""
+		}
+		out += " " + p.Where
+	}
+	return out
+}
+
+// dedupRows 按行键去重 JOIN 放大带来的重复行（有主键按主键，没有就按整行值）。
+//
+// 只按 key 去重：UPDATE 回滚重复一次是同一条语句执行两遍，无害；
+// DELETE 回滚重复就是撞主键，所以必须去重。
+func dedupRows(meta *adapter.TableMeta, locator string, rows []RowSnapshot) []RowSnapshot {
+	seen := make(map[string]struct{}, len(rows))
+	out := rows[:0]
+	for _, r := range rows {
+		var b strings.Builder
+		if locator == locatorKey && len(r.Key) == len(meta.Key) {
+			for _, k := range r.Key {
+				fmt.Fprintf(&b, "%d:%s;", len(k), k)
+			}
+		} else {
+			for _, c := range meta.Columns {
+				v := r.Values[c.Name]
+				if v == nil {
+					continue
+				}
+				fmt.Fprintf(&b, "%s=%d:%s;", c.Name, len(*v), *v)
+			}
+		}
+		key := b.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, r)
+	}
+	return out
 }
 
 // snapshotByPrimary 按「主键 + LIMIT」取快照（DELETE ... LIMIT 用）。
@@ -450,7 +665,16 @@ func trimFloat(f float64) string {
 //   - update：UPDATE 表 SET 全部列 = 原值 WHERE 主键 = 原值
 //   - delete：INSERT INTO 表 (全部列) VALUES (原值)
 //   - insert：DELETE FROM 表 WHERE 主键 IN (读回的主键)
+//   - 多表语句：每张被改表各一组上述语句，按语句里的书写顺序拼接
+//
+// 多表删除按语句里目标表的书写顺序重插：有外键时请把父表写在子表前面。
 func BuildSQLRollback(p *plan, snap *Snapshot) string {
+	if snap == nil {
+		return ""
+	}
+	if p.Joined {
+		return buildJoinedRollback(p, snap)
+	}
 	meta := snap.MetaFor()
 	if meta == nil || snap.Warning != "" || snap.Truncated {
 		return ""
@@ -461,21 +685,83 @@ func BuildSQLRollback(p *plan, snap *Snapshot) string {
 		locator = p.locate(meta)
 	}
 	// INSERT 走的是「执行后按主键删」，与这里的行无关
-	if p.Action != actInsert && len(snap.Rows) == 0 {
+	if p.Action == actInsert {
+		return buildInsertRollback(meta, locator, snap)
+	}
+	if len(snap.Rows) == 0 {
 		// 一条都没命中：语句不会改动任何数据，回滚也就「什么都不用做」。
 		// 仍然给出一条可读的说明，而不是留空——空回滚语句会被当成「无法回滚」，
 		// 前端还会藏掉回滚入口，让人以为这张工单出问题时没法处理。
 		return fmt.Sprintf("-- 执行前没有命中任何行（%s），变更不会改动数据，回滚无需执行任何语句", meta.Qualified)
 	}
-	switch p.Action {
-	case actUpdate:
-		if len(snap.Rows) == 0 {
-			return ""
-		}
-		// 多行合成一条 CASE WHEN 太脆（不同库的语法差异大），
-		// 逐行一条 UPDATE：语义最直白，DBA 一眼能看懂。
+	return buildTableRollback(p.Action, meta, locator, snap.Rows, "")
+}
+
+// buildInsertRollback 生成 INSERT 的回滚：按执行后读回的主键删。
+func buildInsertRollback(meta *adapter.TableMeta, locator string, snap *Snapshot) string {
+	if len(snap.InsertedKeys) == 0 {
+		return ""
+	}
+	switch locator {
+	case locatorKey:
+		return fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
+			meta.Qualified, meta.Quote(meta.Key[0]), strings.Join(snap.InsertedKeys, ", "))
+	case locatorRow:
+		// 表上没有主键：按插入时整行的值删。
+		// 值来自「按主键列名去找」——没有主键时 Key 为空，走整行;
+		// 但 InsertedKeys 是按（不存在的）主键推的，这里按行值删更可靠。
 		stmts := make([]string, 0, len(snap.Rows))
 		for _, r := range snap.Rows {
+			where, ok := rowPredicate(meta, locatorRow, r, r.Values)
+			if !ok {
+				return ""
+			}
+			stmts = append(stmts, fmt.Sprintf("DELETE FROM %s WHERE %s", meta.Qualified, where))
+		}
+		return strings.Join(stmts, ";\n")
+	}
+	return ""
+}
+
+// buildJoinedRollback 生成多表语句的回滚：按 plan.Modified 的顺序逐表生成。
+func buildJoinedRollback(p *plan, snap *Snapshot) string {
+	if snap.Warning != "" || snap.Truncated || len(snap.Tables) == 0 || len(snap.Tables) != len(p.Modified) {
+		return ""
+	}
+	var names []string
+	var stmts []string
+	for i := range snap.Tables {
+		ts := &snap.Tables[i]
+		locator := ts.Locator
+		if m := ts.MetaFor(); locator == "" && m != nil {
+			locator = p.locate(m)
+		}
+		names = append(names, ts.Name)
+		if s := buildTableRollback(p.Action, ts.MetaFor(), locator, ts.Rows, ts.Name); s != "" {
+			stmts = append(stmts, s)
+		}
+	}
+	if len(stmts) == 0 {
+		// 一行都没命中：什么都不用做，给出可读说明而不是留空（空 = 无法回滚）。
+		return fmt.Sprintf("-- 执行前没有命中任何行（%s），变更不会改动数据，回滚无需执行任何语句",
+			strings.Join(names, "、"))
+	}
+	return strings.Join(stmts, ";\n")
+}
+
+// buildTableRollback 生成**一张表**的 UPDATE / DELETE 回滚语句（多条用分号 + 换行连接）。
+// 不适用（无法生成）时返回空串。name 非空时（多表）在语句前加一行表名注释；
+// 一行都没命中时返回空串，由调用方决定怎么说明。
+func buildTableRollback(action rowAction, meta *adapter.TableMeta, locator string, rows []RowSnapshot, name string) string {
+	if meta == nil || action == actInsert || len(rows) == 0 {
+		return ""
+	}
+	var stmts []string
+	switch action {
+	case actUpdate:
+		// 多行合成一条 CASE WHEN 太脆（不同库的语法差异太大），
+		// 逐行一条 UPDATE：语义最直白，DBA 一眼能看懂。
+		for _, r := range rows {
 			sets := make([]string, 0, len(meta.Columns))
 			for _, c := range meta.Columns {
 				v, ok := r.Values[c.Name]
@@ -491,14 +777,9 @@ func BuildSQLRollback(p *plan, snap *Snapshot) string {
 			stmts = append(stmts, fmt.Sprintf("UPDATE %s SET %s WHERE %s",
 				meta.Qualified, strings.Join(sets, ", "), where))
 		}
-		return strings.Join(stmts, ";\n")
 
 	case actDelete:
-		if len(snap.Rows) == 0 {
-			return ""
-		}
-		stmts := make([]string, 0, len(snap.Rows))
-		for _, r := range snap.Rows {
+		for _, r := range rows {
 			cols := make([]string, 0, len(meta.Columns))
 			vals := make([]string, 0, len(meta.Columns))
 			for _, c := range meta.Columns {
@@ -512,32 +793,18 @@ func BuildSQLRollback(p *plan, snap *Snapshot) string {
 			stmts = append(stmts, fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
 				meta.Qualified, strings.Join(cols, ", "), strings.Join(vals, ", ")))
 		}
-		return strings.Join(stmts, ";\n")
-
-	case actInsert:
-		if len(snap.InsertedKeys) == 0 {
-			return ""
-		}
-		switch locator {
-		case locatorKey:
-			return fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
-				meta.Qualified, meta.Quote(meta.Key[0]), strings.Join(snap.InsertedKeys, ", "))
-		case locatorRow:
-			// 表上没有主键：按插入时整行的值删。
-			// 值来自「按主键列名去找」——没有主键时 Key 为空，走整行;
-			// 但 InsertedKeys 是按（不存在的）主键推的，这里按行值删更可靠。
-			stmts := make([]string, 0, len(snap.Rows))
-			for _, r := range snap.Rows {
-				where, ok := rowPredicate(meta, locatorRow, r, r.Values)
-				if !ok {
-					return ""
-				}
-				stmts = append(stmts, fmt.Sprintf("DELETE FROM %s WHERE %s", meta.Qualified, where))
-			}
-			return strings.Join(stmts, ";\n")
-		}
+	default:
+		return ""
 	}
-	return ""
+	if len(stmts) == 0 {
+		return ""
+	}
+	if name == "" {
+		return strings.Join(stmts, ";\n")
+	}
+	// 注释与第一条语句连在一起（不单独成段）：回滚执行按分号拆批，纯注释段会被丢掉，
+	// 而「注释;」会拆出一条空语句。
+	return fmt.Sprintf("-- 表 %s（%d 行）\n%s", name, len(stmts), strings.Join(stmts, ";\n"))
 }
 
 // rowPredicate 生成「定位这一行」的 WHERE，按定位方式二选一：

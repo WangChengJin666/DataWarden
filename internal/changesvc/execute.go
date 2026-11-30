@@ -78,7 +78,7 @@ func Prepare(t model.DatasourceType, sqlText string) (normalized string, warning
 		}
 		return strings.TrimSpace(sqlText), "", nil
 	default:
-		if _, err := parseChangeSQL(sqlText); err != nil {
+		if _, err := parseChangeSQL(sqlText, DialectOfType(t)); err != nil {
 			// 解析不了不等于不能执行：只说明没有自动回滚。
 			return strings.TrimSpace(sqlText), err.Error(), nil
 		}
@@ -87,8 +87,9 @@ func Prepare(t model.DatasourceType, sqlText string) (normalized string, warning
 }
 
 // RollbackForDiagnose 按语句与快照生成回滚语句（仅供诊断程序 / 测试使用）。
-func RollbackForDiagnose(sqlText string, snap *Snapshot) string {
-	p, err := parseChangeSQL(sqlText)
+// dialect 可选：由数据源类型推出（见 DialectOfType），决定截取 WHERE 片段时的注释语法。
+func RollbackForDiagnose(sqlText string, snap *Snapshot, dialect ...Dialect) string {
+	p, err := parseChangeSQL(sqlText, dialect...)
 	if err != nil {
 		return ""
 	}
@@ -158,8 +159,9 @@ func (s *Service) SnapshotChange(ctx context.Context, t Target, b *Backend, sqlT
 		if b.SQL == nil {
 			return &Snapshot{Kind: "sql", Warning: "数据源连接未配置"}, "数据源连接未配置"
 		}
-		snap := s.SnapshotSQL(snapCtx, b.SQL, t.Database, sqlText)
-		p, perr := parseChangeSQL(sqlText)
+		d := DialectOfType(t.Type)
+		snap := s.SnapshotSQL(snapCtx, b.SQL, t.Database, sqlText, d)
+		p, perr := parseChangeSQL(sqlText, d)
 		if perr != nil {
 			return snap, ""
 		}
@@ -231,7 +233,7 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 		} else if snap != nil {
 			meta = snap.MetaFor()
 		}
-		p, perr := parseChangeSQL(sqlText)
+		p, perr := parseChangeSQL(sqlText, DialectOfType(t.Type))
 		if perr == nil && p.Action == actInsert {
 			if meta == nil && snap != nil {
 				return out

@@ -206,6 +206,15 @@ docs/superpowers/         # plans / specs，内部设计资料
   一次发多条语句（1064），且中途失败留下半截时，再点一次回滚会在已补回的行上撞主键。拆分只认代码部分的分号
   （值里带 `;` 不拆），只剩注释的段落丢弃（零命中的回滚就是一条 `-- 说明`，发给 MySQL 报 1065）。
   不支持分批的 adapter（测试替身）退回整段一次 `ExecChange`。**`execSQL` 必须收到带超时的 `execCtx`**，传父 ctx 会让单条超时失效。
+- **多表 UPDATE / DELETE 可回滚（MySQL + PG）**：`plan.Joined=true` 时 `Tables` 是语句里全部表、`Modified` 是被改表下标、
+  `From` / `Where` 是**原文片段**（`clauses` 按 `maskLiterals` 等长遮罩找顶层关键字截取）。不要用 sqlparser 回写 WHERE /
+  FROM——它会丢标识符引号、把 PG 的 `#` 当注释（`#>` 会被截断）。PG 的 `UPDATE ... FROM` sqlparser 解析不了，走
+  `parsePostgresJoin` 自写解析（清单只认逗号分隔具名表 + 别名）；PG `DELETE FROM t USING u` 会被 sqlparser 误解析成
+  「从 u 里删」，`parseDelete` 按「目标是否在清单里」判别。快照 `Snapshot.Tables` 每张被改表一份
+  （`SELECT DISTINCT 别名.列... FROM <From 原文> <Where 原文>`，DISTINCT 去掉 JOIN 放大的重复行，并让 LIMIT 作用在去重后）；
+  别名限定符：PG 路径用 `RawAlias` 原文（`AS X` 与 `AS "X"` 不是一回事），sqlparser 路径按方言加引号。多表删除要求每张被删表有主键
+  （否则无法去重）。`BuildSQLRollback` 多表分支按 `Modified` 顺序逐表拼、每表前加一行 `-- 表 x（n 行）` 注释，注释与第一条语句
+  连在一起（单独成段的注释会被 `SplitSQLStatements` 丢掉，`注释;` 又会拆出空语句）。
 - **占位与执行期互斥是两回事**：`ordered`（事务 + 咨询锁 `pg_advisory_xact_lock(hashtext('change_ticket'), key)` + 占位 UPDATE）
   只保证占位时刻同一工单串行；语句真正执行的整段时间由 handler 持有 `LockTicket/UnlockTicket`
   （进程内，执行与回滚共用），堵「A 正在回滚第 1 条时 B 占位第 2 条成功」的窗口。依赖单实例部署。

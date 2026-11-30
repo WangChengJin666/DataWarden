@@ -30,7 +30,7 @@ func TestBuildSQLRollback_Update(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if p.Action != actUpdate || p.Where != "WHERE id in (1, 2)" {
+	if p.Action != actUpdate || p.Where != "WHERE id IN (1, 2)" {
 		t.Fatalf("plan = %+v", p)
 	}
 	snap := &Snapshot{Meta: testMeta(), Rows: []RowSnapshot{
@@ -231,7 +231,7 @@ func TestPrepare(t *testing.T) {
 func TestSnapshotSQL_DDLIsNotSubmittable(t *testing.T) {
 	svc := &Service{}
 	// 不连库：DDL 在解析阶段就返回，不会走到读表结构
-	snap := svc.SnapshotSQL(nil, nil, "shop", "ALTER TABLE cfg ADD COLUMN c INT")
+	snap := svc.SnapshotSQL(nil, nil, "shop", "ALTER TABLE cfg ADD COLUMN c INT", DialectGeneric)
 	if snap.Warning == "" {
 		t.Fatal("DDL must carry a warning (no rollback can be generated)")
 	}
@@ -280,7 +280,7 @@ func TestSnapshotSQL_NoPrimaryKeyUsesWholeRow(t *testing.T) {
 	}
 	stub := &snapshotStub{meta: meta, rows: [][]any{{[]byte("a"), []byte("old")}}}
 	svc := &Service{}
-	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE log SET v = 'new' WHERE k = 'a'")
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE log SET v = 'new' WHERE k = 'a'", DialectGeneric)
 	if snap.Warning != "" {
 		t.Fatalf("warning = %q", snap.Warning)
 	}
@@ -326,7 +326,7 @@ func TestSnapshotSQL_MaxRowsConfigurable(t *testing.T) {
 	}
 	svc := &Service{MaxSnapshotRows: 3}
 	stub := &snapshotStub{meta: meta, rows: rows(4)}
-	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'")
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'", DialectGeneric)
 	if !snap.Truncated || !strings.Contains(snap.Warning, "超过 3 条") {
 		t.Fatalf("over limit: truncated=%v warning=%q", snap.Truncated, snap.Warning)
 	}
@@ -339,7 +339,7 @@ func TestSnapshotSQL_MaxRowsConfigurable(t *testing.T) {
 
 	// 恰好等于上限：全部保留，回滚逐行生成
 	stub = &snapshotStub{meta: meta, rows: rows(3)}
-	snap = svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'")
+	snap = svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'", DialectGeneric)
 	if snap.Truncated || snap.Warning != "" || len(snap.Rows) != 3 {
 		t.Fatalf("at limit: %+v", snap)
 	}
@@ -352,7 +352,7 @@ func TestSnapshotSQL_MaxRowsConfigurable(t *testing.T) {
 		t.Fatal("zero-value Service must use DefaultMaxSnapshotRows")
 	}
 	stub = &snapshotStub{meta: meta, rows: nil}
-	_ = (&Service{}).SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'")
+	_ = (&Service{}).SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'", DialectGeneric)
 	if stub.limit != DefaultMaxSnapshotRows+1 {
 		t.Fatalf("default snapshot query limit = %d, want %d", stub.limit, DefaultMaxSnapshotRows+1)
 	}
