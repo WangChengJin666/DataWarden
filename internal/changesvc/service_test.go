@@ -3,6 +3,7 @@ package changesvc
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -199,3 +200,149 @@ func (a *adBase) QueryWithArgs(context.Context, string, []any, int) (*adapter.Qu
 	return nil, nil
 }
 func (a *adBase) Close() error { return nil }
+
+// plainExecAdapter 只支持单条执行（模拟不支持分批的 adapter / 测试替身）。
+type plainExecAdapter struct{ adBase }
+
+func (a *plainExecAdapter) ExecInDatabase(_ context.Context, db, sql string) (int64, error) {
+	a.db, a.got = db, sql
+	return 1, nil
+}
+
+// batchAdapter 支持分批执行，记录拆开后的语句。
+type batchAdapter struct {
+	adBase
+	stmts []string
+	err   error
+}
+
+func (a *batchAdapter) ExecInDatabase(_ context.Context, db, sql string) (int64, error) {
+	a.db, a.got = db, sql
+	return 1, nil
+}
+
+func (a *batchAdapter) ExecManyInDatabase(_ context.Context, db string, stmts []string) (int64, error) {
+	a.db, a.stmts = db, append([]string(nil), stmts...)
+	if a.err != nil {
+		return 0, a.err
+	}
+	return int64(len(stmts)), nil
+}
+
+// 回滚语句是逐行一条、用分号连接的：拆成单条后交给支持分批的 adapter，
+// 值里的分号（'a;b'）不能被当成分隔符。
+func TestExecuteRaw_SplitsRollbackAndBatches(t *testing.T) {
+	s := &Service{}
+	ad := &batchAdapter{}
+	rb := "UPDATE `t` SET `v` = 'a;b' WHERE `id` = 1;\n" +
+		"UPDATE `t` SET `v` = 'c' WHERE `id` = 2;\n" +
+		"-- 执行前没有命中任何行（`shop`.`t`），变更不会改动数据，回滚无需执行任何语句"
+	out := s.ExecuteRaw(context.Background(),
+		Target{Type: model.TypeMySQL, Database: "shop"}, &Backend{SQL: ad}, rb)
+	if out.Err != nil {
+		t.Fatalf("ExecuteRaw: %v", out.Err)
+	}
+	want := []string{
+		"UPDATE `t` SET `v` = 'a;b' WHERE `id` = 1",
+		"UPDATE `t` SET `v` = 'c' WHERE `id` = 2",
+	}
+	if !reflect.DeepEqual(ad.stmts, want) || ad.db != "shop" {
+		t.Fatalf("batch got db=%q stmts=%q", ad.db, ad.stmts)
+	}
+	if out.Affected != 2 || ad.got != "" {
+		t.Fatalf("affected=%d, single-path got %q", out.Affected, ad.got)
+	}
+}
+
+// 分批执行失败：错误原样带回（含「第几条」的序号），不会被当成结果未定。
+func TestExecuteRaw_BatchFailurePropagates(t *testing.T) {
+	s := &Service{}
+	ad := &batchAdapter{err: errors.New("第 2/3 条语句执行失败，本组语句已整体撤回: Error 1062")}
+	out := s.ExecuteRaw(context.Background(),
+		Target{Type: model.TypeMySQL, Database: "shop"}, &Backend{SQL: ad}, "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2)")
+	if out.Err == nil || !strings.Contains(out.Err.Error(), "第 2/3 条") {
+		t.Fatalf("want batch error, got %v", out.Err)
+	}
+	if out.OutcomeUnknown {
+		t.Fatal("a plain batch failure must not be reported as outcome unknown")
+	}
+}
+
+// 单条语句原样交给 ExecInDatabase：连末尾分号与空白都不动。
+func TestExecuteRaw_SingleStatementUntouched(t *testing.T) {
+	s := &Service{}
+	ad := &batchAdapter{}
+	sql := " UPDATE t SET a = 1 WHERE id = 1; "
+	out := s.ExecuteRaw(context.Background(),
+		Target{Type: model.TypePostgreSQL, Database: "shop"}, &Backend{SQL: ad}, sql)
+	if out.Err != nil {
+		t.Fatalf("ExecuteRaw: %v", out.Err)
+	}
+	if ad.got != sql || len(ad.stmts) != 0 {
+		t.Fatalf("single=%q batch=%q", ad.got, ad.stmts)
+	}
+}
+
+// 零命中的回滚只是一条说明：没有要执行的语句，不能发给目标库
+// （MySQL 对纯注释报 1065 Query was empty）。
+func TestExecuteRaw_CommentOnlyIsNoop(t *testing.T) {
+	s := &Service{}
+	ad := &batchAdapter{}
+	out := s.ExecuteRaw(context.Background(),
+		Target{Type: model.TypeMySQL, Database: "shop"}, &Backend{SQL: ad},
+		"-- 执行前没有命中任何行（`shop`.`t`），变更不会改动数据，回滚无需执行任何语句")
+	if out.Err != nil || out.Affected != 0 {
+		t.Fatalf("err=%v affected=%d", out.Err, out.Affected)
+	}
+	if ad.got != "" || ad.stmts != nil {
+		t.Fatalf("comment-only rollback must not reach the database: %q %q", ad.got, ad.stmts)
+	}
+}
+
+// adapter 不支持分批：整段原样一次发送（与拆分之前的行为一致）。
+func TestExecuteRaw_FallsBackWithoutBatchSupport(t *testing.T) {
+	s := &Service{}
+	ad := &plainExecAdapter{}
+	rb := "UPDATE t SET a = 1;\nUPDATE t SET a = 2;"
+	out := s.ExecuteRaw(context.Background(),
+		Target{Type: model.TypePostgreSQL, Database: "shop"}, &Backend{SQL: ad}, rb)
+	if out.Err != nil {
+		t.Fatalf("ExecuteRaw: %v", out.Err)
+	}
+	if ad.got != rb {
+		t.Fatalf("fallback must send the whole text untouched, got %q", ad.got)
+	}
+}
+
+// 回滚语句按代码部分的分号拆分；字符串 / 注释里的分号不是分隔符，
+// 拆出来只剩注释的段落丢弃。
+func TestSplitSQLStatements(t *testing.T) {
+	cases := []struct {
+		name string
+		sql  string
+		d    Dialect
+		want []string
+	}{
+		{"多条", "UPDATE t SET a = 1;\nUPDATE t SET a = 2;", DialectGeneric,
+			[]string{"UPDATE t SET a = 1", "UPDATE t SET a = 2"}},
+		{"值里的分号不拆", "UPDATE t SET v = 'a;b'; -- 注释; 里有分号\nUPDATE t SET v = 2", DialectGeneric,
+			[]string{"UPDATE t SET v = 'a;b'", "-- 注释; 里有分号\nUPDATE t SET v = 2"}},
+		{"美元引用里的分号不拆", "UPDATE t SET v = $x$a;b$x$", DialectGeneric,
+			[]string{"UPDATE t SET v = $x$a;b$x$"}},
+		{"只剩注释的段落丢弃", "-- 没有命中任何行\n;", DialectGeneric, []string{}},
+		{"空串", "", DialectGeneric, []string{}},
+		{"MySQL 的 # 注释里的分号不拆", "UPDATE t SET v = 1 # a;b\n;UPDATE t SET v = 2", DialectMySQL,
+			[]string{"UPDATE t SET v = 1 # a;b", "UPDATE t SET v = 2"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := SplitSQLStatements(c.sql, c.d)
+			if len(got) == 0 && len(c.want) == 0 {
+				return
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("SplitSQLStatements = %q, want %q", got, c.want)
+			}
+		})
+	}
+}

@@ -20,11 +20,20 @@ import (
 // 取不到原值时（表没有主键 / 唯一索引、命中行数超过上限、解析不了的特殊形态）
 // 如实降级为「无法生成回滚」（调用方据此拒绝提交），而不是生成一段看着像能用的猜测。
 
-// MaxSnapshotRows 是自动回滚可覆盖的行数上限。
+// DefaultMaxSnapshotRows 是自动回滚可覆盖的行数上限的默认值（Service.MaxSnapshotRows 为 0 时使用）。
 //
-// 回滚要一行一条语句地重放，上千行已经不是「回滚」而是数据恢复，
-// 应该走备份。上限也直接决定快照落库的大小。
-const MaxSnapshotRows = 1000
+// 上限由 CHANGE_SNAPSHOT_MAX_ROWS 配置：它直接决定快照落库的大小
+// （每行整行原值存 JSONB）与回滚耗时（回滚语句逐行一条、在一个事务里分批发送）。
+// 超过上限的批量改动在提交时被拒绝，而不是执行了却撤不回来。
+const DefaultMaxSnapshotRows = 50000
+
+// snapshotMaxRows 返回本次使用的可回滚行数上限。
+func (s *Service) snapshotMaxRows() int {
+	if s != nil && s.MaxSnapshotRows > 0 {
+		return s.MaxSnapshotRows
+	}
+	return DefaultMaxSnapshotRows
+}
 
 // Snapshot 是一条变更的执行前快照，按数据源类型只填其中一部分。落库为 JSONB。
 type Snapshot struct {
@@ -257,9 +266,10 @@ func (s *Service) snapshotRows(ctx context.Context, ad adapter.Adapter, meta *ad
 		return &Snapshot{Kind: "sql", Meta: meta, Locator: snap.Locator,
 			Warning: "执行前取原值失败：" + err.Error()}
 	}
-	if len(res.Rows) > MaxSnapshotRows {
+	if limit := s.snapshotMaxRows(); len(res.Rows) > limit {
 		return &Snapshot{Kind: "sql", Meta: meta, Locator: snap.Locator, Truncated: true,
-			Warning: fmt.Sprintf("命中的行超过 %d 条（单张工单的可回滚上限）", MaxSnapshotRows)}
+			Warning: fmt.Sprintf("命中的行超过 %d 条（单条语句的可回滚上限，由 CHANGE_SNAPSHOT_MAX_ROWS 配置），"+
+				"请缩小 WHERE 范围或分批提交；更大的批量改动请走备份与恢复流程", limit)}
 	}
 	snap.Rows = rowsToSnapshots(meta, res.Columns, res.Rows)
 	return snap
@@ -291,7 +301,7 @@ func rowsToSnapshots(meta *adapter.TableMeta, columns []string, rows [][]any) []
 // 带 LIMIT 上限 +1：多取一行就能判断「是否超限」。限行在平台侧拼，
 // 不用 adapter 的 EnsureRowLimit——那条路会包外层子查询，会改变列名。
 func (s *Service) querySnapshot(ctx context.Context, ad adapter.Adapter, schema, selectSQL string) (*adapter.QueryResult, error) {
-	limit := MaxSnapshotRows + 1
+	limit := s.snapshotMaxRows() + 1
 	if q, ok := ad.(adapter.PendingQuery); ok {
 		return q.QueryInDatabaseWithArgs(ctx, schema, selectSQL, nil, limit)
 	}

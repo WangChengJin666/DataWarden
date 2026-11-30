@@ -247,14 +247,15 @@ type snapshotStub struct {
 	meta  *adapter.TableMeta
 	rows  [][]any
 	query string
+	limit int
 }
 
 func (s *snapshotStub) TableMeta(context.Context, string, string) (*adapter.TableMeta, error) {
 	return s.meta, nil
 }
 
-func (s *snapshotStub) QueryInDatabaseWithArgs(_ context.Context, _, sqlText string, _ []any, _ int) (*adapter.QueryResult, error) {
-	s.query = sqlText
+func (s *snapshotStub) QueryInDatabaseWithArgs(_ context.Context, _, sqlText string, _ []any, limit int) (*adapter.QueryResult, error) {
+	s.query, s.limit = sqlText, limit
 	res := &adapter.QueryResult{Columns: s.columnNames()}
 	res.Rows = append(res.Rows, s.rows...)
 	res.RowCount = len(res.Rows)
@@ -303,4 +304,65 @@ func TestSnapshotSQL_NoPrimaryKeyUsesWholeRow(t *testing.T) {
 	if !strings.Contains(got, "WHERE `k` = 'a' AND `v` = 'old'") {
 		t.Fatalf("rollback = %q", got)
 	}
+}
+
+// 可回滚行数上限由 Service.MaxSnapshotRows 决定（生产环境来自 CHANGE_SNAPSHOT_MAX_ROWS）：
+// 超过上限判为「无法自动回滚」且提示里带上限值；取原值的 SELECT 带 LIMIT 上限 +1。
+func TestSnapshotSQL_MaxRowsConfigurable(t *testing.T) {
+	meta := &adapter.TableMeta{
+		Schema: "shop", Table: "cfg", Qualified: "`shop`.`cfg`",
+		Quote: func(v string) string { return "`" + v + "`" },
+		Columns: []adapter.ColumnMeta{
+			{Name: "id", DataType: "int"}, {Name: "v", DataType: "varchar"},
+		},
+		Key: []string{"id"},
+	}
+	rows := func(n int) [][]any {
+		out := make([][]any, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, []any{int64(i + 1), []byte("old")})
+		}
+		return out
+	}
+	svc := &Service{MaxSnapshotRows: 3}
+	stub := &snapshotStub{meta: meta, rows: rows(4)}
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'")
+	if !snap.Truncated || !strings.Contains(snap.Warning, "超过 3 条") {
+		t.Fatalf("over limit: truncated=%v warning=%q", snap.Truncated, snap.Warning)
+	}
+	if stub.limit != 4 {
+		t.Fatalf("snapshot query limit = %d, want max+1 = 4", stub.limit)
+	}
+	if rb := BuildSQLRollback(mustParse(t, "UPDATE cfg SET v = 'new'"), snap); rb != "" {
+		t.Fatalf("truncated snapshot must not produce a rollback: %q", rb)
+	}
+
+	// 恰好等于上限：全部保留，回滚逐行生成
+	stub = &snapshotStub{meta: meta, rows: rows(3)}
+	snap = svc.SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'")
+	if snap.Truncated || snap.Warning != "" || len(snap.Rows) != 3 {
+		t.Fatalf("at limit: %+v", snap)
+	}
+	if rb := BuildSQLRollback(mustParse(t, "UPDATE cfg SET v = 'new'"), snap); strings.Count(rb, "UPDATE `shop`.`cfg` SET") != 3 {
+		t.Fatalf("rollback = %q", rb)
+	}
+
+	// 零值 Service 用默认上限（与配置缺省一致）
+	if (&Service{}).snapshotMaxRows() != DefaultMaxSnapshotRows {
+		t.Fatal("zero-value Service must use DefaultMaxSnapshotRows")
+	}
+	stub = &snapshotStub{meta: meta, rows: nil}
+	_ = (&Service{}).SnapshotSQL(context.Background(), stub, "shop", "UPDATE cfg SET v = 'new'")
+	if stub.limit != DefaultMaxSnapshotRows+1 {
+		t.Fatalf("default snapshot query limit = %d, want %d", stub.limit, DefaultMaxSnapshotRows+1)
+	}
+}
+
+func mustParse(t *testing.T, sql string) *plan {
+	t.Helper()
+	p, err := parseChangeSQL(sql)
+	if err != nil {
+		t.Fatalf("parse %q: %v", sql, err)
+	}
+	return p
 }

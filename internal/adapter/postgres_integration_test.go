@@ -155,3 +155,65 @@ func TestPostgresAdapter_QueryTimeout(t *testing.T) {
 		t.Fatal("expected timeout error")
 	}
 }
+
+// 分批执行（回滚语句逐行一条）：一个事务里逐条执行，中途失败整体撤回，
+// 错误里带上是第几条——上万条回滚语句里只给一个 23505 没人找得到是哪一行。
+func TestPostgresAdapter_ExecManyInDatabase(t *testing.T) {
+	cfg := pgConnFromEnv(t)
+	ad, err := New(cfg)
+	if err != nil {
+		t.Fatalf("new adapter: %v", err)
+	}
+	pg := ad.(*pgAdapter)
+	defer pg.Close()
+
+	ctx := context.Background()
+	if _, err := pg.db.ExecContext(ctx, "DROP TABLE IF EXISTS dw_exec_many_test"); err != nil {
+		t.Fatalf("drop: %v", err)
+	}
+	defer pg.db.ExecContext(ctx, "DROP TABLE IF EXISTS dw_exec_many_test")
+	if _, err := pg.db.ExecContext(ctx, "CREATE TABLE dw_exec_many_test (id int PRIMARY KEY, v text)"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	count := func() int {
+		var n int
+		if err := pg.db.QueryRowContext(ctx, "SELECT count(*) FROM dw_exec_many_test").Scan(&n); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		return n
+	}
+
+	// 成功：受影响行数累加，全部落库
+	n, err := pg.ExecManyInDatabase(ctx, "", []string{
+		"INSERT INTO dw_exec_many_test VALUES (1, 'a')",
+		"INSERT INTO dw_exec_many_test VALUES (2, 'b')",
+		"INSERT INTO dw_exec_many_test VALUES (3, 'c')",
+	})
+	if err != nil || n != 3 {
+		t.Fatalf("ExecManyInDatabase = %d, %v", n, err)
+	}
+	if count() != 3 {
+		t.Fatalf("rows after batch = %d, want 3", count())
+	}
+
+	// 第 2 条撞主键：整个事务撤回，第 1 条也不能留下（否则再点一次回滚会在它上面撞主键）
+	_, err = pg.ExecManyInDatabase(ctx, "", []string{
+		"INSERT INTO dw_exec_many_test VALUES (4, 'd')",
+		"INSERT INTO dw_exec_many_test VALUES (1, 'dup')",
+	})
+	if err == nil {
+		t.Fatal("expected duplicate key error")
+	}
+	if !strings.Contains(err.Error(), "第 2/2 条") || !strings.Contains(err.Error(), "整体撤回") {
+		t.Fatalf("error must name the failing statement: %v", err)
+	}
+	if count() != 3 {
+		t.Fatalf("failed batch must be rolled back entirely, rows = %d", count())
+	}
+
+	// 空清单：什么都不发
+	if n, err := pg.ExecManyInDatabase(ctx, "", nil); err != nil || n != 0 {
+		t.Fatalf("empty batch = %d, %v", n, err)
+	}
+}

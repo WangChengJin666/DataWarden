@@ -463,14 +463,15 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 | 语句数量 | 一张工单可含多条语句（SQL 用分号分隔，上限 20 条），按书写顺序执行、一次审批、一次回滚。MongoDB 一条命令；Redis 一段命令清单（一行一条，逐条执行） |
 | 执行顺序 | 遇错即停并**自动回滚**：某一条失败则后面的不执行，此前已生效的语句由平台当场逆序回滚，工单落 `rolled_back`，修正后重新提交。自动回滚中途停止（见下文「回滚」）时工单落 `partial_failed`，由 DBA 核实后再次整单回滚 |
 | 允许的语句 | SQL DML：`UPDATE` / `DELETE`（含 `LIMIT`）/ `INSERT`（含 `INSERT ... SELECT`）。MongoDB：`insertOne` / `insertMany` / `updateOne` / `updateMany` / `deleteOne` / `deleteMany` / `drop`。Redis：`SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` 等白名单命令（见 `internal/redisq/write.go`） |
-| 禁止的语句 | **一律是「平台生成不了回滚」的那一类**（提交时就被拒，并说明为什么）：SQL 的 DDL（`ALTER` / `CREATE` / `DROP` / `TRUNCATE`，结构无法从语句反推）、`INSERT ... ON DUPLICATE KEY UPDATE`、多表 `DELETE ... JOIN`、命中行超过 1000 条的批量改动；MongoDB 的 `aggregate` / `bulkWrite`、空条件的 `updateMany` / `deleteMany`、不带 `_id` 的插入；Redis 的只读命令、`FLUSHALL` / `CONFIG` / `EVAL`、以及 `MSET` / `SETBIT` / `PFADD` 这类「改哪个 key 说不清或还原不了」的命令 |
-| 回滚语句 | **平台自动生成，没有任何人填写**：SQL 按主键（没有主键时按整行所有列值）还原被改动的行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL。`INSERT` 要等执行后读到自增主键才补上（MySQL / PostgreSQL 记自增起点，MongoDB 要求文档自带 `_id`） |
+| 禁止的语句 | **一律是「平台生成不了回滚」的那一类**（提交时就被拒，并说明为什么）：SQL 的 DDL（`ALTER` / `CREATE` / `DROP` / `TRUNCATE`，结构无法从语句反推）、`INSERT ... ON DUPLICATE KEY UPDATE`、多表 `DELETE ... JOIN`、命中行超过可回滚上限的批量改动（`CHANGE_SNAPSHOT_MAX_ROWS`，默认 50000 行）；MongoDB 的 `aggregate` / `bulkWrite`、空条件的 `updateMany` / `deleteMany`、不带 `_id` 的插入；Redis 的只读命令、`FLUSHALL` / `CONFIG` / `EVAL`、以及 `MSET` / `SETBIT` / `PFADD` 这类「改哪个 key 说不清或还原不了」的命令 |
+| 回滚语句 | **平台自动生成，没有任何人填写**：SQL 按主键（没有主键时按整行所有列值）还原被改动的行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL。`INSERT` 要等执行后读到自增主键才补上（MySQL / PostgreSQL 记自增起点，MongoDB 要求文档自带 `_id`）。SQL 的回滚是逐行一条语句，执行时在**一个事务**里分批发送：中途失败整体撤回，可以再次回滚 |
 | 数据源类型 | MySQL / PostgreSQL / MongoDB / Redis |
 | 谁能提交 | 开发者需对目标库有查询授权；DBA / 超管免授权 |
 | 账号权限 | 复用数据源现有账号，**不新增写账号**。提交时探测：账号只有查询权限则直接拒绝并提示 |
 | 谁能审批 | 仅 DBA / 超管，不能审批自己提交的工单 |
 | 谁能回滚 | 仅 DBA / 超管，不走审批，整张工单仅一次（逆序） |
-| 执行超时 | `CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒 |
+| 执行超时 | `CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒（每条语句；它的回滚语句整段共用同一个上限） |
+| 可回滚行数 | `CHANGE_SNAPSHOT_MAX_ROWS`，默认 50000：单条语句命中的行超过它就拒绝提交（快照与回滚语句都按行存，上限决定工单的落库大小与回滚耗时）。更大的批量改动请走备份与恢复流程 |
 
 状态流转：`pending → approved → executing → executed → rolled_back`，
 执行失败后自动回滚：已生效的全部撤回则落 `rolled_back`，撤了一半停下则落 `partial_failed`；
@@ -667,7 +668,8 @@ curl -s http://localhost:8080/api/v1/datasources -H "Authorization: Bearer $TOKE
 - **数据更新工单会用数据源账号在生产库执行写语句**：登记数据源时填的账号若具备写权限，
   它既能用于查询也能用于工单执行。给一个数据源配写权限账号前，请确认接受「持有该数据源授权的开发者
   可以对该库提工单」这一前提（审批是唯一闸门）。回滚依赖工单上保存的前置状态快照
-  （单条语句命中行的原值，上限 1000 行 / 文档 / 元素，回滚后即无保留价值）
+  （单条语句命中行的原值，SQL 上限由 `CHANGE_SNAPSHOT_MAX_ROWS` 配置、默认 50000 行，
+  MongoDB 文档 / Redis 元素仍为 1000，回滚后即无保留价值）
 
 **尚未实现（当前代码中不存在，部署时不必准备）：**
 

@@ -345,9 +345,35 @@ func (s *Service) executeRaw(ctx context.Context, t Target, b *Backend, sqlText 
 		if b.SQL == nil {
 			return Outcome{Err: fmt.Errorf("%w: 数据源连接未配置", adapter.ErrTargetDatabase)}
 		}
-		n, err := adapter.ExecChange(execCtx, b.SQL, t.Database, sqlText)
+		n, err := s.execSQL(execCtx, b.SQL, t, sqlText)
 		return finishOutcome(start, n, err, execCtx)
 	}
+}
+
+// execSQL 把一段 SQL（前向语句，或整段回滚语句）发到目标库。
+//
+// 前向语句永远只有一条（提交时校验），原样一次发送。
+// 回滚语句是逐行一条、用分号连接的，可能上万条：拆成单条后交给支持分批的
+// adapter（adapter.BatchExecuter），由它在一个事务里按条执行——整段一次发送
+// 在 MySQL 上会报 1064（连接默认不允许一次发多条），中途失败也会留下半截。
+// adapter 不支持分批（测试替身）时退回整段一次发送。
+func (s *Service) execSQL(ctx context.Context, ad adapter.Adapter, t Target, sqlText string) (int64, error) {
+	d := DialectGeneric
+	if t.Type == model.TypeMySQL {
+		d = DialectMySQL
+	}
+	stmts := SplitSQLStatements(sqlText, d)
+	switch len(stmts) {
+	case 0:
+		// 只有注释：没有要执行的语句（零命中的回滚就是一条说明）。
+		return 0, nil
+	case 1:
+		return adapter.ExecChange(ctx, ad, t.Database, sqlText)
+	}
+	if n, ok, err := adapter.ExecMany(ctx, ad, t.Database, stmts); ok {
+		return n, err
+	}
+	return adapter.ExecChange(ctx, ad, t.Database, sqlText)
 }
 
 // finishOutcome 按「是否拿到结果」判定执行结果。

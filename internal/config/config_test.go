@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/opensourceprj/datawarden/internal/changesvc"
+)
 
 func TestLoad_RequiresDatabaseURL(t *testing.T) {
 	_, err := Load(func(key string) string { return "" })
@@ -85,5 +89,37 @@ func TestLoad_InvalidIntFallsBackToDefault(t *testing.T) {
 	}
 	if cfg.QueryTimeoutSec != 30 {
 		t.Errorf("invalid int should fall back to 30, got %d", cfg.QueryTimeoutSec)
+	}
+}
+
+// 可回滚行数上限：缺省 50000，可由 CHANGE_SNAPSHOT_MAX_ROWS 覆盖；
+// 非法、0、负数一律回落默认（0 会让所有工单都提交不了）。
+func TestLoad_ChangeSnapshotMaxRows(t *testing.T) {
+	cases := []struct {
+		env  string
+		want int
+	}{
+		{"", DefaultChangeSnapshotMaxRows},
+		{"120000", 120000},
+		{"abc", DefaultChangeSnapshotMaxRows},
+		{"0", DefaultChangeSnapshotMaxRows},
+		{"-5", DefaultChangeSnapshotMaxRows},
+	}
+	for _, c := range cases {
+		env := map[string]string{
+			"DATABASE_URL":            "postgres://localhost/datawarden",
+			"CHANGE_SNAPSHOT_MAX_ROWS": c.env,
+		}
+		cfg, err := Load(func(key string) string { return env[key] })
+		if err != nil {
+			t.Fatalf("env %q: %v", c.env, err)
+		}
+		if cfg.ChangeSnapshotMaxRows != c.want {
+			t.Errorf("env %q → ChangeSnapshotMaxRows = %d, want %d", c.env, cfg.ChangeSnapshotMaxRows, c.want)
+		}
+	}
+	if DefaultChangeSnapshotMaxRows != changesvc.DefaultMaxSnapshotRows {
+		t.Errorf("config.DefaultChangeSnapshotMaxRows (%d) must equal changesvc.DefaultMaxSnapshotRows (%d)",
+			DefaultChangeSnapshotMaxRows, changesvc.DefaultMaxSnapshotRows)
 	}
 }

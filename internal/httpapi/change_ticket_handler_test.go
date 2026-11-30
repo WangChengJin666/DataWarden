@@ -1300,7 +1300,11 @@ func TestChangeTicket_ReviewAndAutoExecute(t *testing.T) {
 // 父单 rolled_back，后面的保持 approved，结果里带 auto_rollback 标记的行是自动回滚。
 func TestChangeTicket_ApproveRunsInOrderAndAutoRollsBack(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
-	id := seed(f, t, "UPDATE a SET x = 1 WHERE id = 1", "UPDATE b SET y = 2 WHERE id = 1", "UPDATE c SET z = 3 WHERE id = 1")
+	// 回滚语句用 RESTORE <表名>：经 HTTP 提交的零命中工单回滚只是注释说明，不会发到目标库
+	id := seedDirect(t, f.tickets, 1,
+		[2]string{"UPDATE a SET x = 1 WHERE id = 1", "RESTORE a"},
+		[2]string{"UPDATE b SET y = 2 WHERE id = 1", "RESTORE b"},
+		[2]string{"UPDATE c SET z = 3 WHERE id = 1", "RESTORE c"})
 	bob := bobToken(f, t)
 	f.stub.failOn, f.stub.execErr = "UPDATE b", errors.New("Error 1054: Unknown column 'y'")
 
@@ -1435,7 +1439,10 @@ func TestChangeTicket_ResumeFromFailure(t *testing.T) {
 // 整单回滚按逆序执行；已回滚的不能再次占位。
 func TestChangeTicket_RollbackWholeTicketInReverseOrder(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
-	id := seed(f, t, "UPDATE a SET x = 1 WHERE id = 1", "UPDATE b SET y = 2 WHERE id = 1")
+	// 回滚语句要是真语句（RESTORE <表名>）：零命中的回滚只是注释说明，不发到目标库、不计影响行数
+	id := seedDirect(t, f.tickets, 1,
+		[2]string{"UPDATE a SET x = 1 WHERE id = 1", "RESTORE a"},
+		[2]string{"UPDATE b SET y = 2 WHERE id = 1", "RESTORE b"})
 	bob := bobToken(f, t)
 	f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
 	f.stub.got = nil
@@ -1809,7 +1816,8 @@ func TestChangeTicket_ApproveFailedAndPersistFailed(t *testing.T) {
 // 回滚失败 + 落库失败：用回滚路径的文案，仍停在这条（表里是 executed）。
 func TestChangeTicket_RollbackFailedAndPersistFailed(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
-	id := seed(f, t, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	// 回滚语句要是真语句：零命中的回滚只是注释说明，不会发到目标库，也就失败不了
+	id := seedDirect(t, f.tickets, 1, [2]string{"UPDATE a SET x = 1", "RESTORE a"}, [2]string{"UPDATE b SET y = 2", "RESTORE b"})
 	bob := bobToken(f, t)
 	if code, body := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`); code != http.StatusOK {
 		t.Fatalf("approve = %d %v", code, body)
@@ -1842,7 +1850,9 @@ func TestChangeTicket_RollbackFailedAndPersistFailed(t *testing.T) {
 // 这条（rollback_at 仍为空）能重新占位，不会被「已占过位」卡死。
 func TestChangeTicket_RollbackAfterItemPersistFailure(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
-	id := seed(f, t, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	// 直接摆出回滚语句：经 HTTP 提交的零命中工单回滚只是一条注释说明，
+	// 不会被发到目标库（见 TestChangeTicket_RollbackZeroHitIsNoop），数不到「跑过几条」。
+	id := seedDirect(t, f.tickets, 1, [2]string{"UPDATE a SET x = 1", "RESTORE a"}, [2]string{"UPDATE b SET y = 2", "RESTORE b"})
 	bob := bobToken(f, t)
 	code, body := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
 	if code != http.StatusOK || body["stopped"] != false {
@@ -1894,15 +1904,15 @@ func TestChangeTicket_RollbackAfterItemPersistFailure(t *testing.T) {
 // 整单回滚中途失败：停在失败的那一条；修正后再点，失败的那一条重试，已回滚的跳过。
 func TestChangeTicket_RollbackRetry(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
-	id := seed(f, t, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	id := seedDirect(t, f.tickets, 1, [2]string{"UPDATE a SET x = 1", "RESTORE a"}, [2]string{"UPDATE b SET y = 2", "RESTORE b"})
 	bob := bobToken(f, t)
 
 	code, resp := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
 	if code != http.StatusOK || resp["stopped"] != false {
 		t.Fatalf("approve status = %d, body = %v", code, resp)
 	}
-	// 第 2 条的回滚失败：seed 生成的回滚语句是带表名的注释，用 `b` 精确命中第 2 条
-	f.stub.failOn, f.stub.execErr = "`b`", errors.New("Error 1451: foreign key")
+	// 第 2 条的回滚失败：回滚语句是 RESTORE <表名>，用 `RESTORE b` 精确命中第 2 条
+	f.stub.failOn, f.stub.execErr = "RESTORE b", errors.New("Error 1451: foreign key")
 	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), "")
 	rs := results(t, resp)
 	if code != http.StatusOK || resp["stopped"] != true || len(rs) != 1 {
@@ -1923,7 +1933,7 @@ func TestChangeTicket_RollbackRetry(t *testing.T) {
 	if code != http.StatusOK || resp["stopped"] != false || len(rs) != 2 || len(f.stub.got) != 2 {
 		t.Fatalf("retry status = %d, body = %v, executed = %v", code, resp, f.stub.got)
 	}
-	if !strings.Contains(f.stub.got[0], "`b`") || !strings.Contains(f.stub.got[1], "`a`") {
+	if !strings.Contains(f.stub.got[0], "RESTORE b") || !strings.Contains(f.stub.got[1], "RESTORE a") {
 		t.Fatalf("retry order = %v", f.stub.got)
 	}
 	if f.tickets.items[id].Status != model.TicketRolledBack {
@@ -1936,12 +1946,43 @@ func TestChangeTicket_RollbackRetry(t *testing.T) {
 	}
 }
 
+// 零命中的语句（回滚只是一条「无需执行」的说明）：整单回滚时子单照样落 rolled_back，
+// 但说明不发给目标库——注释不是语句，MySQL 对它报 1065 Query was empty。
+func TestChangeTicket_RollbackZeroHitIsNoop(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	id := seed(f, t, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	bob := bobToken(f, t)
+	code, resp := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK || resp["stopped"] != false {
+		t.Fatalf("approve status = %d, body = %v", code, resp)
+	}
+	for seq := 1; seq <= 2; seq++ {
+		if rb := itemOf(t, f.tickets, id, seq).RollbackSQL; !strings.HasPrefix(rb, "--") {
+			t.Fatalf("seeded rollback must be the zero-hit note, got %q", rb)
+		}
+	}
+	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), "")
+	rs := results(t, resp)
+	if code != http.StatusOK || resp["stopped"] != false || len(rs) != 2 {
+		t.Fatalf("rollback status = %d, body = %v", code, resp)
+	}
+	for _, row := range rs {
+		if err, _ := row["error"].(string); row["status"] != string(model.TicketRolledBack) || err != "" {
+			t.Fatalf("results = %v", rs)
+		}
+	}
+	// 只有两条前向语句到过目标库
+	if len(f.stub.got) != 2 || f.tickets.items[id].Status != model.TicketRolledBack {
+		t.Fatalf("executed = %v, parent = %s", f.stub.got, f.tickets.items[id].Status)
+	}
+}
+
 // 整单回滚不跳过「结果未定」的 failed：跳过并回「全部完成」会让 DBA 以为整单撤干净了。
 // 执行失败后平台已自动回滚过一轮，手动走到这里的「结果未定」多是自动回滚没能开始的
 // 工单（执行后重读失败）：这里直接在替身里摆出那个状态。
 func TestChangeTicket_RollbackRetriesUnknownOutcome(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
-	id := seed(f, t, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	id := seedDirect(t, f.tickets, 1, [2]string{"UPDATE a SET x = 1", "RESTORE a"}, [2]string{"UPDATE b SET y = 2", "RESTORE b"})
 	bob := bobToken(f, t)
 	// 第 1 条超时失败（结果未定）、第 2 条轮不到执行：一条都没生效，父单 failed
 	f.tickets.mu.Lock()

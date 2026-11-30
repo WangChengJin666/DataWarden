@@ -65,6 +65,7 @@ func (s *baseAdapter) Close() error { return nil }
 type stubAdapter struct {
 	baseAdapter
 	fakeExecuter
+	batchExecuter
 }
 
 // plainAdapter 是什么可选能力都没有的 Adapter（模拟 Redis / MongoDB 的情形）。
@@ -92,5 +93,45 @@ func TestChangeHelpers_UnsupportedAdapter(t *testing.T) {
 	}
 	if _, err := ExecChange(context.Background(), ad, "db", "x"); !errors.Is(err, ErrWriteUnsupported) {
 		t.Fatalf("ExecChange = %v, want ErrWriteUnsupported", err)
+	}
+}
+
+// batchExecuter 实现分批执行，记录拿到的语句。
+type batchExecuter struct {
+	db        string
+	stmts     []string
+	affected  int64
+}
+
+func (b *batchExecuter) ExecManyInDatabase(_ context.Context, db string, stmts []string) (int64, error) {
+	b.db, b.stmts = db, append([]string(nil), stmts...)
+	return b.affected, nil
+}
+
+// ExecMany：支持分批的 adapter 逐条交给它（不改写、不合并）。
+func TestExecMany_PassesStatementsThrough(t *testing.T) {
+	st := &stubAdapter{}
+	st.batchExecuter = batchExecuter{affected: 5}
+	n, ok, err := ExecMany(context.Background(), st, "shop", []string{"INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)"})
+	if !ok || err != nil || n != 5 {
+		t.Fatalf("ok=%v err=%v n=%d", ok, err, n)
+	}
+	if st.db != "shop" || len(st.stmts) != 2 || st.stmts[1] != "INSERT INTO t VALUES (2)" {
+		t.Fatalf("got db=%q stmts=%q", st.db, st.stmts)
+	}
+}
+
+// 不支持分批的 adapter：ok=false 且什么都不发，由调用方退回整段发送。
+func TestExecMany_UnsupportedAdapter(t *testing.T) {
+	st := &struct {
+		baseAdapter
+		fakeExecuter
+	}{fakeExecuter: fakeExecuter{affected: 7}}
+	_, ok, err := ExecMany(context.Background(), st, "shop", []string{"UPDATE t SET a = 1"})
+	if ok || err != nil {
+		t.Fatalf("ok=%v err=%v, want false/nil", ok, err)
+	}
+	if st.gotSQL != "" {
+		t.Fatalf("unsupported adapter must not receive anything, got %q", st.gotSQL)
 	}
 }

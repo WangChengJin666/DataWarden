@@ -120,6 +120,31 @@ func CountStatements(sql string, d Dialect) int {
 	return n
 }
 
+// SplitSQLStatements 把用分号连接的 SQL 拆成单条语句（去掉空段与末尾分号）。
+//
+// 只认代码部分的分号：字符串字面量与注释里的不拆（maskLiterals 等长替换，
+// 下标可直接回指原文）——回滚语句里的值可能带分号（SET note = 'a;b'）。
+// 拆出来只剩注释的段落（例如「执行前没有命中任何行」那条说明）直接丢弃：
+// 注释不是语句，发给 MySQL 会报 1065 Query was empty。
+func SplitSQLStatements(sql string, d Dialect) []string {
+	masked := maskLiterals(sql, d == DialectMySQL)
+	out := []string{}
+	start := 0
+	cut := func(end int) {
+		if strings.TrimSpace(masked[start:end]) != "" {
+			out = append(out, strings.TrimSpace(sql[start:end]))
+		}
+		start = end + 1
+	}
+	for i := 0; i < len(masked); i++ {
+		if masked[i] == ';' {
+			cut(i)
+		}
+	}
+	cut(len(sql))
+	return out
+}
+
 // hasKeywordPrefix 判断 s 是否以关键字 kw 开头，且 kw 之后不是标识符字符。
 //
 // 词边界必须查：DROP TABLES 这种表名（MySQL 允许）不能被 DROP TABLE 命中，
@@ -287,6 +312,9 @@ type Service struct {
 	// 比查询的 30 秒长得多：给一张大表加索引、批量改历史数据
 	// 都是正常工单，30 秒会让它们全部失败。
 	Timeout time.Duration
+	// MaxSnapshotRows 是单条语句可自动回滚的最大命中行数。0 表示 DefaultMaxSnapshotRows。
+	// 来源是配置 CHANGE_SNAPSHOT_MAX_ROWS（见 internal/config）。
+	MaxSnapshotRows int
 }
 
 func (s *Service) timeout() time.Duration {

@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
@@ -73,6 +74,76 @@ func ExecChange(ctx context.Context, ad Adapter, db, sql string) (int64, error) 
 		return 0, ErrWriteUnsupported
 	}
 	return e.ExecInDatabase(ctx, db, sql)
+}
+
+// BatchExecuter 是「在目标库下依次执行多条语句」的可选能力。
+//
+// 平台生成的回滚语句是逐行一条的（一条 DELETE 的回滚可能是上万条 INSERT，
+// 用分号连接）。整段一次发送有两个问题：MySQL 连接默认不允许一次发多条语句
+// （报 1064），以及中途失败时前面几条已经生效、再点一次回滚会在已补回的行上
+// 撞主键冲突。实现方因此必须**在一个事务里**按条执行：任一条失败就整体撤回，
+// 目标库停在回滚前的状态，可以放心重试。
+type BatchExecuter interface {
+	// ExecManyInDatabase 依次执行 stmts，返回受影响行数之和。
+	// 任一条失败时返回错误，且不得留下已生效的部分。
+	ExecManyInDatabase(ctx context.Context, db string, stmts []string) (int64, error)
+}
+
+// ExecMany 在目标库下依次执行多条语句（见 BatchExecuter）。
+// adapter 不支持时返回 ok=false，调用方退回整段一次发送。
+func ExecMany(ctx context.Context, ad Adapter, db string, stmts []string) (int64, bool, error) {
+	b, ok := ad.(BatchExecuter)
+	if !ok {
+		return 0, false, nil
+	}
+	n, err := b.ExecManyInDatabase(ctx, db, stmts)
+	return n, true, err
+}
+
+// batchExec 在一个 database/sql 事务里逐条执行语句，返回受影响行数之和。
+//
+// 两种 SQL 数据源共用：MySQL 用专用连接（池大小 1，事务是连接级的），
+// PostgreSQL 用 BeginTx。begin / commit 由调用方按方言决定，这里只管循环与回滚：
+// 第 i 条失败时整个事务撤回，错误里带上序号——回滚语句动辄上万条，
+// 只给一个 1062 没人找得到是哪一行。
+//
+// 超时 / 取消时不宣称「已撤回」：连接被中断后目标库确实会回滚未提交的事务，
+// 但 COMMIT 是否已经发出 platform 不知道，交给调用方按「结果未定」处理。
+func batchExec(ctx context.Context, db *sql.DB, stmts []string) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin: %w", err)
+	}
+	total, err := execInTx(ctx, tx, stmts)
+	if err != nil {
+		// Rollback 不带 ctx：超时场景下 database/sql 已在 awaitDone 里把连接丢弃
+		// （丢弃即回滚），这里再调一次只是兜底，失败也无需上报。
+		_ = tx.Rollback()
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit: %w", err)
+	}
+	return total, nil
+}
+
+// execInTx 在已开启的事务里逐条执行。失败时调用方负责回滚。
+func execInTx(ctx context.Context, tx *sql.Tx, stmts []string) (int64, error) {
+	var total int64
+	for i, stmt := range stmts {
+		res, err := tx.ExecContext(ctx, stmt)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, fmt.Errorf("第 %d/%d 条语句执行超时或被取消，没有拿到目标库的结果: %w",
+					i+1, len(stmts), err)
+			}
+			return 0, fmt.Errorf("第 %d/%d 条语句执行失败，本组语句已整体撤回: %w", i+1, len(stmts), err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			total += n
+		}
+	}
+	return total, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +256,29 @@ func (a *mysqlAdapter) ExecInDatabase(ctx context.Context, db, sqlText string) (
 	return n, nil
 }
 
+// ExecManyInDatabase 在同一条专用连接上、一个事务里逐条执行语句（见 BatchExecuter）。
+//
+// 与 ExecInDatabase 一样先 USE 目标库并 Ping（连不上归成「没有执行」）。
+// 事务用 database/sql 的 BeginTx：池大小为 1，事务期间不会有第二条连接插进来，
+// 驱动在该连接上发 START TRANSACTION / COMMIT。
+func (a *mysqlAdapter) ExecManyInDatabase(ctx context.Context, db string, stmts []string) (int64, error) {
+	if len(stmts) == 0 {
+		return 0, nil
+	}
+	if db == "" {
+		return 0, fmt.Errorf("%w: 工单没有填目标库", ErrTargetDatabase)
+	}
+	db2, err := a.dedicatedConn(ctx, db, 0)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrTargetDatabase, err)
+	}
+	defer db2.Close()
+	if err := db2.PingContext(ctx); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrTargetDatabase, err)
+	}
+	return batchExec(ctx, db2, stmts)
+}
+
 // ---------------------------------------------------------------------------
 // PostgreSQL
 // ---------------------------------------------------------------------------
@@ -228,4 +322,13 @@ func (a *pgAdapter) ExecInDatabase(ctx context.Context, _, sqlText string) (int6
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// ExecManyInDatabase 在一个事务里逐条执行语句（见 BatchExecuter）。
+// 与 ExecInDatabase 一样忽略 db：PG 的 schema 由语句自己带前缀。
+func (a *pgAdapter) ExecManyInDatabase(ctx context.Context, _ string, stmts []string) (int64, error) {
+	if len(stmts) == 0 {
+		return 0, nil
+	}
+	return batchExec(ctx, a.db, stmts)
 }

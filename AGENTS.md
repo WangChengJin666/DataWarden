@@ -198,6 +198,14 @@ docs/superpowers/         # plans / specs，内部设计资料
   500 会让人以为没执行而再点一次。
 - **无授权 / 自审不用 403**：前端把 403 当成「权限被改」会强制重新登录，分别用 400 / 409。
 - 审批请求会同步等语句执行完（`CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒），前端执行类请求超时放宽到 10 分钟。
+- **可回滚行数上限是配置**：`CHANGE_SNAPSHOT_MAX_ROWS`（`config.ChangeSnapshotMaxRows` → `changesvc.Service.MaxSnapshotRows`，
+  缺省 `changesvc.DefaultMaxSnapshotRows` = 50000，`config.DefaultChangeSnapshotMaxRows` 必须与它相等）。超过上限的语句在提交时
+  就被拒（`Truncated` + 提示带上限值），不是常量、不要再写死 1000。
+- **回滚语句逐行一条、分批发送，且必须在一个事务里**（`changesvc.SplitSQLStatements` 拆分 → `adapter.BatchExecuter.ExecManyInDatabase`，
+  MySQL / PG 都走 `batchExec`：`BeginTx` + 逐条 Exec，任一条失败整体撤回并在错误里带「第 i/n 条」）。原因：MySQL 连接默认不允许
+  一次发多条语句（1064），且中途失败留下半截时，再点一次回滚会在已补回的行上撞主键。拆分只认代码部分的分号
+  （值里带 `;` 不拆），只剩注释的段落丢弃（零命中的回滚就是一条 `-- 说明`，发给 MySQL 报 1065）。
+  不支持分批的 adapter（测试替身）退回整段一次 `ExecChange`。**`execSQL` 必须收到带超时的 `execCtx`**，传父 ctx 会让单条超时失效。
 - **占位与执行期互斥是两回事**：`ordered`（事务 + 咨询锁 `pg_advisory_xact_lock(hashtext('change_ticket'), key)` + 占位 UPDATE）
   只保证占位时刻同一工单串行；语句真正执行的整段时间由 handler 持有 `LockTicket/UnlockTicket`
   （进程内，执行与回滚共用），堵「A 正在回滚第 1 条时 B 占位第 2 条成功」的窗口。依赖单实例部署。

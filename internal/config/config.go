@@ -28,7 +28,18 @@ type Config struct {
 	// 默认 300：给一张大表加索引、批量改历史数据都是正常工单，
 	// 查询那套 30 秒会让它们全部失败。
 	ChangeExecTimeoutSec int
+	// ChangeSnapshotMaxRows 是数据更新工单**单条语句**可自动回滚的最大命中行数。
+	//
+	// 执行前平台会把将被改动的行整行取出来存成快照（JSONB），回滚语句也逐行生成，
+	// 所以这个数直接决定单张工单的落库大小与回滚耗时。默认 50000（见
+	// DefaultChangeSnapshotMaxRows）：超过上限的批量改动在提交时被拒绝并提示缩小范围，
+	// 而不是执行了却撤不回来。配 0 或负数按默认处理。
+	ChangeSnapshotMaxRows int
 }
+
+// DefaultChangeSnapshotMaxRows 是 CHANGE_SNAPSHOT_MAX_ROWS 缺省时的值，
+// 与 changesvc.DefaultMaxSnapshotRows 必须一致（config_test 守着）。
+const DefaultChangeSnapshotMaxRows = 50000
 
 // Load 从 getenv 读取配置。getenv 可注入，便于测试。
 func Load(getenv func(string) string) (*Config, error) {
@@ -41,6 +52,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		QueryRowLimit:    orDefaultInt(getenv("QUERY_ROW_LIMIT"), 500),
 		AuthzRefreshSec:  orDefaultInt(getenv("AUTHZ_REFRESH_SEC"), 60),
 		ChangeExecTimeoutSec: orDefaultInt(getenv("CHANGE_EXEC_TIMEOUT_SEC"), 300),
+		ChangeSnapshotMaxRows: positiveOrDefault(getenv("CHANGE_SNAPSHOT_MAX_ROWS"), DefaultChangeSnapshotMaxRows),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -150,6 +162,18 @@ func orDefault(v, def string) string {
 		return def
 	}
 	return v
+}
+
+// positiveOrDefault 解析正整数；缺失、非法、非正数一律回落到默认值。
+//
+// 用于「0 没有意义」的配置（可回滚行数上限）：0 会让所有工单都提交不了，
+// 与其让人排查为什么，不如按默认值跑。
+func positiveOrDefault(v string, def int) int {
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
 }
 
 func orDefaultInt(v string, def int) int {
