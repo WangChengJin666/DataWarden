@@ -159,15 +159,25 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
           style={{ width: 280 }}
         >
           <AutoComplete
-            placeholder={dsType === 'redis' ? 'db 号，例如 0；可从列表选' : '选择或直接输入'}
+            placeholder={dsType === 'redis' ? 'db 号，例如 0；可从列表选' : '选择或输入关键词筛选'}
             options={dbOptions}
+            // 输入框里的内容既是搜索词也是最终提交的值：打完字按回车 / 点一下别处即落定，
+            // 不再靠「从下拉里点一项」。候选多（几万个库）时筛不出来就手输全名。
+            allowClear
             filterOption={(input, opt) => {
               const q = input.trim()
               // 输入框里是默认值 / 已选中的库时不算搜索词：Redis 默认 "0" 否则会把下拉
               // 过滤成 0 / 10 / 20 …，看不到 1–9。
               if (q === '' || q === (databaseValue ?? '').trim()) return true
-              return String(opt?.value ?? '').includes(q)
+              // Redis 的候选是 db 号，按前缀筛；其余库名按包含筛（只打中间一段也能命中），
+              // 不区分大小写——库名常见两种写法混用。
+              const value = String(opt?.value ?? '')
+              return dsType === 'redis' ? value.startsWith(q) : value.toLowerCase().includes(q.toLowerCase())
             }}
+            // 候选里没有用户要的库时，让他知道「直接输下去就行」，别以为填错了
+            notFoundContent={
+              dsType === 'redis' ? '没有匹配的 db 号，直接输入数字即可' : '没有匹配的库，直接输入完整库名即可'
+            }
           />
         </Form.Item>
       </Space>
