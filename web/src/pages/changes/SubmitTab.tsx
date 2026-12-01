@@ -37,7 +37,6 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
   const sqlText: string = Form.useWatch('sql_text', form) ?? ''
   // `#` 到行尾是否算注释取决于目标库（仅 MySQL），拆分与校验都要按所选数据源的方言来
   const datasourceId: number | undefined = Form.useWatch('datasource_id', form)
-  const databaseValue: string | undefined = Form.useWatch('database', form)
   const dsType = datasources.find((d) => d.id === datasourceId)?.type as DatasourceType | undefined
   // Redis / MongoDB 的「语句」不是 SQL：不拆分、不做 SQL 词法校验，由后端按命令白名单校验。
   const isSQL = splittableSql(dsType)
@@ -159,18 +158,23 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
           style={{ width: 280 }}
         >
           <AutoComplete
-            placeholder={dsType === 'redis' ? 'db 号，例如 0；可从列表选' : '选择或输入关键词筛选'}
+            placeholder={dsType === 'redis' ? 'db 号，例如 0；可从列表选' : '输入关键词筛选，或直接输入库名'}
             options={dbOptions}
-            // 输入框里的内容既是搜索词也是最终提交的值：打完字按回车 / 点一下别处即落定，
-            // 不再靠「从下拉里点一项」。候选多（几万个库）时筛不出来就手输全名。
+            // 输入框里的内容既是搜索词也是最终提交的值：打完字按回车 / 点一下别处即落定。
+            // 候选多（几万个库）时筛不出来就手输全名。
             allowClear
             filterOption={(input, opt) => {
+              // 输入框里的内容就是搜索词：打什么筛什么，下拉只剩匹配项。
+              // 不打字时 q 为空 → 全部候选（未筛选）。
+              //
+              // 修正：此前多加了一个 `q === 已选中的库名` 就跳过筛选的条件，本意是让
+              // 候选完整展示，实际它的后果是——输入框里的库名正是已选值，于是**每次
+              // 都跳过筛选**，打了关键词下拉纹丝不动。判断「用户有没有在搜索」只能
+              // 看输入框空不空，不能拿它跟已选值比。
               const q = input.trim()
-              // 输入框里是默认值 / 已选中的库时不算搜索词：Redis 默认 "0" 否则会把下拉
-              // 过滤成 0 / 10 / 20 …，看不到 1–9。
-              if (q === '' || q === (databaseValue ?? '').trim()) return true
-              // Redis 的候选是 db 号，按前缀筛；其余库名按包含筛（只打中间一段也能命中），
-              // 不区分大小写——库名常见两种写法混用。
+              if (q === '') return true
+              // Redis 的候选是 db 号，按前缀筛（输入 "1" 不该混进 10 / 21）；
+              // 其余库名按包含筛（只打中间一段也能命中），不区分大小写。
               const value = String(opt?.value ?? '')
               return dsType === 'redis' ? value.startsWith(q) : value.toLowerCase().includes(q.toLowerCase())
             }}
