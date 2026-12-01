@@ -260,6 +260,21 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 			if meta == nil && snap != nil {
 				return out
 			}
+			// 显式写了自增主键：不消耗序列，LAST_INSERT_ID 仍是上一条语句的值（真库验证过）。
+			// 回滚直接按语句里写的主键删，不需要读任何东西。
+			if keys := explicitInsertKeys(p, meta); len(keys) > 0 {
+				if snap == nil {
+					snap = &Snapshot{Kind: "sql"}
+				}
+				snap.StoredMeta = storeMeta(meta, dialectOfTable(meta))
+				snap.Locator = p.locate(meta)
+				snap.InsertedKeys = keys
+				if rb := BuildSQLRollback(p, snap); rb != "" {
+					out.RollbackSQL = rb
+					out.RollbackWarning = ""
+					return out
+				}
+			}
 			hint := "这条 INSERT 的主键不是自增列（无法在执行后推出插入了哪些行），请改成先 SELECT 出主键再按主键插入"
 			if keys, err := readInsertedKeys(ctx, b.SQL, meta, snap, &out); err == nil && len(keys) > 0 {
 				// keys 为空但 err 为 nil：受影响行数为 0，没有行要删，回滚就是「什么都不做」
@@ -396,6 +411,58 @@ func (s *Service) executeRaw(ctx context.Context, t Target, b *Backend, sqlText 
 	}
 }
 
+// explicitInsertKeys 取出 INSERT 里显式写出的主键值（按列顺序对位）。
+//
+// 只认「列清单里有自增列、且每一行都给的是字面量」的形态；有任何一行用的是表达式
+// （UUID()、NOW()、子查询）就返回空——那种值拿不到，仍走其它路径。
+func explicitInsertKeys(p *plan, meta *adapter.TableMeta) []string {
+	if meta == nil || len(meta.Key) != 1 || len(p.InsertValues) == 0 {
+		return nil
+	}
+	pos := -1
+	for i, col := range p.Columns {
+		if strings.EqualFold(strings.Trim(col, "`\"[]"), meta.Key[0]) {
+			pos = i
+			break
+		}
+	}
+	if pos < 0 {
+		return nil
+	}
+	out := make([]string, 0, len(p.InsertValues))
+	for _, row := range p.InsertValues {
+		if pos >= len(row) {
+			return nil
+		}
+		// 只接受整数字面量：UUID() / 表达式 / 字符串函数都推不出真实主键
+		v := strings.TrimSpace(row[pos])
+		if v == "" || !isIntegerLiteral(v) {
+			return nil
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// isIntegerLiteral 判断 s 是不是一个（可带负号的）十进制整数字面量。
+func isIntegerLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' || s[0] == '+' {
+		s = s[1:]
+	}
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // insertSeqTarget 判断这条语句是不是「回滚要靠自增区间」的 INSERT，以及区间该按哪张表读。
 //
 // 只有单列主键的表才有区间可推：复合主键 / 业务主键的插入回滚本来就要按列值删，
@@ -425,6 +492,15 @@ func insertSeqTarget(sqlText string, snap *Snapshot) (struct{ schema, table, key
 	if !strings.EqualFold(p.Table.Table, meta.Table) {
 		// 语句里的表与快照里的表不是同一张（多表 / 写错表名）：不推区间
 		return t, false
+	}
+	// 显式写了自增列（`INSERT INTO t (id, v) VALUES (100, 'x')`）：这条语句不会调用 nextval，
+	// LAST_INSERT_ID() 仍是**上一条语句**留下的值。拿它推区间会算出一串与本次插入无关的 id，
+	// 回滚要么删 0 行、要么删到别人的行（真库验证：插入 id=1000000 后 LAST_INSERT_ID 仍是上一次的 9）。
+	// 这种语句改由「按语句里写的主键删」处理，见 buildInsertRollback 的显式主键分支。
+	for _, col := range p.Columns {
+		if strings.EqualFold(strings.Trim(col, "`\"[]"), meta.Key[0]) {
+			return t, false
+		}
 	}
 	return struct{ schema, table, key string }{meta.Schema, meta.Table, meta.Key[0]}, true
 }

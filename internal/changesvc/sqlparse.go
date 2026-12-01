@@ -109,6 +109,10 @@ type plan struct {
 	OrderBy string
 	// Columns 是 UPDATE 的 SET 列 / INSERT 的列清单（只做展示与审计）。
 	Columns []string
+	// InsertValues 是 INSERT 的 VALUES 行（原文，按列顺序）。只在 INSERT 时有值：
+	// 显式写了自增主键时，回滚直接按这些主键删——那条语句不调用 nextval，
+	// LAST_INSERT_ID() 仍是上一条语句的值，推区间会算出一串无关 id。
+	InsertValues [][]string
 	// SetClause 保留 UPDATE 的 SET 原文片段（只做提醒，不参与回滚生成）。
 	SetClause string
 	// DeletedRows 非 nil 表示 DELETE ... LIMIT n 的 n：回滚只需要还原这次删掉的那 n 行。
@@ -241,6 +245,17 @@ func parseChangeSQLStripped(sql string, d Dialect, stripped bool) (*plan, error)
 		// 所以这里不再判为不可回滚（见 ExecuteChange 与 InsertRange）。
 		for _, col := range s.Columns {
 			p.Columns = append(p.Columns, col.String())
+		}
+		if p.Columns != nil && len(p.Columns) > 0 {
+			if rows, ok := s.Rows.(sqlparser.Values); ok {
+				for _, row := range rows {
+					vals := make([]string, 0, len(row))
+					for _, v := range row {
+						vals = append(vals, sqlparser.String(v))
+					}
+					p.InsertValues = append(p.InsertValues, vals)
+				}
+			}
 		}
 	case *sqlparser.DDL:
 		// 走到这里的是 RENAME / DROP INDEX / TRUNCATE 等：ALTER 与 CREATE 已由 sqlddl.go 处理，

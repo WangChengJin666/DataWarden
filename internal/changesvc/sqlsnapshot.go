@@ -948,6 +948,8 @@ func buildInsertRollback(meta *adapter.TableMeta, snap *Snapshot) string {
 	if len(snap.InsertedKeys) == 0 || meta == nil || len(meta.Key) == 0 {
 		return ""
 	}
+	// 显式主键（InsertedKeys 来自语句本身）按原值删；自增区间推出来的 id 也要过一遍引号，
+	// 两者都走 Quote 以免与列类型 / 保留字冲突。
 	return fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
 		meta.Qualified, meta.Quote(meta.Key[0]), strings.Join(snap.InsertedKeys, ", "))
 }

@@ -9,8 +9,8 @@ import (
 
 // seqStub 只实现「读回插入主键」相关的能力，用来验证区间推算。
 type seqStub struct {
-	step       int64
-	seqOK      bool
+	step         int64
+	seqOK        bool
 	execSeqFirst int64 // ExecInsertAndSeq 返回的「本次插入第一行」
 }
 
@@ -107,6 +107,55 @@ func TestReadInsertedKeys_Interval(t *testing.T) {
 				t.Fatalf("快照区间未回填：%d..%d", snap.SeqFrom, snap.SeqTo)
 			}
 		})
+	}
+}
+
+// 显式写了自增主键的 INSERT 不能按序列推区间：那条语句不调用 nextval，
+// LAST_INSERT_ID() 仍是上一条语句留下的值（真库验证：插 id=1000000 后它还是 1）。
+// 必须直接按语句里写的主键删，否则回滚算出的是与本次插入无关的 id。
+func TestExplicitInsertKeys(t *testing.T) {
+	meta := &adapter.TableMeta{Schema: "shop", Table: "cfg", Key: []string{"id"}}
+	cases := []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{"单行显式主键", "INSERT INTO cfg (id, v) VALUES (1000000, 'x')", []string{"1000000"}},
+		{"多行显式主键", "INSERT INTO cfg (id, v) VALUES (7, 'a'), (8, 'b')", []string{"7", "8"}},
+		{"反引号列名", "INSERT INTO cfg (`id`, v) VALUES (9, 'x')", []string{"9"}},
+		{"不带主键列", "INSERT INTO cfg (v) VALUES ('x')", nil},
+		// 表达式 / 字符串函数拿不到真实值：交给别的路径（如实告警），不能瞎猜
+		{"主键是表达式", "INSERT INTO cfg (id, v) VALUES (ABS(-5), 'x')", nil},
+		{"主键是字符串", "INSERT INTO cfg (id, v) VALUES ('abc', 'x')", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p, err := parseChangeSQL(c.sql, DialectMySQL)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			got := explicitInsertKeys(p, meta)
+			if len(got) != len(c.want) {
+				t.Fatalf("keys = %v, want %v", got, c.want)
+			}
+			for i := range c.want {
+				if got[i] != c.want[i] {
+					t.Fatalf("keys = %v, want %v", got, c.want)
+				}
+			}
+		})
+	}
+}
+
+// 显式主键的 INSERT 不走自增区间那条路（否则 LAST_INSERT_ID 的旧值会被当成起点）。
+func TestInsertSeqTarget_RejectsExplicitKey(t *testing.T) {
+	meta := &adapter.TableMeta{Schema: "shop", Table: "cfg", Key: []string{"id"}}
+	snap := &Snapshot{Kind: "sql", Meta: meta}
+	if _, ok := insertSeqTarget("INSERT INTO cfg (id, v) VALUES (1, 'x')", snap); ok {
+		t.Fatal("显式写了主键时不该推自增区间")
+	}
+	if _, ok := insertSeqTarget("INSERT INTO cfg (v) VALUES ('x')", snap); !ok {
+		t.Fatal("没写主键时应该推自增区间")
 	}
 }
 
