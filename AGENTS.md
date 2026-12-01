@@ -151,7 +151,12 @@ docs/superpowers/         # plans / specs，内部设计资料
 
 ## 数据更新工单
 
-- **允许的语句**：含改表结构；禁止 `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`
+- **允许的语句**：SQL DML；结构变更只放开两种——`ALTER TABLE … ADD [COLUMN] 列名 类型`（回滚
+  `ALTER TABLE … DROP COLUMN …`，含 MySQL 的 `ADD COLUMN (a INT, b INT)` 括号写法）与
+  `CREATE TABLE 表名 (列定义 …)`（回滚 `DROP TABLE`）。它们的回滚只看语句本身，不读表结构、不取行快照
+  （`changesvc/sqlddl.go` 自写解析——sqlparser 不认 `ALTER TABLE … ADD COLUMN c INT`，ALTER / CREATE
+  在 `parseChangeSQLStripped` 里先于 sqlparser 分流）。`IF EXISTS` / `IF NOT EXISTS` 一律拒绝：目标已存在时
+  前向不报错也不生效，回滚却会删掉原有的表 / 列。禁止 `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`
   （回滚语句恢复不了数据）。回滚语句由平台生成（提交时传的 `rollback_sql` 被忽略），生成的回滚
   放宽允许 `DROP TABLE`（建表类工单的回滚只能是它），仍禁止 `DROP DATABASE`。
   前后端各有一份词法实现（`web/src/sql/parse.ts` 的 `countStatements` / `splitStatements` / `startsWithKeyword`、

@@ -43,15 +43,15 @@ func (e *MultiStatementError) Error() string {
 // DROP SCHEMA / TRUNCATE 一旦执行，行级快照再全也补不回来（表已经没了），
 // 「可回滚」对它们就是空话。
 //
-// 结构变更（ALTER TABLE / CREATE INDEX 等）不在此列：它们没有 DROP TABLE 那种
-// 「删了就没了」的后果，但平台生成不了撤销语句（结构无法从语句反推），
-// 所以在提交阶段另有一道闸——见 SnapshotSQL 对 DDL 的处理。
+// 结构变更里只有 ALTER TABLE ADD COLUMN 与 CREATE TABLE 能提交（回滚分别是
+// DROP COLUMN / DROP TABLE，见 sqlddl.go）；其余结构变更（改列类型、建索引等）
+// 平台生成不了撤销语句，在提交阶段另有一道闸——见 SnapshotSQL 对 DDL 的处理。
 var forwardDenied = []string{"DROP TABLE", "DROP DATABASE", "DROP SCHEMA", "TRUNCATE"}
 
 // rollbackDenied 是回滚语句禁止出现的起始关键字。
 //
-// 比前向语句少一个 DROP TABLE：建表类工单的回滚在语义上可能就是 DROP TABLE
-// （虽然现在不自动生成 DDL 的回滚，这条规则留给历史数据与手工排查时复用）。
+// 比前向语句少一个 DROP TABLE：建表类工单的回滚就是 DROP TABLE
+// （CREATE TABLE 的回滚由 BuildSQLRollback 生成）。
 var rollbackDenied = []string{"DROP DATABASE", "DROP SCHEMA", "TRUNCATE"}
 
 // Dialect 是语句所属的方言，决定哪些语法被识别。目前只有一处差异：`#` 行注释。

@@ -155,3 +155,77 @@ func TestSnapshotSQL_PostgresJoinIntegration(t *testing.T) {
 		t.Fatalf("SnapshotChange: warning=%q rollback=%q", snap.Warning, rb)
 	}
 }
+
+// PostgreSQL 结构变更端到端：CREATE TABLE 与 ALTER TABLE ADD COLUMN 的回滚语句
+// （DROP TABLE / DROP COLUMN a, DROP COLUMN b）在真库上确实能撤回，且不动执行前就存在的列。
+func TestSnapshotSQL_PostgresDDLRollbackIntegration(t *testing.T) {
+	ad := pgAdapterFromEnv(t)
+	defer ad.Close()
+	ctx := context.Background()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := adapter.ExecChange(ctx, ad, "", sql); err != nil {
+			t.Fatalf("exec %s: %v", sql, err)
+		}
+	}
+	// columns 返回表当前的列名（逗号拼接），表不存在时为空串
+	columns := func(table string) string {
+		t.Helper()
+		res, err := ad.Query(ctx, "SELECT column_name FROM information_schema.columns WHERE table_name = '"+table+"' ORDER BY ordinal_position", 100)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		parts := make([]string, 0, len(res.Rows))
+		for _, r := range res.Rows {
+			parts = append(parts, fmt.Sprint(r[0]))
+		}
+		return strings.Join(parts, ",")
+	}
+	const tbl = "dw_ddl_t"
+	exec("DROP TABLE IF EXISTS " + tbl)
+	defer func() { _, _ = adapter.ExecChange(ctx, ad, "", "DROP TABLE IF EXISTS "+tbl) }()
+	svc := &Service{}
+	pg := Target{Type: model.TypePostgreSQL, Database: "public"}
+
+	// 1. CREATE TABLE → DROP TABLE
+	create := "CREATE TABLE dw_ddl_t (id int PRIMARY KEY, v text)"
+	pC := mustParseD(t, create, DialectGeneric)
+	snap, rb := svc.SnapshotChange(ctx, pg, &Backend{SQL: ad}, create)
+	if snap.Warning != "" || rb != "DROP TABLE dw_ddl_t" {
+		t.Fatalf("create: warning=%q rollback=%q", snap.Warning, rb)
+	}
+	exec(create)
+	if got := columns(tbl); got != "id,v" {
+		t.Fatalf("after create: columns=%q", got)
+	}
+	if rb2 := BuildSQLRollback(pC, snap); rb2 != rb {
+		t.Fatalf("BuildSQLRollback = %q, want %q", rb2, rb)
+	}
+	exec(rb)
+	if got := columns(tbl); got != "" {
+		t.Fatalf("table still exists after rollback: columns=%q", got)
+	}
+
+	// 2. ALTER TABLE ADD COLUMN（多列、带 DEFAULT 与引号列名）→ DROP COLUMN a, DROP COLUMN "Name"
+	exec(create)
+	exec("INSERT INTO dw_ddl_t VALUES (1, 'x')")
+	alter := `ALTER TABLE ONLY dw_ddl_t ADD COLUMN a int NOT NULL DEFAULT 0, ADD COLUMN "Name" text`
+	pA := mustParseD(t, alter, DialectGeneric)
+	snap, rb = svc.SnapshotChange(ctx, pg, &Backend{SQL: ad}, alter)
+	want := `ALTER TABLE dw_ddl_t DROP COLUMN a, DROP COLUMN "Name"`
+	if snap.Warning != "" || rb != want {
+		t.Fatalf("alter: warning=%q rollback=%q", snap.Warning, rb)
+	}
+	exec(alter)
+	if got := columns(tbl); got != "id,v,a,Name" {
+		t.Fatalf("after alter: columns=%q", got)
+	}
+	exec(BuildSQLRollback(pA, snap))
+	if got := columns(tbl); got != "id,v" {
+		t.Fatalf("after rollback: columns=%q", got)
+	}
+	res, err := ad.Query(ctx, "SELECT v FROM dw_ddl_t WHERE id = 1", 1)
+	if err != nil || len(res.Rows) != 1 || fmt.Sprint(res.Rows[0][0]) != "x" {
+		t.Fatalf("existing row must survive: %v %+v", err, res)
+	}
+}

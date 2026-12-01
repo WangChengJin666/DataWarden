@@ -35,8 +35,11 @@ import (
 // 多表语句的共同约束：JOIN / FROM / USING 里不能有子查询，JOIN 用 ON 而不是 USING
 // （快照按原文重放 JOIN，USING 需要自己拼等值条件）；见 collectTables 与 parsePGRefList。
 //
-// DDL 的任何逆向猜测（改列类型、删约束）都可能毁数据，一律不做自动回滚，
-// 一律由平台生成；生成不了的语句在提交时被拒绝（见 SnapshotSQL）。
+// 结构变更里只有两种能推导出回滚的形态（sqlddl.go）：ALTER TABLE 新增字段（回滚 DROP COLUMN）、
+// CREATE TABLE 建表（回滚 DROP TABLE）。其余 DDL 的任何逆向猜测（改列类型、删约束）都可能毁数据，
+// 一律不做自动回滚，在提交时被拒绝（见 SnapshotSQL）。
+//
+// sqlparser 不认 `ALTER TABLE ... ADD COLUMN c INT`，ALTER / CREATE 都由 sqlddl.go 自写解析。
 
 // rowAction 是对一行数据的动作类型。
 type rowAction string
@@ -45,6 +48,10 @@ const (
 	actUpdate rowAction = "update"
 	actDelete rowAction = "delete"
 	actInsert rowAction = "insert"
+	// actAddColumn：ALTER TABLE ADD COLUMN，回滚是 DROP COLUMN 新增的列（不需要行快照）。
+	actAddColumn rowAction = "add_column"
+	// actCreateTable：CREATE TABLE，回滚是 DROP TABLE（不需要行快照）。
+	actCreateTable rowAction = "create_table"
 )
 
 // DialectOfType 由数据源类型推出语句方言。
@@ -102,10 +109,16 @@ type plan struct {
 	// DeletedRows 非 nil 表示 DELETE ... LIMIT n 的 n：回滚只需要还原这次删掉的那 n 行。
 	// 不截取的话，整表快照可能超上限，工单就回滚不了。
 	DeletedRows *int
-	// DDL 表示这是结构变更语句：不支持自动回滚（数据库不提供结构快照）。
+	// DDL 表示这是**不支持**的结构变更（回滚推导不了）。受支持的 ALTER ADD COLUMN /
+	// CREATE TABLE 不设它，而是用 Action = actAddColumn / actCreateTable 表示。
 	DDL bool
 	// Why 说明为什么不能自动生成回滚（DDL / 语句本身不允许的形态）。
 	Why string
+
+	// RawName 是 DDL 目标表的原文（带库前缀、带引号），直接拼进回滚语句。
+	RawName string
+	// AddedColumns 是 ALTER TABLE ADD 新增的列（raw 带引号，直接拼进 DROP COLUMN）。
+	AddedColumns []string
 
 	// Joined 表示多表语句（JOIN 更新 / 多表删除 / UPDATE ... FROM、DELETE ... USING）。
 	// 它涉及的每张表都在 Tables 里，被改动的在 Modified 里。
@@ -146,6 +159,12 @@ func parseChangeSQLStripped(sql string, d Dialect, stripped bool) (*plan, error)
 	sql = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(sql), ";"))
 	hashComment := d == DialectMySQL
 	c := newClauses(sql, hashComment)
+
+	// 结构变更先走自写解析：sqlparser 不认 `ALTER TABLE ... ADD COLUMN c INT`，
+	// PostgreSQL 的建表语法也过不了；受支持的形态能推导回滚，其余按 DDL 拒绝。
+	if p, ok := parseDDLText(sql, c, d); ok {
+		return p, nil
+	}
 
 	stmt, err := sqlparser.Parse(sql)
 	if err != nil {
@@ -201,13 +220,14 @@ func parseChangeSQLStripped(sql string, d Dialect, stripped bool) (*plan, error)
 			p.Columns = append(p.Columns, col.String())
 		}
 	case *sqlparser.DDL:
-		p.DDL = true
-		// 结构变更的撤销语句无法从语句本身推导（原列类型、默认值、约束、索引都在库里，
+		// 走到这里的是 RENAME / DROP INDEX / TRUNCATE 等：ALTER 与 CREATE 已由 sqlddl.go 处理，
+		// 建表与新增字段之外的形态都推导不出回滚语句（原列类型、默认值、约束无法从语句反推，
 		// 且 MySQL 的 DDL 会隐式提交、不可回退事务）。平台上每张工单都必须能回滚，
 		// 所以这类语句在提交时就被拒绝，而不是留一张撤不回来的工单。
-		p.Why = "结构变更（ALTER / CREATE / DROP 等）无法由平台生成可执行的回滚语句" +
-			"（原始列类型、默认值、约束无法从语句反推），因此不能提交为变更工单；" +
-			"请让 DBA 在目标库上执行并留存变更脚本，或用数据变更（DML）的方式完成"
+		p.DDL = true
+		p.Why = "这类结构变更无法由平台生成可执行的回滚语句，不能提交为变更工单" +
+			"（结构变更只支持 ALTER TABLE 新增字段 ADD COLUMN 与 CREATE TABLE 建表）；" +
+			"其余请让 DBA 在目标库上执行并留存变更脚本"
 	default:
 		p.DDL = true
 		p.Why = "这类语句无法由平台生成可执行的回滚语句，不能提交为变更工单"

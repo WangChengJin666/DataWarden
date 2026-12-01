@@ -46,7 +46,7 @@ export function sqlInputHint(type?: DatasourceType) {
       return '写一条 mongosh 风格的命令：db.<集合>.insertOne / updateOne / updateMany / deleteOne / deleteMany / drop。'
     case 'mysql':
     case 'postgresql':
-      return '多条语句用分号分隔，它们属于同一张工单，按书写顺序逐条执行；每条的回滚语句由平台自动生成。'
+      return '多条语句用分号分隔，它们属于同一张工单，按书写顺序逐条执行；每条的回滚语句由平台自动生成。支持 INSERT / UPDATE / DELETE，结构变更只支持 ALTER TABLE … ADD COLUMN（回滚 DROP COLUMN）与 CREATE TABLE … (…)（回滚 DROP TABLE）。'
     default:
       return '先选择数据源。'
   }

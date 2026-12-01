@@ -894,6 +894,11 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		{"未传 statements 时按单条处理", validTicket, http.StatusCreated, ""},
 		{"statements 为空数组时回退到单条", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[],"sql_text":"UPDATE a SET x = 1"}`, http.StatusCreated, ""},
 		{"两种写法同时给", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","statements":[{"sql_text":"UPDATE b SET y = 2"}]}`, http.StatusBadRequest, "只能用一种写法"},
+		// 结构变更只放开「新增字段」与「建表」：其余 DDL 生成不了回滚，提交时就拒
+		{"ALTER 删列不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a DROP COLUMN b"}`, http.StatusBadRequest, "不支持「DROP」"},
+		{"CREATE TABLE IF NOT EXISTS 不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE TABLE IF NOT EXISTS b (id INT)"}`, http.StatusBadRequest, "IF NOT EXISTS"},
+		{"CREATE INDEX 不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX i ON a (x)"}`, http.StatusBadRequest, "CREATE INDEX"},
+		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD INDEX i (x)"}]}`, http.StatusBadRequest, "第 2 条"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1185,6 +1190,61 @@ func TestChangeTicket_Create_AutoRollback(t *testing.T) {
 		t.Logf("exec log: %v", f.stub.got)
 		t.Fatalf("after execute: source=%s rollback=%q status=%s err=%v snap=%s warn=%q",
 			it.RollbackSource, it.RollbackSQL, f.tickets.items[id2].Status, resp["error"], it.Snapshot, it.RollbackWarning)
+	}
+}
+
+// 结构变更：ALTER TABLE ADD COLUMN 与 CREATE TABLE 能提交，回滚由平台按语句本身生成
+// （DROP COLUMN / DROP TABLE），不读表结构、不取行快照；审批即执行，整单回滚逆序撤回。
+func TestChangeTicket_DDL_AddColumnAndCreateTable(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	f.datasrc.items = []model.Datasource{{ID: 1, Name: "mysql主库", Type: model.TypeMySQL}}
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	// 表结构与行快照都不该被读：受支持的 DDL 回滚只看语句本身
+	f.stub.tableMissing = true
+	f.stub.snapshotRows = nil
+
+	body := `{"datasource_id":1,"database":"shop","title":"加列并建表","reason":"r","statements":[` +
+		`{"sql_text":"ALTER TABLE cfg ADD COLUMN a INT NOT NULL DEFAULT 0 COMMENT 'x,y', ADD COLUMN b VARCHAR(20)"},` +
+		`{"sql_text":"CREATE TABLE cfg_log (id BIGINT PRIMARY KEY, v TEXT)"}]}`
+	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %v", code, resp)
+	}
+	id := int64(resp["id"].(float64))
+	want := []string{"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b", "DROP TABLE cfg_log"}
+	for seq, w := range want {
+		it := itemOf(t, f.tickets, id, seq+1)
+		if it.RollbackSource != model.RollbackAuto || it.RollbackSQL != w || it.RollbackWarning != "" {
+			t.Fatalf("item %d = %+v", seq+1, it)
+		}
+		if !strings.Contains(string(it.Snapshot), `"kind":"ddl"`) {
+			t.Fatalf("item %d snapshot = %s", seq+1, it.Snapshot)
+		}
+	}
+
+	// 审批 = 执行：前向语句原样下发；整单回滚按逆序下发平台生成的 DDL
+	bob := bobToken(f, t)
+	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK || resp["status"] != string(model.TicketExecuted) {
+		t.Fatalf("approve = %d %v", code, resp)
+	}
+	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), `{}`)
+	if code != http.StatusOK || resp["status"] != string(model.TicketRolledBack) {
+		t.Fatalf("rollback = %d %v", code, resp)
+	}
+	executed := []string{
+		"ALTER TABLE cfg ADD COLUMN a INT NOT NULL DEFAULT 0 COMMENT 'x,y', ADD COLUMN b VARCHAR(20)",
+		"CREATE TABLE cfg_log (id BIGINT PRIMARY KEY, v TEXT)",
+		"DROP TABLE cfg_log",
+		"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b",
+	}
+	if len(f.stub.got) != len(executed) {
+		t.Fatalf("executed = %v", f.stub.got)
+	}
+	for i := range executed {
+		if f.stub.got[i] != executed[i] {
+			t.Fatalf("executed[%d] = %q, want %q (all: %v)", i, f.stub.got[i], executed[i], f.stub.got)
+		}
 	}
 }
 

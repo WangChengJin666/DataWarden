@@ -86,8 +86,8 @@ func TestBuildSQLRollback_NoAutomatic(t *testing.T) {
 		sql  string
 		snap *Snapshot
 	}{
-		{"DDL", "ALTER TABLE cfg ADD COLUMN c INT", &Snapshot{Kind: "sql", Meta: testMeta(),
-			Warning: "结构变更（DDL）的撤销语句无法从变更语句推导"}},
+	{"DDL", "ALTER TABLE cfg DROP COLUMN c", &Snapshot{Kind: "sql", Meta: testMeta(),
+		Warning: "这类结构变更无法由平台生成可执行的回滚语句"}},
 		{"无主键", "UPDATE cfg SET v = 1", &Snapshot{
 			Meta:    &adapter.TableMeta{Qualified: "`shop`.`cfg`", Quote: func(s string) string { return "`" + s + "`" }},
 			Warning: "这张表没有主键或唯一索引", Truncated: false,
@@ -291,16 +291,43 @@ func TestPrepare(t *testing.T) {
 	}
 }
 
-// 结构变更（DDL）在提交阶段就判为不可回滚：它没有可推导的撤销语句。
+// 不支持的结构变更（删列 / 改列 / 建索引）在提交阶段就判为不可回滚：它没有可推导的撤销语句。
 func TestSnapshotSQL_DDLIsNotSubmittable(t *testing.T) {
 	svc := &Service{}
-	// 不连库：DDL 在解析阶段就返回，不会走到读表结构
-	snap := svc.SnapshotSQL(nil, nil, "shop", "ALTER TABLE cfg ADD COLUMN c INT", DialectGeneric)
-	if snap.Warning == "" {
-		t.Fatal("DDL must carry a warning (no rollback can be generated)")
+	cases := []struct{ sql, want string }{
+		{"ALTER TABLE cfg DROP COLUMN c", "不支持「DROP」"},
+		{"ALTER TABLE cfg MODIFY c BIGINT", "不支持「MODIFY」"},
+		{"ALTER TABLE cfg ADD INDEX idx (c)", "不支持 ADD INDEX"},
+		{"ALTER TABLE cfg ADD COLUMN IF NOT EXISTS c INT", "IF NOT EXISTS"},
+		{"CREATE INDEX idx ON cfg (c)", "CREATE INDEX"},
+		{"CREATE TABLE IF NOT EXISTS cfg (id INT)", "IF NOT EXISTS"},
+		{"CREATE TABLE cfg LIKE other", "LIKE"},
+		{"RENAME TABLE cfg TO cfg2", "结构变更"},
 	}
-	if !strings.Contains(snap.Warning, "结构变更") {
-		t.Fatalf("warning = %q", snap.Warning)
+	// 不连库：不支持的 DDL 在解析阶段就返回，不会走到读表结构
+	for _, c := range cases {
+		snap := svc.SnapshotSQL(nil, nil, "shop", c.sql, DialectGeneric)
+		if snap.Warning == "" {
+			t.Fatalf("%s: DDL must carry a warning (no rollback can be generated)", c.sql)
+		}
+		if !strings.Contains(snap.Warning, c.want) {
+			t.Fatalf("%s: warning = %q, want contains %q", c.sql, snap.Warning, c.want)
+		}
+	}
+}
+
+// 受支持的结构变更（新增字段 / 建表）不需要连库读表结构：回滚只看语句本身。
+func TestSnapshotSQL_SupportedDDL(t *testing.T) {
+	svc := &Service{}
+	for _, sql := range []string{
+		"ALTER TABLE cfg ADD COLUMN c INT",
+		"ALTER TABLE shop.cfg ADD COLUMN a INT NOT NULL DEFAULT 0 COMMENT 'x', ADD COLUMN b DECIMAL(10,2)",
+		"CREATE TABLE cfg (id INT PRIMARY KEY)",
+	} {
+		snap := svc.SnapshotSQL(nil, nil, "shop", sql, DialectGeneric)
+		if snap.Warning != "" {
+			t.Fatalf("%s: warning = %q", sql, snap.Warning)
+		}
 	}
 }
 

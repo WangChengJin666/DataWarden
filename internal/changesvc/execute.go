@@ -78,9 +78,15 @@ func Prepare(t model.DatasourceType, sqlText string) (normalized string, warning
 		}
 		return strings.TrimSpace(sqlText), "", nil
 	default:
-		if _, err := parseChangeSQL(sqlText, DialectOfType(t)); err != nil {
+		p, err := parseChangeSQL(sqlText, DialectOfType(t))
+		if err != nil {
 			// 解析不了不等于不能执行：只说明没有自动回滚。
 			return strings.TrimSpace(sqlText), err.Error(), nil
+		}
+		// 解析得了但推导不出回滚（不支持的 DDL、INSERT ... ON DUPLICATE KEY UPDATE 等）：同样只给告警，
+		// 真正的拒绝在 SnapshotChange（提交链路）。
+		if p.Why != "" {
+			return strings.TrimSpace(sqlText), p.Why, nil
 		}
 		return strings.TrimSpace(sqlText), "", nil
 	}
