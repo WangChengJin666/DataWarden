@@ -143,7 +143,8 @@ export function maskLiterals(sql: string, opts: MaskOptions = {}): string {
     if (c === '$') {
       // 美元引用只有 PostgreSQL 有，且 $ 必须处在词首（前面不是标识符字符 / $）：PG 词法把 c$y$z 当成一个
       // 标识符，不是一个美元引用；MySQL 的 $ 是普通字符。与后端 changesvc.maskSQL 同规则。
-      const wordStart = i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1])
+      // PG 的标识符允许 ≥0x80 的字节（é$tag$ 是一个标识符），高字节也算词中
+      const wordStart = i === 0 || !/[A-Za-z0-9_$\u0080-\uffff]/.test(sql[i - 1])
       const m = opts.mysqlHash || !wordStart ? null : /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))
       if (m) {
         const tag = m[0]

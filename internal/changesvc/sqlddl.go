@@ -330,6 +330,9 @@ var ddlAlterVerbs = map[string]bool{
 	"DISABLE": true, "ENABLE": true, "COLUMN": true, "FIRST": true, "AFTER": true,
 	"ORDER": true, "CONVERT": true, "FORCE": true, "LOCK": true, "ALGORITHM": true, "WITH": true,
 	"VALIDATION": true, "WITHOUT": true,
+	// PostgreSQL 的其余动作（括号写法里出现这些词，库本身就报语法错；一并列进来，免得当列名）
+	"SET": true, "TRUNCATE": true, "CLUSTER": true, "OWNER": true, "REMOVE": true, "INHERIT": true,
+	"REPLICA": true, "VALIDATE": true, "ATTACH": true, "DETACH": true, "PARTITION": true,
 }
 
 // ddlDupName 是重复检测用的名字：不带引号的名字按数据库的折叠规则比较——PostgreSQL 折成小写，
@@ -643,7 +646,16 @@ func parseAddConstraint(rest string, d Dialect) (ddlAction, error) {
 			if w2, n2 := leadingWord(strings.TrimSpace(after)); strings.EqualFold(w2, "INDEX") || strings.EqualFold(w2, "KEY") {
 				after = strings.TrimSpace(after)[n2:]
 			}
-			if iname, iraw, _, ok := readIdentifier(strings.TrimSpace(after), 0); ok {
+			after = strings.TrimSpace(after)
+			// `UNIQUE KEY USING BTREE (a)`：USING 是选项不是名字，索引名就是约束名
+			if w2, n2 := leadingWord(after); strings.EqualFold(w2, "USING") {
+				after = strings.TrimSpace(after[n2:])
+				if w3, _ := leadingWord(after); !strings.EqualFold(w3, "BTREE") && !strings.EqualFold(w3, "HASH") {
+					return ddlAction{}, fmt.Errorf("ADD CONSTRAINT %s UNIQUE … USING 后面只能是 BTREE 或 HASH", name)
+				}
+				after = ""
+			}
+			if iname, iraw, _, ok := readIdentifier(after, 0); ok {
 				a = ddlAction{kind: ddlAddIndex, plain: iname, raw: iraw}
 			}
 		} else {

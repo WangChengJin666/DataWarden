@@ -298,8 +298,9 @@ func maskSQL(sql string, hashComment, blankStrings bool, filler byte) (string, b
 			}
 			i = j
 		case c == '$':
-			// 美元引用只在 PG、且 $ 处在词首时才是；MySQL 的 `$` 是普通字符
-			if hashComment || (i > 0 && (isIdentByte(sql[i-1]) || sql[i-1] == '$')) {
+			// 美元引用只在 PG、且 $ 处在词首时才是；MySQL 的 `$` 是普通字符。
+			// PG 的标识符允许 ≥0x80 的字节（`é$tag$` 是一个标识符，不是美元引用），所以高字节也算词中。
+			if hashComment || (i > 0 && (isIdentByte(sql[i-1]) || sql[i-1] == '$' || sql[i-1] >= 0x80)) {
 				i++
 				continue
 			}

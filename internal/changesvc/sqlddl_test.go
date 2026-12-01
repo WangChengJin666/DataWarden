@@ -65,6 +65,10 @@ func TestParseDDL_Supported(t *testing.T) {
 			"cfg", "", "ALTER TABLE cfg DROP INDEX `idx2`, DROP INDEX `Idx`"},
 		{"PG 索引注释里的双横线与井号", "CREATE INDEX i ON cfg (a) -- x--y#1\n WHERE (a > 1)", DialectGeneric, actCreateIndex, "cfg", nil,
 			"cfg", "", "DROP INDEX i"},
+		{"MySQL 约束式唯一索引带索引名再接 USING", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE INDEX idx2 USING btree (a)", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX idx2"},
+		{"MySQL 约束式唯一索引 USING 不当名字", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE KEY USING BTREE (a)", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX uq"},
 		{"MySQL 约束式唯一索引带索引名", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE KEY idx2 (a)", DialectMySQL, actAlterTable, "cfg", nil,
 			"cfg", "", "ALTER TABLE cfg DROP INDEX idx2"},
 		{"MySQL 约束式唯一索引 UNIQUE INDEX 带索引名与选项", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE INDEX idx2 (a) USING BTREE", DialectMySQL, actAlterTable, "cfg", nil,
@@ -132,7 +136,7 @@ func TestParseDDL_Supported(t *testing.T) {
 		{"MySQL 唯一索引带库与引号", "CREATE UNIQUE INDEX `uk` ON `shop`.`cfg` (`a`(10)) ALGORITHM=INPLACE", DialectMySQL, actCreateIndex, "`shop`.`cfg`", nil,
 			"cfg", "shop", "DROP INDEX `uk` ON `shop`.`cfg`"},
 		{"PG 建索引", `CREATE INDEX "Idx" ON public.cfg USING btree (a NULLS LAST, b) WITH (fillfactor = 70) WHERE v IS NOT NULL`, DialectGeneric, actCreateIndex, "public.cfg", nil,
-			"cfg", "public", `DROP INDEX "Idx"`},
+			"cfg", "public", `DROP INDEX public."Idx"`},   // PG 索引建在表所在 schema 里
 		{"PG 并发建唯一索引", "CREATE UNIQUE INDEX CONCURRENTLY IF_ON_X ON cfg USING gin (j)", DialectGeneric, actCreateIndex, "cfg", nil,
 			"cfg", "", "DROP INDEX CONCURRENTLY IF_ON_X"},
 		// 审查补充：选项放行
@@ -225,6 +229,9 @@ func TestParseDDL_Rejected(t *testing.T) {
 		{"缺列名", "ALTER TABLE cfg ADD COLUMN", "缺列名", DialectGeneric},
 		{"缺类型", "ALTER TABLE cfg ADD COLUMN c", "缺类型定义", DialectGeneric},
 		{"引号不闭合", "ALTER TABLE cfg ADD COLUMN `c INT", "没闭合", DialectGeneric},
+		// 第五轮复核补充：PG 标识符允许高字节，`é$tag$` 不是美元引用；USING 不是索引名
+		{"PG 高字节紧贴美元引用后藏分号", "CREATE TABLE t (é$tag$ int, b int); DROP TABLE u; SELECT 1 -- x$tag$)", "一条子单只能有一条语句", DialectGeneric},
+		{"MySQL 约束式唯一索引 USING 后不是方法名", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE KEY USING 8 (a)", "USING 后面只能是 BTREE 或 HASH", DialectMySQL},
 		{"ALTER 非 TABLE", "ALTER VIEW cfg AS SELECT 1", "ALTER 只支持 ALTER TABLE", DialectGeneric},
 		{"ALTER INDEX", "ALTER INDEX idx RENAME TO idx2", "ALTER 只支持 ALTER TABLE", DialectGeneric},
 		{"CREATE VIEW", "CREATE VIEW v AS SELECT 1", "不支持 CREATE VIEW", DialectGeneric},
