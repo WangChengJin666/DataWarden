@@ -18,7 +18,7 @@ const { Text } = Typography
  */
 export default function ChangeReviewPage() {
   const ops = useTickets({ withAll: true })
-  const { me, all, allStatus, setAllStatus, loading, setDetail, setReview, setComment, setRollbackTarget, doExecute, busy } =
+  const { all, allStatus, setAllStatus, loading, setDetail, setReview, setComment, setRollbackTarget, doExecute, busy } =
     ops
 
   const columns: ColumnsType<ChangeTicket> = [
@@ -58,33 +58,30 @@ export default function ChangeReviewPage() {
           <Button size="small" onClick={() => setDetail(r)}>
             查看
           </Button>
-          {r.status === 'pending' &&
-            (r.username === me?.username ? (
-              <Text type="warning">不能审批自己的工单</Text>
-            ) : (
-              <>
-                <Button
-                  size="small"
-                  type="primary"
-                  onClick={() => {
-                    setReview({ ticket: r, action: 'approve' })
-                    setComment('')
-                  }}
-                >
-                  通过并执行
-                </Button>
-                <Button
-                  size="small"
-                  danger
-                  onClick={() => {
-                    setReview({ ticket: r, action: 'reject' })
-                    setComment('')
-                  }}
-                >
-                  驳回
-                </Button>
-              </>
-            ))}
+          {r.status === 'pending' && (
+            <>
+              <Button
+                size="small"
+                type="primary"
+                onClick={() => {
+                  setReview({ ticket: r, action: 'approve' })
+                  setComment('')
+                }}
+              >
+                通过并执行
+              </Button>
+              <Button
+                size="small"
+                danger
+                onClick={() => {
+                  setReview({ ticket: r, action: 'reject' })
+                  setComment('')
+                }}
+              >
+                驳回
+              </Button>
+            </>
+          )}
           {r.status === 'approved' && (
             <Button size="small" type="primary" loading={busy} onClick={() => void doExecute(r)}>
               执行

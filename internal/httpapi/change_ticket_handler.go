@@ -66,7 +66,9 @@ type ChangeTicketStore interface {
 // 权限口径：
 //   - 提交：developer 须对目标库有 read 授权（与查询同一粒度），管理角色免授权；
 //   - 审批 / 执行 / 回滚 / 重置卡住的工单 / 标记无需回滚：仅 dba / superadmin（model.Role.IsPrivileged）；
-//   - 不能审批自己的工单。
+//   - 允许审批自己提交的工单：dba / superadmin 本身免授权，自提的单子若也要等另一个
+//     管理角色来批，就成了「自己的操作卡在自己手上」。自审会如实记进审计
+//     （reviewer_id 与 user_id 相同），事后可查。
 type ChangeTicketHandler struct {
 	Tickets ChangeTicketStore
 	Datasrc DatasourceStore
@@ -502,11 +504,6 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		writeChangeStoreError(c, err)
 		return
 	}
-	if existing.UserID == uid {
-		// 409 而不是 403：前端的 403 拦截会强制重新登录，而自审是请求与工单状态的冲突
-		c.JSON(http.StatusConflict, gin.H{"error": "不能审批自己提交的工单"})
-		return
-	}
 
 	// 审批落库与审计用独立短超时 ctx：审批一落库，后面「通过即执行」用的是
 	// 独立 ctx，客户端此刻断开时变更照常执行，审批的审计不能因此丢掉。
@@ -569,10 +566,6 @@ func (h *ChangeTicketHandler) Reject(c *gin.Context) {
 	existing, err := h.Tickets.Get(c.Request.Context(), id)
 	if err != nil {
 		writeChangeStoreError(c, err)
-		return
-	}
-	if existing.UserID == uid {
-		c.JSON(http.StatusConflict, gin.H{"error": "不能审批自己提交的工单"})
 		return
 	}
 	if err := h.Tickets.Reject(c.Request.Context(), id, uid, req.Comment); err != nil {

@@ -1434,19 +1434,18 @@ func TestChangeTicket_GetHidesOthers(t *testing.T) {
 	}
 }
 
-// 审批通过即自动执行；非 DBA 不能审；不能自审；驳回要填原因。
+// 审批通过即自动执行；非 DBA 不能审；驳回要填原因；允许审批自己提交的工单。
 func TestChangeTicket_ReviewAndAutoExecute(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
 	alice := loginAndGetToken(t, f.engine, "alice", "correct") // uid=1
+	// 自己的单子可以自己驳回（自审不再拦，审计里 reviewer 与申请人相同）
 	mine := seedDirect(t, f.tickets, 1, [2]string{"UPDATE cfg SET v = 2 WHERE id = 1", "UPDATE cfg SET v = 1 WHERE id = 1"})
-	// 自审拦截（通过 / 驳回都拦）
-	code, _ := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", mine), `{}`)
-	if code != http.StatusConflict {
-		t.Fatalf("self approve status = %d", code)
-	}
-	code, _ = f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/reject", mine), `{"comment":"x"}`)
-	if code != http.StatusConflict {
+	code, _ := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/reject", mine), `{"comment":"自己撤回重写"}`)
+	if code != http.StatusOK {
 		t.Fatalf("self reject status = %d", code)
+	}
+	if tk := f.tickets.items[mine]; tk.Status != model.TicketRejected || tk.ReviewerID == nil || *tk.ReviewerID != 1 {
+		t.Fatalf("self rejected ticket = %s reviewer = %v", tk.Status, tk.ReviewerID)
 	}
 
 	// 别人提交的单子
@@ -1657,17 +1656,23 @@ func TestChangeTicket_RollbackWholeTicketInReverseOrder(t *testing.T) {
 	}
 }
 
-// 门禁：自审 409；executing 时回滚 / 撤销 409；未审批不能执行；未执行不能回滚；recover 让父单重算。
+// 门禁：自审放行；executing 时回滚 / 撤销 409；未审批不能执行；未执行不能回滚；recover 让父单重算。
 func TestChangeTicket_TicketGuards(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
 	id := seed(f, t, "UPDATE a SET x = 1 WHERE id = 1")
 	alice := loginAndGetToken(t, f.engine, "alice", "correct")
 	bob := bobToken(f, t)
 
-	code, _ := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
-	if code != http.StatusConflict {
-		t.Fatalf("self approve = %d", code)
+	// 自己提交、自己审批通过：允许，审批人与申请人同一个 uid，工单继续走「通过即执行」
+	code, resp := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK || resp["status"] != string(model.TicketExecuted) {
+		t.Fatalf("self approve = %d %v", code, resp)
 	}
+	if tk := f.tickets.items[id]; tk.ReviewerID == nil || *tk.ReviewerID != 1 || tk.UserID != 1 {
+		t.Fatalf("self approved ticket user/reviewer = %d/%v", tk.UserID, tk.ReviewerID)
+	}
+	// 另一张待批工单继续走后面的门禁
+	id = seed(f, t, "UPDATE a SET x = 1 WHERE id = 1")
 	code, _ = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/execute", id), "")
 	if code != http.StatusConflict {
 		t.Fatalf("execute pending = %d", code)
@@ -1679,7 +1684,7 @@ func TestChangeTicket_TicketGuards(t *testing.T) {
 
 	// 工单被占住时审批：审批落库、执行延后（deferred），不能回 409
 	f.tickets.LockTicket(id)
-	code, resp := f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
 	if code != http.StatusOK || resp["deferred"] != true || resp["ticket_id"] != float64(id) {
 		t.Fatalf("approve while busy = %d %v", code, resp)
 	}
