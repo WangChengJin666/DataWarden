@@ -311,10 +311,10 @@ func parseUpdate(sql string, s *sqlparser.Update, c clauses, stripped bool) (*pl
 	p.SetClause = strings.Join(parts, ", ")
 
 	if !joined {
-		p.Table = tables[0]
 		// `UPDATE t AS a SET a.col = ... WHERE a.id = ...`：快照 SELECT 的列限定符要用 a，
-		// 不能拼成 `a.col` 却 `FROM t`（那样 a 成了没定义的表）。见 snapshotAliasFrom。
-		p.SelectFrom = snapshotAliasFrom(c, tables[0], "UPDATE")
+		// 不能拼成 `a.col` 却 `FROM t`（那样 a 成了没定义的表）。别名原文一并从原文里读回来
+		// ——sqlparser 丢了引号，缺了它列限定符会退化成表名，拼出 `test_db.id` 当列名（Error 1054）。
+		p.Table, p.SelectFrom = updateTargetRef(c, tables[0])
 		return p, nil
 	}
 	// 多表更新（MySQL 的 UPDATE ... JOIN）：JOIN 里每张被 SET 的表都要自己的快照。
@@ -561,15 +561,104 @@ func singleTableAlias(fromText string, drop bool) (tableRef, string, error) {
 	return ref, body, nil
 }
 
-// snapshotAliasFrom 取 UPDATE 单表目标 `[ONLY] [库.]表 [AS] 别名` 的原文，供快照 SELECT 用。
-// 没写别名时返回空串（快照按表全名取，不需要原文）。
-func snapshotAliasFrom(c clauses, ref tableRef, kw string) string {
-	if ref.Alias == "" || strings.EqualFold(ref.Alias, ref.Table) && ref.RawAlias == "" {
+// targetStart 返回 kw（UPDATE / DELETE）之后目标表的起点：关键字本身的下标 + 词长
+// （`after` 在关键字后跟空白时会先跳空白，拿不到紧接着的 `AS` / 表名）。
+func targetStart(c clauses, kw string) int {
+	i := c.index(kw, 0)
+	if i < 0 {
+		return -1
+	}
+	return i + len(kw)
+}
+
+// updateTargetRaw 取单表 UPDATE 目标 `[ONLY] [库.]表 [AS] 别名` 的原文（含别名部分）。
+//
+// 只截到下一个子句（SET / WHERE / …）为止，`AS` 与别名都留在原文里：
+// `UPDATE test_db AS d SET …` 得到 `test_db AS d`，MySQL 与 PostgreSQL 都接受这种 FROM。
+//
+// 这里刻意**不**按 `AS` 再截一刀：`AS` 之后就是别名，截掉别名等于把目标段退化成表名，
+// 而快照 SELECT 的列限定符取的是别名——两者一错位，拼出来的就是
+// `SELECT \`test_db\`.\`id\` … FROM test_db`（test_db 被当成列名，Error 1054）。
+func updateTargetRaw(c clauses) string {
+	start := targetStart(c, "UPDATE")
+	if start < 0 {
 		return ""
 	}
-	start := skipBlank(c.after(kw), c)
-	end := c.endBefore(start, "SET", "FROM", "WHERE", "ORDER", "LIMIT", "RETURNING")
+	end := c.endBefore(start, "SET", "WHERE", "FROM", "ORDER", "LIMIT", "RETURNING")
 	return c.code(start, end)
+}
+
+// updateTargetRef 返回单表 UPDATE 的目标：表引用（别名按原文补齐）+ 快照 SELECT 的 FROM 原文。
+//
+// sqlparser 解析单表 UPDATE 时**丢掉了标识符的引号与别名原文**（`UPDATE test_db AS d` 给的是
+// 表 test_db、别名 d，RawAlias 为空）。缺了别名原文，snapshotSelectAliased 只能拿表名加引号
+// 当列限定符，拼出 `SELECT \`test_db\`.\`id\` … FROM test_db AS d`——test_db 被当成列名，
+// 目标库直接报 Error 1054 Unknown column。所以别名原文必须从原文里读回来。
+//
+// 没写别名时 RawAlias 保持为空、SelectFrom 返回空串（快照按表全名取，不需要原文）。
+func updateTargetRef(c clauses, ref tableRef) (tableRef, string) {
+	raw := updateTargetRaw(c)
+	if ref.Alias == "" || strings.EqualFold(ref.Alias, ref.Table) {
+		// 没写别名（sqlparser 对没别名的表把 Alias 填成表名）：快照按表全名取，
+		// 别名原文也不需要——snapshotSelect 用的是严格限定名。
+		return ref, ""
+	}
+	if ref.RawAlias == "" {
+		ref.RawAlias = trailingQualifier(raw)
+	}
+	return ref, raw
+}
+
+// trailingQualifier 取 `[库.]表 [AS] 别名` 原文里**别名**那一段的原文（裸词或反引号 / 双引号
+// 包住的名字），没有别名时返回空串。
+//
+// 只按原文形态取，不按语义：sqlparser 的 AST 里别名已经丢了引号，而 MySQL 允许表名与别名
+// 只差引号（`UPDATE test_db d`：表 test_db、别名 d），PG 里 `AS "X"` 与 `AS X` 也不是一回事，
+// 重新加引号会拼出另一个名字。所以别名只能从原文里读出来。
+//
+// 别名允许大写（`shop.cfg AS C`），所以不能用 isPlainIdent 判——那个函数要求全小写，
+// 它只用于「PG 裸标识符能不能直接当限定符」的场合。
+func trailingQualifier(t string) string {
+	t = strings.TrimSpace(t)
+	// 末尾可能是带引号的名字（内部允许空格，如 `"my alias"`），从后往前找
+	if i := lastTokenStart(t); i >= 0 {
+		return t[i:]
+	}
+	return ""
+}
+
+// lastTokenStart 返回 t 里最后一个「标识符或带引号的标识符」的起点；没有返回 -1。
+func lastTokenStart(t string) int {
+	i := len(t)
+	for i > 0 && (t[i-1] == ' ' || t[i-1] == '\t' || t[i-1] == '\n' || t[i-1] == '\r') {
+		i--
+	}
+	if i == 0 {
+		return -1
+	}
+	q := t[i-1]
+	if q != '`' && q != '"' {
+		// 裸词：吃到上一个非标识符字符为止（别名允许大写、数字、$、_）
+		j := i
+		for j > 0 && isIdentByte(t[j-1]) {
+			j--
+		}
+		if j == i || (t[j] >= '0' && t[j] <= '9') {
+			return -1
+		}
+		return j
+	}
+	// 带引号：从末尾往回找配对的开引号（双写引号是转义）
+	for j := i - 2; j >= 0; j-- {
+		if t[j] == q {
+			if j > 0 && t[j-1] == q {
+				j--
+				continue
+			}
+			return j
+		}
+	}
+	return -1
 }
 
 // findAlias 只按别名找表（不回退到表名）。

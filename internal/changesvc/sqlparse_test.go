@@ -3,6 +3,8 @@ package changesvc
 import (
 	"strings"
 	"testing"
+
+	"github.com/opensourceprj/datawarden/internal/adapter"
 )
 
 // 多表语句的解析：每张表（含只在 JOIN 里读的）与被改动的表都要认出来，
@@ -689,6 +691,53 @@ func TestParseChangeSQL_UpdateTargetAlias(t *testing.T) {
 	p, err = parseChangeSQL("UPDATE shop.cfg SET v = 1 WHERE id = 2", DialectMySQL)
 	if err != nil || p.SelectFrom != "" {
 		t.Fatalf("plan = %+v err = %v", p, err)
+	}
+}
+
+// 显式 AS 的别名、带引号的名字与库名限定：快照 SELECT 的列限定符必须是**别名原文**。
+//
+// 回归：`update test_db d set d.test_name='x' where d.id=1`（库名恰好叫 test_db）曾拼出
+// `SELECT `test_db`.`id` … FROM test_db d`，目标库报 Error 1054 Unknown column 'test_db.id'。
+// 根因是 sqlparser 丢掉别名原文，snapshotSelectAliased 退化成用表名加引号当限定符。
+func TestParseChangeSQL_UpdateTargetAliasRaw(t *testing.T) {
+	cases := []struct {
+		sql       string
+		rawAlias  string
+		selectFrm string
+	}{
+		{"update test_db d set d.v = 'x' where d.id = 1", "d", "test_db d"},
+		{"update test_db as d set d.v = 'x' where d.id = 1", "d", "test_db as d"},
+		{"UPDATE shop.cfg AS C SET C.v = 1", "C", "shop.cfg AS C"},
+		{"update `test_db` d set d.v = 'x' where d.id = 1", "d", "`test_db` d"},
+		{"update test_db as `D` set D.v = 'x' where D.id = 1", "`D`", "test_db as `D`"},
+		// 没写别名：别名原文为空、也不需要 FROM 原文
+		{"update test_db set v = 'x' where id = 1", "", ""},
+	}
+	for _, c := range cases {
+		p, err := parseChangeSQL(c.sql, DialectMySQL)
+		if err != nil {
+			t.Fatalf("%q: %v", c.sql, err)
+		}
+		if p.Table.RawAlias != c.rawAlias || p.SelectFrom != c.selectFrm {
+			t.Errorf("%q: RawAlias=%q SelectFrom=%q, want %q / %q",
+				c.sql, p.Table.RawAlias, p.SelectFrom, c.rawAlias, c.selectFrm)
+		}
+	}
+	// 快照 SELECT 的列限定符必须是别名，不能是表名：`SELECT d.`id` … FROM test_db d`
+	meta := &adapter.TableMeta{
+		Schema: "test_db", Table: "d", Qualified: "`test_db`.`d`",
+		Quote:   func(s string) string { return "`" + s + "`" },
+		Columns: []adapter.ColumnMeta{{Name: "id", DataType: "bigint"}},
+		Key:     []string{"id"},
+	}
+	p, err := parseChangeSQL("update test_db d set d.test_name = 'x' where d.id = 1957358630901223426", DialectMySQL)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	got := singleTableSelect(p, meta, p.Where, "")
+	want := "SELECT d.`id` FROM test_db d where d.id = 1957358630901223426"
+	if got != want {
+		t.Fatalf("snapshot select:\n got %s\nwant %s", got, want)
 	}
 }
 
