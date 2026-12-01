@@ -306,7 +306,21 @@ func parseUpdate(sql string, s *sqlparser.Update, c clauses, stripped bool) (*pl
 		name := e.Name.Name.String()
 		p.Columns = append(p.Columns, name)
 		p.SetColumns = append(p.SetColumns, setColumn{Qualifier: e.Name.Qualifier.Name.String(), Name: name})
-		parts = append(parts, fmt.Sprintf("%s = %s", name, sqlparser.String(e.Expr)))
+		parts = append(parts, sqlparser.String(e.Expr))
+	}
+	// SET 片段取原文，不用 sqlparser 回写（见 rawSetItem）：回写会把 `d.username` 写成
+	// 反引号包住的 d 加 .username（PG 执行报 column "d" does not exist），
+	// 也会把双引号标识符写成字符串。按顶层逗号切出来的项与 s.Exprs 一一对应。
+	setStart := skipSpaces(c.masked, c.after("SET"))
+	setEnd := c.endBefore(setStart, "WHERE", "FROM", "ORDER", "LIMIT", "RETURNING")
+	if items := splitTopLevel(sql[setStart:setEnd], ','); len(items) == len(parts) {
+		for i, item := range items {
+			if lhs, rhs := rawSetItem(item, c.hash); lhs != "" {
+				parts[i] = lhs + " = " + rhs
+			} else {
+				parts[i] = strings.TrimSpace(item)
+			}
+		}
 	}
 	p.SetClause = strings.Join(parts, ", ")
 
@@ -569,6 +583,29 @@ func targetStart(c clauses, kw string) int {
 		return -1
 	}
 	return i + len(kw)
+}
+
+// rawSetItem 把一个 SET 项拆成「等号左边的原文」与「等号右边的原文」。
+//
+// 为什么要原文：sqlparser 回写会把表别名当成列名、再按 MySQL 规则加反引号
+// （`d.username` → 反引号 d 反引号 . username），PostgreSQL 的报错原文就是
+// `column "d" of relation "app_user" does not exist`——`d` 被当成带引号的列名，别名没了。
+// 同时回写会把双引号标识符写成 SQL 字符串（`"UserName"` → 反引号包住的字符串）。SET 片段只用于展示，
+// 但展示的必须是用户写的那句。
+//
+// item 是**按顶层逗号切好的**一段（splitTopLevel）：`a = concat(',', 'x')` 里的逗号
+// 在截取表达式时不能再切一次，否则右边的片段会被截断。
+func rawSetItem(item string, hash bool) (lhs, rhs string) {
+	m := maskLiterals(item, hash)
+	eq := strings.IndexByte(m, '=')
+	if eq < 0 {
+		return "", ""
+	}
+	// `a := 1` 是语法错（PL/pgSQL 的写法），截到冒号前只是为了比对能对上
+	if eq > 0 && m[eq-1] == ':' {
+		eq--
+	}
+	return strings.TrimSpace(item[:eq]), strings.TrimSpace(item[eq+1:])
 }
 
 // updateTargetRaw 取单表 UPDATE 目标 `[ONLY] [库.]表 [AS] 别名` 的原文（含别名部分）。

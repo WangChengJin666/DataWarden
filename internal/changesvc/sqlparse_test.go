@@ -773,3 +773,58 @@ func TestOrderByColumns(t *testing.T) {
 		t.Fatal("sameColumnSet semantics changed")
 	}
 }
+
+// SET 片段必须用原文：sqlparser 回写会给表别名加反引号
+// （`SET d.username = ...` → SET 反引号 d 反引号 .username，PG 执行报 column "d" does not exist），
+// 也会把双引号标识符写成字符串。这里只断言 SET 片段与列名，不碰快照 SELECT。
+func TestParseChangeSQL_SetClauseKeepsRaw(t *testing.T) {
+	cases := []struct {
+		name     string
+		sql      string
+		dialect  Dialect
+		set      string
+		columns  []string
+		qualiffs []string
+	}{
+		{
+			name: "PG 单表 UPDATE 带别名",
+			sql:  "update app_user d set d.username = '但是科技' where d.id = 12673",
+			set:  "d.username = '但是科技'", columns: []string{"username"}, qualiffs: []string{"d"},
+		},
+		{
+			name: "MySQL 反引号列名与含逗号的表达式",
+			sql:  "UPDATE `order` o SET o.`status` = concat('a', ',', 'b'), n = n + 1 WHERE o.id = 1",
+			set:  "o.`status` = concat('a', ',', 'b'), n = n + 1", columns: []string{"status", "n"}, qualiffs: []string{"o", ""},
+		},
+		{
+			name: "MySQL 字符串里的 WHERE 不被当成子句边界",
+			sql:  "UPDATE t SET a = 'x WHERE y', b = 2 WHERE id = 1",
+			set:  "a = 'x WHERE y', b = 2", columns: []string{"a", "b"}, qualiffs: []string{"", ""},
+		},
+	}
+	for _, c := range cases {
+		p, err := parseChangeSQL(c.sql, c.dialect)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if p.SetClause != c.set {
+			t.Errorf("%s: SetClause = %q, want %q", c.name, p.SetClause, c.set)
+		}
+		if !sameColumnSet(p.Columns, c.columns) {
+			t.Errorf("%s: Columns = %v, want %v", c.name, p.Columns, c.columns)
+		}
+		for i := range c.qualiffs {
+			if p.SetColumns[i].Qualifier != c.qualiffs[i] {
+				t.Errorf("%s: SetColumns[%d].Qualifier = %q, want %q", c.name, i, p.SetColumns[i].Qualifier, c.qualiffs[i])
+			}
+		}
+	}
+	// 多表 UPDATE 同一条路径
+	p, err := parseChangeSQL("UPDATE t1 JOIN t2 ON t2.id = t1.id SET t1.a = 'x'", DialectMySQL)
+	if err != nil {
+		t.Fatalf("join update: %v", err)
+	}
+	if p.SetClause != "t1.a = 'x'" {
+		t.Fatalf("join SetClause = %q", p.SetClause)
+	}
+}
