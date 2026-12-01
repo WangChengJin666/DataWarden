@@ -759,8 +759,9 @@ func parseCreateIndex(sql string, c clauses, d Dialect) *plan {
 	if !ok {
 		return ddlReject("无法识别 CREATE INDEX … ON 后面的表名")
 	}
-	// 三段名（catalog.schema.table）：PostgreSQL 当前库就是 catalog，写了反而与回滚拼出的名字对不上
-	if d != DialectMySQL && skipBlank(tn, c) < len(sql) && sql[skipBlank(tn, c)] == '.' {
+	// 三段名（catalog.schema.table）：PostgreSQL 当前库就是 catalog，写了反而与回滚拼出的名字对不上；
+	// MySQL 的建索引本来就只认 表 / 库.表，两种方言都拒
+	if skipBlank(tn, c) < len(sql) && sql[skipBlank(tn, c)] == '.' {
 		return ddlReject("CREATE INDEX … ON 后面只能是 表名 或 schema名.表名，不支持带 catalog 的三段名")
 	}
 	rawSchema := ""

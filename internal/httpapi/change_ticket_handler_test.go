@@ -909,6 +909,7 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		{"重复索引名", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
 		{"MySQL 索引名大小写不同也算重复", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX I (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
 		{"ON DUPLICATE KEY UPDATE 提交时拒", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"INSERT INTO a (id, v) VALUES (1, 'x') ON DUPLICATE KEY UPDATE v = 'y'"}`, http.StatusBadRequest, "ON DUPLICATE KEY UPDATE"},
+		{"REPLACE INTO 提交时拒", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"REPLACE INTO a (id, v) VALUES (1, 'x')"}`, http.StatusBadRequest, "REPLACE INTO"},
 		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD FOREIGN KEY (x) REFERENCES t (id)"}]}`, http.StatusBadRequest, "第 2 条"},
 	}
 	for _, c := range cases {

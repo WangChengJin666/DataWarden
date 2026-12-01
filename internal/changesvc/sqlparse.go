@@ -31,6 +31,7 @@ import (
 //	                                           → 每张被删的表各拍一份快照
 //	INSERT INTO t (cols) VALUES (...)           → 按插入结果 DELETE
 //	INSERT ... ON DUPLICATE KEY UPDATE          → 无法逐行定位，拒绝
+//	REPLACE INTO                               → 会删旧行，没有旧行的快照，拒绝
 //
 // 多表语句的共同约束：JOIN / FROM / USING 里不能有子查询，JOIN 用 ON 而不是 USING
 // （快照按原文重放 JOIN，USING 需要自己拼等值条件）；见 collectTables 与 parsePGRefList。
