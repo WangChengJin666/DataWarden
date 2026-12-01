@@ -127,6 +127,19 @@ func TestParseChangeSQL_InsertSpecialForms(t *testing.T) {
 	if IsInsertStatement("INSERT INTO cfg (id) SELECT id FROM other") != true {
 		t.Fatal("still an insert statement")
 	}
+	// 带 Why 的 INSERT 平台回滚不了，不能走「执行后补主键」那条路
+	if IsInsertStatement("INSERT INTO cfg (id) VALUES (1) ON DUPLICATE KEY UPDATE id = 2") {
+		t.Fatal("INSERT ... ON DUPLICATE KEY UPDATE must not count as a plain insert")
+	}
+	if IsInsertStatement("ALTER TABLE cfg ADD COLUMN a INT") {
+		t.Fatal("DDL must not count as an insert")
+	}
+	if p.DDL || p.Why == "" {
+		t.Fatal("ON DUPLICATE KEY UPDATE must carry Why, not DDL")
+	}
+	if BuildSQLRollback(p, &Snapshot{}) != "" {
+		t.Fatal("statement without derivable rollback must not get one")
+	}
 }
 
 // 整行定位：表上没有主键时按「全部列值」定位，NULL 用 IS NULL；

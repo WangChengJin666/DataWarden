@@ -70,7 +70,7 @@ const changeTicketSelect = `
 // 扫描 NULL 会直接报错。snapshot 同理转成空串。
 const changeTicketItemSelect = `
 	SELECT i.id, i.ticket_id, i.seq, i.sql_text, i.rollback_sql,
-	       i.rollback_source, COALESCE(i.snapshot::text, ''), i.status,
+	       i.rollback_source, i.rollback_warning, COALESCE(i.snapshot::text, ''), i.status,
 	       i.executed_at, COALESCE(i.exec_elapsed_ms, 0), COALESCE(i.affected_rows, 0), i.exec_error, COALESCE(i.exec_unknown, false),
 	       i.rollback_at, i.rollback_by, COALESCE(i.rollback_affected_rows, 0), i.rollback_error
 	FROM change_ticket_item i`
@@ -96,7 +96,7 @@ func scanChangeTicketItem(row interface{ Scan(dest ...any) error }) (*model.Chan
 	var snapshot string
 	err := row.Scan(
 		&it.ID, &it.TicketID, &it.Seq, &it.SQLText, &it.RollbackSQL,
-		&it.RollbackSource, &snapshot, &it.Status,
+		&it.RollbackSource, &it.RollbackWarning, &snapshot, &it.Status,
 		&it.ExecutedAt, &it.ExecElapsedMs, &it.AffectedRows, &it.ExecError, &it.ExecUnknown,
 		&it.RollbackAt, &it.RollbackBy, &it.RollbackAffectedRows, &it.RollbackError,
 	)
@@ -140,9 +140,9 @@ func (s *ChangeTicketStore) CreateTicket(ctx context.Context, t *model.ChangeTic
 		it.TicketID, it.Seq = t.ID, i+1
 		if err := tx.QueryRow(ctx,
 			`INSERT INTO change_ticket_item
-				(ticket_id, seq, sql_text, rollback_sql, rollback_source, snapshot, status)
-			 VALUES ($1, $2, $3, $4, $5, $6, 'pending') RETURNING id`,
-			t.ID, it.Seq, it.SQLText, it.RollbackSQL, rollbackSourceOrDefault(it.RollbackSource), snap,
+				(ticket_id, seq, sql_text, rollback_sql, rollback_source, rollback_warning, snapshot, status)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending') RETURNING id`,
+			t.ID, it.Seq, it.SQLText, it.RollbackSQL, rollbackSourceOrDefault(it.RollbackSource), it.RollbackWarning, snap,
 		).Scan(&it.ID); err != nil {
 			return 0, fmt.Errorf("insert change ticket item: %w", err)
 		}
@@ -1029,12 +1029,15 @@ func (s *ChangeTicketStore) SkipItemRollback(ctx context.Context, id, by int64, 
 	return nil
 }
 
-// UpdateItemRollback 执行成功后补齐子单的回滚语句与快照。
+// UpdateItemRollback 执行成功后补齐子单的回滚语句、快照与「没有回滚」的原因。
 //
 // 为什么执行后还要写一次：INSERT 的主键由数据库生成，只有执行后才知道
 // （MySQL 会话变量 / MongoDB 自带的 _id），提交时生成不了。补写只允许在
 // executed 状态下进行——失败 / 未执行的子单写它没有意义。
-func (s *ChangeTicketStore) UpdateItemRollback(ctx context.Context, id int64, rollbackSQL string, source string, snap []byte) error {
+//
+// rollbackSQL / warning 为空表示「这次没有新内容」，保留子单上原有的；
+// 两者都为空时调用方不该调到这里（runItem 已经判过）。
+func (s *ChangeTicketStore) UpdateItemRollback(ctx context.Context, id int64, rollbackSQL string, source string, warning string, snap []byte) error {
 	var raw any
 	if len(snap) > 0 {
 		raw = snap
@@ -1043,9 +1046,10 @@ func (s *ChangeTicketStore) UpdateItemRollback(ctx context.Context, id int64, ro
 		`UPDATE change_ticket_item
 		 SET rollback_sql = CASE WHEN $1 = '' THEN rollback_sql ELSE $1 END,
 		     rollback_source = $2,
+		     rollback_warning = CASE WHEN $5 = '' THEN rollback_warning ELSE $5 END,
 		     snapshot = COALESCE($3, snapshot)
 		 WHERE id = $4 AND status = 'executed'`,
-		rollbackSQL, rollbackSourceOrDefault(source), raw, id)
+		rollbackSQL, rollbackSourceOrDefault(source), raw, id, warning)
 	if err != nil {
 		return fmt.Errorf("update item rollback: %w", err)
 	}

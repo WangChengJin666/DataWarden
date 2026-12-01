@@ -998,7 +998,7 @@ func (h *ChangeTicketHandler) saveGeneratedRollback(id int64, out changesvc.Outc
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), changePersistTimeout)
 	defer cancel()
-	if err := h.Tickets.UpdateItemRollback(ctx, id, out.RollbackSQL, source, raw); err != nil {
+	if err := h.Tickets.UpdateItemRollback(ctx, id, out.RollbackSQL, source, out.RollbackWarning, raw); err != nil {
 		log.Printf("change ticket item %d save generated rollback: %v", id, err)
 	}
 }

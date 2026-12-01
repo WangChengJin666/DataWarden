@@ -157,9 +157,13 @@ docs/superpowers/         # plans / specs，内部设计资料
   （回滚 `DROP CONSTRAINT 名`）、`CREATE TABLE 表名 (列定义 …)`（回滚 `DROP TABLE`）、`CREATE [UNIQUE] INDEX 名 ON 表 (…)`
   （回滚 MySQL `DROP INDEX 名 ON 表` / PG `DROP INDEX [CONCURRENTLY] 名`）。同一 ALTER 多个动作回滚**逆序**；
   无名索引 / 主键 / 约束一律拒（名字自动生成，回滚不知删谁）。
-  同一 ALTER 重复新增同名对象拒（回滚会拼出两个一样的 DROP）。语句的结构化部分之后统一过 `ddlScanTail`：索引 /
-  约束列清单后只认选项（`WHERE` 之后只拒改结构的动词）、列定义与建表表选项拒 DDL 动词与 `REFERENCES`；
-  再接别的改动就拒。入口拒 MySQL 可执行注释 `/*!`、代码里的分号、词中间夹注释（`ddlEntryRejected`）。
+  同一 ALTER 重复新增同名对象拒（回滚会拼出两个一样的 DROP）；重复判定 `ddlDupName`：MySQL 列 / 索引 /
+  约束名不带引号与带引号都**不区分大小写**（一律折小写），PG 带引号按原样、不带引号折小写。
+  回滚语句用原文的 `raw` 拼名，不受折小写影响。语句的结构化部分之后统一过 `ddlScanTail`：索引 /
+  约束列清单后只认选项（`WHERE` 之后只拒改结构的动词，括号 / 函数 / 子查询放行；deny 表含 `CHECK` / `EXCLUDE`）、列定义与建表表选项拒 DDL 动词与 `REFERENCES`；
+  再接别的改动就拒。`TABLESPACE` / `PARSER` 后按原文读一个标识符，读不出（数字、括号、到结尾）就拒。
+  入口拒 MySQL 可执行注释 `/*!`、代码里的分号、词中间夹注释（`ddlEntryRejected`，看 `masked` 判前一字节，
+  免误伤 `COMMENT 'x--y#1'`）。已知低频误拒列在 `sqlddl.go` 文件头，别去"修"它们除非用户要。
   **不要再用「选项白名单 + 进入 WHERE 后全放行」的写法**：第二轮审查证实 `WHERE 1=1 DROP COLUMN b` 会漏。它们的回滚只看语句本身，不读表结构、不取行快照
   （`changesvc/sqlddl.go` 自写解析——sqlparser 不认 `ALTER TABLE … ADD COLUMN c INT`，ALTER / CREATE
   在 `parseChangeSQLStripped` 里先于 sqlparser 分流）。`IF EXISTS` / `IF NOT EXISTS` 一律拒绝：目标已存在时

@@ -517,7 +517,7 @@ func (m *memTickets) SkipItemRollback(_ context.Context, id, by int64, note stri
 	return nil
 }
 
-func (m *memTickets) UpdateItemRollback(_ context.Context, id int64, rollbackSQL, source string, snap []byte) error {
+func (m *memTickets) UpdateItemRollback(_ context.Context, id int64, rollbackSQL, source, warning string, snap []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, it, ok := m.item(id)
@@ -529,6 +529,9 @@ func (m *memTickets) UpdateItemRollback(_ context.Context, id int64, rollbackSQL
 	}
 	if rollbackSQL != "" {
 		it.RollbackSQL = rollbackSQL
+	}
+	if warning != "" {
+		it.RollbackWarning = warning
 	}
 	it.RollbackSource = source
 	if len(snap) > 0 {
@@ -904,6 +907,7 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		{"加索引与删列混写", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), DROP COLUMN y"}`, http.StatusBadRequest, "不支持「DROP」"},
 		{"可执行注释", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD COLUMN x INT /*!40101 , DROP COLUMN y */"}`, http.StatusBadRequest, "可执行注释"},
 		{"重复索引名", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
+		{"MySQL 索引名大小写不同也算重复", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX I (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
 		{"ON DUPLICATE KEY UPDATE 提交时拒", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"INSERT INTO a (id, v) VALUES (1, 'x') ON DUPLICATE KEY UPDATE v = 'y'"}`, http.StatusBadRequest, "ON DUPLICATE KEY UPDATE"},
 		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD FOREIGN KEY (x) REFERENCES t (id)"}]}`, http.StatusBadRequest, "第 2 条"},
 	}

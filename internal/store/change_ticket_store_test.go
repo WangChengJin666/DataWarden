@@ -1036,7 +1036,7 @@ func TestChangeTicketStore_SnapshotAndGeneratedRollback(t *testing.T) {
 	}
 
 	// 未执行（pending）时不允许补写回滚：那时还没有主键可删
-	if err := s.UpdateItemRollback(ctx, it, "DELETE FROM a WHERE id = 1", model.RollbackAuto, nil); !errors.Is(err, ErrTicketState) {
+	if err := s.UpdateItemRollback(ctx, it, "DELETE FROM a WHERE id = 1", model.RollbackAuto, "", nil); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("pending must reject update rollback, got %v", err)
 	}
 
@@ -1044,12 +1044,25 @@ func TestChangeTicketStore_SnapshotAndGeneratedRollback(t *testing.T) {
 	approveAndBegin(t, s, id)
 	execItem(t, s, it, 1, "", false)
 	mustDone(t, s.FinishTicketExecute(ctx, id), "FinishTicketExecute")
-	if err := s.UpdateItemRollback(ctx, it, "DELETE FROM a WHERE id = 11", model.RollbackAuto, nil); err != nil {
+	if err := s.UpdateItemRollback(ctx, it, "DELETE FROM a WHERE id = 11", model.RollbackAuto, "", nil); err != nil {
 		t.Fatalf("update rollback: %v", err)
 	}
 	got = mustGet(t, s, id)
-	if got.Items[0].RollbackSource != model.RollbackAuto || got.Items[0].RollbackSQL != "DELETE FROM a WHERE id = 11" {
+	if got.Items[0].RollbackSource != model.RollbackAuto || got.Items[0].RollbackSQL != "DELETE FROM a WHERE id = 11" ||
+		got.Items[0].RollbackWarning != "" {
 		t.Fatalf("after update: %+v", got.Items[0])
+	}
+	// 执行后才判定「回滚不了」的子单：原因要落库，空值不覆盖已有说明
+	if err := s.UpdateItemRollback(ctx, it, "", model.RollbackNone, "表没有主键", nil); err != nil {
+		t.Fatalf("update warning: %v", err)
+	}
+	if err := s.UpdateItemRollback(ctx, it, "", model.RollbackNone, "", nil); err != nil {
+		t.Fatalf("update empty warning: %v", err)
+	}
+	got = mustGet(t, s, id)
+	if got.Items[0].RollbackWarning != "表没有主键" || got.Items[0].RollbackSource != model.RollbackNone ||
+		got.Items[0].RollbackSQL != "DELETE FROM a WHERE id = 11" {
+		t.Fatalf("after warning: %+v", got.Items[0])
 	}
 	// 快照不会被空值覆盖
 	if len(got.Items[0].Snapshot) == 0 {

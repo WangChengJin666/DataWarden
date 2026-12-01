@@ -55,7 +55,7 @@ type ChangeTicketStore interface {
 	// failed / rollback_failed，落成 rolled_back 并把说明写进 rollback_error。
 	SkipItemRollback(ctx context.Context, id, by int64, note string) error
 	// UpdateItemRollback 执行成功后补齐子单的回滚语句（INSERT 的主键只有执行后才知道）。
-	UpdateItemRollback(ctx context.Context, id int64, rollbackSQL, source string, snap []byte) error
+	UpdateItemRollback(ctx context.Context, id int64, rollbackSQL, source, warning string, snap []byte) error
 	// LockTicket / UnlockTicket 在整个执行 / 回滚期按工单占位（见 store.ChangeTicketStore.LockTicket）。
 	LockTicket(id int64) bool
 	UnlockTicket(id int64)

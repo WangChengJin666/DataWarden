@@ -61,6 +61,10 @@ func TestParseDDL_Supported(t *testing.T) {
 			"cfg", "", "ALTER TABLE cfg DROP COLUMN a"},
 		{"MySQL 建索引尾随 # 注释", "CREATE INDEX i ON cfg (a) # 备注\n", DialectMySQL, actCreateIndex, "cfg", nil,
 			"cfg", "", "DROP INDEX i ON cfg"},
+		{"MySQL 带引号大写索引名的回滚用原名", "ALTER TABLE cfg ADD INDEX `Idx` (a), ADD INDEX `idx2` (b)", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX `idx2`, DROP INDEX `Idx`"},
+		{"PG 索引注释里的双横线与井号", "CREATE INDEX i ON cfg (a) -- x--y#1\n WHERE (a > 1)", DialectGeneric, actCreateIndex, "cfg", nil,
+			"cfg", "", "DROP INDEX i"},
 		{"括号写法带反引号列名", "ALTER TABLE cfg ADD COLUMN (`index` INT, `b` VARCHAR(10))", DialectMySQL, actAlterTable, "cfg", []string{"index", "b"},
 			"cfg", "", "ALTER TABLE cfg DROP COLUMN `b`, DROP COLUMN `index`"},
 		{"PG ONLY 后接引号表名", `ALTER TABLE ONLY "Cfg" ADD COLUMN a int`, DialectGeneric, actAlterTable, `"Cfg"`, []string{"a"},
@@ -288,6 +292,9 @@ func TestParseDDL_Rejected(t *testing.T) {
 		{"MySQL 带引号索引名不区分大小写重复", "ALTER TABLE cfg ADD INDEX `Uq` (a), ADD CONSTRAINT uq UNIQUE (b)", "重复新增", DialectMySQL},
 		{"PG 表空间名是数字后接 DROP", "CREATE INDEX i ON cfg (a) TABLESPACE 8 DROP INDEX", "TABLESPACE」后面缺名字", DialectGeneric},
 		{"PARSER 后缺名字", "ALTER TABLE cfg ADD FULLTEXT INDEX ft (v) WITH PARSER (b)", "PARSER」后面缺名字", DialectMySQL},
+		{"PARSER 后到结尾", "ALTER TABLE cfg ADD FULLTEXT INDEX ft (v) WITH PARSER", "PARSER」后面缺名字", DialectMySQL},
+		{"PG 索引 WHERE 后接 EXCLUDE", "CREATE INDEX i ON cfg (a) WHERE a > 0 EXCLUDE USING gist", "「EXCLUDE」", DialectGeneric},
+		{"MySQL 列名不区分大小写重复", "ALTER TABLE cfg ADD COLUMN A INT, ADD COLUMN a INT", "重复新增 a", DialectMySQL},
 		{"WHERE 后接 CHECK", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE (a) WHERE 1=1 CHECK (a > 0)", "「CHECK」", DialectGeneric},
 	}
 	for _, c := range cases {
