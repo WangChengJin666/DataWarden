@@ -254,16 +254,6 @@ type InsertKeys interface {
 	// 区间由「执行前记下的自增起点」与「执行后的 LAST_INSERT_ID」共同决定，
 	// 回滚就删这个区间——不需要把每行 id 都枚举出来。
 	LastInsertRange(ctx context.Context, db, keyColumn string, from int64) (first, last int64, ok bool, err error)
-	// InsertSeqBefore 在**同一条连接上**读自增序列的当前值，用于「执行前」记下起点。
-	//
-	// 与 AutoIncrementSeq 的区别：后者读表级计数器（information_schema / pg_sequences）且走池里的
-	// 另一条连接。执行前的起点与执行后的 LAST_INSERT_ID 必须是**同一个会话 / 同一个序列位置**，
-	// 否则区间会被推错（库里在两者之间插了行，把别人的行也删掉），或者拿不到（执行阶段连不上）。
-	// 不需要单独连接：调用方把 Executer 与 InsertSeqBefore 组合成 ExecInsertSequencer 使用，
-	// 一次建连就能「读起点 → 执行 → 读终点」。
-	//
-	// 读不到（主键不是自增列 / 不是 PostgreSQL 的 serial）返回 ok=false，不返回错误。
-	InsertSeqBefore(ctx context.Context, db, schema, table, column string) (seq int64, ok bool, err error)
 	// InsertStep 是自增步长（MySQL 的 auto_increment_increment，双主部署上不是 1；
 	// PostgreSQL 默认 1）。推区间时按它算，否则会生成一串根本不存在的主键。
 	InsertStep(ctx context.Context, db string) (int64, error)
@@ -322,25 +312,6 @@ func (a *mysqlAdapter) InsertStep(ctx context.Context, db string) (int64, error)
 		return 0, fmt.Errorf("read auto_increment_increment: %w", err)
 	}
 	return inc, nil
-}
-
-// InsertSeqBefore（MySQL）：读会话级的 LAST_INSERT_ID()。
-//
-// 执行 INSERT 之前它是一次更早的 LAST_INSERT_ID 的值（新连接上是 0），执行后就是**第一行**的
-// id。两者的差就是「本次插了几行」——与这次执行本身是同一条连接，不受别的会话插入干扰。
-// 必须先读一次让驱动把它拿到会话里：连上后不读，执行后读到的仍是 0（服务端只在本次会话里
-// 发过 INSERT 之后才有值）。
-func (a *mysqlAdapter) InsertSeqBefore(ctx context.Context, db, _, _, _ string) (int64, bool, error) {
-	db2, err := a.withDedicatedConn(ctx, db)
-	if err != nil {
-		return 0, false, nil // 连不上不是「不支持」，但执行阶段会自己报错；这里不制造噪音
-	}
-	defer db2.Close()
-	var v int64
-	if err := db2.QueryRowContext(ctx, "SELECT LAST_INSERT_ID()").Scan(&v); err != nil {
-		return 0, false, nil
-	}
-	return v, true, nil
 }
 
 // AutoIncrementSeq 读 MySQL 表上「下一个将要分配的自增值」。
@@ -468,14 +439,9 @@ func (a *pgAdapter) InsertStep(context.Context, string) (int64, error) {
 	return 1, nil
 }
 
-// InsertSeqBefore（PostgreSQL）：读「下一次会分配的值」，即序列区间起点。
-//
-// 用 pg_sequences 的 last_value + increment_by 推算，不推进序列（nextval 会消耗一个值，
-// 执行前调用就会凭空占掉一个 id）。同一张表的多次工单之间序列位置是全局的，
-// 不依赖会话，所以它比 MySQL 的 LAST_INSERT_ID 更适合当起点；终点按受影响行数推。
-func (a *pgAdapter) InsertSeqBefore(ctx context.Context, _ /*db*/, schema, table, column string) (int64, bool, error) {
-	return a.AutoIncrementSeq(ctx, schema, table, column)
-}
+// AutoIncrementSeq（PostgreSQL）的用途说明：它仍是「读序列当前位置」，但**不要**拿它当
+// 插入回滚的区间起点——pg_sequences.last_value 是全局位置，并发会话 / 未提交事务都在推它，
+// 当天花板往下取会把别人插的行盖进回滚区间。执行链路用的是 ExecInsertAndSeq 里的 currval。
 
 // queryWithArgs 执行一条带参数的只读元数据查询。
 //

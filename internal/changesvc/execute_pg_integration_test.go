@@ -65,6 +65,25 @@ func TestExecuteChange_PostgresInsertRollbackIntegration(t *testing.T) {
 	}
 	assertRowCount(t, ad, table, 0)
 
+	// 并发插入：回滚只能删掉本次工单插的行，不能碰到别人同时插的行。
+	// （曾经用 pg_sequences.last_value 当区间起点，它盖住了并发插进来的行——这里固化住。）
+	before := countRows(t, ad, table)
+	conc := fmt.Sprintf("INSERT INTO %s (v) VALUES ('mine1'), ('mine2')", table)
+	snap, _ = s.SnapshotChange(ctx, target, backend, conc)
+	// 工单执行前一刻，别人往同一张表插了两行（占用区间中的 id）
+	exec(fmt.Sprintf("INSERT INTO %s (v) VALUES ('other1'), ('other2')", table))
+	out = s.ExecuteChange(ctx, target, backend, conc, snap)
+	if out.Err != nil || out.RollbackSQL == "" {
+		t.Fatalf("execute: %+v", out)
+	}
+	if _, err := adapter.ExecChange(ctx, ad, "", out.RollbackSQL); err != nil {
+		t.Fatalf("rollback %q: %v", out.RollbackSQL, err)
+	}
+	// 别人那两行必须还在，本次插的两行必须没了
+	if got := countRows(t, ad, table); got != before+2 {
+		t.Fatalf("回滚后行数 = %d, want %d（别人的行不能被删）", got, before+2)
+	}
+
 	// 非自增主键（UUID）：读不到序列，如实告警而不是编一串主键
 	exec(fmt.Sprintf("DROP TABLE %s", table))
 	exec(fmt.Sprintf(`CREATE TABLE %s (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), v text)`, table))
@@ -77,6 +96,18 @@ func TestExecuteChange_PostgresInsertRollbackIntegration(t *testing.T) {
 	if out.RollbackSQL != "" || out.RollbackWarning == "" {
 		t.Fatalf("UUID 主键应告警且不生成回滚：rb=%q warn=%q", out.RollbackSQL, out.RollbackWarning)
 	}
+}
+
+// countRows 返回表的当前行数。
+func countRows(t *testing.T, ad adapter.Adapter, table string) int64 {
+	t.Helper()
+	res, err := ad.Query(context.Background(), "SELECT count(*) FROM "+table, 1)
+	if err != nil || res.RowCount != 1 {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	var n int64
+	fmt.Sscan(fmt.Sprint(res.Rows[0][0]), &n)
+	return n
 }
 
 func assertRowCount(t *testing.T, ad adapter.Adapter, table string, want int) {

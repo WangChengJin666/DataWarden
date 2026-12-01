@@ -11,7 +11,7 @@ import (
 type seqStub struct {
 	step       int64
 	seqOK      bool
-	execSeqBef int64 // ExecInsertAndSeq 返回的起点
+	execSeqFirst int64 // ExecInsertAndSeq 返回的「本次插入第一行」
 }
 
 func (s *seqStub) LastInsertKeys(context.Context, string, string, int) ([]string, error) {
@@ -21,10 +21,7 @@ func (s *seqStub) LastInsertRange(context.Context, string, string, int64) (int64
 	return 0, 0, false, nil
 }
 func (s *seqStub) AutoIncrementSeq(context.Context, string, string, string) (int64, bool, error) {
-	return s.execSeqBef, s.seqOK, nil
-}
-func (s *seqStub) InsertSeqBefore(context.Context, string, string, string, string) (int64, bool, error) {
-	return s.execSeqBef, s.seqOK, nil
+	return s.execSeqFirst, s.seqOK, nil
 }
 func (s *seqStub) InsertStep(context.Context, string) (int64, error) { return s.step, nil }
 
@@ -55,23 +52,25 @@ func TestReadInsertedKeys_Interval(t *testing.T) {
 		wantNoKey bool
 	}{
 		{
-			// 新会话的 LAST_INSERT_ID 是 0，本次第一行就是 1
-			name: "MySQL 单行新会话", stub: &seqStub{step: 1, seqOK: true}, affected: 1, seqRead: true,
-			want: []string{"1"},
+			// MySQL 执行后读 LAST_INSERT_ID：本次第一行就是它
+			name: "MySQL 单行", stub: &seqStub{step: 1, seqOK: true, execSeqFirst: 11}, affected: 1, seqRead: true,
+			want: []string{"11"},
 		},
 		{
 			// 多行：以前拿 LAST_INSERT_ID（第一行）当终点，只删得掉 1 行
-			name: "MySQL 多行", stub: &seqStub{step: 1, seqOK: true}, affected: 3, seqRead: true,
-			want: []string{"1", "2", "3"},
+			// 多行：以前拿 LAST_INSERT_ID（第一行）当终点，只删得掉 1 行；现在按 rows 铺开
+			name: "MySQL 多行", stub: &seqStub{step: 1, seqOK: true, execSeqFirst: 21}, affected: 3, seqRead: true,
+			want: []string{"21", "22", "23"},
 		},
 		{
 			// 双主部署：auto_increment_increment=2，主键是 3,5,7
-			name: "MySQL 步长 2", stub: &seqStub{step: 2, seqOK: true, execSeqBef: 1}, affected: 3, seqRead: true,
-			want: []string{"3", "5", "7"},
+			name: "MySQL 步长 2", stub: &seqStub{step: 2, seqOK: true, execSeqFirst: 101}, affected: 3, seqRead: true,
+			want: []string{"101", "103", "105"},
 		},
 		{
 			// PG：起点是 last_value（已分配过的最后一个值）
-			name: "PG 多行", stub: &seqStub{step: 1, seqOK: true, execSeqBef: 41}, affected: 2, seqRead: true,
+			// PG 读 currval：同样是本次插入的第一行（精确，不受并发会话影响）
+			name: "PG 多行", stub: &seqStub{step: 1, seqOK: true, execSeqFirst: 42}, affected: 2, seqRead: true,
 			want: []string{"42", "43"},
 		},
 		{
@@ -79,13 +78,13 @@ func TestReadInsertedKeys_Interval(t *testing.T) {
 		},
 		{
 			// 零命中：没有行要删，返回空（调用方按「无需回滚」处理）
-			name: "零命中", stub: &seqStub{step: 1, seqOK: true}, affected: 0, seqRead: true, want: []string{},
+			name: "零命中", stub: &seqStub{step: 1, seqOK: true, execSeqFirst: 7}, affected: 0, seqRead: true, want: []string{},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			snap := &Snapshot{Kind: "sql"}
-			out := &Outcome{Affected: c.affected, seqBefore: c.stub.execSeqBef, seqRead: c.seqRead}
+			out := &Outcome{Affected: c.affected, seqBefore: c.stub.execSeqFirst, seqRead: c.seqRead}
 			keys, err := readInsertedKeys(context.Background(), c.stub, meta, snap, out)
 			if c.wantNoKey {
 				if err == nil {

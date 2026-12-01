@@ -42,7 +42,7 @@ type Backend struct {
 
 // Outcome 是一次变更执行 + 回滚推导的结果。
 type Outcome struct {
-	Affected int64
+	Affected  int64
 	ElapsedMs int64
 	// OutcomeUnknown 表示没拿到目标库的结果（超时 / 取消），语句可能已生效。
 	OutcomeUnknown bool
@@ -316,19 +316,20 @@ func readInsertedKeys(ctx context.Context, ad adapter.Adapter, meta *adapter.Tab
 	if from < 0 {
 		return nil, errSeqUnavailable
 	}
-	// 两种方言的「起点」语义不同，要分开处理：
-	//   - MySQL 读的是 LAST_INSERT_ID（本次会话**上一个**插入的 id，新会话是 0），
-	//     所以本次第一行是 起点 + 步长；
-	//   - PostgreSQL 读的是 pg_sequences.last_value，是「已经分配过的最后一个值」，
-	//     本次第一行是 起点 + 步长（last_value 为空时 seqWithIncrement 已返回步长本身）。
-	// 两条都按「第一行 = 起点 + 步长」推，步长必须与库一致（双主部署上不是 1）。
+	// out.seqBefore 已经是**本次插入第一行**的 id：MySQL 读执行后的 LAST_INSERT_ID，
+	// PG 读同一事务连接上的 currval——两者都精确对应本次插入，不受并发插入干扰。
+	// 步长只影响随后的行（MySQL 的 auto_increment_increment 在双主部署上不是 1）。
 	inc := int64(1)
 	if s, ok := ad.(adapter.InsertKeys); ok {
 		if step, err := s.InsertStep(ctx, meta.Schema); err == nil && step > 0 {
 			inc = step
 		}
 	}
-	first := from + inc
+	first := from
+	if first <= 0 {
+		// 起点读成 0（不该发生，读不到时 seqRead 已经是 false）：退化成从 1 起，至少不拼空区间
+		first = 1
+	}
 	last := first + (rows-1)*inc
 	if snap != nil {
 		snap.SeqFrom, snap.SeqTo = first, last

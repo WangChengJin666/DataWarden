@@ -715,14 +715,6 @@ func (s *changeStub) ExecInsertAndSeq(ctx context.Context, db, sqlText, schema, 
 	return s.affected, 0, true, nil
 }
 
-// InsertSeqBefore / InsertStep：走 ExecInsertAndSeq 的路径不会用到，这里给保守实现。
-func (s *changeStub) InsertSeqBefore(context.Context, string, string, string, string) (int64, bool, error) {
-	if s.keyCount <= 0 {
-		return 0, false, nil
-	}
-	return 0, true, nil
-}
-
 func (s *changeStub) InsertStep(context.Context, string) (int64, error) { return 1, nil }
 
 // LastInsertRange 模拟「执行后的区间」：起点 1，终点 keyCount。
