@@ -81,6 +81,9 @@ type tableRef struct {
 	// 空表示用 Alias 经表元数据的 Quote 加引号（sqlparser 路径：它丢掉了引号，
 	// 但 MySQL 的反引号重引总是安全的）。
 	RawAlias string
+	// RawTable 是表名原文（`"Logs"` / 反引号包住的名字）；空表示没有原文，
+	// 拼 `表 别名` 时按去引号的名字重拼。
+	RawTable string
 }
 
 func (t tableRef) String() string {
@@ -146,6 +149,10 @@ type plan struct {
 	// From 是快照 SELECT 的 FROM 片段：源码原文（含别名与 ON 条件）。
 	// 不用 sqlparser 回写——回写会丢标识符引号。
 	From string
+	// SelectFrom 是**单表**语句（UPDATE t [AS] a SET / DELETE FROM t [AS] a）的快照 SELECT 要用的
+	// FROM 片段：非空时是原文里的 `t [AS] a`，快照 SELECT 用 `SELECT \`a\`.\`col\` ... FROM t a WHERE ...`。
+	// 为空表示按原样 `SELECT ... FROM <表全名>`（p.From 只给多表语句用）。
+	SelectFrom string
 	// SetColumns 是 UPDATE 的 SET 列（含表限定符）。
 	SetColumns []setColumn
 	// Dialect 是解析时用的方言：快照 SELECT 给列加表别名限定符时决定要不要重新加引号。
@@ -196,6 +203,14 @@ func parseChangeSQLStripped(sql string, d Dialect, stripped bool) (*plan, error)
 		// 切掉 ONLY 后 sqlparser 本来就能解析；切掉后仍解析不了的会再进自写路径。
 		if next, ok := withoutTargetModifiers(sql, hashComment, stripped); ok {
 			return parseChangeSQLStripped(next, d, true)
+		}
+		// `DELETE FROM t d WHERE d.id = 1`：目标表起别名的单表删除，sqlparser 不认（见 parseDeleteOneTable）。
+		// 先于下面的 PostgreSQL 路径：那条只认 FROM ... USING，到这里必然返回 (nil, nil)。
+		if p, perr := parseDeleteOneTable(sql, c, stripped); p != nil || perr != nil {
+			if p != nil {
+				p.Dialect = d
+			}
+			return p, perr
 		}
 		// PostgreSQL 的 UPDATE ... FROM 不在 sqlparser 的语法里，自写解析（见 parsePostgresJoin）
 		if p, perr := parsePostgresJoin(sql, c, stripped); p != nil || perr != nil {
@@ -297,6 +312,9 @@ func parseUpdate(sql string, s *sqlparser.Update, c clauses, stripped bool) (*pl
 
 	if !joined {
 		p.Table = tables[0]
+		// `UPDATE t AS a SET a.col = ... WHERE a.id = ...`：快照 SELECT 的列限定符要用 a，
+		// 不能拼成 `a.col` 却 `FROM t`（那样 a 成了没定义的表）。见 snapshotAliasFrom。
+		p.SelectFrom = snapshotAliasFrom(c, tables[0], "UPDATE")
 		return p, nil
 	}
 	// 多表更新（MySQL 的 UPDATE ... JOIN）：JOIN 里每张被 SET 的表都要自己的快照。
@@ -425,30 +443,133 @@ func parseDelete(sql string, s *sqlparser.Delete, c clauses, stripped bool) (*pl
 	if joined {
 		return nil, fmt.Errorf("多表删除必须写明要删的表（DELETE t1, t2 FROM t1 JOIN t2 ...），平台不能确定要删哪张表")
 	}
+	// `DELETE FROM t AS a WHERE a.id = 1`（MySQL、PostgreSQL 都允许）：目标表仍是 t，
+	// 只是起了别名，快照 SELECT 得 `FROM t a`，WHERE 里 a.* 才解析得了。
+	// 从原文重新解析（sqlparser 的 AST 里别名就在 Tables[0].Alias，但丢了引号，PG 下会拼错）。
+	start := skipBlank(c.after("FROM"), c)
+	if ref, raw, err := singleTableAlias(c.code(start, c.end(start)), !stripped); err != nil {
+		return nil, err
+	} else if raw != "" {
+		tables[0] = ref
+		p.SelectFrom = raw
+	}
 	p.Table = tables[0]
 	// DELETE ... LIMIT n：只删 n 行，回滚也只还原这 n 行（见 DeletedRows）。
-	if s.Limit != nil {
-		if !c.hash {
-			// PostgreSQL 的 DELETE 没有 LIMIT（要限行只能用 ctid 子查询），别等快照 SELECT 到库里报语法错
-			return nil, fmt.Errorf("PostgreSQL 不支持 DELETE ... LIMIT：平台无法按同样的行数取前 n 行做快照，请改成按主键条件删除")
-		}
-		// `LIMIT m, n` / `LIMIT n OFFSET m` 跳过的 m 行平台取不到：快照按前 n 行拍，删的却是第 m+1..m+n 行
-		if s.Limit.Offset != nil {
-			return nil, fmt.Errorf("DELETE ... LIMIT 不支持 OFFSET（含 `LIMIT m, n` 写法）：平台只能按顺序取前 n 行做快照，" +
-				"跳过的 m 行会让快照与实际删掉的行对不上；请把要跳过的行换进 WHERE 条件后分批提交")
-		}
-		if p.OrderBy == "" {
-			return nil, fmt.Errorf("DELETE ... LIMIT n 必须带 ORDER BY：没有顺序时删哪 n 行由数据库自己选，" +
-				"平台取到的快照不保证就是被删的那几行；请加 ORDER BY（通常是主键）后提交")
-		}
-		n, ok := intValue(s.Limit.Rowcount)
-		if !ok || n < 0 {
-			// 占位符 / 表达式在执行前不知道取几行，快照没法按同样的行数截取；负数 MySQL 不接受，别留给数据库报错
-			return nil, fmt.Errorf("DELETE ... LIMIT 的行数必须是整数字面量（不支持占位符或表达式）：快照要按同样的行数取前 n 行")
-		}
-		p.DeletedRows = &n
+	if err := checkDeleteLimit(p, c); err != nil {
+		return nil, err
 	}
 	return p, nil
+}
+
+// parseDeleteOneTable 解析 sqlparser 不认的**单表** DELETE 目标别名形态：
+// `DELETE FROM t alias WHERE ...` / `DELETE FROM t AS alias WHERE ...`。
+//
+// MySQL 与 PostgreSQL 都允许（`DELETE FROM t d WHERE d.id = 1` 是最常见的写法），
+// 但 tidb 的解析器在 FROM 后只接受一个表名，遇到别名报 `syntax error at position N near 'd'`。
+// 目标表、WHERE、ORDER BY / LIMIT 都不变，只是 FROM 后多了别名：
+// 表名取别名的原文（带引号的别名在 PG 里折不了大小写），快照 SELECT 用 `FROM t 别名`。
+//
+// 不是这个形态时返回 (nil, nil)，由调用方照旧走 PostgreSQL 的 UPDATE ... FROM / DELETE ... USING
+// 或直接报解析失败。只认单表（FROM 段里没有逗号清单 / JOIN / 括号）：多表形态的目标不确定，
+// 仍交给 sqlparser 路径（`DELETE d FROM t d JOIN u ...` 由它按别名归属目标）。
+//
+// stripped=true 表示已被 withoutTargetModifiers 切过修饰词（`DELETE FROM ONLY t d`）：
+// PG 里 ONLY 只有一个，剩下的 only 是表名，不能再剥。
+func parseDeleteOneTable(sql string, c clauses, stripped bool) (*plan, error) {
+	fromIdx := c.index("FROM", 0)
+	if fromIdx < 0 {
+		return nil, nil
+	}
+	// DELETE ... FROM 之间只能是空白：写别的的是 MySQL 的 `DELETE t1, t2 FROM ...`，不归这里
+	if strings.TrimSpace(c.masked[c.after("DELETE"):fromIdx]) != "" {
+		return nil, nil
+	}
+	// `DELETE d FROM test_db d JOIN other o ...`（目标写在 FROM 前）也落到这里，但 singleTableAlias
+	// 会因为 FROM 段里有 JOIN 而返回空，仍由 sqlparser 路径按多表删除处理（目标按别名归属）
+	fromText := c.code(c.after("FROM"), c.end(fromIdx))
+	ref, raw, err := singleTableAlias(fromText, !stripped)
+	if err != nil || raw == "" {
+		return nil, err
+	}
+	where, orderBy, err := clauseSpans(sql, c)
+	if err != nil {
+		return nil, err
+	}
+	p := &plan{Action: actDelete, Table: ref, SelectFrom: raw, Where: where, OrderBy: orderBy}
+	if err := checkDeleteLimit(p, c); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// checkDeleteLimit 校验 DELETE ... LIMIT n（MySQL）：PG 没有这个语法，且快照必须按同样的
+// 行数、同样的顺序取，「删哪 n 行」才确定。单表（含目标别名）的两条解析路径共用它。
+func checkDeleteLimit(p *plan, c clauses) error {
+	// DELETE ... LIMIT n：只删 n 行，回滚也只还原这 n 行（见 DeletedRows）。
+	if c.index("LIMIT", 0) < 0 {
+		return rejectTrailing(c)
+	}
+	if !c.hash {
+		// PostgreSQL 的 DELETE 没有 LIMIT（要限行只能用 ctid 子查询），别等快照 SELECT 到库里报语法错
+		return fmt.Errorf("PostgreSQL 不支持 DELETE ... LIMIT：平台无法按同样的行数取前 n 行做快照，请改成按主键条件删除")
+	}
+	if p.OrderBy == "" {
+		return fmt.Errorf("DELETE ... LIMIT n 必须带 ORDER BY：没有顺序时删哪 n 行由数据库自己选，" +
+			"平台取到的快照不保证就是被删的那几行；请加 ORDER BY（通常是主键）后提交")
+	}
+	// LIMIT 子句的起点用 c.index 拿（c.after 会先跳过空白，`LIMIT 10, 5` 的逗号就丢了）
+	body := strings.TrimSpace(c.code(c.index("LIMIT", 0)+len("LIMIT"), len(c.sql)))
+	w, _ := leadingWord(body)
+	// `LIMIT m, n`：跳过的 m 行平台取不到（快照按前 n 行拍，删的却是第 m+1..m+n 行）
+	if strings.HasPrefix(strings.TrimSpace(body[len(w):]), ",") || hasKeyword(" "+body, "OFFSET", true) {
+		return fmt.Errorf("DELETE ... LIMIT 不支持 OFFSET（含 `LIMIT m, n` 写法）：平台只能按顺序取前 n 行做快照，" +
+			"跳过的 m 行会让快照与实际删掉的行对不上；请把要跳过的行换进 WHERE 条件后分批提交")
+	}
+	// 占位符 / 表达式在执行前不知道取几行，快照没法按同样的行数截取；负数 MySQL 不接受，别留给数据库报错
+	n, err := strconv.Atoi(w)
+	if err != nil || n < 0 || len(strings.TrimSpace(body[len(w):])) > 0 {
+		return fmt.Errorf("DELETE ... LIMIT 的行数必须是整数字面量（不支持占位符或表达式）：快照要按同样的行数取前 n 行")
+	}
+	p.DeletedRows = &n
+	return nil
+}
+
+// singleTableAlias 解析 FROM 后面的**单个**表引用 `[ONLY] [库.]表 [AS] 别名`，
+// 返回表引用、快照 SELECT 要用的 FROM 原文（`表 [AS] 别名`，不含 ONLY）、错误。
+//
+// 没有别名、FROM 是清单 / JOIN / 子查询时返回 ("", 空 raw, nil)：
+// 说明这不是「单表 FROM + 别名」的形态，调用方不该接手。
+func singleTableAlias(fromText string, drop bool) (tableRef, string, error) {
+	fromText = strings.TrimSpace(fromText)
+	if fromText == "" || strings.ContainsAny(fromText, "(),") || hasKeyword(fromText, "JOIN", false) {
+		return tableRef{}, "", nil
+	}
+	body := fromText
+	if drop {
+		body = dropOnly(fromText)
+	}
+	ref, err := parsePGRefOpt(body, "DELETE 的目标表", false)
+	if err != nil {
+		// 带别名的写法解析不了（子查询、多余符号）就交给调用方报原始错；
+		// 别名解析成功但后面还有别的词，说明不是单表形态，也原样返回
+		return tableRef{}, "", nil
+	}
+	// 没写别名时 parsePGRefOpt 让 Alias / RawAlias / RawTable 都是表名原文；写了别名才是别的写法
+	if ref.RawAlias == ref.RawTable {
+		return tableRef{}, "", nil
+	}
+	return ref, body, nil
+}
+
+// snapshotAliasFrom 取 UPDATE 单表目标 `[ONLY] [库.]表 [AS] 别名` 的原文，供快照 SELECT 用。
+// 没写别名时返回空串（快照按表全名取，不需要原文）。
+func snapshotAliasFrom(c clauses, ref tableRef, kw string) string {
+	if ref.Alias == "" || strings.EqualFold(ref.Alias, ref.Table) && ref.RawAlias == "" {
+		return ""
+	}
+	start := skipBlank(c.after(kw), c)
+	end := c.endBefore(start, "SET", "FROM", "WHERE", "ORDER", "LIMIT", "RETURNING")
+	return c.code(start, end)
 }
 
 // findAlias 只按别名找表（不回退到表名）。
@@ -528,8 +649,9 @@ func stripTargetModifier(tables []tableRef, rawWord string, hash bool, isMod fun
 // `DELETE FROM ONLY t` / `DELETE LOW_PRIORITY FROM t`）。按遮罩取词：引号包住的真表名取不出词，
 // 不会被切。每趟只切第一处，多修饰词叠加靠递归多趟（`DELETE LOW_PRIORITY QUICK IGNORE` 切三趟）。
 //
-// PG 切过一趟后不再切：只有 ONLY 一个修饰词，剩下的 only 是表名（`DELETE FROM ONLY only u USING v`）。
-// MySQL 切过一趟后还可能要切排在其后的修饰词，sqlparser 不认 `UPDATE IGNORE t`、`DELETE IGNORE FROM t`；
+// PostgreSQL 的 UPDATE / DELETE 只有 ONLY 一个修饰词，切过一趟后不再切：剩下的 only 是表名
+// （`DELETE FROM ONLY only u USING v`、`UPDATE ONLY quick u SET ...`）。MySQL 切过一趟后还可能要切
+// 排在其后的修饰词，sqlparser 不认 `UPDATE IGNORE t`、`DELETE IGNORE FROM t`；
 // 此时首词若非保留字（low_priority / quick），sqlparser 要么已能把它当表名 / 修饰词解析、根本到不了这里，
 // 要么语句本身非法（`UPDATE LOW_PRIORITY ignore u`：ignore 是保留字不可能是表名，只能是修饰词、u 才是表），
 // 不会把合法语句的真表名切掉。
@@ -1332,6 +1454,7 @@ func parsePGRefOpt(s, what string, drop bool) (tableRef, error) {
 		}
 		ref.Database, ref.Table, raw, next = name, tbl, tblRaw, n2
 	}
+	ref.RawTable = raw
 	aliasRaw, alias, next2 := pgIdent(s, next)
 	switch {
 	case alias == "":

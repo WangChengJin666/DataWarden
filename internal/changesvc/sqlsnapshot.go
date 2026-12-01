@@ -280,7 +280,7 @@ func (s *Service) SnapshotSQL(ctx context.Context, ad adapter.Adapter, db, sqlTe
 		return s.snapshotByPrimary(ctx, ad, p, meta, snap)
 	}
 
-	selectSQL := snapshotSelect(meta, p.Where, p.Dialect == DialectMySQL)
+	selectSQL := singleTableSelect(p, meta, p.Where, "")
 	var exclude []string
 	if p.Action == actUpdate {
 		exclude = p.Columns
@@ -657,8 +657,8 @@ func (s *Service) snapshotByPrimary(ctx context.Context, ad adapter.Adapter, p *
 					"平台不能保证回滚把它还原；请改成按非空的主键条件删除或去掉 LIMIT", meta.Qualified, k)}
 		}
 	}
-	selectSQL := fmt.Sprintf("%s LIMIT %d", snapshotSelect(meta, strings.TrimSpace(p.Where+" "+p.OrderBy),
-		p.Dialect == DialectMySQL), *p.DeletedRows)
+	selectSQL := singleTableSelect(p, meta, strings.TrimSpace(p.Where+" "+p.OrderBy),
+		fmt.Sprintf("LIMIT %d", *p.DeletedRows))
 	return s.snapshotRows(ctx, ad, meta, snap, selectSQL, nil)
 }
 
@@ -744,7 +744,7 @@ func isDistinctUnsupported(err error) bool {
 //
 // mysql：MySQL 的 `#` 是注释（与解析语句时同一规则）。
 func snapshotSelect(meta *adapter.TableMeta, where string, mysql bool) string {
-	cols := make([]string, 0, len(meta.Columns))
+	var cols []string
 	for _, c := range meta.Columns {
 		cols = append(cols, meta.Quote(c.Name))
 	}
@@ -754,6 +754,53 @@ func snapshotSelect(meta *adapter.TableMeta, where string, mysql bool) string {
 			return ""
 		}
 		out += " " + where
+	}
+	return out
+}
+
+// snapshotSelectAliased 是 snapshotSelect 的别名版：列清单带别名限定符，FROM 用原文
+// （`SELECT `d`.`id`, ... FROM test_db d`）。目标表起了别名时 WHERE 里的 d.* 只有这样才解析得了。
+//
+// qual 是拼列限定符的别名原文（带引号的别名保留引号）；为空时按方言加引号
+// （与 snapshotJoinSelect 同一规则：PG 折小写的裸别名直接用，否则重新加引号）。
+func snapshotSelectAliased(meta *adapter.TableMeta, from, qual string, mysql bool) string {
+	if qual == "" {
+		if !mysql && isPlainIdent(meta.Table) {
+			qual = meta.Table
+		} else {
+			qual = meta.Quote(meta.Table)
+		}
+	}
+	cols := make([]string, 0, len(meta.Columns))
+	for _, c := range meta.Columns {
+		cols = append(cols, qual+"."+meta.Quote(c.Name))
+	}
+	return "SELECT " + strings.Join(cols, ", ") + " FROM " + from
+}
+
+// singleTableSelect 拼单表语句的快照 SELECT：p.SelectFrom 非空（目标表起了别名）时用别名版，
+// 否则沿用按表全名的写法。extra 追加在 SELECT 末尾（DELETE ... LIMIT 用它拼 ORDER BY + LIMIT）。
+func singleTableSelect(p *plan, meta *adapter.TableMeta, where, extra string) string {
+	mysql := p.Dialect == DialectMySQL
+	if p.SelectFrom == "" {
+		out := snapshotSelect(meta, where, mysql)
+		if out == "" {
+			return ""
+		}
+		if extra != "" {
+			out += " " + extra
+		}
+		return out
+	}
+	if where != "" && !hasOnlySimpleWhere(where, mysql) {
+		return ""
+	}
+	out := snapshotSelectAliased(meta, p.SelectFrom, p.Table.RawAlias, mysql)
+	if where != "" {
+		out += " " + where
+	}
+	if extra != "" {
+		out += " " + extra
 	}
 	return out
 }

@@ -379,6 +379,44 @@ func (s *snapshotStub) columnNames() []string {
 	return out
 }
 
+// 目标表起了别名（`DELETE FROM cfg d WHERE d.id = 7`）：取原值的 SELECT 必须带 `FROM 表 别名`、
+// 列清单用别名限定，否则 WHERE 里的 d.id 指向一张没定义的表。
+func TestSnapshotSQL_TargetAlias(t *testing.T) {
+	meta := testMeta()
+	stub := &snapshotStub{meta: meta, rows: [][]any{{int64(7), []byte("x"), int64(-1)}}}
+	svc := &Service{}
+	p, err := parseChangeSQL("DELETE FROM shop.cfg d WHERE d.id = 7", DialectMySQL)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop", "DELETE FROM shop.cfg d WHERE d.id = 7", DialectMySQL)
+	if snap.Warning != "" {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	want := "SELECT d.`id`, d.`v`, d.`n` FROM shop.cfg d WHERE d.id = 7"
+	if stub.query != want {
+		t.Fatalf("query = %q, want %q", stub.query, want)
+	}
+	if got := BuildSQLRollback(p, snap); !strings.HasPrefix(got, "INSERT INTO `shop`.`cfg`") {
+		t.Fatalf("rollback = %q", got)
+	}
+}
+
+// 别名 + ORDER BY / LIMIT（MySQL）：ORDER BY 里的别名限定符也要跟着走。
+func TestSnapshotSQL_TargetAliasDeleteLimit(t *testing.T) {
+	stub := &snapshotStub{meta: testMeta(), rows: [][]any{{int64(7), []byte("x"), int64(-1)}}}
+	svc := &Service{}
+	snap := svc.SnapshotSQL(context.Background(), stub, "shop",
+		"DELETE FROM shop.cfg d WHERE d.n < 0 ORDER BY d.id LIMIT 5", DialectMySQL)
+	if snap.Warning != "" {
+		t.Fatalf("warning = %q", snap.Warning)
+	}
+	want := "SELECT d.`id`, d.`v`, d.`n` FROM shop.cfg d WHERE d.n < 0 ORDER BY d.id LIMIT 5"
+	if stub.query != want {
+		t.Fatalf("query = %q, want %q", stub.query, want)
+	}
+}
+
 func TestSnapshotSQL_NoPrimaryKeyUsesWholeRow(t *testing.T) {
 	meta := &adapter.TableMeta{
 		Schema: "shop", Table: "log", Qualified: "`shop`.`log`",

@@ -632,6 +632,66 @@ func TestParseChangeSQL_ModifierAfterComment(t *testing.T) {
 	}
 }
 
+// DELETE FROM t 别名（MySQL / PostgreSQL 都合法，sqlparser 不认）：目标表是 t、不是别名，
+// WHERE 里的别名限定符要能配进快照 SELECT（否则拍快照时 a 是没定义的表）。
+func TestParseChangeSQL_DeleteFromAlias(t *testing.T) {
+	cases := []struct {
+		sql, d, table, alias, selectFrom, where string
+	}{
+		{"DELETE FROM test_db d WHERE d.id = 1957358630901223426", "", "test_db", "d", "test_db d", "WHERE d.id = 1957358630901223426"},
+		{"DELETE FROM test_db AS d WHERE d.id = 1", "", "test_db", "d", "test_db AS d", "WHERE d.id = 1"},
+		{"DELETE FROM shop.cfg d WHERE d.v = 1", "mysql", "cfg", "d", "shop.cfg d", "WHERE d.v = 1"},
+		{"DELETE FROM ONLY cfg c WHERE c.id = 1", "", "cfg", "c", "cfg c", "WHERE c.id = 1"},
+		{`DELETE FROM "Logs" "L" WHERE "L".uid = 1`, "", "Logs", "L", `"Logs" "L"`, `WHERE "L".uid = 1`},
+		{"DELETE LOW_PRIORITY FROM cfg c WHERE c.id = 1", "mysql", "cfg", "c", "cfg c", "WHERE c.id = 1"},
+	}
+	for _, c := range cases {
+		d := DialectGeneric
+		switch c.d {
+		case "mysql":
+			d = DialectMySQL
+		}
+		p, err := parseChangeSQL(c.sql, d)
+		if err != nil {
+			t.Errorf("%s: %v", c.sql, err)
+			continue
+		}
+		if p.Action != actDelete || p.Joined || p.Table.Table != c.table || p.Table.Alias != c.alias ||
+			p.SelectFrom != c.selectFrom || p.Where != c.where {
+			t.Errorf("%s: plan = %+v", c.sql, p)
+		}
+	}
+	// 单表带别名 + ORDER BY / LIMIT（MySQL）：LIMIT 仍按原样取，不会被当成多表形态拒掉
+	p, err := parseChangeSQL("DELETE FROM cfg c WHERE c.n < 0 ORDER BY c.id LIMIT 5", DialectMySQL)
+	if err != nil || p.DeletedRows == nil || *p.DeletedRows != 5 || p.OrderBy != "ORDER BY c.id" ||
+		p.SelectFrom != "cfg c" {
+		t.Fatalf("plan = %+v err = %v", p, err)
+	}
+	// 多表形态：FROM 清单里有两张表，目标不确定，照旧拒绝
+	if _, err := parseChangeSQL("DELETE FROM test_db d, other o", DialectMySQL); err == nil {
+		t.Error("FROM 清单多表: want error")
+	}
+	// `DELETE d FROM test_db d JOIN other o ...`：sqlparser 能解析（目标 d 按别名归属到 test_db），
+	// 走的是多表路径，不受这里影响——只确认它没被这条新路径误改成单表
+	p, err = parseChangeSQL("DELETE d FROM test_db d JOIN other o ON o.id = d.id", DialectMySQL)
+	if err != nil || !p.Joined || p.SelectFrom != "" || len(p.Modified) != 1 || p.Modified[0] != 0 {
+		t.Fatalf("多表删除: plan = %+v err = %v", p, err)
+	}
+}
+
+// UPDATE 单表目标起别名：快照 SELECT 要拼 FROM 原文 + 别名限定符。
+func TestParseChangeSQL_UpdateTargetAlias(t *testing.T) {
+	p, err := parseChangeSQL("UPDATE shop.cfg c SET c.v = 1 WHERE c.id = 2", DialectMySQL)
+	if err != nil || p.Table.Table != "cfg" || p.Table.Alias != "c" || p.SelectFrom != "shop.cfg c" {
+		t.Fatalf("plan = %+v err = %v", p, err)
+	}
+	// 没起别名时不带原文（沿用按表全名拍快照）
+	p, err = parseChangeSQL("UPDATE shop.cfg SET v = 1 WHERE id = 2", DialectMySQL)
+	if err != nil || p.SelectFrom != "" {
+		t.Fatalf("plan = %+v err = %v", p, err)
+	}
+}
+
 func TestOrderByColumns(t *testing.T) {
 	cases := []struct {
 		in   string
