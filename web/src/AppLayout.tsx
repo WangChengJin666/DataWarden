@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Layout, Menu, Dropdown, Avatar, Space, Tag, Typography } from 'antd'
 import type { MenuProps } from 'antd'
 import {
@@ -11,6 +11,7 @@ import {
   UserOutlined,
   AuditOutlined,
   SafetyCertificateOutlined,
+  SettingOutlined,
   TeamOutlined,
   UsergroupAddOutlined,
 } from '@ant-design/icons'
@@ -27,6 +28,20 @@ const roleLabels: Record<string, { label: string; color: string }> = {
   superadmin: { label: '超级管理员', color: 'red' },
 }
 
+// 一级菜单（父级）与二级页面路径的映射。用于在路由变化时自动展开所属父级，
+// 否则通过链接（比如授权过期后跳到 /apply）进来时父级是收起的，看不到当前项。
+// 一级节点自身的 key 以 `group:` 前缀区分，避免与页面路径撞 key。
+const groupOfPath: Record<string, string> = {
+  '/query': 'group:query',
+  '/apply': 'group:query',
+  '/changes': 'group:changes',
+  '/review': 'group:changes',
+  '/datasources': 'group:security',
+  '/grants': 'group:security',
+  '/users': 'group:system',
+  '/groups': 'group:system',
+}
+
 export default function AppLayout() {
   const nav = useNavigate()
   const loc = useLocation()
@@ -39,56 +54,71 @@ export default function AppLayout() {
   const [passwordOpen, setPasswordOpen] = useState(false)
 
   const items = useMemo(() => {
-    // 数据源管理只对 DBA / 超级管理员开放：
-    // 里面是主机、端口、库名、连接账号和密码配置，开发者用不到，
-    // 也不该看到。不放在菜单里，避免点进去才发现无权操作。
+    // 菜单固定为「一级分类 + 二级页面」两层。分类按使用场景划分，不再按角色堆平铺项：
+    //   日常查询    —— 所有角色都有（数据查询 / 申请授权）
+    //   数据变更    —— 所有角色都能进（提工单），审批入口对 DBA 才显示
+    //   安全管控    —— 数据源 + 授权，仅 DBA / 超管
+    //   系统管理    —— 用户 + 组，仅超管（dba 拿不到，避免自我提权）
     //
-    // 显式声明为 MenuProps['items']：让「带 icon 的菜单项」与
-    // 「带字符串 label 的分组」能放进同一个数组。让 TS 自行推断时，
-    // 数组元素类型会被首个元素锁定成 { icon: Element; label: Element }，
-    // 后面 push 分组项就会报「string 不能赋给 Element」。
+    // 显式声明为 MenuProps['items']：让「带 children 的子菜单」与
+    // 「带 icon 的叶子项」能放进同一个数组，避免 TS 把元素类型锁死。
     const base: MenuProps['items'] = [
-      { key: '/query', icon: <SearchOutlined />, label: <Link to="/query">数据查询</Link> },
-      { key: '/apply', icon: <FileProtectOutlined />, label: <Link to="/apply">申请授权</Link> },
-      // 数据变更对所有角色开放：开发者在这里提工单、看自己工单的执行结果；
-      // 审批与回滚的入口在同一个页面里，只对 DBA / 超管显示。
-      { key: '/changes', icon: <FormOutlined />, label: <Link to="/changes">数据变更</Link> },
+      {
+        key: 'group:query',
+        icon: <SearchOutlined />,
+        label: '日常查询',
+        children: [
+          { key: '/query', icon: <SearchOutlined />, label: <Link to="/query">数据查询</Link> },
+          { key: '/apply', icon: <FileProtectOutlined />, label: <Link to="/apply">申请授权</Link> },
+        ],
+      },
+      {
+        key: 'group:changes',
+        icon: <FormOutlined />,
+        label: '数据变更',
+        children: [
+          // 数据变更对所有角色开放：开发者在这里提工单、看自己工单的执行结果；
+          // 审批入口同页展示，只对 DBA / 超管显示。
+          { key: '/changes', icon: <FormOutlined />, label: <Link to="/changes">变更工单</Link> },
+          ...(isDBA
+            ? [{ key: '/review', icon: <AuditOutlined />, label: <Link to="/review">授权审批</Link> }]
+            : []),
+        ],
+      },
     ]
     if (isDBA) {
-      base.push(
-        {
-          key: '/datasources',
-          icon: <DatabaseOutlined />,
-          label: <Link to="/datasources">数据源管理</Link>,
-        },
-        {
-          key: '/review',
-          icon: <AuditOutlined />,
-          label: <Link to="/review">授权审批</Link>,
-        },
-        {
-          key: '/grants',
-          icon: <SafetyCertificateOutlined />,
-          label: <Link to="/grants">授权管理</Link>,
-        },
-      )
+      base.push({
+        key: 'group:security',
+        icon: <SafetyCertificateOutlined />,
+        label: '安全管控',
+        children: [
+          // 数据源管理里是主机、端口、库名、连接账号与密码配置，
+          // 开发者用不到也不该看到，因此整个分类只对 DBA / 超管展示。
+          {
+            key: '/datasources',
+            icon: <DatabaseOutlined />,
+            label: <Link to="/datasources">数据源管理</Link>,
+          },
+          {
+            key: '/grants',
+            icon: <SafetyCertificateOutlined />,
+            label: <Link to="/grants">授权管理</Link>,
+          },
+        ],
+      })
     }
     // 账号管理只给超级管理员：组与用户是整个平台的权限底座，
     // dba 拿不到，避免「dba 给自己提权」这条路径。
-    //
-    // 刻意不用 type:'group' 做分组：antd 的分组项渲染成不可点击的标题
-    // （icon 也会被忽略），点它不会展开子项，用户必须再去点子项——
-    // 只有两项时，多一层分组反而多一次点击，还丢了图标这个视觉锚点。
-    // 等账号管理长出第三项（比如审计查询、系统配置）再考虑分组。
     if (isSuperAdmin) {
-      base.push(
-        {
-          key: '/users',
-          icon: <UsergroupAddOutlined />,
-          label: <Link to="/users">用户管理</Link>,
-        },
-        { key: '/groups', icon: <TeamOutlined />, label: <Link to="/groups">组管理</Link> },
-      )
+      base.push({
+        key: 'group:system',
+        icon: <SettingOutlined />,
+        label: '系统管理',
+        children: [
+          { key: '/users', icon: <UsergroupAddOutlined />, label: <Link to="/users">用户管理</Link> },
+          { key: '/groups', icon: <TeamOutlined />, label: <Link to="/groups">组管理</Link> },
+        ],
+      })
     }
     return base
   }, [isDBA, isSuperAdmin])
@@ -97,6 +127,21 @@ export default function AppLayout() {
     clearSession()
     nav('/login', { replace: true })
   }
+
+  // 手风琴：同一时间只展开一个父级，避免侧边栏被全部展开的长列表撑满。
+  // 用户手动点击父级时以用户的选择为准，路由变化时再跟随到当前页所在分类。
+  const [openKeys, setOpenKeys] = useState<string[]>(() =>
+    groupOfPath[loc.pathname] ? [groupOfPath[loc.pathname]] : ['group:query'],
+  )
+
+  useEffect(() => {
+    const g = groupOfPath[loc.pathname]
+    if (g && !openKeys.includes(g)) {
+      setOpenKeys([g])
+    }
+    // openKeys 不进依赖：只在路径变化时纠正，不覆盖用户手动展开的其他分类
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loc.pathname])
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
@@ -114,7 +159,14 @@ export default function AppLayout() {
         >
           DataWarden
         </div>
-        <Menu mode="inline" selectedKeys={[loc.pathname]} items={items} style={{ border: 0 }} />
+        <Menu
+          mode="inline"
+          selectedKeys={[loc.pathname]}
+          openKeys={openKeys}
+          onOpenChange={(keys) => setOpenKeys(keys as string[])}
+          items={items}
+          style={{ border: 0 }}
+        />
       </Sider>
       <Layout>
         <Header
