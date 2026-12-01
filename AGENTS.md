@@ -66,11 +66,29 @@ internal/
   testutil/
 web/src/
   api/client.ts           # axios 实例、token 存取、全部接口封装
-  pages/                  # Login / Query / Apply / Changes / Review / Datasource / Grants / Groups / Users
-  AppLayout.tsx           # 侧边栏，菜单按角色渲染
+  pages/                  # Login / Query / Apply / Changes(我的工单) / ChangesNew / ChangeReview /
+                          # Review / Datasource / Grants / Groups / Users
+  pages/changes/          # 工单页的共用件：useTickets.ts（列表+操作+弹窗状态）、
+                          # ActionModals.tsx（详情/审批/回滚/无需回滚弹窗）、SubmitTab.tsx、shared.tsx
+  AppLayout.tsx           # 侧边栏，菜单按角色渲染（一级分类 + 二级页面）
 scripts/init.sql          # 手工初始化脚本（迁移之外的辅助）
 docs/superpowers/         # plans / specs，内部设计资料
 ```
+
+路由与菜单的关系（改动导航时两边都要动）：
+
+| 一级菜单 | 二级页面 | 路由 |
+|---|---|---|
+| 日常查询 | 数据查询 / 申请授权 | `/query`、`/apply` |
+| 数据变更 | 提交工单 / 我的工单 / 工单审批（仅 DBA） | `/changes/new`、`/changes/mine`、`/changes/review` |
+| 安全管控（仅 DBA） | 数据源管理 / 授权审批 / 授权管理 | `/datasources`、`/review`、`/grants` |
+| 系统管理（仅超管） | 用户管理 / 组管理 | `/users`、`/groups` |
+
+- `AppLayout.tsx` 的 `groupOfPath` 决定「进入某页面时自动展开哪个一级分类」，加页面必须补一条。
+- 一级节点的 key 带 `group:` 前缀，与页面路径区分开。
+- 旧地址 `/changes` 重定向到 `/changes/mine`，不要复用作别的页面。
+- 工单相关的三个页面共用 `changes/useTickets.ts` 与 `changes/ActionModals.tsx`，
+  新增工单类页面时优先复用，不要复制列表 / 弹窗逻辑。
 
 新增一个后端功能的落位顺序：
 `model`（数据结构）→ `internal/db/migrations/NNNN_*.sql`（若需改表）→ `store`（持久化）→
