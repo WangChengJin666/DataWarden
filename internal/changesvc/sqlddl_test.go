@@ -65,6 +65,22 @@ func TestParseDDL_Supported(t *testing.T) {
 			"cfg", "", "ALTER TABLE cfg DROP INDEX `idx2`, DROP INDEX `Idx`"},
 		{"PG 索引注释里的双横线与井号", "CREATE INDEX i ON cfg (a) -- x--y#1\n WHERE (a > 1)", DialectGeneric, actCreateIndex, "cfg", nil,
 			"cfg", "", "DROP INDEX i"},
+		{"MySQL 约束式唯一索引带索引名", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE KEY idx2 (a)", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX idx2"},
+		{"MySQL 约束式唯一索引 UNIQUE INDEX 带索引名与选项", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE INDEX idx2 (a) USING BTREE", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX idx2"},
+		{"MySQL 约束式唯一索引不带索引名用约束名", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE KEY (a)", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX uq"},
+		{"PG 建索引 ON ONLY 表", "CREATE INDEX i ON ONLY cfg (a)", DialectGeneric, actCreateIndex, "cfg", nil,
+			"cfg", "", "DROP INDEX i"},
+		{"PG 默认值里双写引号与逗号 DROP 字样", `ALTER TABLE cfg ADD COLUMN a TEXT DEFAULT 'x'', DROP COLUMN b'`, DialectGeneric, actAlterTable, "cfg", []string{"a"},
+			"cfg", "", "ALTER TABLE cfg DROP COLUMN a"},
+		{"PG E 串里反斜杠转义引号", `ALTER TABLE cfg ADD COLUMN a TEXT DEFAULT E'it\'s, DROP COLUMN b'`, DialectGeneric, actAlterTable, "cfg", []string{"a"},
+			"cfg", "", "ALTER TABLE cfg DROP COLUMN a"},
+		{"MySQL 字符串里反斜杠转义引号", `ALTER TABLE cfg ADD COLUMN a TEXT DEFAULT 'it\'s, DROP COLUMN b'`, DialectMySQL, actAlterTable, "cfg", []string{"a"},
+			"cfg", "", "ALTER TABLE cfg DROP COLUMN a"},
+		{"PG 生成列引用含 $ 的列名", "ALTER TABLE cfg ADD COLUMN a INT GENERATED ALWAYS AS (c$y$z) STORED", DialectGeneric, actAlterTable, "cfg", []string{"a"},
+			"cfg", "", "ALTER TABLE cfg DROP COLUMN a"},
 		{"括号写法带反引号列名", "ALTER TABLE cfg ADD COLUMN (`index` INT, `b` VARCHAR(10))", DialectMySQL, actAlterTable, "cfg", []string{"index", "b"},
 			"cfg", "", "ALTER TABLE cfg DROP COLUMN `b`, DROP COLUMN `index`"},
 		{"PG ONLY 后接引号表名", `ALTER TABLE ONLY "Cfg" ADD COLUMN a int`, DialectGeneric, actAlterTable, `"Cfg"`, []string{"a"},
@@ -208,7 +224,7 @@ func TestParseDDL_Rejected(t *testing.T) {
 		{"括号不闭合", "ALTER TABLE cfg ADD COLUMN (a INT, b INT", "括号", DialectGeneric},
 		{"缺列名", "ALTER TABLE cfg ADD COLUMN", "缺列名", DialectGeneric},
 		{"缺类型", "ALTER TABLE cfg ADD COLUMN c", "缺类型定义", DialectGeneric},
-		{"引号不闭合", "ALTER TABLE cfg ADD COLUMN `c INT", "缺列名", DialectGeneric},
+		{"引号不闭合", "ALTER TABLE cfg ADD COLUMN `c INT", "没闭合", DialectGeneric},
 		{"ALTER 非 TABLE", "ALTER VIEW cfg AS SELECT 1", "ALTER 只支持 ALTER TABLE", DialectGeneric},
 		{"ALTER INDEX", "ALTER INDEX idx RENAME TO idx2", "ALTER 只支持 ALTER TABLE", DialectGeneric},
 		{"CREATE VIEW", "CREATE VIEW v AS SELECT 1", "不支持 CREATE VIEW", DialectGeneric},
@@ -295,13 +311,32 @@ func TestParseDDL_Rejected(t *testing.T) {
 		{"PARSER 后到结尾", "ALTER TABLE cfg ADD FULLTEXT INDEX ft (v) WITH PARSER", "PARSER」后面缺名字", DialectMySQL},
 		{"PG 索引 WHERE 后接 EXCLUDE", "CREATE INDEX i ON cfg (a) WHERE a > 0 EXCLUDE USING gist", "「EXCLUDE」", DialectGeneric},
 		{"MySQL 列名不区分大小写重复", "ALTER TABLE cfg ADD COLUMN A INT, ADD COLUMN a INT", "重复新增 a", DialectMySQL},
+		// 第四轮复核补充：遮罩按 MySQL 规则处理 PG 的反斜杠、双引号串不认反斜杠、任意位置认美元引用，
+		// 都会让字面量后面的尾巴在遮罩里消失；现在按方言遮 + 未闭合一律拒（前两条 PG 的串在库看来
+		// 已闭合，后面的 DROP / 分号是代码，所以由后面的规则拒，而不是「没闭合」）
+		{"PG 反斜杠引号后藏逗号", `ALTER TABLE cfg ADD COLUMN a INT DEFAULT 'x\', DROP COLUMN b`, "不支持「DROP」", DialectGeneric},
+		{"PG 反斜杠引号后藏分号", `ALTER TABLE cfg ADD COLUMN a INT DEFAULT 'x\'; DROP TABLE u`, "一条子单只能有一条语句", DialectGeneric},
+		{"MySQL 反斜杠双引号后藏逗号", `ALTER TABLE cfg ADD COLUMN a INT COMMENT "\", DROP COLUMN b`, "没闭合", DialectMySQL},
+		{"MySQL 索引注释反斜杠双引号后藏 DROP TABLE", `ALTER TABLE cfg ADD INDEX i (a) COMMENT "\" , DROP TABLE u`, "没闭合", DialectMySQL},
+		{"MySQL 词中美元符号不是美元引用", "ALTER TABLE cfg ADD COLUMN a INT AS (c$y$z), DROP COLUMN b", "不支持「DROP」", DialectMySQL},
+		{"PG 生成列里含 $ 的列名后藏逗号", "ALTER TABLE cfg ADD COLUMN a INT GENERATED ALWAYS AS (c$y$z) STORED, DROP COLUMN b", "不支持「DROP」", DialectGeneric},
+		{"括号写法里 RENAME COLUMN", "ALTER TABLE cfg ADD COLUMN (a INT, RENAME COLUMN b TO c)", "括号里只能写列定义", DialectMySQL},
+		{"括号写法里 CHANGE", "ALTER TABLE cfg ADD COLUMN (a INT, CHANGE b c INT)", "括号里只能写列定义", DialectMySQL},
+		{"建表后接 AS SELECT", "CREATE TABLE cfg (a INT) AS SELECT * FROM u", "「AS」", DialectGeneric},
+		{"建表后接 LIKE", "CREATE TABLE cfg LIKE u", "LIKE / AS SELECT", DialectGeneric},
+		{"KEY_BLOCK_SIZE 后接括号", "ALTER TABLE cfg ADD INDEX i (a) KEY_BLOCK_SIZE 8 (DROP COLUMN b)", "多余的括号", DialectMySQL},
+		{"约束式唯一索引与显式索引重名", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE KEY idx2 (a), ADD INDEX idx2 (b)", "重复新增 idx2", DialectMySQL},
 		{"WHERE 后接 CHECK", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE (a) WHERE 1=1 CHECK (a > 0)", "「CHECK」", DialectGeneric},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p, err := parseChangeSQL(c.sql, c.dialect)
 			if err != nil {
-				t.Fatalf("parse: %v", err)
+				// 有的拒绝走 error（如字面量没闭合），有的走 plan.Why；两条路都是「不能提交」
+				if !strings.Contains(err.Error(), c.want) {
+					t.Fatalf("parse: %v", err)
+				}
+				return
 			}
 			if !p.DDL || p.Why == "" {
 				t.Fatalf("must be rejected, got %+v", p)

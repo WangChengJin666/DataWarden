@@ -169,11 +169,14 @@ func collapseSpaces(s string) string {
 //
 // 等长是刻意的：调用方若要按位置回指原文（报错定位），下标不会错位。
 // 识别的形态：
-//   - '...'（” 转义）        —— 标准字符串
-//   - "..."                    —— PostgreSQL 标识符 / ANSI 字符串
-//   - `...`                    —— MySQL 标识符
-//   - $tag$...$tag$            —— PostgreSQL 美元引用，常用于函数体
-//   - -- 行注释、/* 块注释 */、# 行注释（MySQL）
+//   - 单引号串 / 双引号串 / 反引号标识符 —— 双写转义（连续写两个引号）；反斜杠转义**只在 MySQL**（hashComment=true）
+//     的 `'` / `"` 里认（`'it\'s'`）。PostgreSQL 默认 standard_conforming_strings=on，
+//     `'a\'` 在它看来是已经闭合的字符串，反斜杠是普通字符；照 MySQL 规则遮会把它后面
+//     的 `, DROP COLUMN b` 一起当成字符串抹掉——第四轮审查的 Critical 绕过就是这个来的。
+//     反引号标识符两边都不认反斜杠。PG 的 `E'...'` 字符串另认反斜杠转义（E 紧贴引号、前面不是标识符字符）。
+//   - `$tag$...$tag$`            —— PostgreSQL 美元引用，常用于函数体；**不在 MySQL 里认**，
+//     且只在词首认（`$` 前面不是标识符字符 / `$`）：PG 词法把 `c$y$z` 当成一个标识符，不是一个美元引用
+//   - `--` 行注释、`/* 块注释 */`、`#` 行注释（MySQL）
 //
 // `#` 后面紧跟 `>` 的不算注释：PG 的 #> / #>> 是 JSON 操作符。PG 里独立的 `#`
 // 是几何操作符，极少见，按注释处理只会让同行后面的分号不被当作分隔——语句照样整条执行。
@@ -185,9 +188,22 @@ func collapseSpaces(s string) string {
 // 未闭合的字面量视为延伸到结尾：宁可把后面的分号吞掉判成一条，
 // 也不能把一段没写完的字符串当成代码去数分号——前者只是提交后被数据库
 // 报语法错，后者会把「字符串里的分号」误报成多语句。
+// 但「未闭合」也可能是遮罩比数据库多吞了（上面说的方言差异）：所以 maskSQL 把它报出来，
+// 提交时一律拒绝（parseChangeSQLStripped），不能让它成为把尾巴藏起来的手段。
 //   - `--` 在 MySQL 里必须后随空白才是注释：`n = 1--1` 是减法，当注释会把 WHERE 截窄、快照漏行。
 func maskLiterals(sql string, hashComment bool) string {
-	return maskSQL(sql, hashComment, true, ' ')
+	m, _ := maskSQL(sql, hashComment, true, ' ')
+	return m
+}
+
+// unclosedLiteral 判断 sql 里有没有没闭合的字符串 / 标识符 / 美元引用。
+//
+// 正常写的语句不会有：出现就说明要么语句没写完（数据库会报语法错），要么遮罩对转义的理解
+// 与数据库不一致（见 maskSQL 的方言说明）——后一种会让字面量后面的整段尾巴在遮罩里消失。
+// 两种情况都不能提交。
+func unclosedLiteral(sql string, hashComment bool) bool {
+	_, unclosed := maskSQL(sql, hashComment, true, ' ')
+	return unclosed
 }
 
 // commentByte 是 maskComments 里注释字符的填充值。
@@ -200,12 +216,16 @@ const commentByte = '\x01'
 // 不能拿 maskLiterals 做这件事：字符串字面量也被它抹成空白，`WHERE a = 'x'` 的 `'x'`
 // 会被当成尾部空白切掉。
 func maskComments(sql string, hashComment bool) string {
-	return maskSQL(sql, hashComment, false, commentByte)
+	m, _ := maskSQL(sql, hashComment, false, commentByte)
+	return m
 }
 
-func maskSQL(sql string, hashComment, blankStrings bool, filler byte) string {
+// maskSQL 返回遮罩与「是否存在没闭合的字面量」（见 unclosedLiteral）。
+// hashComment=true 同时表示 MySQL 方言：反斜杠转义与美元引用按方言区分。
+func maskSQL(sql string, hashComment, blankStrings bool, filler byte) (string, bool) {
 	out := []byte(sql)
 	n := len(sql)
+	unclosed := false
 	blank := func(from, to int) {
 		for i := from; i < to && i < n; i++ {
 			if out[i] != '\n' {
@@ -248,7 +268,12 @@ func maskSQL(sql string, hashComment, blankStrings bool, filler byte) string {
 		case c == '\'' || c == '"' || c == '`':
 			// 标准字符串用双写转义；标识符（" / `）在 PG 里也是双写，
 			// MySQL 的 ` 同样用 `` 转义。三者规则一致，共用一段。
+			// MySQL 的 `'` / `"` 字符串认反斜杠转义（'it\'s'）；PG 的 `E'...'` 也认。
+			// 其余一律只认双写。
+			backslash := (hashComment && c != '`') || (!hashComment && c == '\'' && i > 0 &&
+				(sql[i-1] == 'e' || sql[i-1] == 'E') && (i-1 == 0 || !isIdentByte(sql[i-2])))
 			j := i + 1
+			closed := false
 			for j < n {
 				if sql[j] == c {
 					if j+1 < n && sql[j+1] == c {
@@ -256,25 +281,34 @@ func maskSQL(sql string, hashComment, blankStrings bool, filler byte) string {
 						continue
 					}
 					j++
+					closed = true
 					break
 				}
-				// MySQL 的反斜杠转义：'it\'s'
-				if c == '\'' && sql[j] == '\\' && j+1 < n {
+				if backslash && sql[j] == '\\' && j+1 < n {
 					j += 2
 					continue
 				}
 				j++
+			}
+			if !closed {
+				unclosed = true
 			}
 			if blankStrings {
 				blank(i, j)
 			}
 			i = j
 		case c == '$':
+			// 美元引用只在 PG、且 $ 处在词首时才是；MySQL 的 `$` 是普通字符
+			if hashComment || (i > 0 && (isIdentByte(sql[i-1]) || sql[i-1] == '$')) {
+				i++
+				continue
+			}
 			tag := dollarTag(sql[i:])
 			if tag != "" {
 				end := strings.Index(sql[i+len(tag):], tag)
 				if end < 0 {
 					end = n
+					unclosed = true
 				} else {
 					end += i + len(tag) + len(tag)
 				}
@@ -289,7 +323,7 @@ func maskSQL(sql string, hashComment, blankStrings bool, filler byte) string {
 			i++
 		}
 	}
-	return string(out)
+	return string(out), unclosed
 }
 
 func isSpaceByte(b byte) bool {

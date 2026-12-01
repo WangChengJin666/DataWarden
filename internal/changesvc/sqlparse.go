@@ -166,6 +166,13 @@ func parseChangeSQLStripped(sql string, d Dialect, stripped bool) (*plan, error)
 	sql = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(sql), ";"))
 	hashComment := d == DialectMySQL
 	c := newClauses(sql, hashComment)
+	// 没闭合的字符串 / 标识符 / 美元引用一律拒：要么语句没写完，要么遮罩对转义的理解与数据库不一致
+	// （例如按 MySQL 规则把 PG 的 `'a\'` 当成没写完的串），后一种会让字面量后面的整段尾巴在遮罩里消失，
+	// 分号、顶层逗号、改结构的动词全都看不见。
+	if unclosedLiteral(sql, hashComment) {
+		return nil, fmt.Errorf("语句里有没闭合的字符串 / 标识符（请检查引号是否成对、反斜杠转义是否按目标库的规则书写）：" +
+			"平台无法确定字面量到哪里结束，不能提交")
+	}
 
 	// 结构变更先走自写解析：sqlparser 不认 `ALTER TABLE ... ADD COLUMN c INT`，
 	// PostgreSQL 的建表语法也过不了；受支持的形态能推导回滚，其余按 DDL 拒绝。

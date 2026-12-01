@@ -162,6 +162,10 @@ docs/superpowers/         # plans / specs，内部设计资料
   回滚语句用原文的 `raw` 拼名，不受折小写影响。语句的结构化部分之后统一过 `ddlScanTail`：索引 /
   约束列清单后只认选项（`WHERE` 之后只拒改结构的动词，括号 / 函数 / 子查询放行；deny 表含 `CHECK` / `EXCLUDE`）、列定义与建表表选项拒 DDL 动词与 `REFERENCES`；
   再接别的改动就拒。`TABLESPACE` / `PARSER` 后按原文读一个标识符，读不出（数字、括号、到结尾）就拒。
+  **遮罩按方言**（`maskSQL`，`hashComment=true` 即 MySQL）：反斜杠转义只在 MySQL 的 `'` / `"` 里认（反引号不认），
+  PG 只认 `E'…'` 的反斜杠；美元引用只在 PG、且 `$` 处在词首时认；没闭合的字面量在
+  `parseChangeSQLStripped` 一律拒（`unclosedLiteral`）。第四轮审查的 3 个 Critical 全是遮罩比数据库
+  多吞了（PG `'a\'`、MySQL `"\"`、`c$y$z`）导致尾巴在遮罩里消失。前端 `parse.ts` 的 `maskLiterals` 同规则。
   入口拒 MySQL 可执行注释 `/*!`、代码里的分号、词中间夹注释（`ddlEntryRejected`，看 `masked` 判前一字节，
   免误伤 `COMMENT 'x--y#1'`）。已知低频误拒列在 `sqlddl.go` 文件头，别去"修"它们除非用户要。
   **不要再用「选项白名单 + 进入 WHERE 后全放行」的写法**：第二轮审查证实 `WHERE 1=1 DROP COLUMN b` 会漏。它们的回滚只看语句本身，不读表结构、不取行快照

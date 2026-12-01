@@ -100,6 +100,60 @@ func TestMaskLiterals_SameLength(t *testing.T) {
 }
 
 // 占位符 / 变量名里的 $ 不能被当成美元引用。
+// 遮罩对转义 / 美元引用的理解必须与数据库一致，否则字面量后面的分号在遮罩里消失、条数算错：
+// PG 默认不认 'a\' 里的反斜杠，MySQL 认；美元引用只有 PG 有、且只在词首。
+func TestMaskLiterals_DialectEscapes(t *testing.T) {
+	pg := `UPDATE t SET a = 'x\', b = 2; DROP TABLE u`
+	if n := CountStatements(pg, DialectGeneric); n != 2 {
+		t.Fatalf("PG must see two statements, got %d", n)
+	}
+	if n := CountStatements(pg, DialectMySQL); n != 1 {
+		t.Fatalf("MySQL string swallows the semicolon, got %d", n)
+	}
+	my := `UPDATE t SET a = "\", b = 2; DROP TABLE u`
+	if n := CountStatements(my, DialectMySQL); n != 1 {
+		t.Fatalf("MySQL double-quoted string honours the backslash and swallows the semicolon, got %d", n)
+	}
+	dollar := `UPDATE t SET a = $$; DROP TABLE u$$ WHERE id = 1`
+	if n := CountStatements(dollar, DialectGeneric); n != 1 {
+		t.Fatalf("PG dollar quote, got %d", n)
+	}
+	// 没闭合的字面量按设计延伸到结尾（见 maskLiterals 注释）：条数算成 1，由 parseChangeSQL 的
+	// unclosedLiteral 拒绝提交，不能靠这里
+	if n := CountStatements(`UPDATE t SET a = $$ x; DROP TABLE u`, DialectGeneric); n != 1 {
+		t.Fatalf("unclosed dollar quote extends to the end, got %d", n)
+	}
+	if n := CountStatements(dollar, DialectMySQL); n != 2 {
+		t.Fatalf("MySQL has no dollar quoting, got %d", n)
+	}
+	if n := CountStatements(`UPDATE t SET a = c$y$z WHERE id = 1; DROP TABLE u`, DialectGeneric); n != 2 {
+		t.Fatalf("$ inside a word is not a dollar quote, got %d", n)
+	}
+	// (sql, 在 MySQL 下是否闭合, 在 PG 下是否闭合)
+	cases := []struct {
+		sql   string
+		mysql bool
+		pg    bool
+	}{
+		{`UPDATE t SET a = 'x\', b = 2 WHERE id = 1`, false, true}, // PG：反斜杠是普通字符，串已闭合
+		{`UPDATE t SET a = "\", b = 2 WHERE id = 1`, false, true}, // MySQL：双引号串里的反斜杠转义
+		{`UPDATE t SET a = c$y$z WHERE id = 1`, true, true},        // 词中 $ 不是美元引用
+		{`UPDATE t SET a = $$; x$$ WHERE id = 1`, true, true},      // 闭合的美元引用（只有 PG 认）
+		{`UPDATE t SET a = E'it\'s' WHERE id = 1`, true, true},     // PG 的 E 串
+		{`ALTER TABLE t ADD COLUMN a INT COMMENT "\" , DROP COLUMN b`, false, true},
+		{`UPDATE t SET a = $$ x; DROP TABLE u`, true, false},
+		{"ALTER TABLE t ADD COLUMN `c INT", false, false},
+	}
+	for _, c := range cases {
+		if got := unclosedLiteral(c.sql, true); got == c.mysql {
+			t.Fatalf("mysql closed=%v want %v: %s", !got, c.mysql, c.sql)
+		}
+		if got := unclosedLiteral(c.sql, false); got == c.pg {
+			t.Fatalf("pg closed=%v want %v: %s", !got, c.pg, c.sql)
+		}
+	}
+}
+
 func TestDollarTag(t *testing.T) {
 	cases := map[string]string{
 		"$$body$$":        "$$",

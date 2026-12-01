@@ -70,8 +70,10 @@ export function maskLiterals(sql: string, opts: MaskOptions = {}): string {
   let i = 0
   const n = sql.length
   const blank = (s: string) => s.replace(/[^\n]/g, ' ')
-  // 三种引号的转义规则一致：双写转义；MySQL 的单引号串另认反斜杠。
-  // 反斜杠只在 identifiers 模式下认——补全那条路径一直不认它，这里不改它的行为。
+  // 三种引号都认双写转义。反斜杠转义按方言：MySQL（mysqlHash）的 ' 与 " 字符串认（反引号标识符不认）；
+  // PostgreSQL 默认 standard_conforming_strings=on，'a\\' 在它看来是已闭合的串，照 MySQL 规则遮会把
+  // 后面的 `, DROP COLUMN b` 一起吞成字符串——与后端 changesvc.maskSQL 同规则，改两边都要改。
+  // 反斜杠只在工单链路（identifiers + mysqlHash）下认；补全那条路径一直不认它，不改它的行为。
   const isQuote = (ch: string) => ch === "'" || (opts.identifiers && (ch === '"' || ch === '`'))
 
   while (i < n) {
@@ -117,8 +119,12 @@ export function maskLiterals(sql: string, opts: MaskOptions = {}): string {
     // 字符串 '...' 与 $tag$...$tag$（PG 的美元引用）；identifiers 模式下还有 "..." 与 `...`
     if (isQuote(c)) {
       let j = i + 1
+      // PG 的 E'...' 字符串另认反斜杠转义（E 紧贴引号、前面不是标识符字符）
+      const eString =
+        c === "'" && opts.identifiers && !opts.mysqlHash && i > 0 && (sql[i - 1] === 'e' || sql[i - 1] === 'E') &&
+        !/[A-Za-z0-9_$]/.test(sql[i - 2] ?? ' ')
       while (j < n) {
-        if (opts.identifiers && c === "'" && sql[j] === '\\' && j + 1 < n) {
+        if (opts.identifiers && (opts.mysqlHash ? c !== '`' : eString) && sql[j] === '\\' && j + 1 < n) {
           j += 2
           continue
         }
@@ -135,7 +141,10 @@ export function maskLiterals(sql: string, opts: MaskOptions = {}): string {
     // PG 的美元引用 $$…$$ / $tag$…$tag$，常用于函数体。tag 可为空，否则不能以数字开头
     // （$1 是占位符、$user 是变量），与后端 changesvc.dollarTag 同规则。
     if (c === '$') {
-      const m = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))
+      // 美元引用只有 PostgreSQL 有，且 $ 必须处在词首（前面不是标识符字符 / $）：PG 词法把 c$y$z 当成一个
+      // 标识符，不是一个美元引用；MySQL 的 $ 是普通字符。与后端 changesvc.maskSQL 同规则。
+      const wordStart = i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1])
+      const m = opts.mysqlHash || !wordStart ? null : /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))
       if (m) {
         const tag = m[0]
         const end = sql.indexOf(tag, i + tag.length)

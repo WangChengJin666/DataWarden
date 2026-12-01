@@ -319,7 +319,17 @@ func ddlParenSegmentIsColumn(c clauses, from int, part string) bool {
 		w = name
 	}
 	upper := strings.ToUpper(w)
-	return !ddlObjectKeywords[upper] && upper != "DROP"
+	// 括号写法里每一段都必须是列定义：首词是 ALTER 的任何动作（`RENAME COLUMN b TO c`、`CHANGE a b INT`）
+	// 就不是——放行的话回滚会把 `RENAME` 当成新加的列去 DROP COLUMN。
+	return !ddlObjectKeywords[upper] && !ddlAlterVerbs[upper]
+}
+
+// ddlAlterVerbs 是 ALTER TABLE 里所有会改结构的动作关键字；括号写法的段首出现它们就不是列定义。
+var ddlAlterVerbs = map[string]bool{
+	"ADD": true, "DROP": true, "MODIFY": true, "CHANGE": true, "ALTER": true, "RENAME": true,
+	"DISABLE": true, "ENABLE": true, "COLUMN": true, "FIRST": true, "AFTER": true,
+	"ORDER": true, "CONVERT": true, "FORCE": true, "LOCK": true, "ALGORITHM": true, "WITH": true,
+	"VALIDATION": true, "WITHOUT": true,
 }
 
 // ddlDupName 是重复检测用的名字：不带引号的名字按数据库的折叠规则比较——PostgreSQL 折成小写，
@@ -539,7 +549,7 @@ var ddlIndexTail = ddlTailPolicy{
 	deny:       ddlDDLVerbs,
 	skipIdent:  map[string]bool{"TABLESPACE": true, "PARSER": true},
 	free:       map[string]bool{"WHERE": true},
-	parenAfter: map[string]bool{"WITH": true, "INCLUDE": true, "KEY_BLOCK_SIZE": true},
+	parenAfter: map[string]bool{"WITH": true, "INCLUDE": true},
 	hint:       "索引 / 约束的列清单后面只能跟 USING / WITH / WHERE / COMMENT 等选项",
 }
 
@@ -572,6 +582,7 @@ var ddlTableTail = ddlTailPolicy{
 	deny: map[string]bool{
 		"DROP": true, "ADD": true, "MODIFY": true, "CHANGE": true, "ALTER": true, "RENAME": true, "CREATE": true,
 		"TRUNCATE": true, "DELETE": true, "UPDATE": true, "INSERT": true, "REPLACE": true, "REFERENCES": true,
+		"AS": true, "SELECT": true, "LIKE": true,
 	},
 	allowComma: true,
 	hint:       "建表语句的右括号后面只能跟表选项",
@@ -624,7 +635,17 @@ func parseAddConstraint(rest string, d Dialect) (ddlAction, error) {
 		}
 	case "UNIQUE":
 		if d == DialectMySQL {
+			// MySQL：唯一约束就是唯一索引，可以写成 UNIQUE [INDEX|KEY] [索引名] (…)；
+			// 写了索引名的话，回滚要删的是**索引名**而不是约束名（`ADD CONSTRAINT uq UNIQUE KEY idx2 (a)`
+			// 建出来的索引叫 idx2，DROP INDEX uq 会失败）。
 			a = ddlAction{kind: ddlAddIndex, plain: name, raw: raw}
+			after := tail[wnext:]
+			if w2, n2 := leadingWord(strings.TrimSpace(after)); strings.EqualFold(w2, "INDEX") || strings.EqualFold(w2, "KEY") {
+				after = strings.TrimSpace(after)[n2:]
+			}
+			if iname, iraw, _, ok := readIdentifier(strings.TrimSpace(after), 0); ok {
+				a = ddlAction{kind: ddlAddIndex, plain: iname, raw: iraw}
+			}
 		} else {
 			a = ddlAction{kind: ddlAddConstraint, plain: name, raw: raw}
 		}
@@ -717,7 +738,12 @@ func parseCreateIndex(sql string, c clauses, d Dialect) *plan {
 	if onPos < 0 || skipBlank(next, c) != onPos {
 		return ddlReject("CREATE INDEX 的写法：CREATE [UNIQUE] INDEX 索引名 ON 表 (列…)，索引名后面必须是 ON 表")
 	}
-	raw, ref, tn, ok := readQualifiedName(sql, skipBlank(onPos+2, c))
+	tablePos := skipBlank(onPos+2, c)
+	// PostgreSQL 的 `ON ONLY 表`：ONLY 是修饰词，不是表名；MySQL 没有这个写法
+	if d != DialectMySQL && strings.EqualFold(ddlBareWord(c, tablePos), "ONLY") {
+		tablePos = skipBlank(tablePos+len("ONLY"), c)
+	}
+	raw, ref, tn, ok := readQualifiedName(sql, tablePos)
 	if !ok {
 		return ddlReject("无法识别 CREATE INDEX … ON 后面的表名")
 	}
