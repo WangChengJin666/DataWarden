@@ -269,6 +269,7 @@ func TestLiteralFor(t *testing.T) {
 	num := adapter.ColumnMeta{Name: "n", DataType: "int"}
 	str := adapter.ColumnMeta{Name: "v", DataType: "varchar"}
 	ts := adapter.ColumnMeta{Name: "t", DataType: "timestamp"}
+	tstz := adapter.ColumnMeta{Name: "tz", DataType: "timestamptz"}
 	date := adapter.ColumnMeta{Name: "d", DataType: "date"}
 	cases := []struct {
 		in   any
@@ -287,6 +288,21 @@ func TestLiteralFor(t *testing.T) {
 		{time.Date(2025, 8, 18, 0, 0, 0, 0, time.UTC), date, "'2025-08-18 00:00:00'"},
 		{time.Date(2025, 8, 18, 16, 27, 18, 123456000, time.UTC), ts, "'2025-08-18 16:27:18.123456'"},
 		{"2025-08-18T16:27:18Z", ts, "'2025-08-18 16:27:18'"},
+		// 小数秒必须原样保留：驱动 normalizeRow 给的是 RFC3339（Nano），
+		// 之前的实现经 time.Parse(RFC3339) 再格式化，微秒被丢掉，回滚静默失真
+		{"2026-12-01T06:05:52.704264Z", ts, "'2026-12-01 06:05:52.704264'"},
+		{"2026-12-01T06:05:52.704264+00:00", ts, "'2026-12-01 06:05:52.704264'"},
+		{"2026-12-01T06:05:52.704264+00", ts, "'2026-12-01 06:05:52.704264'"},
+		{"2026-12-01T06:05:52.7+08:00", ts, "'2026-12-01 06:05:52.7'"},
+		{[]byte("2026-12-01T06:05:52.704264Z"), ts, "'2026-12-01 06:05:52.704264'"},
+		// timestamptz 必须保留偏移：摘掉偏移会让 timestamptz 按会话时区解释，
+		// 回滚后时刻整体平移（UTC+8 的机器上偏 8 小时）。见 timeLiteralTZ。
+		{"2026-12-01T14:05:52.704264+08:00", tstz, "'2026-12-01 14:05:52.704264+08:00'"},
+		{"2026-12-01T06:05:52.704264Z", tstz, "'2026-12-01 06:05:52.704264Z'"},
+		{time.Date(2026, 12, 1, 14, 5, 52, 704264000, time.FixedZone("CST", 8*3600)), tstz,
+			"'2026-12-01 14:05:52.704264+08:00'"},
+		// timestamp without time zone 仍摘偏移：它存钟面值
+		{"2026-12-01T14:05:52.704264+08:00", ts, "'2026-12-01 14:05:52.704264'"},
 		// 非时间列上的同形字符串不动：拿时间类型建模的常量列可能长这样
 		{"2025-08-18T16:27:18Z", str, "'2025-08-18T16:27:18Z'"},
 	}
@@ -297,7 +313,26 @@ func TestLiteralFor(t *testing.T) {
 	}
 }
 
-// 存量快照的兜底：迁移前落库的时间值都是 RFC3339，MySQL 回滚要能把 T 与 Z 换成库认的写法。
+// 回滚语句（UPDATE 还原 / DELETE 重插）里的小数秒一位都不能少：这是「回滚后时间变整秒」
+// 的直接症状，两种方言的写法相同，只剩存储精度差异。
+func TestBuildTableRollback_KeepsFractionalSeconds(t *testing.T) {
+	col := adapter.ColumnMeta{Name: "updated_at", DataType: "timestamptz"}
+	for _, mysql := range []bool{true, false} {
+		snap := rowsToSnapshots(
+			&adapter.TableMeta{Columns: []adapter.ColumnMeta{{Name: "id", DataType: "bigint"}, col}, Key: []string{"id"}},
+			[]string{"id", "updated_at"},
+			[][]any{{int64(1), "2026-12-01T06:05:52.704264Z"}},
+			mysql,
+		)
+		// timestamptz 保留偏移（Z 也是偏移）：摘掉它会让 timestamptz 按会话时区解释，
+		// 回滚后时刻整体平移——比丢小数秒更隐蔽
+		if got, want := *snap[0].Values["updated_at"], "'2026-12-01 06:05:52.704264Z'"; got != want {
+			t.Fatalf("normalizeRow 后的小数秒 / 偏移丢了：got %q, want %q", got, want)
+		}
+	}
+}
+
+// 存量快照的兜底：迁移前落库的时间值都是 RFC3339，两种方言都要改写成库形态。
 func TestRollbackValueLiteral_LegacyTime(t *testing.T) {
 	meta := &adapter.TableMeta{
 		Schema: "test", Table: "test_db", Qualified: "`test`.`test_db`",
@@ -312,9 +347,20 @@ func TestRollbackValueLiteral_LegacyTime(t *testing.T) {
 	if got != want {
 		t.Fatalf("rollback = %q, want %q", got, want)
 	}
-	// PostgreSQL 保留原样（RFC3339 是合法输入，改写反而可能动到时区语义）
-	if got := rollbackValueLiteral(rows[0], meta.Columns[1], false); got != old {
-		t.Fatalf("pg rollback literal = %q, want %q", got, old)
+	// PostgreSQL 同样改写：RFC3339 里的偏移叠加 timestamptz 语义会让落库时刻整体平移
+	if got, want := rollbackValueLiteral(rows[0], meta.Columns[1], false), "'2025-08-18 16:27:18'"; got != want {
+		t.Fatalf("pg rollback literal = %q, want %q", got, want)
+	}
+	// 带小数秒与偏移的存量值：尾巴摘干净、秒后数字一位不动
+	legacy := "'2026-12-01T06:05:52.704264+00'"
+	r2 := RowSnapshot{Values: map[string]*string{"create_time": &legacy}}
+	if got, want := rollbackValueLiteral(r2, meta.Columns[1], false), "'2026-12-01 06:05:52.704264'"; got != want {
+		t.Fatalf("legacy fractional = %q, want %q", got, want)
+	}
+	// 同一份存量值落在 timestamptz 列上则保留偏移：摘掉会让时刻按会话时区平移
+	tstz := adapter.ColumnMeta{Name: "create_time", DataType: "timestamptz"}
+	if got, want := rollbackValueLiteral(r2, tstz, false), "'2026-12-01 06:05:52.704264+00'"; got != want {
+		t.Fatalf("legacy fractional (timestamptz) = %q, want %q", got, want)
 	}
 }
 

@@ -120,7 +120,7 @@ func dialectOfTable(m *adapter.TableMeta) string {
 }
 
 // mysqlFromMeta 判断表元数据属于 MySQL（与 dialectOfTable 同一规则，只是返回 bool）。
-// 时间字面量的写法随方言不同而不同，见 timeLiteralFor。
+// 时间字面量的写法随方言不同而不同，见 timeLiteral。
 func mysqlFromMeta(m *adapter.TableMeta) bool { return dialectOfTable(m) == "mysql" }
 
 // RestoreTableMeta 由落库的表结构重建 adapter.TableMeta（回滚时用）。
@@ -697,7 +697,7 @@ func (s *Service) snapshotRows(ctx context.Context, ad adapter.Adapter, meta *ad
 }
 
 // rowsToSnapshots 把查询结果转成行快照。每个值都按方言转成 SQL 字面量
-// （mysql 决定时间值用哪种写法，见 timeLiteralFor），回滚语句直接拼它们。
+// （mysql 决定时间值用哪种写法，见 timeLiteral），回滚语句直接拼它们。
 func rowsToSnapshots(meta *adapter.TableMeta, columns []string, rows [][]any, mysql bool) []RowSnapshot {
 	out := make([]RowSnapshot, 0, len(rows))
 	for _, row := range rows {
@@ -848,15 +848,21 @@ func columnAt(meta *adapter.TableMeta, name string) adapter.ColumnMeta {
 
 // literalFor 把查询结果里的一个值转成 SQL 字面量。
 //
-// 时间列交给 timeLiteralFor（驱动给的 time.Time 不在这里分支）：RFC3339 拼进
-// 回滚语句时 MySQL 会直接 Error 1292 拒绝重插。
+// 时间列交给 [timeLiteral]，见那里的说明。
 func literalFor(v any, col adapter.ColumnMeta) string {
-	if s, ok := timeLiteralFor(v, col); ok {
-		return s
+	if isTimeType(col.DataType) && v != nil {
+		// 时间列一律由 timeLiteral 定形：驱动给的 time.Time 与 RFC3339 字符串
+		// 都按同一条规则展开，不在这里分支（否则两条路径的精度迟早走岔）。
+		// 带时区的列（timestamptz / timetz）另有规则：必须保留偏移，见 withZone。
+		return quoteSQLString(timeLiteralTZ(v, isZoneTimeType(col.DataType)))
 	}
 	switch t := v.(type) {
 	case nil:
 		return "NULL"
+	case time.Time:
+		// 非时间类型列上出现了 time.Time（列类型缺失、时间被建模成 varchar 的场景）：
+		// 按 RFC3339 写，保持它从查询结果里看到的样子
+		return quoteSQLString(t.Format(time.RFC3339Nano))
 	case []byte:
 		// MySQL 在 text 协议下把整数列也回 []byte：数字列按裸数字写，
 		// 否则 `WHERE id = '1'` 在多列索引与严格比较下可能走不到索引。
@@ -882,52 +888,106 @@ func literalFor(v any, col adapter.ColumnMeta) string {
 	}
 }
 
-// timeLiteralFor 把时间列的值转成目标库认的时间字面量（不含引号）。
+// timeLiteral 把时间列的值转成目标库认的时间字面量（不含引号），保留小数秒。
 //
 // 驱动（MySQL 的 parseTime=true、pgx）一律回 time.Time，adapter.normalizeRow 为了
 // JSON 可读把它格式化成 RFC3339。RFC3339 直接拼进回滚语句时：MySQL 严格模式拒绝
 // `'2025-08-18T16:27:18Z'`（Error 1292 Incorrect datetime value），DATE / DATETIME /
-// TIMESTAMP 列的回滚重插（DELETE 的 INSERT 还原、UPDATE 的 SET 还原）会整条失败；
-// PG 能接受 RFC3339，但会丢掉小数秒。所以时间列一律写成库自身的字符串形态
-// （`2025-08-18 16:27:18.123456`）：两种方言下都是合法的隐式转换（PG 的时间输入格式
-// 允许空格分隔），且保留微秒。
+// TIMESTAMP 列的回滚重插（DELETE 的 INSERT 还原、UPDATE 的 SET 还原）会整条失败。
+// 所以时间列一律写成库自身的字符串形态（`2025-08-18 16:27:18.123456`）：
+// 两种方言下都是合法的隐式转换（PG 的时间输入格式允许空格分隔）。
 //
-// 只处理「时间类型的列」：拿时间类型建模的枚举列（`value = '2025-08-18T16:27:18Z'`）
-// 不是时间，改了反而错。返回 false 表示交回通用分支。
+// 精度：这里**不再经过 time.Time 解析再格式化**。之前的写法经过一次
+// `time.Parse(RFC3339)` → `Format`，落在 RFC3339 之外的位数（微秒 / 纳秒）
+// 会被直接丢掉，回滚前后 06:05:52.704264 变成 06:05:52——列精度充足却静默失真。
+// 现在字符串形态的输入只做「T 换空格、裁掉时区尾巴」的**文本**改写，
+// 数字一位不动；time.Time 形态按微秒（PostgreSQL 的时间精度上限）输出。
+func timeLiteral(v any) string { return timeLiteralTZ(v, false) }
+
+// timeLiteralTZ 是 timeLiteral 的带时区版本：withZone 为 true 时**保留**偏移量。
 //
-// 时区：驱动回来的是按 DSN 里 loc（默认 UTC）解释的值，写出来也是同一个偏移，
-// 只要目标库会话时区一致就完全等价。MySQL 的 DATETIME 不带时区（读什么写什么），
-// TIMESTAMP 在非 UTC 会话里会偏移——这是「平台不知道目标会话时区」的已知边界。
-func timeLiteralFor(v any, col adapter.ColumnMeta) (string, bool) {
-	if v == nil || !isTimeType(col.DataType) {
-		return "", false
-	}
-	layout := "2006-01-02 15:04:05.999999"
+// 为什么必须区分（否则回滚会把时刻整体平移）：
+//
+//	pgx 把 timestamptz 解码成 time.Time 时按本机时区取钟面值。同一时刻
+//	`2026-12-01 06:05:52.704264+00` 在这台机器（UTC+8）上是 `14:05:52.704264+08:00`。
+//	原实现把偏移摘掉、只写 `'2026-12-01 14:05:52.704264'`，字面量没有时区，
+//	timestamptz 列按会话时区（UTC）解释，于是存进去变成 14:05:52+00——比原值晚 8 小时。
+//	小数秒还在，时刻却错了，比丢精度更危险：数字看着对，数据已经偏了。
+//
+// 带时区的列因此原样保留偏移（`'2026-12-01 14:05:52.704264+08:00'`），
+// 无论目标会话时区是什么，解析出来都是同一个时刻。两种方言都认这个写法
+// （MySQL 的 TIMESTAMP 也能收 `+08:00`，不认可由库报错，比静默平移好）。
+//
+// 不带时区的列（date / datetime / timestamp without time zone）必须**摘掉**偏移：
+// 这类列存的是钟面值，带上偏移 PG 会按会话时区换算成另一个钟面值再存。
+func timeLiteralTZ(v any, withZone bool) string {
 	switch t := v.(type) {
 	case time.Time:
-		return quoteSQLString(t.Format(layout)), true
-	case nil:
-		return "", false
+		// 驱动给的 time.Time 带 loc：带时区的列按它的 loc 写偏移，不带时区的列按钟面值写
+		if withZone {
+			return t.Format("2006-01-02 15:04:05.999999Z07:00")
+		}
+		return t.Format("2006-01-02 15:04:05.999999")
 	case []byte:
-		return quoteSQLString(fromRFC3339(string(t))), true
+		return timeText(string(t), withZone)
 	case string:
-		return quoteSQLString(fromRFC3339(t)), true
+		return timeText(t, withZone)
 	default:
-		// 不是时间值（驱动换了形态）：交回通用分支按原类型处理
-		return "", false
+		// 不是时间值（驱动换了形态）：按文本写，不做猜测
+		return fmt.Sprint(t)
 	}
 }
 
-// fromRFC3339 把 RFC3339 的 `2025-08-18T16:27:18Z` 换成两种方言都认的
-// `2025-08-18 16:27:18`：`T` 换空格、去掉末尾的 `Z`（MySQL 不认 Z，PG 认但不影响）。
-// 已经是库形态的字符串原样返回。用于「时间列但拿到的是字符串」的场合
-// （二进制协议下的 []byte、测试替身、存量快照里的旧值）。
+// timeText 按「是否带时区」把 RFC3339 文本改写成库自身的写法（见 timeLiteralTZ）。
+func timeText(s string, withZone bool) string {
+	if withZone {
+		return fromRFC3339KeepZone(s)
+	}
+	return fromRFC3339(s)
+}
+
+// fromRFC3339KeepZone 是 fromRFC3339 的保偏移版本：`2026-12-01T14:05:52.704264+08:00`
+// → `2026-12-01 14:05:52.704264+08:00`，只把 `T` 换成空格，其余一位不动。
+// 没有偏移尾巴的值（`2026-12-01T14:05:52.704264`、`...Z` 之外的库形态）
+// 原样返回空格版：缺偏移的含义是「按会话时区」（驱动会给 time.Time 带上 loc，
+// 走到字符串分支的多半是测试替身或旧快照，只能按它给的样子写）。
+func fromRFC3339KeepZone(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, 'T'); i > 0 {
+		return s[:i] + " " + s[i+1:]
+	}
+	return s
+}
+
+// fromRFC3339 把 RFC3339 的 `2025-08-18T16:27:18.123456Z` 换成两种方言都认的
+// `2025-08-18 16:27:18.123456`：`T` 换空格、时区尾巴（`Z` 或 `+08:00`）摘掉，
+// 中间的日期时间与小数秒**一位不动**。已经是库形态的字符串原样返回。
+// 用于「时间列但拿到的是字符串」的场合（二进制协议下的 []byte、测试替身、
+// 存量快照里的旧值）。
+//
+// 时区尾巴必须一起摘：旧实现只 TrimSuffix "Z"，`2026-12-01T06:05:52.704264+00`
+// 会变成 `2026-12-01 06:05:52.704264+00`，MySQL 严格模式直接 Error 1292。
+// 值本身是驱动的 loc（默认 UTC）解释出来的钟面时间，摘掉偏移就是同一个时刻，
+// 目标库会话时区一致时完全等价（已知边界见 timeLiteral）。
 func fromRFC3339(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, 'T'); i > 0 {
 		s = s[:i] + " " + s[i+1:]
 	}
-	return strings.TrimSuffix(s, "Z")
+	// 只在「时间部分已经出现」之后裁偏移：日期里的 '-' 与时间里的 'Z' 不能误伤
+	i := strings.IndexByte(s, ' ')
+	if i < 0 {
+		return s
+	}
+	body, zone := s[:i+1], s[i+1:]
+	if j := strings.IndexAny(zone, "+-Zz"); j >= 0 {
+		zone = zone[:j]
+	}
+	// 偏移写法（+08:00）之外，少数驱动会给 `... UTC` 这类后缀，一并当作时区信息摘掉
+	if k := strings.IndexByte(zone, ' '); k >= 0 {
+		zone = zone[:k]
+	}
+	return body + strings.TrimSpace(zone)
 }
 
 // isTimeType 判断列类型是不是日期 / 时间（MySQL 的 date / datetime / timestamp / time，
@@ -943,6 +1003,18 @@ func isTimeType(t string) bool {
 		return true
 	}
 	return false
+}
+
+// isZoneTimeType 判断该类型**自带时区**（PG 的 timestamptz / timetz）。
+//
+// 只有这两种列的字面量必须带偏移：它们存的是时刻，字面量缺偏移就会被按会话时区
+// 解释成另一个时刻（见 timeLiteralTZ）。MySQL 的 TIMESTAMP 存的是 UTC 时刻但**不接受
+// 输入带偏移**（历史上 8.0 之前直接报错），按「不带时区」处理——它与 DATETIME 一样
+// 按字面量原样写，驱动给的钟面值就是库里的钟面值，本身不会平移。
+func isZoneTimeType(t string) bool {
+	t = strings.ToLower(strings.TrimSpace(t))
+	return strings.HasPrefix(t, "timestamptz") || t == "timetz" ||
+		strings.Contains(t, "with time zone")
 }
 
 // isNumericType 判断该类型能否按裸数字字面量写出。
@@ -1144,9 +1216,8 @@ func allRowsKeyed(meta *adapter.TableMeta, locator string, rows []RowSnapshot) b
 // 一行都没命中时返回空串，由调用方决定怎么说明。
 // exclude 是这张表被改的列（UPDATE 无主键时定位行要排除，见 rowPredicate）。
 //
-// 参数里带 mysql 是因为回滚语句要原样拼回目标库：快照里存的字面量在生成时就按当时方言定形了，
-// 但**存量快照**（迁移前落库的）里可能还是 RFC3339 的时间字符串，这里按方言再兜一次，
-// 否则 MySQL 的重插会一直报 Error 1292（见 timeLiteralFor）。
+// 参数里带 mysql 只用于历史兼容：列类型不在落库快照里（StoredTableMeta 只存列名），
+// 时间字面量只能按值的形态识别（见 rollbackValueLiteral），两种方言的改写规则已统一。
 func buildTableRollback(action rowAction, meta *adapter.TableMeta, locator string, rows []RowSnapshot,
 	exclude []string, name string, mysql bool) string {
 	if meta == nil || action == actInsert || len(rows) == 0 {
@@ -1203,24 +1274,31 @@ func buildTableRollback(action rowAction, meta *adapter.TableMeta, locator strin
 
 // rollbackValueLiteral 取一行快照里某列的字面量，并按方言兜一次时间写法。
 //
-// 快照里的字面量在采集时已经按方言定形（见 timeLiteralFor），这里主要照顾**存量快照**：
+// 快照里的字面量在采集时已经按方言定形（见 timeLiteral），这里主要照顾**存量快照**：
 // 迁移前落库的时间值一律是 RFC3339（`'2025-08-18T16:27:18Z'`），MySQL 重插 / 还原时
 // 报 Error 1292 Incorrect datetime value，回滚整条事务失败。列类型不在快照里
 // （StoredTableMeta 只存列名），所以只按「值的形态」判断：整串是一个时间字面量才改写，
 // 常量名之类的普通字符串不受影响。
+//
+// PostgreSQL 更要改写：RFC3339 虽是合法输入，但 `+00` / `+08:00` 这类偏移在
+// timestamptz 列上会叠加会话时区换算，落库时刻整体平移（见 timeLiteralTZ）。
+// 带时区的列统一成 `YYYY-MM-DD HH:MM:SS.ffffff±hh:mm`（保留偏移，时刻不变量），
+// 不带时区的列统一成 `YYYY-MM-DD HH:MM:SS.ffffff`（钟面值，不带偏移）。
 func rollbackValueLiteral(r RowSnapshot, col adapter.ColumnMeta, mysql bool) string {
 	v := r.Values[col.Name]
 	if v == nil {
 		return "NULL"
 	}
 	s := *v
-	if mysql && looksLikeTimeLiteral(s) {
-		return "'" + fromRFC3339(strings.Trim(s, "'")) + "'"
+	if looksLikeTimeLiteral(s) {
+		// 与采集阶段同一条规则（见 timeLiteralTZ）：带时区的列保留偏移，
+		// 不带时区的列摘掉。这里拿得到列类型，不必靠猜。
+		return "'" + timeText(strings.Trim(s, "'"), isZoneTimeType(col.DataType)) + "'"
 	}
 	return s
 }
 
-// looksLikeTimeLiteral 判断一个字面量是不是「带 T 的 ISO 时间」（`'2025-08-18T16:27:18Z'`）。
+// looksLikeTimeLiteral 判断一个字面量是不是「带 T 的 ISO 时间」（`'2025-08-18T16:27:18.123456Z'`）。
 //
 // 只认 RFC3339 这一种形态：它是平台自己曾经生成过的写法，改写是安全的；
 // 其它字符串原样保留，不做猜测。

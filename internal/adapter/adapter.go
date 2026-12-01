@@ -378,8 +378,15 @@ func elapsed(start time.Time) int64 {
 	return time.Since(start).Milliseconds()
 }
 
-// normalizeRow 把驱动返回的 []byte 转成 string，时间转 RFC3339，
+// normalizeRow 把驱动返回的 []byte 转成 string，时间转 RFC3339 形态，
 // 保证 JSON 序列化结果稳定可读。
+//
+// 必须保留小数秒：这里格式化的字符串会被回滚链路当成**时间原值**解析后重放
+// （见 changesvc.timeLiteral），RFC3339 只精确到秒，快照一落地微秒就没了——
+// PG 的 timestamptz(6) 回滚后变成整秒，MySQL 的 DATETIME(3)/(6) 同理是精度损失，
+// 而且是无提示的静默失真（列精度够、值丢了一位，谁也看不出来）。
+// time.RFC3339Nano 的尾零会被裁掉，秒数为整时不追加任何字符，
+// 存量消费方（按 RFC3339 解析）不受影响。
 func normalizeRow(vals []interface{}) []interface{} {
 	out := make([]interface{}, len(vals))
 	for i, v := range vals {
@@ -387,7 +394,7 @@ func normalizeRow(vals []interface{}) []interface{} {
 		case []byte:
 			out[i] = string(t)
 		case time.Time:
-			out[i] = t.Format(time.RFC3339)
+			out[i] = t.Format(time.RFC3339Nano)
 		default:
 			out[i] = v
 		}
