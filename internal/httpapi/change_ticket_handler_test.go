@@ -698,6 +698,33 @@ func (s *changeStub) AutoIncrementSeq(context.Context, string, string, string) (
 	return 1, true, nil
 }
 
+// ExecInsertAndSeq 模拟「同一条连接上读起点 → 执行」：起点固定 0（新会话的 LAST_INSERT_ID），
+// 与真实 MySQL 一致；区间由调用方按受影响行数推。
+func (s *changeStub) ExecInsertAndSeq(ctx context.Context, db, sqlText, schema, table, keyColumn string) (int64, int64, bool, error) {
+	s.got = append(s.got, sqlText)
+	if s.readOnly {
+		return 0, 0, false, adapter.ErrReadOnlyAccount
+	}
+	if s.failOn != "" && strings.Contains(sqlText, s.failOn) {
+		return 0, 0, false, s.execErr
+	}
+	if s.keyCount <= 0 {
+		// 主键不是自增列：照样执行，但不给序列
+		return s.affected, 0, false, nil
+	}
+	return s.affected, 0, true, nil
+}
+
+// InsertSeqBefore / InsertStep：走 ExecInsertAndSeq 的路径不会用到，这里给保守实现。
+func (s *changeStub) InsertSeqBefore(context.Context, string, string, string, string) (int64, bool, error) {
+	if s.keyCount <= 0 {
+		return 0, false, nil
+	}
+	return 0, true, nil
+}
+
+func (s *changeStub) InsertStep(context.Context, string) (int64, error) { return 1, nil }
+
 // LastInsertRange 模拟「执行后的区间」：起点 1，终点 keyCount。
 func (s *changeStub) LastInsertRange(_ context.Context, _, _ string, from int64) (int64, int64, bool, error) {
 	if s.keyCount <= 0 || from <= 0 {

@@ -66,6 +66,30 @@ func ProbeWriteWith(ctx context.Context, p WriteProber) error {
 	return p.ProbeWrite(ctx)
 }
 
+// ExecInsertSequencer 是「执行一条 INSERT，并同时拿到自增区间」的能力。
+//
+// 普通的 ExecChange 只回受影响行数。INSERT 的回滚要删掉这次插进来的行，而主键由数据库生成，
+// 只能「执行前记起点、执行后读终点」——两步必须落在**同一条连接 / 同一个序列位置**上。
+// 而专用连接在 ExecInDatabase 返回时就被关掉了，调用方再另开一条连接去读
+// LAST_INSERT_ID 只会拿到 0（第四轮审查发现的老缺陷：那条路永远读不回主键）。
+// 所以这里把「读起点 → 执行」合成一步，终点由调用方按 rows 推。
+type ExecInsertSequencer interface {
+	// ExecInsertAndSeq 执行 sqlText，返回受影响行数与执行前的自增序列值。
+	// seqOK=false 表示主键不是自增列（或读不到），调用方按「无法生成回滚」处理。
+	ExecInsertAndSeq(ctx context.Context, db, sqlText, schema, table, keyColumn string) (rows int64, seqBefore int64, seqOK bool, err error)
+}
+
+// ExecInsertAndSeq 在目标库下执行一条 INSERT 并返回执行前的自增序列值。
+// adapter 不支持时返回 ok=false，调用方退回普通执行（并把「读不回主键」如实告警）。
+func ExecInsertAndSeq(ctx context.Context, ad Adapter, db, sqlText, schema, table, keyColumn string) (int64, int64, bool, bool, error) {
+	s, ok := ad.(ExecInsertSequencer)
+	if !ok {
+		return 0, 0, false, false, nil
+	}
+	n, seq, seqOK, err := s.ExecInsertAndSeq(ctx, db, sqlText, schema, table, keyColumn)
+	return n, seq, seqOK, true, err
+}
+
 // ExecChange 在数据源的目标库下执行一条变更语句。
 // 不支持的数据源类型返回 ErrWriteUnsupported。
 func ExecChange(ctx context.Context, ad Adapter, db, sql string) (int64, error) {
@@ -256,6 +280,36 @@ func (a *mysqlAdapter) ExecInDatabase(ctx context.Context, db, sqlText string) (
 	return n, nil
 }
 
+// ExecInsertAndSeq 在同一条专用连接上读起点、执行 INSERT、读终点（见 ExecInsertSequencer）。
+//
+// 起点与终点都在这个连接上读：LAST_INSERT_ID 是会话级的，换一条连接就读不到本次插入。
+// 终点不直接返回，调用方按「起点 + 受影响行数 × 步长」推区间——多行插入时
+// LAST_INSERT_ID 只是第一行（见 LastInsertKeys 的说明），拿它当终点会漏掉后面的行。
+func (a *mysqlAdapter) ExecInsertAndSeq(ctx context.Context, db, sqlText, _, _, _ string) (int64, int64, bool, error) {
+	if db == "" {
+		return 0, 0, false, fmt.Errorf("%w: 工单没有填目标库", ErrTargetDatabase)
+	}
+	db2, err := a.dedicatedConn(ctx, db, 0)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("%w: %w", ErrTargetDatabase, err)
+	}
+	defer db2.Close()
+	if err := db2.PingContext(ctx); err != nil {
+		return 0, 0, false, fmt.Errorf("%w: %w", ErrTargetDatabase, err)
+	}
+	// 执行前读一次：让会话把 LAST_INSERT_ID 初始化，执行后读到的才是**第一行**的 id
+	var before int64
+	if err := db2.QueryRowContext(ctx, "SELECT LAST_INSERT_ID()").Scan(&before); err != nil {
+		before = 0
+	}
+	res, err := db2.ExecContext(ctx, sqlText)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("exec: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, before, true, nil
+}
+
 // ExecManyInDatabase 在同一条专用连接上、一个事务里逐条执行语句（见 BatchExecuter）。
 //
 // 与 ExecInDatabase 一样先 USE 目标库并 Ping（连不上归成「没有执行」）。
@@ -322,6 +376,23 @@ func (a *pgAdapter) ExecInDatabase(ctx context.Context, _, sqlText string) (int6
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// ExecInsertAndSeq 读序列起点后执行 INSERT（见 ExecInsertSequencer）。
+//
+// PG 的 nextval 结果不在会话里，所以起点用 pg_sequences（AutoIncrementSeq），
+// 它是全局的、不依赖连接；终点由调用方按受影响行数推。
+func (a *pgAdapter) ExecInsertAndSeq(ctx context.Context, _, sqlText, schema, table, keyColumn string) (int64, int64, bool, error) {
+	seq, ok, err := a.AutoIncrementSeq(ctx, schema, table, keyColumn)
+	if err != nil {
+		return 0, 0, false, nil // 读不到序列不是执行错误
+	}
+	res, xerr := a.db.ExecContext(ctx, sqlText)
+	if xerr != nil {
+		return 0, 0, false, fmt.Errorf("exec: %w", xerr)
+	}
+	n, _ := res.RowsAffected()
+	return n, seq, ok, nil
 }
 
 // ExecManyInDatabase 在一个事务里逐条执行语句（见 BatchExecuter）。

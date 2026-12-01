@@ -54,6 +54,11 @@ type Outcome struct {
 	RollbackWarning string
 	// Err 是执行错误（已翻译成给用户看的中文，含「没有执行」/「结果未定」前缀）。
 	Err error
+
+	// seqBefore / seqRead 是执行 INSERT 时同一条连接 / 同一个序列位置上读到起点（见 insertSeqTarget）。
+	// 只在 ExecuteChange 内部用来推自增区间，不落库、不给调用方看。
+	seqBefore int64
+	seqRead   bool
 }
 
 // Prepare 校验一条变更语句并解释它（给提交时的预览与回滚提示用）。
@@ -256,7 +261,8 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 				return out
 			}
 			hint := "这条 INSERT 的主键不是自增列（无法在执行后推出插入了哪些行），请改成先 SELECT 出主键再按主键插入"
-			if keys, err := readInsertedKeys(ctx, b.SQL, meta, snap, out.Affected); err == nil && len(keys) > 0 {
+			if keys, err := readInsertedKeys(ctx, b.SQL, meta, snap, &out); err == nil && len(keys) > 0 {
+				// keys 为空但 err 为 nil：受影响行数为 0，没有行要删，回滚就是「什么都不做」
 				if snap == nil {
 					snap = &Snapshot{Kind: "sql"}
 				}
@@ -268,8 +274,12 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 					out.RollbackWarning = ""
 					return out
 				}
+			} else if err == nil && out.Affected == 0 && out.RollbackSQL == "" {
+				// 一行都没插进去（WHERE 不成立 / INSERT ... SELECT 零命中）：Reverting 无需删任何行
+				out.RollbackWarning = "本次 INSERT 没有插入任何行，无需回滚"
+				return out
 			} else if err != nil && errors.Is(err, errSeqUnavailable) {
-				hint = "这条 INSERT 影响的行数无法预先确定（INSERT ... SELECT）且主键不是自增列，" +
+				hint = "这条 INSERT 的主键不是自增列（无法在执行后推出插入了哪些行），" +
 					"平台无法确定插入了哪些行，请拆成「先查出主键，再按主键插入」两条工单"
 			}
 			out.RollbackWarning = hint
@@ -281,49 +291,53 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 // errSeqUnavailable 表示读不到自增序列（主键不是自增列，或数据源不支持）。
 var errSeqUnavailable = errors.New("auto increment sequence is not available")
 
-// readInsertedKeys 读回 INSERT 插进来的主键。
+// readInsertedKeys 推回 INSERT 插进来的主键。
 //
-// 两条路径：
-//   - 行数已知（普通 INSERT ... VALUES）：LAST_INSERT_ID 起连续 rows 个；
-//   - 行数未知（INSERT ... SELECT）：执行前记下的自增起点 → 执行后的 LAST_INSERT_ID，
-//     这个区间就是本次插入的 id（区间法，不需要枚举）。
-func readInsertedKeys(ctx context.Context, ad adapter.Adapter, meta *adapter.TableMeta, snap *Snapshot, rows int64) ([]string, error) {
-	if meta == nil || len(meta.Key) != 1 {
+// 主键是自增列时只有一条可靠的路：**执行前在同一会话 / 同一序列位置上记下起点**（out.seqBefore，
+// 由 adapter.ExecInsertSequencer 在执行的同一条连接上读），执行后按受影响行数推区间
+// [起点 + 步长, 起点 + rows × 步长]。三条要点：
+//   - 不能执行完再另开连接读 LAST_INSERT_ID：专用连接已经关掉，新连接读到的是 0（老缺陷）。
+//   - 不能用 LAST_INSERT_ID 当终点：多行插入时它只是**第一行**，后面的行全部漏掉。
+//   - 步长按 auto_increment_increment 算，不能默认 +1（双主部署上会推出一串不存在的主键）。
+//
+// 受影响行数为 0 时没有行要删，回滚是空操作（返回空切片，调用方按「无需回滚」处理）。
+func readInsertedKeys(ctx context.Context, ad adapter.Adapter, meta *adapter.TableMeta, snap *Snapshot, out *Outcome) ([]string, error) {
+	if meta == nil || len(meta.Key) != 1 || !out.seqRead {
 		return nil, errSeqUnavailable
 	}
-	ik, ok := ad.(adapter.InsertKeys)
-	if !ok {
+	rows := out.Affected
+	if rows < 0 {
 		return nil, errSeqUnavailable
 	}
-	if rows >= 0 && snap != nil && snap.SeqFrom == 0 {
-		// 没有执行前的起点：只能退化成「从 LAST_INSERT_ID 起数 rows 个」
-		if rows > 0 {
-			return ik.LastInsertKeys(ctx, meta.Schema, meta.Key[0], int(rows))
+	if rows == 0 {
+		return nil, nil
+	}
+	from := out.seqBefore
+	if from < 0 {
+		return nil, errSeqUnavailable
+	}
+	// 两种方言的「起点」语义不同，要分开处理：
+	//   - MySQL 读的是 LAST_INSERT_ID（本次会话**上一个**插入的 id，新会话是 0），
+	//     所以本次第一行是 起点 + 步长；
+	//   - PostgreSQL 读的是 pg_sequences.last_value，是「已经分配过的最后一个值」，
+	//     本次第一行是 起点 + 步长（last_value 为空时 seqWithIncrement 已返回步长本身）。
+	// 两条都按「第一行 = 起点 + 步长」推，步长必须与库一致（双主部署上不是 1）。
+	inc := int64(1)
+	if s, ok := ad.(adapter.InsertKeys); ok {
+		if step, err := s.InsertStep(ctx, meta.Schema); err == nil && step > 0 {
+			inc = step
 		}
-		return nil, errSeqUnavailable
 	}
-	from := int64(0)
-	if snap != nil {
-		from = snap.SeqFrom
-	}
-	if from == 0 {
-		return nil, errSeqUnavailable
-	}
-	first, last, ok2, err := ik.LastInsertRange(ctx, meta.Schema, meta.Key[0], from)
-	if err != nil {
-		return nil, err
-	}
-	if !ok2 {
-		return nil, errSeqUnavailable
-	}
+	first := from + inc
+	last := first + (rows-1)*inc
 	if snap != nil {
 		snap.SeqFrom, snap.SeqTo = first, last
 	}
-	out := make([]string, 0, last-first+1)
-	for id := first; id <= last; id++ {
-		out = append(out, fmt.Sprint(id))
+	keys := make([]string, 0, rows)
+	for i := int64(0); i < rows; i++ {
+		keys = append(keys, fmt.Sprint(first+i*inc))
 	}
-	return out, nil
+	return keys, nil
 }
 
 // ExecuteRaw 只把语句发到目标库，不做任何回滚推导。
@@ -364,9 +378,54 @@ func (s *Service) executeRaw(ctx context.Context, t Target, b *Backend, sqlText 
 		if b.SQL == nil {
 			return Outcome{Err: fmt.Errorf("%w: 数据源连接未配置", adapter.ErrTargetDatabase)}
 		}
+		// INSERT 要「执行前记自增起点」，必须与执行落在同一个会话 / 序列位置上：
+		// 否则执行完再另开连接读 LAST_INSERT_ID 只能拿到 0（老缺陷）。见 adapter.ExecInsertSequencer。
+		if seq, ok := insertSeqTarget(sqlText, snap); ok {
+			n, before, seqOK, done, err := adapter.ExecInsertAndSeq(execCtx, b.SQL, t.Database, sqlText, seq.schema, seq.table, seq.key)
+			if done {
+				out := finishOutcome(start, n, err, execCtx)
+				if err == nil && seqOK {
+					out.seqBefore, out.seqRead = before, true
+				}
+				return out
+			}
+		}
 		n, err := s.execSQL(execCtx, b.SQL, t, sqlText)
 		return finishOutcome(start, n, err, execCtx)
 	}
+}
+
+// insertSeqTarget 判断这条语句是不是「回滚要靠自增区间」的 INSERT，以及区间该按哪张表读。
+//
+// 只有单列主键的表才有区间可推：复合主键 / 业务主键的插入回滚本来就要按列值删，
+// 走不到这里。表结构从快照里还原（Meta 不落库，见 ExecuteChange 的说明）。
+func insertSeqTarget(sqlText string, snap *Snapshot) (struct{ schema, table, key string }, bool) {
+	var t struct{ schema, table, key string }
+	if snap == nil {
+		return t, false
+	}
+	var meta *adapter.TableMeta
+	if sm := snap.StoredMetaFor(); sm != nil {
+		meta = sm.Restore()
+	} else {
+		meta = snap.MetaFor()
+	}
+	if meta == nil || len(meta.Key) != 1 {
+		return t, false
+	}
+	dialect := DialectGeneric
+	if dialectOfTable(meta) == "mysql" {
+		dialect = DialectMySQL
+	}
+	p, err := parseChangeSQL(sqlText, dialect)
+	if err != nil || p.Action != actInsert || p.Why != "" || p.DDL {
+		return t, false
+	}
+	if !strings.EqualFold(p.Table.Table, meta.Table) {
+		// 语句里的表与快照里的表不是同一张（多表 / 写错表名）：不推区间
+		return t, false
+	}
+	return struct{ schema, table, key string }{meta.Schema, meta.Table, meta.Key[0]}, true
 }
 
 // execSQL 把一段 SQL（前向语句，或整段回滚语句）发到目标库。
