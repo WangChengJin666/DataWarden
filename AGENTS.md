@@ -273,6 +273,19 @@ docs/superpowers/         # plans / specs，内部设计资料
   约束失败时回滚事务整体失败、不留半截）、每表前加一行 `-- 表 x（n 行）` 注释，注释与第一条语句
   连在一起（单独成段的注释会被 `SplitSQLStatements` 丢掉，`注释;` 又会拆出空语句）；某表有行却生成失败则整体为空（不回滚一半），
   不再校验 `len(Tables)==len(Modified)`（重解析后 `Modified` 可能只含带限定符的 SET 列，与快照表数不等）。
+- **时间字面量按「列是否自带时区」分流**（`timeLiteralTZ` / `isZoneTimeType`）：`timestamptz` / `timetz` /
+  含 `with time zone` 的类型**保留偏移**（`'2026-12-01 14:05:52.704264+08:00'`），`timestamp` / `datetime` /
+  `date` **摘掉偏移**（它们存钟面值，带偏移 PG 会按会话时区换算成另一个钟面值）。
+  原因是 pgx 把 `timestamptz` 解码成**本机时区**的钟面值：UTC+8 机器上 `06:05:52+00` 给的是
+  `14:05:52+08:00`，摘掉偏移后写进 timestamptz 会被按**会话时区**解释，回滚后时刻整体偏 8 小时——
+  小数秒还在、数字看着对，数据已经错了，比丢精度更难发现。**不要为了「写法统一」把偏移一律摘掉。**
+  MySQL 的 `TIMESTAMP` 按「不带时区」处理（它不接受输入带偏移，本身也不会平移）。
+  时间字面量只做**文本**改写（`T` 换空格、按需裁 / 留尾巴），**不要走 `time.Parse` → `Format`**，
+  那会二次截断 RFC3339 之外的位数（微秒 / 纳秒）。`adapter.normalizeRow` 必须用 `RFC3339Nano`；
+  `literalFor` 把时间列一律交给 `timeLiteralTZ`，不要在别处另开分支（两条路径的精度迟早走岔）。
+- **回归测试 `TestExecuteChange_PostgresFractionalSecondsIntegration`**（`execute_pg_integration_test.go`）：
+  UPDATE 还原 + DELETE 重插，并刻意经 JSONB 落库读回（模拟执行阶段列类型丢失、只能按值形态识别时间的真实路径）。
+  断言微秒与**时刻**都要一位不差。这条测试在偏移被摘掉时确实失败（got `14:05:52`），别把它改成只断言精度。
 - **无主键表的 UPDATE 回滚要排除 SET 列**：按整行值定位时用被改的列找原值永远找不到（`rowPredicate(exclude)`）；
   单表用 `plan.Columns`，多表用 `TableSnapshot.SetColumns`（随快照落库，另一条请求生成回滚也要它）；全部列都在 SET 里时
   提交即拒（`checkRowLocatable`）；排除后两行谓词相同（无法区分）也拒（`checkRowsDistinct`）；谓词里只剩 `IS NULL`
@@ -349,4 +362,6 @@ docs/superpowers/         # plans / specs，内部设计资料
 6. 没有引入 Redis `KEYS` / `FLUSHALL` / `FLUSHDB`。
 7. 新增逻辑带了测试；Redis 测试 key 带 `dwtest:` 前缀。
 8. 公开函数有中文注释，说明了"为什么"而不只是"做什么"。
-9. 已 `git commit`（一个任务一个），**未 push**。
+9. 触及快照 / 回滚的时间字段时：`timestamptz` 的偏移没被摘掉，小数秒没被 `time.Parse` 二次截断，
+   集成测试在真实 PG 上通过（不是只跑单测）。
+10. 已 `git commit`（一个任务一个）；`push` 仅在用户明确要求时执行。

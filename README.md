@@ -465,7 +465,7 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
 | 执行顺序 | 遇错即停并**自动回滚**：某一条失败则后面的不执行，此前已生效的语句由平台当场逆序回滚，工单落 `rolled_back`，修正后重新提交。自动回滚中途停止（见下文「回滚」）时工单落 `partial_failed`，由 DBA 核实后再次整单回滚 |
 | 允许的语句 | SQL DML：`UPDATE` / `DELETE`（含 MySQL 的 `LIMIT`）/ `INSERT`（含 `INSERT ... SELECT`），以及多表更新 / 多表删除：MySQL 的 `UPDATE t1 JOIN t2 ON ... SET t1.a = ..., t2.b = ...`、`DELETE t1, t2 FROM t1 JOIN t2 ON ...`、`DELETE FROM t1, t2 USING ...`；PostgreSQL 的 `UPDATE t SET ... FROM u WHERE ...`、`DELETE FROM t USING u WHERE ...`（多表语句里 JOIN / FROM / USING 只能是具名表 + `ON` 条件，被改的每张表各拍一份快照、各算一次可回滚上限；PostgreSQL 的 `UPDATE ... FROM` 清单只认逗号分隔的具名表，写 `JOIN ... ON` 会被拒，请改成 `FROM a, b WHERE ...`；多表删除的回滚按书写顺序的**逆序**重插，有外键时请把子表写在父表前面）。`DELETE ... LIMIT n`（仅 MySQL）必须带只按主键列排序的 `ORDER BY`，不支持 `OFFSET`（否则删哪 n 行由数据库或并列取值决定，快照不保证就是被删的那几行）。MongoDB：`insertOne` / `insertMany` / `updateOne` / `updateMany` / `deleteOne` / `deleteMany` / `drop`。Redis：`SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` 等白名单命令（见 `internal/redisq/write.go`）。SQL 结构变更只放开「新增」类：`ALTER TABLE 表 ADD [COLUMN] 列名 类型 [, ADD …]`（含 MySQL 的 `ADD COLUMN (a INT, b INT)` 括号写法）、MySQL 的 `ADD [UNIQUE|FULLTEXT|SPATIAL] INDEX|KEY 索引名 (列…)`（回滚 `DROP INDEX 索引名`）与 `ADD [CONSTRAINT 名] PRIMARY KEY (列…)`（回滚 `DROP PRIMARY KEY`）、PostgreSQL 的 `ADD CONSTRAINT 名 PRIMARY KEY|UNIQUE (列…)`（回滚 `DROP CONSTRAINT 名`）、`CREATE TABLE 表 (列定义 …)`（回滚 `DROP TABLE 表`）、`CREATE [UNIQUE] INDEX 索引名 ON 表 (列…)`（回滚 MySQL `DROP INDEX 索引名 ON 表` / PostgreSQL `DROP INDEX [CONCURRENTLY] 索引名`）。MySQL 的 `ADD CONSTRAINT 名 UNIQUE [KEY|INDEX] [索引名] (列…)` 回滚按**索引名** `DROP INDEX`；同一条 `ALTER TABLE` 里的多个动作回滚按**逆序**（先删索引再删列）；它们的回滚只看语句本身，不读表结构、不取行快照 |
 | 禁止的语句 | **一律是「平台生成不了回滚」的那一类**（提交时就被拒，并说明为什么）：「新增列 / 索引 / 主键 / 唯一约束、建表、建索引」之外的 SQL DDL（删列 / 改列类型 / 改默认值 / 删索引 / 加外键 / CHECK 约束 / 改分区 / `RENAME`、`CREATE VIEW` / `DROP` / `TRUNCATE`，结构无法从语句反推；没写名字的索引 / 主键 / 约束，名字由数据库自动生成、回滚时无法确定删哪个；同一条 `ALTER TABLE` 里重复新增同名列 / 索引 / 约束（MySQL 的列 / 索引 / 约束名不区分大小写，`Idx` 与 `idx` 算重复；PostgreSQL 带引号的名字区分大小写）、索引 / 约束列清单或列定义后面再接别的改动（`ddlScanTail`：列清单后只认选项，`WHERE …` 里可以带括号与函数，但不能再出现 `CHECK` / `EXCLUDE` 等改结构的词）、列级 `REFERENCES` 外键（MySQL 删列会因外键依赖失败）、词中间夹注释（`DR/*x*/OP`）、MySQL 可执行注释 `/*! … */`（数据库会执行、平台当注释）、代码里带分号的多条语句、没闭合的字符串 / 标识符（含在 PostgreSQL 里按 MySQL 规则写的 `'a\'` 反斜杠转义：PostgreSQL 默认不认它，串在那里已经闭合，后面的内容会被当字符串遮掉）；PostgreSQL 的 `ADD PRIMARY KEY` 必须写成 `ADD CONSTRAINT 名 PRIMARY KEY`；带 `IF EXISTS` / `IF NOT EXISTS` 的 `ALTER` / `CREATE TABLE` / `CREATE INDEX`，以及 `CREATE TABLE … LIKE` / `AS SELECT`：目标已存在时前向语句不报错也不生效，回滚却会把原有的表 / 列删掉）、`INSERT ... ON DUPLICATE KEY UPDATE` / `REPLACE INTO`（会删掉 / 改写已存在的行，平台没有这些行的快照）、多表语句里的子查询与 `JOIN ... USING`（改成 `ON`）、没写表名且无法按表结构归属的 `SET` 列、没写明删哪张表的多表 `DELETE`、带 JOIN 的删除里没有主键的表（含只删其中一张）、没带 `ORDER BY`（或不是按主键列排序）的 `DELETE ... LIMIT`、带 `OFFSET` 的 `DELETE ... LIMIT`、没有主键的表上的 `DELETE ... LIMIT`、PostgreSQL `UPDATE ... FROM` 里的多列赋值 `SET (a, b) = (...)`、没有主键且全部列都被改的 `UPDATE`（改完后没有任何列能用来定位原来的行）、没有主键且有两行在未被修改的列上取值完全相同的 `UPDATE`（回滚无法区分它们）、没有主键且某行在未被修改的列上全部为 NULL 的 `UPDATE`（回滚只能按 `IS NULL` 定位，会命中所有这样的行）、PostgreSQL 的 `DELETE ... LIMIT`、带 `RETURNING` 的语句、命中行超过可回滚上限的批量改动（`CHANGE_SNAPSHOT_MAX_ROWS`，默认 50000 行）；MongoDB 的 `aggregate` / `bulkWrite`、空条件的 `updateMany` / `deleteMany`、不带 `_id` 的插入；Redis 的只读命令、`FLUSHALL` / `CONFIG` / `EVAL`、以及 `MSET` / `SETBIT` / `PFADD` 这类「改哪个 key 说不清或还原不了」的命令 |
-| 回滚语句 | **平台自动生成，没有任何人填写**：SQL 按主键（没有主键时按整行所有列值）还原被改动的行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL。`INSERT` 要等执行后才补上：平台在同一条连接 / 同一个序列位置上**先记下自增起点、再执行**，按受影响行数推区间（多行也一网打尽；MySQL 按 `auto_increment_increment` 算步长，PostgreSQL 读 `pg_sequences`），生成 `DELETE … WHERE 主键 IN (…)`；主键不是自增列（UUID / 业务主键）时无法推出插了哪些行，子单会带上 `rollback_warning` 说明。MongoDB 要求文档自带 `_id`。SQL 的回滚是逐行一条语句，执行时在**一个事务**里分批发送：中途失败整体撤回，可以再次回滚。没有自动回滚的子单（无主键 / 命中行超限 / MongoDB 文档无 `_id`）会把原因随子单落库（`rollback_warning`），审批人与 DBA 据此手写回滚 |
+| 回滚语句 | **平台自动生成，没有任何人填写**：SQL 按主键（没有主键时按整行所有列值）还原被改动的行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL。`INSERT` 要等执行后才补上：平台在同一条连接 / 同一个序列位置上**先记下自增起点、再执行**，按受影响行数推区间（多行也一网打尽；MySQL 按 `auto_increment_increment` 算步长，PostgreSQL 读同一条连接上的 `currval`——**不用** `pg_sequences.last_value`，那是全局位置，并发插入会盖住别人的行），生成 `DELETE … WHERE 主键 IN (…)`；主键不是自增列（UUID / 业务主键）时无法推出插了哪些行，子单会带上 `rollback_warning` 说明。MongoDB 要求文档自带 `_id`。SQL 的回滚是逐行一条语句，执行时在**一个事务**里分批发送：中途失败整体撤回，可以再次回滚。没有自动回滚的子单（无主键 / 命中行超限 / MongoDB 文档无 `_id`）会把原因随子单落库（`rollback_warning`），审批人与 DBA 据此手写回滚 |
 | 数据源类型 | MySQL / PostgreSQL / MongoDB / Redis |
 | 谁能提交 | 开发者需对目标库有查询授权；DBA / 超管免授权 |
 | 账号权限 | 复用数据源现有账号，**不新增写账号**。提交时探测：账号只有查询权限则直接拒绝并提示 |
@@ -484,7 +484,9 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
   （快照，`change_ticket_item.snapshot`），再用主键拼出撤销语句。所以：
   `UPDATE` → 按主键写回原值；`DELETE` → 按原值 `INSERT`；`INSERT` → 执行后读回生成的主键再 `DELETE`；
   MongoDB 按 `_id` `replaceOne` / `insertOne` / 重建集合；Redis 按 key 的 `SET` / `HSET` / `RPUSH` 重建 + 恢复 TTL。
-  快照上限 1000 行 / 文档 / 元素——超过就如实告警「无法自动回滚」，不生成半截恢复命令。
+  快照与回滚语句按行存，命中行数上限由 `CHANGE_SNAPSHOT_MAX_ROWS` 决定（默认 50000，
+  多表语句按每张被改表各算一次，见上表）。超过上限的语句**在提交时就被拒绝**，
+  不会生成半截恢复命令。
   快照只在工单留存期间有意义，不是数据备份，也不改变「元数据库不存生产数据副本」的口径。
 - **执行是同步的**：审批请求会等到语句执行结束才返回，审批人当场看到结果。
   执行用独立的 ctx，审批人关掉页面不会中断一条正在跑的 DDL。
@@ -522,6 +524,12 @@ MongoDB 不支持 SQL，查询接口是 `POST /api/v1/query/mongo`，支持两�
   平台生成不了回滚的语句在**提交时**就被拒绝，不会出现「执行了却撤不回来」的工单。
   唯一的例外是 `INSERT`：回滚要等执行后读到自增主键，提交时先空着，执行成功后自动补上
   （`rollback_source` 从 `none` 变成 `auto`）。
+- **时间字段回滚后与执行前完全一致**（小数秒与时刻都不变）：快照里的时间值按**列是否自带时区**写回——
+  `timestamptz` / `timetz` 保留偏移（`'2026-12-01 14:05:52.704264+08:00'`），`timestamp` / `datetime` / `date`
+  摘掉偏移（存的是钟面值）。小数秒不截断（`DATETIME(3)` / `timestamptz(6)` 的精度原样还原）。
+  两个曾经踩过的坑：按 RFC3339（只到秒）写快照会把微秒吞掉；把 `timestamptz` 的偏移摘掉则会让它按会话时区
+  重新解释，回滚后时刻**整体平移**（UTC+8 的机器上偏 8 小时）——数字看着对，数据已经错了。
+  注意这只对**修复后提交的工单**生效：更早落库的存量快照里可能已经存着缺微秒的值，回滚这些工单仍需人工核对。
 - **看不到别人的工单**：工单详情对非申请人、非 dba / superadmin 返回 404，避免泄露工单内容。
 - **语句执行超时 / 被取消**：平台没有拿到目标库的结果，改动可能已经生效（MySQL 的 DDL 会隐式提交）。
   工单记为「结果未定」（状态仍是执行失败，但带 `exec_unknown` 标记），**可以回滚**；整单回滚不会跳过它。
