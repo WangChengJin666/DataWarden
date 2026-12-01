@@ -11,7 +11,7 @@ import (
 // ddlBackend 是一个「连接已配置」的空后端：受支持的 DDL 不会真的用到适配器。
 func ddlBackend() *Backend { return &Backend{SQL: &snapshotStub{}} }
 
-// 受支持的结构变更：新增字段与建表能解析出 plan，并按语句本身生成回滚（不依赖快照）。
+// 受支持的结构变更：新增类 ALTER、建表、建索引能解析出 plan，并按语句本身生成回滚（不依赖快照）。
 func TestParseDDL_Supported(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -24,36 +24,57 @@ func TestParseDDL_Supported(t *testing.T) {
 		table, database string
 		rollback        string
 	}{
-		{"单列", "ALTER TABLE cfg ADD COLUMN c INT", DialectGeneric, actAddColumn, "cfg", []string{"c"},
+		{"单列", "ALTER TABLE cfg ADD COLUMN c INT", DialectGeneric, actAlterTable, "cfg", []string{"c"},
 			"cfg", "", "ALTER TABLE cfg DROP COLUMN c"},
-		{"省略 COLUMN（MySQL）", "ALTER TABLE cfg ADD c INT", DialectMySQL, actAddColumn, "cfg", []string{"c"},
+		{"省略 COLUMN（MySQL）", "ALTER TABLE cfg ADD c INT", DialectMySQL, actAlterTable, "cfg", []string{"c"},
 			"cfg", "", "ALTER TABLE cfg DROP COLUMN c"},
 		{"多列", "ALTER TABLE cfg ADD COLUMN a INT NOT NULL DEFAULT 0 COMMENT 'x,y', ADD COLUMN b DECIMAL(10,2)",
-			DialectMySQL, actAddColumn, "cfg", []string{"a", "b"}, "cfg", "",
-			"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b"},
+			DialectMySQL, actAlterTable, "cfg", []string{"a", "b"}, "cfg", "",
+			"ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a"},
 		{"带库前缀与引号", "ALTER TABLE `shop`.`cfg` ADD COLUMN `order` INT, ADD COLUMN `a``b` INT",
-			DialectMySQL, actAddColumn, "`shop`.`cfg`", []string{"order", "a`b"}, "cfg", "shop",
-			"ALTER TABLE `shop`.`cfg` DROP COLUMN `order`, DROP COLUMN `a``b`"},
+			DialectMySQL, actAlterTable, "`shop`.`cfg`", []string{"order", "a`b"}, "cfg", "shop",
+			"ALTER TABLE `shop`.`cfg` DROP COLUMN `a``b`, DROP COLUMN `order`"},
 		{"PG 双引号与 ONLY", `ALTER TABLE ONLY "shop"."Cfg" ADD COLUMN "Name" text, ADD COLUMN "a""b" int`,
-			DialectGeneric, actAddColumn, `"shop"."Cfg"`, []string{"Name", "a\"b"}, "Cfg", "shop",
-			`ALTER TABLE "shop"."Cfg" DROP COLUMN "Name", DROP COLUMN "a""b"`},
+			DialectGeneric, actAlterTable, `"shop"."Cfg"`, []string{"Name", "a\"b"}, "Cfg", "shop",
+			`ALTER TABLE "shop"."Cfg" DROP COLUMN "a""b", DROP COLUMN "Name"`},
 		{"MySQL 括号写法", "ALTER TABLE cfg ADD COLUMN (a INT, b VARCHAR(10), c DECIMAL(10,2) DEFAULT 1.5)",
-			DialectMySQL, actAddColumn, "cfg", []string{"a", "b", "c"}, "cfg", "",
-			"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b, DROP COLUMN c"},
+			DialectMySQL, actAlterTable, "cfg", []string{"a", "b", "c"}, "cfg", "",
+			"ALTER TABLE cfg DROP COLUMN c, DROP COLUMN b, DROP COLUMN a"},
 		{"类型里的括号与逗号", "ALTER TABLE cfg ADD COLUMN a ENUM('x','y') NOT NULL COMMENT 'a,b', ADD COLUMN b INT AFTER a",
-			DialectMySQL, actAddColumn, "cfg", []string{"a", "b"}, "cfg", "",
-			"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b"},
+			DialectMySQL, actAlterTable, "cfg", []string{"a", "b"}, "cfg", "",
+			"ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a"},
 		{"PG 生成列与外键", `ALTER TABLE cfg ADD COLUMN a int GENERATED ALWAYS AS IDENTITY, ADD COLUMN u int REFERENCES users (id)`,
-			DialectGeneric, actAddColumn, "cfg", []string{"a", "u"}, "cfg", "",
-			"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN u"},
+			DialectGeneric, actAlterTable, "cfg", []string{"a", "u"}, "cfg", "",
+			"ALTER TABLE cfg DROP COLUMN u, DROP COLUMN a"},
 		{"尾注释", "ALTER TABLE cfg ADD COLUMN a INT -- 备注\n, ADD COLUMN b INT -- x",
-			DialectGeneric, actAddColumn, "cfg", []string{"a", "b"}, "cfg", "",
-			"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b"},
+			DialectGeneric, actAlterTable, "cfg", []string{"a", "b"}, "cfg", "",
+			"ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a"},
 		{"MySQL # 注释里的逗号", "ALTER TABLE cfg ADD COLUMN a INT # a,b\n, ADD COLUMN b INT",
-			DialectMySQL, actAddColumn, "cfg", []string{"a", "b"}, "cfg", "",
-			"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b"},
-		{"表名叫 only", "ALTER TABLE only ADD COLUMN c INT", DialectGeneric, actAddColumn, "only", []string{"c"},
+			DialectMySQL, actAlterTable, "cfg", []string{"a", "b"}, "cfg", "",
+			"ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a"},
+		{"表名叫 only", "ALTER TABLE only ADD COLUMN c INT", DialectGeneric, actAlterTable, "only", []string{"c"},
 			"only", "", "ALTER TABLE only DROP COLUMN c"},
+		// 索引 / 主键 / 唯一约束（MySQL）
+		{"MySQL 加索引", "ALTER TABLE cfg ADD INDEX idx_a (a, b)", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX idx_a"},
+		{"MySQL 加唯一索引带选项", "ALTER TABLE `shop`.`cfg` ADD UNIQUE KEY `uk_a` (`a`) USING BTREE", DialectMySQL, actAlterTable, "`shop`.`cfg`", nil,
+			"cfg", "shop", "ALTER TABLE `shop`.`cfg` DROP INDEX `uk_a`"},
+		{"MySQL 全文与前缀索引", "ALTER TABLE cfg ADD FULLTEXT INDEX ft_v (v), ADD SPATIAL INDEX sp (g), ADD KEY k2 (a(10) DESC)", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX k2, DROP INDEX sp, DROP INDEX ft_v"},
+		{"MySQL 加主键", "ALTER TABLE cfg ADD PRIMARY KEY (id) USING BTREE", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP PRIMARY KEY"},
+		{"MySQL 带约束名的主键与唯一", "ALTER TABLE cfg ADD CONSTRAINT pk PRIMARY KEY (id), ADD CONSTRAINT uq UNIQUE (a)", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX uq, DROP PRIMARY KEY"},
+		{"MySQL 列与索引混写：回滚逆序", "ALTER TABLE cfg ADD COLUMN a INT, ADD INDEX idx_a (a), ADD COLUMN b INT, ADD PRIMARY KEY (id)", DialectMySQL, actAlterTable, "cfg", []string{"a", "b"},
+			"cfg", "", "ALTER TABLE cfg DROP PRIMARY KEY, DROP COLUMN b, DROP INDEX idx_a, DROP COLUMN a"},
+		{"MySQL 列名叫 index 加引号", "ALTER TABLE cfg ADD COLUMN `index` INT, ADD INDEX i (`index`)", DialectMySQL, actAlterTable, "cfg", []string{"index"},
+			"cfg", "", "ALTER TABLE cfg DROP INDEX i, DROP COLUMN `index`"},
+		// 索引 / 主键 / 唯一约束（PostgreSQL）
+		{"PG 唯一约束", `ALTER TABLE ONLY public.cfg ADD CONSTRAINT "Uq" UNIQUE (a, b)`, DialectGeneric, actAlterTable, "public.cfg", nil,
+			"cfg", "public", `ALTER TABLE public.cfg DROP CONSTRAINT "Uq"`},
+		{"PG 主键约束与列混写", `ALTER TABLE cfg ADD COLUMN a int, ADD CONSTRAINT pk PRIMARY KEY (id)`, DialectGeneric, actAlterTable, "cfg", []string{"a"},
+			"cfg", "", "ALTER TABLE cfg DROP CONSTRAINT pk, DROP COLUMN a"},
+		// 建表
 		{"建表", "CREATE TABLE cfg (id INT PRIMARY KEY, name VARCHAR(50))", DialectGeneric, actCreateTable, "cfg", nil,
 			"cfg", "", "DROP TABLE cfg"},
 		{"建表：表名加引号后 IF 不当关键字", "CREATE TABLE `if` (id INT)", DialectGeneric, actCreateTable, "`if`", nil,
@@ -62,6 +83,15 @@ func TestParseDDL_Supported(t *testing.T) {
 			DialectGeneric, actCreateTable, `"Shop"."Cfg"`, nil, "Cfg", "Shop", `DROP TABLE "Shop"."Cfg"`},
 		{"建表带注释与引擎", "CREATE TABLE cfg (id INT) ENGINE=InnoDB COMMENT 'a,b'", DialectMySQL, actCreateTable, "cfg", nil,
 			"cfg", "", "DROP TABLE cfg"},
+		// 建索引
+		{"MySQL 建索引", "CREATE INDEX idx_a ON cfg (a DESC, b)", DialectMySQL, actCreateIndex, "cfg", nil,
+			"cfg", "", "DROP INDEX idx_a ON cfg"},
+		{"MySQL 唯一索引带库与引号", "CREATE UNIQUE INDEX `uk` ON `shop`.`cfg` (`a`(10)) ALGORITHM=INPLACE", DialectMySQL, actCreateIndex, "`shop`.`cfg`", nil,
+			"cfg", "shop", "DROP INDEX `uk` ON `shop`.`cfg`"},
+		{"PG 建索引", `CREATE INDEX "Idx" ON public.cfg USING btree (a NULLS LAST, b) WITH (fillfactor = 70) WHERE v IS NOT NULL`, DialectGeneric, actCreateIndex, "public.cfg", nil,
+			"cfg", "public", `DROP INDEX "Idx"`},
+		{"PG 并发建唯一索引", "CREATE UNIQUE INDEX CONCURRENTLY IF_ON_X ON cfg USING gin (j)", DialectGeneric, actCreateIndex, "cfg", nil,
+			"cfg", "", "DROP INDEX CONCURRENTLY IF_ON_X"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -113,36 +143,48 @@ func TestParseDDL_Supported(t *testing.T) {
 func TestParseDDL_Rejected(t *testing.T) {
 	cases := []struct {
 		name, sql, want string
+		dialect         Dialect
 	}{
-		{"删列", "ALTER TABLE cfg DROP COLUMN c", "不支持「DROP」"},
-		{"改列", "ALTER TABLE cfg MODIFY c BIGINT", "不支持「MODIFY」"},
-		{"重命名列", "ALTER TABLE cfg CHANGE c c2 INT", "不支持「CHANGE」"},
-		{"改默认值", "ALTER TABLE cfg ALTER COLUMN c SET DEFAULT 1", "不支持「ALTER」"},
-		{"重命名表", "ALTER TABLE cfg RENAME TO cfg2", "不支持「RENAME」"},
-		{"加索引", "ALTER TABLE cfg ADD INDEX idx (c)", "不支持 ADD INDEX"},
-		{"加主键", "ALTER TABLE cfg ADD PRIMARY KEY (c)", "不支持 ADD PRIMARY"},
-		{"加约束", "ALTER TABLE cfg ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES t (id)", "不支持 ADD CONSTRAINT"},
-		{"加分区", "ALTER TABLE cfg ADD PARTITION (PARTITION p1 VALUES LESS THAN (10))", "不支持 ADD PARTITION"},
-		{"新增与删列混写", "ALTER TABLE cfg ADD COLUMN a INT, DROP COLUMN b", "不支持「DROP」"},
-		{"IF NOT EXISTS", "ALTER TABLE cfg ADD COLUMN IF NOT EXISTS c INT", "IF NOT EXISTS"},
-		{"IF EXISTS", "ALTER TABLE IF EXISTS cfg ADD COLUMN c INT", "IF EXISTS"},
-		{"括号不闭合", "ALTER TABLE cfg ADD COLUMN (a INT, b INT", "括号"},
-		{"缺列名", "ALTER TABLE cfg ADD COLUMN", "缺列名"},
-		{"缺类型", "ALTER TABLE cfg ADD COLUMN c", "缺类型定义"},
-		{"引号不闭合", "ALTER TABLE cfg ADD COLUMN `c INT", "缺列名"},
-		{"ALTER 非 TABLE", "ALTER VIEW cfg AS SELECT 1", "ALTER 只支持 ALTER TABLE"},
-		{"CREATE INDEX", "CREATE INDEX idx ON cfg (c)", "CREATE INDEX"},
-		{"CREATE TABLE IF NOT EXISTS", "CREATE TABLE IF NOT EXISTS cfg (id INT)", "IF NOT EXISTS"},
-		{"CREATE TABLE LIKE", "CREATE TABLE cfg LIKE other", "LIKE"},
-		{"CREATE TABLE AS", "CREATE TABLE cfg AS SELECT * FROM other", "AS SELECT"},
-		{"CREATE TEMP TABLE", "CREATE TEMP TABLE cfg (id INT)", "CREATE TEMP"},
-		{"RENAME TABLE", "RENAME TABLE cfg TO cfg2", "结构变更"},
-		{"DROP INDEX", "DROP INDEX idx ON cfg", "结构变更"},
-		{"CREATE TABLE 缺表名", "CREATE TABLE (id INT)", "表名"},
+		{"删列", "ALTER TABLE cfg DROP COLUMN c", "不支持「DROP」", DialectGeneric},
+		{"改列", "ALTER TABLE cfg MODIFY c BIGINT", "不支持「MODIFY」", DialectGeneric},
+		{"重命名列", "ALTER TABLE cfg CHANGE c c2 INT", "不支持「CHANGE」", DialectGeneric},
+		{"改默认值", "ALTER TABLE cfg ALTER COLUMN c SET DEFAULT 1", "不支持「ALTER」", DialectGeneric},
+		{"重命名表", "ALTER TABLE cfg RENAME TO cfg2", "不支持「RENAME」", DialectGeneric},
+		{"删索引", "ALTER TABLE cfg DROP INDEX idx", "不支持「DROP」", DialectGeneric},
+		{"加外键", "ALTER TABLE cfg ADD FOREIGN KEY (a) REFERENCES t (id)", "不支持 ADD FOREIGN", DialectGeneric},
+		{"加 CHECK", "ALTER TABLE cfg ADD CONSTRAINT ck CHECK (a > 0)", "不支持 ADD CONSTRAINT ck CHECK", DialectGeneric},
+		{"加分区", "ALTER TABLE cfg ADD PARTITION (PARTITION p1 VALUES LESS THAN (10))", "不支持 ADD PARTITION", DialectGeneric},
+		{"无名索引：MySQL 自动取名", "ALTER TABLE cfg ADD INDEX (a)", "显式写索引名", DialectMySQL},
+		{"无名唯一索引", "ALTER TABLE cfg ADD UNIQUE (a)", "显式写索引名", DialectMySQL},
+		{"无名主键（PG 约束名自动生成）", "ALTER TABLE cfg ADD PRIMARY KEY (id)", "ADD CONSTRAINT 约束名 PRIMARY KEY", DialectGeneric},
+		{"PG 不支持 ADD INDEX", "ALTER TABLE cfg ADD INDEX idx (a)", "PostgreSQL 的 ALTER TABLE 不支持 ADD INDEX", DialectGeneric},
+		{"PG 不支持 ADD UNIQUE KEY", "ALTER TABLE cfg ADD UNIQUE KEY uk (a)", "不支持 ADD UNIQUE", DialectGeneric},
+		{"无名约束", "ALTER TABLE cfg ADD CONSTRAINT UNIQUE (a)", "缺约束名", DialectGeneric},
+		{"MySQL 不支持 CONCURRENTLY 建索引", "CREATE INDEX CONCURRENTLY i ON cfg (a)", "MySQL 不支持", DialectMySQL},
+		{"新增与删列混写", "ALTER TABLE cfg ADD COLUMN a INT, DROP COLUMN b", "不支持「DROP」", DialectGeneric},
+		{"IF NOT EXISTS 列", "ALTER TABLE cfg ADD COLUMN IF NOT EXISTS c INT", "IF NOT EXISTS", DialectGeneric},
+		{"IF EXISTS 表", "ALTER TABLE IF EXISTS cfg ADD COLUMN c INT", "IF EXISTS", DialectGeneric},
+		{"IF NOT EXISTS 索引", "CREATE INDEX IF NOT EXISTS i ON cfg (a)", "IF NOT EXISTS", DialectGeneric},
+		{"无名建索引", "CREATE INDEX ON cfg (a)", "显式写索引名", DialectGeneric},
+		{"建索引缺列清单", "CREATE INDEX i ON cfg", "缺列清单", DialectGeneric},
+		{"括号不闭合", "ALTER TABLE cfg ADD COLUMN (a INT, b INT", "括号", DialectGeneric},
+		{"缺列名", "ALTER TABLE cfg ADD COLUMN", "缺列名", DialectGeneric},
+		{"缺类型", "ALTER TABLE cfg ADD COLUMN c", "缺类型定义", DialectGeneric},
+		{"引号不闭合", "ALTER TABLE cfg ADD COLUMN `c INT", "缺列名", DialectGeneric},
+		{"ALTER 非 TABLE", "ALTER VIEW cfg AS SELECT 1", "ALTER 只支持 ALTER TABLE", DialectGeneric},
+		{"ALTER INDEX", "ALTER INDEX idx RENAME TO idx2", "ALTER 只支持 ALTER TABLE", DialectGeneric},
+		{"CREATE VIEW", "CREATE VIEW v AS SELECT 1", "不支持 CREATE VIEW", DialectGeneric},
+		{"CREATE TABLE IF NOT EXISTS", "CREATE TABLE IF NOT EXISTS cfg (id INT)", "IF NOT EXISTS", DialectGeneric},
+		{"CREATE TABLE LIKE", "CREATE TABLE cfg LIKE other", "LIKE", DialectGeneric},
+		{"CREATE TABLE AS", "CREATE TABLE cfg AS SELECT * FROM other", "AS SELECT", DialectGeneric},
+		{"CREATE TEMP TABLE", "CREATE TEMP TABLE cfg (id INT)", "CREATE TEMP", DialectGeneric},
+		{"RENAME TABLE", "RENAME TABLE cfg TO cfg2", "结构变更", DialectGeneric},
+		{"DROP INDEX", "DROP INDEX idx ON cfg", "结构变更", DialectGeneric},
+		{"CREATE TABLE 缺表名", "CREATE TABLE (id INT)", "表名", DialectGeneric},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			p, err := parseChangeSQL(c.sql, DialectGeneric)
+			p, err := parseChangeSQL(c.sql, c.dialect)
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
@@ -155,16 +197,20 @@ func TestParseDDL_Rejected(t *testing.T) {
 			if got := BuildSQLRollback(p, &Snapshot{}); got != "" {
 				t.Fatalf("must not generate rollback, got %q", got)
 			}
-			snap := (&Service{}).SnapshotSQL(nil, nil, "shop", c.sql, DialectGeneric)
+			snap := (&Service{}).SnapshotSQL(nil, nil, "shop", c.sql, c.dialect)
 			if snap.Warning == "" {
 				t.Fatal("SnapshotSQL must carry a warning")
 			}
-			_, gen := (&Service{}).SnapshotChange(context.Background(), Target{}, ddlBackend(), c.sql)
+			typ := model.TypePostgreSQL
+			if c.dialect == DialectMySQL {
+				typ = model.TypeMySQL
+			}
+			_, gen := (&Service{}).SnapshotChange(context.Background(), Target{Type: typ}, ddlBackend(), c.sql)
 			if gen != "" {
 				t.Fatalf("SnapshotChange must not generate rollback, got %q", gen)
 			}
 			// Prepare 只给告警、不报错：解析不了不等于不能执行
-			_, warn, perr := Prepare(model.TypePostgreSQL, c.sql)
+			_, warn, perr := Prepare(typ, c.sql)
 			if perr != nil || warn == "" {
 				t.Fatalf("Prepare = (%q, %v), want warning", warn, perr)
 			}

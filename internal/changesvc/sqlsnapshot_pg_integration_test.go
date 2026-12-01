@@ -156,8 +156,8 @@ func TestSnapshotSQL_PostgresJoinIntegration(t *testing.T) {
 	}
 }
 
-// PostgreSQL 结构变更端到端：CREATE TABLE 与 ALTER TABLE ADD COLUMN 的回滚语句
-// （DROP TABLE / DROP COLUMN a, DROP COLUMN b）在真库上确实能撤回，且不动执行前就存在的列。
+// PostgreSQL 结构变更端到端：CREATE TABLE 与 ALTER TABLE ADD COLUMN / ADD CONSTRAINT UNIQUE、CREATE INDEX 的回滚语句
+// （DROP TABLE / DROP COLUMN b, DROP COLUMN a、DROP INDEX、DROP CONSTRAINT）在真库上确实能撤回，且不动执行前就存在的列。
 func TestSnapshotSQL_PostgresDDLRollbackIntegration(t *testing.T) {
 	ad := pgAdapterFromEnv(t)
 	defer ad.Close()
@@ -206,13 +206,13 @@ func TestSnapshotSQL_PostgresDDLRollbackIntegration(t *testing.T) {
 		t.Fatalf("table still exists after rollback: columns=%q", got)
 	}
 
-	// 2. ALTER TABLE ADD COLUMN（多列、带 DEFAULT 与引号列名）→ DROP COLUMN a, DROP COLUMN "Name"
+	// 2. ALTER TABLE ADD COLUMN（多列、带 DEFAULT 与引号列名）→ DROP COLUMN "Name", DROP COLUMN a
 	exec(create)
 	exec("INSERT INTO dw_ddl_t VALUES (1, 'x')")
 	alter := `ALTER TABLE ONLY dw_ddl_t ADD COLUMN a int NOT NULL DEFAULT 0, ADD COLUMN "Name" text`
 	pA := mustParseD(t, alter, DialectGeneric)
 	snap, rb = svc.SnapshotChange(ctx, pg, &Backend{SQL: ad}, alter)
-	want := `ALTER TABLE dw_ddl_t DROP COLUMN a, DROP COLUMN "Name"`
+	want := `ALTER TABLE dw_ddl_t DROP COLUMN "Name", DROP COLUMN a`
 	if snap.Warning != "" || rb != want {
 		t.Fatalf("alter: warning=%q rollback=%q", snap.Warning, rb)
 	}
@@ -227,5 +227,48 @@ func TestSnapshotSQL_PostgresDDLRollbackIntegration(t *testing.T) {
 	res, err := ad.Query(ctx, "SELECT v FROM dw_ddl_t WHERE id = 1", 1)
 	if err != nil || len(res.Rows) != 1 || fmt.Sprint(res.Rows[0][0]) != "x" {
 		t.Fatalf("existing row must survive: %v %+v", err, res)
+	}
+
+	// indexes 返回表上的索引名（逗号拼接）
+	indexes := func(table string) string {
+		t.Helper()
+		res, err := ad.Query(ctx, "SELECT indexname FROM pg_indexes WHERE tablename = '"+table+"' ORDER BY indexname", 100)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		parts := make([]string, 0, len(res.Rows))
+		for _, r := range res.Rows {
+			parts = append(parts, fmt.Sprint(r[0]))
+		}
+		return strings.Join(parts, ",")
+	}
+	// 3. CREATE INDEX → DROP INDEX；执行前就有的主键索引不动
+	createIdx := `CREATE INDEX "Idx_V" ON dw_ddl_t USING btree (lower(v)) WHERE v IS NOT NULL`
+	snap, rb = svc.SnapshotChange(ctx, pg, &Backend{SQL: ad}, createIdx)
+	if snap.Warning != "" || rb != `DROP INDEX "Idx_V"` {
+		t.Fatalf("create index: warning=%q rollback=%q", snap.Warning, rb)
+	}
+	exec(createIdx)
+	if got := indexes(tbl); got != "Idx_V,dw_ddl_t_pkey" {
+		t.Fatalf("after create index: indexes=%q", got)
+	}
+	exec(rb)
+	if got := indexes(tbl); got != "dw_ddl_t_pkey" {
+		t.Fatalf("after rollback: indexes=%q", got)
+	}
+
+	// 4. ALTER TABLE ADD CONSTRAINT uq UNIQUE (…) → DROP CONSTRAINT uq
+	alterUq := `ALTER TABLE dw_ddl_t ADD CONSTRAINT dw_uq UNIQUE (v)`
+	snap, rb = svc.SnapshotChange(ctx, pg, &Backend{SQL: ad}, alterUq)
+	if snap.Warning != "" || rb != "ALTER TABLE dw_ddl_t DROP CONSTRAINT dw_uq" {
+		t.Fatalf("add constraint: warning=%q rollback=%q", snap.Warning, rb)
+	}
+	exec(alterUq)
+	if got := indexes(tbl); got != "dw_ddl_t_pkey,dw_uq" {
+		t.Fatalf("after add constraint: indexes=%q", got)
+	}
+	exec(rb)
+	if got := indexes(tbl); got != "dw_ddl_t_pkey" {
+		t.Fatalf("after rollback: indexes=%q", got)
 	}
 }

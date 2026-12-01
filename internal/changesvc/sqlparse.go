@@ -35,8 +35,9 @@ import (
 // 多表语句的共同约束：JOIN / FROM / USING 里不能有子查询，JOIN 用 ON 而不是 USING
 // （快照按原文重放 JOIN，USING 需要自己拼等值条件）；见 collectTables 与 parsePGRefList。
 //
-// 结构变更里只有两种能推导出回滚的形态（sqlddl.go）：ALTER TABLE 新增字段（回滚 DROP COLUMN）、
-// CREATE TABLE 建表（回滚 DROP TABLE）。其余 DDL 的任何逆向猜测（改列类型、删约束）都可能毁数据，
+// 结构变更里只有「新增」类形态能推导出回滚（sqlddl.go）：ALTER TABLE 加列（DROP COLUMN）、加索引 / 主键 /
+// 唯一约束（DROP INDEX / PRIMARY KEY / CONSTRAINT）、CREATE TABLE 建表（DROP TABLE）、
+// CREATE INDEX 建索引（DROP INDEX）。其余 DDL 的任何逆向猜测（改列类型、删约束）都可能毁数据，
 // 一律不做自动回滚，在提交时被拒绝（见 SnapshotSQL）。
 //
 // sqlparser 不认 `ALTER TABLE ... ADD COLUMN c INT`，ALTER / CREATE 都由 sqlddl.go 自写解析。
@@ -48,10 +49,13 @@ const (
 	actUpdate rowAction = "update"
 	actDelete rowAction = "delete"
 	actInsert rowAction = "insert"
-	// actAddColumn：ALTER TABLE ADD COLUMN，回滚是 DROP COLUMN 新增的列（不需要行快照）。
-	actAddColumn rowAction = "add_column"
+	// actAlterTable：ALTER TABLE 的新增类动作（加列 / 加索引 / 加主键 / 加约束），
+	// 回滚按动作逆序 DROP（不需要行快照）。
+	actAlterTable rowAction = "alter_table"
 	// actCreateTable：CREATE TABLE，回滚是 DROP TABLE（不需要行快照）。
 	actCreateTable rowAction = "create_table"
+	// actCreateIndex：CREATE [UNIQUE] INDEX，回滚按方言 DROP INDEX（不需要行快照）。
+	actCreateIndex rowAction = "create_index"
 )
 
 // DialectOfType 由数据源类型推出语句方言。
@@ -109,16 +113,19 @@ type plan struct {
 	// DeletedRows 非 nil 表示 DELETE ... LIMIT n 的 n：回滚只需要还原这次删掉的那 n 行。
 	// 不截取的话，整表快照可能超上限，工单就回滚不了。
 	DeletedRows *int
-	// DDL 表示这是**不支持**的结构变更（回滚推导不了）。受支持的 ALTER ADD COLUMN /
-	// CREATE TABLE 不设它，而是用 Action = actAddColumn / actCreateTable 表示。
+	// DDL 表示这是**不支持**的结构变更（回滚推导不了）。受支持的 ALTER / CREATE TABLE /
+	// CREATE INDEX 不设它，而是用 Action = actAlterTable / actCreateTable / actCreateIndex 表示。
 	DDL bool
 	// Why 说明为什么不能自动生成回滚（DDL / 语句本身不允许的形态）。
 	Why string
 
 	// RawName 是 DDL 目标表的原文（带库前缀、带引号），直接拼进回滚语句。
 	RawName string
-	// AddedColumns 是 ALTER TABLE ADD 新增的列（raw 带引号，直接拼进 DROP COLUMN）。
-	AddedColumns []string
+	// AlterActions 是 ALTER TABLE 的新增类动作，按书写顺序（回滚逆序，见 sqlddl.go）。
+	AlterActions []ddlAction
+	// IndexName / IndexConcurrent 是 CREATE INDEX 的索引名原文与是否 CONCURRENTLY（决定回滚形态）。
+	IndexName       string
+	IndexConcurrent bool
 
 	// Joined 表示多表语句（JOIN 更新 / 多表删除 / UPDATE ... FROM、DELETE ... USING）。
 	// 它涉及的每张表都在 Tables 里，被改动的在 Modified 里。
@@ -226,7 +233,7 @@ func parseChangeSQLStripped(sql string, d Dialect, stripped bool) (*plan, error)
 		// 所以这类语句在提交时就被拒绝，而不是留一张撤不回来的工单。
 		p.DDL = true
 		p.Why = "这类结构变更无法由平台生成可执行的回滚语句，不能提交为变更工单" +
-			"（结构变更只支持 ALTER TABLE 新增字段 ADD COLUMN 与 CREATE TABLE 建表）；" +
+			"（结构变更只支持 ALTER TABLE 新增列 / 索引 / 主键 / 唯一约束、CREATE TABLE 建表与 CREATE INDEX 建索引）；" +
 			"其余请让 DBA 在目标库上执行并留存变更脚本"
 	default:
 		p.DDL = true

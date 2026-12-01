@@ -297,9 +297,9 @@ func TestSnapshotSQL_DDLIsNotSubmittable(t *testing.T) {
 	cases := []struct{ sql, want string }{
 		{"ALTER TABLE cfg DROP COLUMN c", "不支持「DROP」"},
 		{"ALTER TABLE cfg MODIFY c BIGINT", "不支持「MODIFY」"},
-		{"ALTER TABLE cfg ADD INDEX idx (c)", "不支持 ADD INDEX"},
+		{"ALTER TABLE cfg ADD FOREIGN KEY (c) REFERENCES t (id)", "不支持 ADD FOREIGN"},
 		{"ALTER TABLE cfg ADD COLUMN IF NOT EXISTS c INT", "IF NOT EXISTS"},
-		{"CREATE INDEX idx ON cfg (c)", "CREATE INDEX"},
+		{"CREATE INDEX IF NOT EXISTS idx ON cfg (c)", "IF NOT EXISTS"},
 		{"CREATE TABLE IF NOT EXISTS cfg (id INT)", "IF NOT EXISTS"},
 		{"CREATE TABLE cfg LIKE other", "LIKE"},
 		{"RENAME TABLE cfg TO cfg2", "结构变更"},

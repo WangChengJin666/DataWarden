@@ -43,8 +43,8 @@ func (e *MultiStatementError) Error() string {
 // DROP SCHEMA / TRUNCATE 一旦执行，行级快照再全也补不回来（表已经没了），
 // 「可回滚」对它们就是空话。
 //
-// 结构变更里只有 ALTER TABLE ADD COLUMN 与 CREATE TABLE 能提交（回滚分别是
-// DROP COLUMN / DROP TABLE，见 sqlddl.go）；其余结构变更（改列类型、建索引等）
+// 结构变更里只有「新增」类能提交（ALTER TABLE 加列 / 索引 / 主键 / 唯一约束、CREATE TABLE、
+// CREATE INDEX，回滚是对应的 DROP，见 sqlddl.go）；其余结构变更（改列类型、加外键等）
 // 平台生成不了撤销语句，在提交阶段另有一道闸——见 SnapshotSQL 对 DDL 的处理。
 var forwardDenied = []string{"DROP TABLE", "DROP DATABASE", "DROP SCHEMA", "TRUNCATE"}
 

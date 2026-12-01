@@ -210,8 +210,8 @@ type sqlSnapshotter interface {
 
 // SnapshotSQL 采集一条 SQL 变更的执行前快照。
 //
-// 受支持的结构变更（ALTER TABLE ADD COLUMN / CREATE TABLE）不需要行快照：回滚只看语句本身
-// （DROP COLUMN 新增的列 / DROP TABLE 新建的表），这里直接返回一个空快照。
+// 受支持的结构变更（ALTER TABLE 加列 / 索引 / 主键 / 约束、CREATE TABLE、CREATE INDEX）不需要行快照：
+// 回滚只看语句本身（DROP COLUMN / INDEX / CONSTRAINT、DROP TABLE、DROP INDEX），这里直接返回一个空快照。
 // 其余结构变更（DDL）生成不了回滚——数据库不提供「这条 ALTER 之前长什么样」的机器可读快照
 // （列类型、约束、索引、默认值都在里面），猜出来的撤销语句可能毁数据，比没有更糟。
 // DML 一律要能回滚：没有主键时退化成「整行全部列值」定位（见 locator）。
@@ -223,7 +223,7 @@ func (s *Service) SnapshotSQL(ctx context.Context, ad adapter.Adapter, db, sqlTe
 	if err != nil {
 		return &Snapshot{Kind: "sql", Warning: err.Error()}
 	}
-	if p.Action == actAddColumn || p.Action == actCreateTable {
+	if isSupportedDDL(p) {
 		return &Snapshot{Kind: "ddl"}
 	}
 	if p.DDL {
@@ -873,20 +873,30 @@ func trimFloat(f float64) string {
 //   - update：UPDATE 表 SET 全部列 = 原值 WHERE 主键 = 原值
 //   - delete：INSERT INTO 表 (全部列) VALUES (原值)
 //   - insert：DELETE FROM 表 WHERE 主键 IN (读回的主键)
-//   - add_column：ALTER TABLE 表 DROP COLUMN a, DROP COLUMN b（不依赖快照，一条语句两个方言都认）
+//   - alter_table：ALTER TABLE 表 DROP COLUMN a, DROP INDEX i, …（按动作**逆序**，不依赖快照）
 //   - create_table：DROP TABLE 表（不依赖快照）
+//   - create_index：DROP INDEX 名 ON 表（MySQL）/ DROP INDEX [CONCURRENTLY] 名（PostgreSQL）
 //   - 多表语句：每张被改表各一组上述语句；多表删除按删除书写顺序的**逆序**重插
 //     （见 buildJoinedRollback）——有外键时请把子表写在父表前面，回滚时父表先插回。
 func BuildSQLRollback(p *plan, snap *Snapshot) string {
-	if p.Action == actAddColumn {
-		drops := make([]string, 0, len(p.AddedColumns))
-		for _, col := range p.AddedColumns {
-			drops = append(drops, "DROP COLUMN "+col)
+	if p.Action == actAlterTable {
+		clauses := make([]string, 0, len(p.AlterActions))
+		for i := len(p.AlterActions) - 1; i >= 0; i-- {
+			clauses = append(clauses, p.AlterActions[i].dropClause())
 		}
-		return "ALTER TABLE " + p.RawName + " " + strings.Join(drops, ", ")
+		return "ALTER TABLE " + p.RawName + " " + strings.Join(clauses, ", ")
 	}
 	if p.Action == actCreateTable {
 		return "DROP TABLE " + p.RawName
+	}
+	if p.Action == actCreateIndex {
+		if p.Dialect == DialectMySQL {
+			return "DROP INDEX " + p.IndexName + " ON " + p.RawName
+		}
+		if p.IndexConcurrent {
+			return "DROP INDEX CONCURRENTLY " + p.IndexName
+		}
+		return "DROP INDEX " + p.IndexName
 	}
 	if snap == nil {
 		return ""

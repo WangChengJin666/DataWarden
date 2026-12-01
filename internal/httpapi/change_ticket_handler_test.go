@@ -897,8 +897,8 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		// 结构变更只放开「新增字段」与「建表」：其余 DDL 生成不了回滚，提交时就拒
 		{"ALTER 删列不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a DROP COLUMN b"}`, http.StatusBadRequest, "不支持「DROP」"},
 		{"CREATE TABLE IF NOT EXISTS 不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE TABLE IF NOT EXISTS b (id INT)"}`, http.StatusBadRequest, "IF NOT EXISTS"},
-		{"CREATE INDEX 不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX i ON a (x)"}`, http.StatusBadRequest, "CREATE INDEX"},
-		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD INDEX i (x)"}]}`, http.StatusBadRequest, "第 2 条"},
+		{"CREATE INDEX 无名不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX ON a (x)"}`, http.StatusBadRequest, "显式写索引名"},
+		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD FOREIGN KEY (x) REFERENCES t (id)"}]}`, http.StatusBadRequest, "第 2 条"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1211,7 +1211,7 @@ func TestChangeTicket_DDL_AddColumnAndCreateTable(t *testing.T) {
 		t.Fatalf("status = %d, body = %v", code, resp)
 	}
 	id := int64(resp["id"].(float64))
-	want := []string{"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b", "DROP TABLE cfg_log"}
+	want := []string{"ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a", "DROP TABLE cfg_log"}
 	for seq, w := range want {
 		it := itemOf(t, f.tickets, id, seq+1)
 		if it.RollbackSource != model.RollbackAuto || it.RollbackSQL != w || it.RollbackWarning != "" {
@@ -1236,7 +1236,7 @@ func TestChangeTicket_DDL_AddColumnAndCreateTable(t *testing.T) {
 		"ALTER TABLE cfg ADD COLUMN a INT NOT NULL DEFAULT 0 COMMENT 'x,y', ADD COLUMN b VARCHAR(20)",
 		"CREATE TABLE cfg_log (id BIGINT PRIMARY KEY, v TEXT)",
 		"DROP TABLE cfg_log",
-		"ALTER TABLE cfg DROP COLUMN a, DROP COLUMN b",
+		"ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a",
 	}
 	if len(f.stub.got) != len(executed) {
 		t.Fatalf("executed = %v", f.stub.got)
