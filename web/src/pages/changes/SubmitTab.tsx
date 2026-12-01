@@ -110,7 +110,9 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
         statements: stmts.map((s) => ({ sql_text: s })),
       })
       message.success(
-        stmts.length > 1 ? `工单已提交（${stmts.length} 条语句将按顺序执行），等待 DBA 审批` : '工单已提交，等待 DBA 审批',
+        stmts.length > 1
+          ? `工单已提交（${stmts.length} 条语句将按顺序执行），等待 DBA 审批，可在「我的工单」查看`
+          : '工单已提交，等待 DBA 审批，可在「我的工单」查看',
       )
       form.resetFields()
       setDbOptions([])

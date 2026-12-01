@@ -3,6 +3,7 @@ import { Layout, Menu, Dropdown, Avatar, Space, Tag, Typography } from 'antd'
 import type { MenuProps } from 'antd'
 import {
   DatabaseOutlined,
+  FileDoneOutlined,
   FileProtectOutlined,
   FormOutlined,
   KeyOutlined,
@@ -34,8 +35,9 @@ const roleLabels: Record<string, { label: string; color: string }> = {
 const groupOfPath: Record<string, string> = {
   '/query': 'group:query',
   '/apply': 'group:query',
-  '/changes': 'group:changes',
-  '/review': 'group:changes',
+  '/changes/new': 'group:changes',
+  '/changes/mine': 'group:changes',
+  '/changes/review': 'group:changes',
   '/datasources': 'group:security',
   '/grants': 'group:security',
   '/users': 'group:system',
@@ -77,11 +79,22 @@ export default function AppLayout() {
         icon: <FormOutlined />,
         label: '数据变更',
         children: [
-          // 数据变更对所有角色开放：开发者在这里提工单、看自己工单的执行结果；
-          // 审批入口同页展示，只对 DBA / 超管显示。
-          { key: '/changes', icon: <FormOutlined />, label: <Link to="/changes">变更工单</Link> },
+          // 提交工单与我的工单拆成两个二级菜单：提交是一次性动作，
+          // 我的工单是常看的列表，混在一个页面的 tab 里每次都要多切一次。
+          { key: '/changes/new', icon: <FormOutlined />, label: <Link to="/changes/new">提交工单</Link> },
+          {
+            key: '/changes/mine',
+            icon: <FileDoneOutlined />,
+            label: <Link to="/changes/mine">我的工单</Link>,
+          },
           ...(isDBA
-            ? [{ key: '/review', icon: <AuditOutlined />, label: <Link to="/review">授权审批</Link> }]
+            ? [
+                {
+                  key: '/changes/review',
+                  icon: <AuditOutlined />,
+                  label: <Link to="/changes/review">工单审批</Link>,
+                },
+              ]
             : []),
         ],
       },

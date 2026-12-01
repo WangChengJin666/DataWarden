@@ -1,0 +1,239 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { message } from 'antd'
+import {
+  approveChangeTicket,
+  cancelChangeTicket,
+  executeChangeTicket,
+  getCurrentUser,
+  listChangeTickets,
+  listMyChangeTickets,
+  recoverChangeItem,
+  rejectChangeTicket,
+  rollbackChangeTicket,
+  skipItemRollback,
+} from '@/api/client'
+import type { ChangeTicket, ChangeTicketItem } from '@/api/types'
+import { isNoResponse, noResponseWarning, recoveredMessage, showRunResult } from './shared'
+
+/**
+ * 工单列表的数据与操作。三个页面（提交 / 我的工单 / 工单审批）共用：
+ *
+ * - 列表：`mine` 恒拉（提交成功后要能立刻在「我的工单」看到），`all` 只在 withAll 且是 DBA 时拉。
+ * - 操作：审批 / 执行 / 继续执行 / 回滚 / 撤销 / 重置子单 / 无需回滚，执行完统一 `load()` 刷新。
+ * - 弹窗状态（详情、审批、回滚、无需回滚）也放在这里，避免每个页面各写一套 setState。
+ *
+ * 拉列表时顺手把打开着的详情用新数据替换：操作之后详情里的状态、执行明细
+ * 与按钮不能还是打开时的快照。
+ */
+export function useTickets(opts: { withAll?: boolean } = {}) {
+  const { withAll = false } = opts
+  const me = getCurrentUser()
+  const isDBA = ['dba', 'superadmin'].includes(me?.role ?? '')
+
+  const [mine, setMine] = useState<ChangeTicket[]>([])
+  const [all, setAll] = useState<ChangeTicket[]>([])
+  const [allStatus, setAllStatus] = useState<string>('pending')
+  const [loading, setLoading] = useState(false)
+
+  const [detail, setDetail] = useState<ChangeTicket | null>(null)
+  const [review, setReview] = useState<{ ticket: ChangeTicket; action: 'approve' | 'reject' } | null>(null)
+  const [comment, setComment] = useState('')
+  const [rollbackTarget, setRollbackTarget] = useState<ChangeTicket | null>(null)
+  // 「无需回滚」的确认弹窗：目标工单 + 目标子单 + 必填的核实说明
+  const [skipTarget, setSkipTarget] = useState<{ ticket: ChangeTicket; item: ChangeTicketItem } | null>(null)
+  const [skipNote, setSkipNote] = useState('')
+  const [skipError, setSkipError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  // 列表请求的序号：切换筛选后先发的请求可能后到，过期响应直接丢弃
+  const loadSeq = useRef(0)
+  const load = useCallback(async () => {
+    const seq = ++loadSeq.current
+    setLoading(true)
+    try {
+      const [m, a] = await Promise.all([
+        listMyChangeTickets(),
+        withAll && isDBA ? listChangeTickets(allStatus) : Promise.resolve([] as ChangeTicket[]),
+      ])
+      if (seq !== loadSeq.current) return
+      setMine(m)
+      setAll(a)
+      // 开着详情时用新数据替换：内容没变就保留原对象，避免表格白重渲染。
+      setDetail((cur) => {
+        if (!cur) return cur
+        const row = a.find((t) => t.id === cur.id) ?? m.find((t) => t.id === cur.id)
+        return !row || JSON.stringify(row) === JSON.stringify(cur) ? cur : row
+      })
+    } catch (e) {
+      if (seq === loadSeq.current) message.error((e as Error).message)
+    } finally {
+      if (seq === loadSeq.current) setLoading(false)
+    }
+  }, [isDBA, allStatus, withAll])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  /** 执行类请求的公共收尾：成功弹结果表，失败区分「没响应」与「被拒绝」。 */
+  const runAction = async (
+    label: string,
+    call: () => Promise<void>,
+    extra: { closeOnError?: () => void; noResponseLabel?: string } = {},
+  ) => {
+    setBusy(true)
+    try {
+      await call()
+    } catch (e) {
+      if (isNoResponse(e)) {
+        // 后端用的是独立 ctx，浏览器超时 / 断网时语句仍会继续执行。
+        // 关掉弹窗：留着「确定」按钮会让人再点一次（对不幂等的回滚会改坏数据）
+        extra.closeOnError?.()
+        noResponseWarning(extra.noResponseLabel ?? label)
+      } else {
+        message.error((e as Error).message)
+      }
+      void load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const doReview = async () => {
+    if (!review) return
+    if (review.action === 'reject' && !comment.trim()) return
+    const { ticket, action } = review
+    const count = Math.max(1, ticket.items.length)
+    await runAction(
+      action === 'approve' ? '通过并执行' : '驳回',
+      async () => {
+        if (action === 'reject') {
+          await rejectChangeTicket(ticket.id, comment)
+          message.success('已驳回')
+        } else {
+          // 通过即自动执行全部语句：请求会等到跑完为止，超时按「单条上限 × 条数」给
+          const res = await approveChangeTicket(ticket.id, comment, count)
+          showRunResult('审批通过并执行', res)
+        }
+        setReview(null)
+        setComment('')
+        void load()
+      },
+      {
+        closeOnError: () => {
+          setReview(null)
+          setComment('')
+        },
+      },
+    )
+  }
+
+  /** 执行（approved 首跑）与「继续执行」（failed / partial_failed 从断点续跑）是同一个接口。 */
+  const doExecute = (t: ChangeTicket) =>
+    runAction(t.status === 'approved' ? '执行' : '继续执行', async () => {
+      const res = await executeChangeTicket(t.id, Math.max(1, t.items.length))
+      showRunResult(t.status === 'approved' ? '执行' : '继续执行', res)
+      void load()
+    })
+
+  const doRollback = async () => {
+    if (!rollbackTarget) return
+    const target = rollbackTarget
+    await runAction(
+      '回滚',
+      async () => {
+        const res = await rollbackChangeTicket(target.id, Math.max(1, target.items.length))
+        showRunResult('回滚', res)
+        setRollbackTarget(null)
+        void load()
+      },
+      { closeOnError: () => setRollbackTarget(null) },
+    )
+  }
+
+  const doCancel = async (t: ChangeTicket) => {
+    try {
+      await cancelChangeTicket(t.id)
+    } catch (e) {
+      message.error((e as Error).message)
+    }
+    void load()
+  }
+
+  /** 把一条停在「执行中」的语句放回待执行：仅用于「语句跑完了、结果没记上」且没人在执行的情况。 */
+  const doRecover = async (t: ChangeTicket, it: ChangeTicketItem) => {
+    setBusy(true)
+    try {
+      await recoverChangeItem(t.id, it.seq)
+      recoveredMessage(t, it)
+      void load()
+    } catch (e) {
+      message.error((e as Error).message)
+      void load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const doSkipRollback = async () => {
+    if (!skipTarget) return
+    setBusy(true)
+    try {
+      await skipItemRollback(skipTarget.ticket.id, skipTarget.item.seq, skipNote.trim())
+      message.success(`工单 #${skipTarget.ticket.id} 第 ${skipTarget.item.seq} 条已标记为无需回滚`)
+      setSkipTarget(null)
+      setSkipNote('')
+      setSkipError('')
+      void load()
+    } catch (e) {
+      // 业务拒绝（400 长度超限 / 409 状态已变）：弹窗是唯一能说明「为什么」的地方，
+      // 用 Alert 留在弹窗里，不要只闪一条 toast。
+      setSkipError((e as Error).message)
+      // 409（状态已被别人改过）时列表/详情还是旧快照，弹窗里留着错误的同时刷新底层数据。
+      void load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return {
+    me,
+    isDBA,
+    mine,
+    all,
+    allStatus,
+    setAllStatus,
+    loading,
+    load,
+    detail,
+    setDetail,
+    review,
+    setReview,
+    comment,
+    setComment,
+    rollbackTarget,
+    setRollbackTarget,
+    skipTarget,
+    setSkipTarget,
+    skipNote,
+    setSkipNote,
+    skipError,
+    setSkipError,
+    busy,
+    doReview,
+    doExecute,
+    doRollback,
+    doCancel,
+    doRecover,
+    doSkipRollback,
+  }
+}
+
+export type TicketOps = ReturnType<typeof useTickets>
+
+/** 已成功的语句数。 */
+export const executedCount = (t: ChangeTicket) => t.items.filter((i) => i.status === 'executed').length
+
+/** 各子单影响行数合计（没执行的不算）。 */
+export const affectedSum = (t: ChangeTicket) =>
+  t.items.reduce((n, i) => n + (i.executed_at ? i.affected_rows : 0), 0)

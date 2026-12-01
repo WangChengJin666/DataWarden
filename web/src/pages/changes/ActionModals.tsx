@@ -1,0 +1,283 @@
+import { Alert, Collapse, Input, Modal, Table, Typography } from 'antd'
+import dayjs from 'dayjs'
+import type { ChangeTicketItem } from '@/api/types'
+import { affectedSum, executedCount } from './useTickets'
+import type { TicketOps } from './useTickets'
+import { hasTrouble, issueAlerts, itemColumns, localIssues, rollbackText, rollbackTitle, SqlBlock } from './shared'
+
+const { Text } = Typography
+
+/**
+ * 工单详情弹窗：上半是工单本身，下半是「执行明细」。
+ * 我的工单与工单审批两个页面共用——统计口径（成功条数、影响行数）从这里统一取。
+ */
+export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
+  const { detail: ticket, busy } = ops
+
+  const openSkip = (it: ChangeTicketItem) => {
+    if (!ticket) return
+    ops.setSkipTarget({ ticket, item: it })
+    ops.setSkipNote('')
+    ops.setSkipError('')
+  }
+
+  return (
+    <Modal
+      title={`工单 #${ticket?.id ?? ''}`}
+      open={!!ticket}
+      footer={null}
+      width={1000}
+      onCancel={() => ops.setDetail(null)}
+    >
+      {ticket && (
+        <>
+          <Text type="secondary">
+            {ticket.username} · {ticket.datasource_name} / <Text code>{ticket.database}</Text> ·{' '}
+            {dayjs(ticket.created_at).format('YYYY-MM-DD HH:mm')}
+          </Text>
+          <p style={{ margin: '8px 0', whiteSpace: 'pre-wrap' }}>
+            <Text type="secondary">变更说明：</Text>
+            {ticket.description}
+          </p>
+          <SqlBlock title="变更语句（整段原文）" value={ticket.sql_text} />
+          {ticket.review_comment ? <p>审批意见：{ticket.review_comment}</p> : null}
+
+          {ops.isDBA && ticket.status === 'executing' ? (
+            <Alert
+              style={{ marginTop: 8 }}
+              type="warning"
+              showIcon
+              message="停在「执行中」：审批、继续执行、回滚、撤销都会被拒绝。"
+              description="在下方「执行明细」里找到停在「执行中」的那一条。如果确认没有人在执行它（语句跑完了、结果没记上），对它点「重置为待执行」，再决定是否继续执行。"
+            />
+          ) : null}
+          {ticket.status === 'partial_failed' ? (
+            <Alert
+              style={{ marginTop: 8 }}
+              type="warning"
+              showIcon
+              message="部分语句没有成功"
+              description="前面的语句已经生效。修正后可在列表里点「继续执行」（从失败的那一条重跑，已成功的不会重跑），或者整单回滚。"
+            />
+          ) : null}
+          {ticket.items.some((i) => i.executed_at) && ticket.status !== 'rolled_back' ? (
+            <Alert
+              style={{ marginTop: 8 }}
+              type={ticket.status === 'executed' ? 'success' : 'warning'}
+              showIcon
+              message={`执行：${executedCount(ticket)} / ${ticket.items.length} 条成功，合计影响 ${affectedSum(ticket)} 行`}
+            />
+          ) : null}
+          {ticket.rollback_at && (
+            <Alert
+              style={{ marginTop: 8 }}
+              type={ticket.rollback_error ? 'error' : 'success'}
+              showIcon
+              message={`回滚${ticket.rollback_error ? '失败' : '成功'}：合计影响 ${ticket.rollback_affected_rows} 行`}
+              description={
+                ticket.rollback_error ? (
+                  <pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{ticket.rollback_error}</pre>
+                ) : undefined
+              }
+            />
+          )}
+
+          {/* 全部成功时默认收起；有失败 / 结果未定 / 卡在执行中时默认展开。
+              key 绑定工单 id：切换工单时重新按它的状态决定展开与否 */}
+          <Collapse
+            key={ticket.id}
+            style={{ marginTop: 16 }}
+            defaultActiveKey={hasTrouble(ticket) ? ['items'] : []}
+            items={[
+              {
+                key: 'items',
+                label: `执行明细（${ticket.items.length} 条）`,
+                children: (
+                  <Table
+                    rowKey="id"
+                    size="small"
+                    pagination={false}
+                    scroll={{ x: 1000 }}
+                    columns={itemColumns({
+                      isDBA: ops.isDBA,
+                      busy,
+                      onRecover: (it) => void ops.doRecover(ticket, it),
+                      onSkip: openSkip,
+                    })}
+                    dataSource={ticket.items}
+                    // 需要人处理的行（执行中 / 失败 / 回滚失败）铺一层浅黄，和成功的行区分开
+                    onRow={(r) => ({
+                      style:
+                        r.status === 'executing' || r.status === 'failed' || r.status === 'rollback_failed'
+                          ? { background: '#fffbe6' }
+                          : undefined,
+                    })}
+                  />
+                ),
+              },
+            ]}
+          />
+        </>
+      )}
+    </Modal>
+  )
+}
+
+/**
+ * 审批 / 无需回滚 / 回滚三个确认弹窗。只改状态、不依赖列表列，
+ * 因此从原来的单页里整段搬出来，供任意工单页面复用。
+ */
+export function ChangeActionModals({ ops }: { ops: TicketOps }) {
+  const { review, rollbackTarget, skipTarget } = ops
+
+  return (
+    <>
+      {/* 审批弹窗：整段原文 + 每条语句的自动回滚预览，确认后通过即执行 */}
+      <Modal
+        title={review?.action === 'approve' ? '通过并执行' : '驳回工单'}
+        open={!!review}
+        onCancel={() => ops.setReview(null)}
+        onOk={ops.doReview}
+        confirmLoading={ops.busy}
+        okText={review?.action === 'approve' ? '确认通过并执行' : '确认驳回'}
+        okButtonProps={{
+          danger: review?.action === 'reject',
+          disabled: review?.action === 'reject' && !ops.comment.trim(),
+        }}
+        width={860}
+        maskClosable={false}
+      >
+        {review && (
+          <>
+            <Alert
+              type={review.action === 'approve' ? 'warning' : 'info'}
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={
+                review.action === 'approve'
+                  ? `通过后会立即按顺序执行全部 ${review.ticket.items.length} 条语句，并等待执行结束（某一条失败则停止）。执行结果会记录在工单上。`
+                  : '驳回必须填写原因，申请人会看到。'
+              }
+            />
+            <Text type="secondary">
+              {review.ticket.username} · {review.ticket.datasource_name} / <Text code>{review.ticket.database}</Text>
+            </Text>
+            <p style={{ margin: '8px 0', whiteSpace: 'pre-wrap' }}>
+              <Text type="secondary">变更说明：</Text>
+              {review.ticket.description}
+            </p>
+            <SqlBlock title="变更语句（整段原文）" value={review.ticket.sql_text} />
+            {review.action === 'approve' &&
+              review.ticket.items.map((it) => (
+                <div key={it.id} style={{ marginBottom: 12 }}>
+                  <Text strong>
+                    第 {it.seq} 条 · 回滚语句{it.rollback_source === 'auto' ? '（平台按执行前的原值自动生成）' : ''}
+                  </Text>
+                  <pre style={{ whiteSpace: 'pre-wrap', margin: '4px 0', fontSize: 13 }}>{rollbackText(it)}</pre>
+                  {issueAlerts(localIssues(it.sql_text))}
+                </div>
+              ))}
+            <Input.TextArea
+              rows={3}
+              placeholder={review.action === 'reject' ? '驳回原因（必填）' : '审批意见（可选）'}
+              value={ops.comment}
+              onChange={(e) => ops.setComment(e.target.value)}
+            />
+          </>
+        )}
+      </Modal>
+
+      {/* 无需回滚：不碰目标库，只改这一条子单的状态，用来解开「回滚语句不适用」卡住的整单回滚 */}
+      <Modal
+        title={`标记无需回滚 · 工单 #${skipTarget?.ticket.id ?? ''} · 第 ${skipTarget?.item.seq ?? ''} 条`}
+        open={!!skipTarget}
+        onCancel={() => {
+          ops.setSkipTarget(null)
+          ops.setSkipError('')
+        }}
+        onOk={ops.doSkipRollback}
+        confirmLoading={ops.busy}
+        okText="确认无需回滚"
+        okButtonProps={{ disabled: !ops.skipNote.trim() }}
+        width={760}
+      >
+        {skipTarget && (
+          <>
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="这条语句的执行结果未定。只有在到目标库核实过、确认变更没有生效时才标记：它会记为「已回滚」，但不会执行回滚语句。"
+            />
+            <SqlBlock title="变更语句（可能没有生效）" value={skipTarget.item.sql_text} />
+            <SqlBlock title="回滚语句（不会执行）" value={rollbackText(skipTarget.item)} />
+            {skipTarget.item.rollback_error ? (
+              <Alert
+                type="error"
+                style={{ marginBottom: 12 }}
+                showIcon
+                message="上次回滚失败"
+                description={<pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{skipTarget.item.rollback_error}</pre>}
+              />
+            ) : null}
+            {ops.skipError ? <Alert type="error" showIcon style={{ marginBottom: 12 }} message={ops.skipError} /> : null}
+            <Input.TextArea
+              rows={3}
+              maxLength={2000}
+              showCount
+              placeholder="核实说明（必填）：到目标库查了什么、为什么确认变更没有生效"
+              value={ops.skipNote}
+              onChange={(e) => ops.setSkipNote(e.target.value)}
+            />
+          </>
+        )}
+      </Modal>
+
+      {/* 回滚确认：回滚没有审批，点下去就执行，所以要多确认一次 */}
+      <Modal
+        title={`回滚工单 #${rollbackTarget?.id ?? ''}`}
+        open={!!rollbackTarget}
+        onCancel={() => ops.setRollbackTarget(null)}
+        onOk={ops.doRollback}
+        confirmLoading={ops.busy}
+        okText="确认回滚"
+        okButtonProps={{ danger: true }}
+        width={860}
+        maskClosable={false}
+      >
+        {rollbackTarget && (
+          <>
+            {rollbackTarget.status === 'failed' ? (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message="这张工单有语句执行超时、没有拿到目标库的结果：改动可能已经生效，也可能没有。"
+                description="请先到目标库核实。只有确认改动已经生效、并且确实需要撤回时才回滚——变更语句没生效的话，回滚语句可能改坏原有的数据。"
+              />
+            ) : null}
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="回滚立即执行、不走审批，且整张工单只能回滚一次。将从最后一条生效的开始逆序回滚；某一条失败则停止，回滚失败的可重试。"
+            />
+            {[...rollbackTarget.items].reverse().map((it) => (
+              <div
+                key={it.id}
+                style={{ marginBottom: 12, opacity: it.status === 'rolled_back' || it.status === 'canceled' ? 0.5 : 1 }}
+              >
+                <Text strong>
+                  第 {it.seq} 条{it.status === 'rolled_back' ? '（已回滚，跳过）' : ''}
+                </Text>
+                <pre style={{ whiteSpace: 'pre-wrap', margin: '4px 0', fontSize: 13 }}>{it.sql_text}</pre>
+                <Text type="secondary">{rollbackTitle(it)}</Text>
+                <pre style={{ whiteSpace: 'pre-wrap', margin: '4px 0', fontSize: 13 }}>{rollbackText(it)}</pre>
+              </div>
+            ))}
+          </>
+        )}
+      </Modal>
+    </>
+  )
+}

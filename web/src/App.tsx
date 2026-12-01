@@ -4,6 +4,8 @@ import LoginPage from './pages/LoginPage'
 import QueryPage from './pages/QueryPage'
 import ApplyPage from './pages/ApplyPage'
 import ChangesPage from './pages/ChangesPage'
+import ChangesNewPage from './pages/ChangesNewPage'
+import ChangeReviewPage from './pages/ChangeReviewPage'
 import DatasourcePage from './pages/DatasourcePage'
 import ReviewPage from './pages/ReviewPage'
 import GrantsPage from './pages/GrantsPage'
@@ -55,8 +57,19 @@ export default function App() {
         <Route index element={<Navigate to="/query" replace />} />
         <Route path="query" element={<QueryPage />} />
         <Route path="apply" element={<ApplyPage />} />
-        {/* 数据变更：所有角色都能提交与看自己的工单，审批 / 回滚入口只对 DBA 显示 */}
-        <Route path="changes" element={<ChangesPage />} />
+        {/* 数据变更拆成三页：提交 / 我的工单 / 工单审批（审批仅 DBA）。
+            旧地址 /changes 指向「我的工单」，避免老书签失效。 */}
+        <Route path="changes" element={<Navigate to="/changes/mine" replace />} />
+        <Route path="changes/new" element={<ChangesNewPage />} />
+        <Route path="changes/mine" element={<ChangesPage />} />
+        <Route
+          path="changes/review"
+          element={
+            <RequireDBA>
+              <ChangeReviewPage />
+            </RequireDBA>
+          }
+        />
         <Route
           path="datasources"
           element={
