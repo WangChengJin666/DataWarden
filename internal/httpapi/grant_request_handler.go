@@ -215,13 +215,16 @@ func (h *GrantRequestHandler) Approve(c *gin.Context) {
 		return
 	}
 
-	// 强制自审拦截：审计系统的底线
+	// 自审拦截：授权类申请必须由别人复核（与数据更新工单不同，见下面注释）
 	existing, err := h.Requests.Get(c.Request.Context(), id)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "grant request not found"})
 		return
 	}
 	if existing.UserID == uid {
+		// 授权申请**刻意保留**自审拦截：管理员与 DBA 对所有数据源本来就免授权、
+		// 直接可查，不需要走申请，而授予权限必须由别人复核。数据更新工单已放开自审
+		// （见 change_ticket_handler.go），两者口径不同是刻意的，改动前请先确认需求。
 		c.JSON(http.StatusForbidden, gin.H{"error": "cannot approve your own request"})
 		return
 	}
@@ -276,6 +279,7 @@ func (h *GrantRequestHandler) Reject(c *gin.Context) {
 		return
 	}
 	if existing.UserID == uid {
+		// 同上：授权申请的自审拦截刻意保留，与数据更新工单的口径不同。
 		c.JSON(http.StatusForbidden, gin.H{"error": "cannot reject your own request"})
 		return
 	}

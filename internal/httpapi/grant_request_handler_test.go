@@ -19,14 +19,24 @@ type captureRequests struct {
 	// applied 模拟「当前用户在这些数据源上已有待审批申请或生效授权」，
 	// 用于验证重复申请被拦、以及列表上的 applied 标记。
 	applied map[int64]bool
+	// selfUser 非 0 时 Get 返回一张由该用户提交的待审申请单。
+	// 只有自审用例需要它（existing 必须非 nil，且申请人 == 当前登录人）；
+	// 其余用例都不读 Get，保持默认 0（返回 nil）即可。
+	selfUser int64
 }
 
 func (c *captureRequests) Create(ctx context.Context, r *model.GrantRequest) (int64, error) {
 	c.got = append(c.got, *r)
 	return 1, nil
 }
+
+// Get 按 selfUser 开关返回一张申请单：自审用例需要 existing 非 nil，
+// 否则审批路径自己在读申请那一步就空指针。
 func (c *captureRequests) Get(ctx context.Context, id int64) (*model.GrantRequest, error) {
-	return nil, nil
+	if c.selfUser == 0 {
+		return nil, nil
+	}
+	return &model.GrantRequest{ID: id, UserID: c.selfUser, Status: model.RequestPending}, nil
 }
 func (c *captureRequests) ListByStatus(ctx context.Context, status string, limit int) ([]model.GrantRequest, error) {
 	return nil, nil
@@ -41,7 +51,9 @@ func (c *captureRequests) AppliedDatasourceIDs(ctx context.Context, userID int64
 	return c.applied, nil
 }
 func (c *captureRequests) Approve(ctx context.Context, reqID, reviewerID int64, comment string) (*model.Grant, error) {
-	return nil, nil
+	// 返回一个有效 grant：自审拦截若被误删，Handler 会走到成功分支并回 200，
+	// 断言据此给出清晰的「应为 403」失败，而不是替身返回 nil 引发的空指针。
+	return &model.Grant{ID: 99}, nil
 }
 func (c *captureRequests) Reject(ctx context.Context, reqID, reviewerID int64, comment string) error {
 	return nil
@@ -287,6 +299,40 @@ func TestListApplyable_MarksApplied(t *testing.T) {
 type errNotFound struct{}
 
 func (errNotFound) Error() string { return "not found" }
+
+// 授权申请的**自审拦截刻意保留**，与数据更新工单（已放开自审）口径不同：
+// 管理员与 DBA 对所有数据源本来就免授权、直接可查，不需要走申请；
+// 而授予权限必须由别人复核。这条用例锁住两侧的差异，防止有人「统一口径」时误删。
+func TestGrantRequest_SelfApproveStillRejected(t *testing.T) {
+	// selfUser=7 与下面注入的 ctxUserID 一致 ⇒ 构成自审。
+	// 替身的 Approve 返回有效 grant：拦截若被误删会走到 200，
+	// 断言给出清晰的「应为 403」而不是替身返回 nil 引发的空指针。
+	h := &GrantRequestHandler{Requests: &captureRequests{selfUser: 7}}
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(7))
+		c.Set(ctxUsername, "dba1")
+		c.Set(ctxRole, string(model.RoleDBA)) // 角色够，但申请人是自己
+		c.Next()
+	})
+	r.POST("/grant/requests/:id/approve", h.Approve)
+	r.POST("/grant/requests/:id/reject", h.Reject)
+
+	do := func(path, body string) int {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(body)))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
+	if code := do("/grant/requests/1/approve", `{"comment":"x"}`); code != http.StatusForbidden {
+		t.Fatalf("grant self approve = %d，应为 403（授权申请的自审拦截刻意保留）", code)
+	}
+	if code := do("/grant/requests/1/reject", `{"comment":"x"}`); code != http.StatusForbidden {
+		t.Fatalf("grant self reject = %d，应为 403（授权申请的自审拦截刻意保留）", code)
+	}
+}
 
 // doCreate 直接对 Create handler 发请求（注入身份，绕开 JWT）。
 func doCreate(t *testing.T, h *GrantRequestHandler, body []byte) *httptest.ResponseRecorder {

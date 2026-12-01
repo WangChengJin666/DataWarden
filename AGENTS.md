@@ -238,7 +238,8 @@ docs/superpowers/         # plans / specs，内部设计资料
   （单实例下进程起来了就说明没有执行者在跑）；运行期的出口是 `RecoverItem`（见下）。
 - **执行失败返回 200 + 工单最终状态**，不是 500：语句已经在目标库跑过，
   500 会让人以为没执行而再点一次。
-- **无授权 / 自审不用 403**：前端把 403 当成「权限被改」会强制重新登录，分别用 400 / 409。
+- **无授权不用 403**：前端把 403 当成「权限被改」会强制重新登录，业务拒绝用 400 / 409。
+  工单**允许自审**（提交人 = 审批人，靠 `reviewer_id` 与审计留痕）；授权申请仍禁止自审。
 - 审批请求会同步等语句执行完（`CHANGE_EXEC_TIMEOUT_SEC`，默认 300 秒），前端执行类请求超时放宽到 10 分钟。
 - **可回滚行数上限是配置**：`CHANGE_SNAPSHOT_MAX_ROWS`（`config.ChangeSnapshotMaxRows` → `changesvc.Service.MaxSnapshotRows`，
   缺省 `changesvc.DefaultMaxSnapshotRows` = 50000，`config.DefaultChangeSnapshotMaxRows` 必须与它相等）。超过上限的语句在提交时

@@ -598,8 +598,9 @@ func retryPersist(fn func() error) error {
 	return fn()
 }
 
-// changeUsers 给 alice / bob 分配不同的 uid：工单测试需要「别人提交、我审批」，
-// 而共享的 memUsers 把所有用户都当成 uid=1，自审拦截会让审批路径走不到。
+// changeUsers 给 alice / bob 分配不同的 uid：工单测试需要区分「自己提交的」与
+// 「别人提交的」两张单子（自审已放开，但审批人与申请人仍是两个不同身份）。
+// 共享的 memUsers 把所有用户都当成 uid=1，分不出这两者。
 type changeUsers struct {
 	passwords map[string]string
 	role      string
@@ -1487,6 +1488,27 @@ func TestChangeTicket_ReviewAndAutoExecute(t *testing.T) {
 	}
 }
 
+// 非 DBA 不能审批（通过 / 驳回都是角色门禁 403）。
+// 单独一个用例：自审放开后，「能不能审」只剩角色这一道判据，不能只靠 dba 夹具间接验证。
+func TestChangeTicket_ReviewRequiresPrivileged(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct") // uid=1，developer
+	// 别人（bob，uid=2）提交的待批工单：排除「自审」这个无关变量，单独验角色门禁
+	id := seedDirect(t, f.tickets, 2, [2]string{"UPDATE cfg SET v = 2 WHERE id = 1", "UPDATE cfg SET v = 1 WHERE id = 1"})
+	p := fmt.Sprintf("/api/v1/change-tickets/%d", id)
+
+	if code, _ := f.do(t, alice, http.MethodPost, p+"/approve", `{}`); code != http.StatusForbidden {
+		t.Fatalf("developer approve = %d", code)
+	}
+	if code, _ := f.do(t, alice, http.MethodPost, p+"/reject", `{"comment":"x"}`); code != http.StatusForbidden {
+		t.Fatalf("developer reject = %d", code)
+	}
+	// 两个请求都被挡下：工单仍是 pending，reviewer 没被写脏
+	if tk := f.tickets.items[id]; tk.Status != model.TicketPending || tk.ReviewerID != nil {
+		t.Fatalf("ticket touched by non-privileged reviewer: %s %v", tk.Status, tk.ReviewerID)
+	}
+}
+
 // 审批通过 = 按顺序执行全部语句；中途失败即停，并**自动回滚**此前已生效的语句：
 // 父单 rolled_back，后面的保持 approved，结果里带 auto_rollback 标记的行是自动回滚。
 func TestChangeTicket_ApproveRunsInOrderAndAutoRollsBack(t *testing.T) {
@@ -1656,7 +1678,28 @@ func TestChangeTicket_RollbackWholeTicketInReverseOrder(t *testing.T) {
 	}
 }
 
-// 门禁：自审放行；executing 时回滚 / 撤销 409；未审批不能执行；未执行不能回滚；recover 让父单重算。
+// 超管同样可以自提自批（requirePrivileged 对两种管理角色一视同仁）。
+func TestChangeTicket_SuperAdminSelfApprove(t *testing.T) {
+	f := newChangeFixture(t, "superadmin", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct") // uid=1
+	id := seedDirect(t, f.tickets, 1, [2]string{"UPDATE cfg SET v = 2 WHERE id = 1", "UPDATE cfg SET v = 1 WHERE id = 1"})
+	code, resp := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{"comment":"自审"}`)
+	if code != http.StatusOK || resp["status"] != string(model.TicketExecuted) {
+		t.Fatalf("superadmin self approve = %d %v", code, resp)
+	}
+	tk := f.tickets.items[id]
+	if tk.UserID != 1 || tk.ReviewerID == nil || *tk.ReviewerID != 1 {
+		t.Fatalf("superadmin self approve user/reviewer = %d/%v", tk.UserID, tk.ReviewerID)
+	}
+	if tk.ReviewComment != "自审" {
+		t.Fatalf("review comment = %q", tk.ReviewComment)
+	}
+}
+
+// 门禁：executing 时回滚 / 撤销 409；未审批不能执行；未执行不能回滚；recover 让父单重算。
+//
+// 自审已放开，本用例不再拿「自审 409」当门禁样本：开头先验「自己提、自己批」放行，
+// 另建一张 pending 工单继续跑后面的门禁（已执行的那张不适合验「未审批」类拒绝）。
 func TestChangeTicket_TicketGuards(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
 	id := seed(f, t, "UPDATE a SET x = 1 WHERE id = 1")
