@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/redisq"
@@ -117,6 +118,10 @@ func dialectOfTable(m *adapter.TableMeta) string {
 	}
 	return "postgresql"
 }
+
+// mysqlFromMeta 判断表元数据属于 MySQL（与 dialectOfTable 同一规则，只是返回 bool）。
+// 时间字面量的写法随方言不同而不同，见 timeLiteralFor。
+func mysqlFromMeta(m *adapter.TableMeta) bool { return dialectOfTable(m) == "mysql" }
 
 // RestoreTableMeta 由落库的表结构重建 adapter.TableMeta（回滚时用）。
 func (s StoredTableMeta) Restore() *adapter.TableMeta {
@@ -454,7 +459,7 @@ func (s *Service) snapshotJoinTable(ctx context.Context, ad adapter.Adapter, db 
 	if err != nil {
 		return nil, "执行前取表 " + meta.Qualified + " 的原值失败：" + err.Error()
 	}
-	rows := dedupRows(meta, ts.Locator, rowsToSnapshots(meta, res.Columns, res.Rows), p.Action == actDelete)
+	rows := dedupRows(meta, ts.Locator, rowsToSnapshots(meta, res.Columns, res.Rows, mysqlFromMeta(meta)), p.Action == actDelete)
 	if limit := s.snapshotMaxRows(); len(rows) > limit {
 		return nil, fmt.Sprintf("表 %s 命中的行超过 %d 条（单条语句的可回滚上限，由 CHANGE_SNAPSHOT_MAX_ROWS 配置），"+
 			"请缩小 WHERE 范围或分批提交；更大的批量改动请走备份与恢复流程", meta.Qualified, limit)
@@ -680,7 +685,7 @@ func (s *Service) snapshotRows(ctx context.Context, ad adapter.Adapter, meta *ad
 			Warning: fmt.Sprintf("命中的行超过 %d 条（单条语句的可回滚上限，由 CHANGE_SNAPSHOT_MAX_ROWS 配置），"+
 				"请缩小 WHERE 范围或分批提交；更大的批量改动请走备份与恢复流程", limit)}
 	}
-	snap.Rows = rowsToSnapshots(meta, res.Columns, res.Rows)
+	snap.Rows = rowsToSnapshots(meta, res.Columns, res.Rows, mysqlFromMeta(meta))
 	// 只对 UPDATE 检查（exclude 非 nil）：DELETE 的回滚是重插，两行完全相同也没关系，
 	// 单表 DELETE 没主键本来就能整表拍。
 	if exclude != nil {
@@ -691,9 +696,9 @@ func (s *Service) snapshotRows(ctx context.Context, ad adapter.Adapter, meta *ad
 	return snap
 }
 
-// rowsToSnapshots 把查询结果转成行快照。每个值都按方言转成 SQL 字面量，
-// 回滚语句直接拼它们。
-func rowsToSnapshots(meta *adapter.TableMeta, columns []string, rows [][]any) []RowSnapshot {
+// rowsToSnapshots 把查询结果转成行快照。每个值都按方言转成 SQL 字面量
+// （mysql 决定时间值用哪种写法，见 timeLiteralFor），回滚语句直接拼它们。
+func rowsToSnapshots(meta *adapter.TableMeta, columns []string, rows [][]any, mysql bool) []RowSnapshot {
 	out := make([]RowSnapshot, 0, len(rows))
 	for _, row := range rows {
 		rs := RowSnapshot{Values: make(map[string]*string, len(columns))}
@@ -842,7 +847,13 @@ func columnAt(meta *adapter.TableMeta, name string) adapter.ColumnMeta {
 }
 
 // literalFor 把查询结果里的一个值转成 SQL 字面量。
+//
+// 时间列交给 timeLiteralFor（驱动给的 time.Time 不在这里分支）：RFC3339 拼进
+// 回滚语句时 MySQL 会直接 Error 1292 拒绝重插。
 func literalFor(v any, col adapter.ColumnMeta) string {
+	if s, ok := timeLiteralFor(v, col); ok {
+		return s
+	}
 	switch t := v.(type) {
 	case nil:
 		return "NULL"
@@ -869,6 +880,69 @@ func literalFor(v any, col adapter.ColumnMeta) string {
 	default:
 		return quoteSQLString(fmt.Sprint(t))
 	}
+}
+
+// timeLiteralFor 把时间列的值转成目标库认的时间字面量（不含引号）。
+//
+// 驱动（MySQL 的 parseTime=true、pgx）一律回 time.Time，adapter.normalizeRow 为了
+// JSON 可读把它格式化成 RFC3339。RFC3339 直接拼进回滚语句时：MySQL 严格模式拒绝
+// `'2025-08-18T16:27:18Z'`（Error 1292 Incorrect datetime value），DATE / DATETIME /
+// TIMESTAMP 列的回滚重插（DELETE 的 INSERT 还原、UPDATE 的 SET 还原）会整条失败；
+// PG 能接受 RFC3339，但会丢掉小数秒。所以时间列一律写成库自身的字符串形态
+// （`2025-08-18 16:27:18.123456`）：两种方言下都是合法的隐式转换（PG 的时间输入格式
+// 允许空格分隔），且保留微秒。
+//
+// 只处理「时间类型的列」：拿时间类型建模的枚举列（`value = '2025-08-18T16:27:18Z'`）
+// 不是时间，改了反而错。返回 false 表示交回通用分支。
+//
+// 时区：驱动回来的是按 DSN 里 loc（默认 UTC）解释的值，写出来也是同一个偏移，
+// 只要目标库会话时区一致就完全等价。MySQL 的 DATETIME 不带时区（读什么写什么），
+// TIMESTAMP 在非 UTC 会话里会偏移——这是「平台不知道目标会话时区」的已知边界。
+func timeLiteralFor(v any, col adapter.ColumnMeta) (string, bool) {
+	if v == nil || !isTimeType(col.DataType) {
+		return "", false
+	}
+	layout := "2006-01-02 15:04:05.999999"
+	switch t := v.(type) {
+	case time.Time:
+		return quoteSQLString(t.Format(layout)), true
+	case nil:
+		return "", false
+	case []byte:
+		return quoteSQLString(fromRFC3339(string(t))), true
+	case string:
+		return quoteSQLString(fromRFC3339(t)), true
+	default:
+		// 不是时间值（驱动换了形态）：交回通用分支按原类型处理
+		return "", false
+	}
+}
+
+// fromRFC3339 把 RFC3339 的 `2025-08-18T16:27:18Z` 换成两种方言都认的
+// `2025-08-18 16:27:18`：`T` 换空格、去掉末尾的 `Z`（MySQL 不认 Z，PG 认但不影响）。
+// 已经是库形态的字符串原样返回。用于「时间列但拿到的是字符串」的场合
+// （二进制协议下的 []byte、测试替身、存量快照里的旧值）。
+func fromRFC3339(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, 'T'); i > 0 {
+		s = s[:i] + " " + s[i+1:]
+	}
+	return strings.TrimSuffix(s, "Z")
+}
+
+// isTimeType 判断列类型是不是日期 / 时间（MySQL 的 date / datetime / timestamp / time，
+// PG 的 date / timestamp / timestamptz / time / timetz）。
+func isTimeType(t string) bool {
+	t = strings.ToLower(strings.TrimSpace(t))
+	if strings.HasPrefix(t, "timestamp") || strings.HasPrefix(t, "datetime") {
+		// PG 的 timestamp(6) with time zone / MySQL 的 timestamp(3)
+		return true
+	}
+	switch t {
+	case "date", "time", "timetz":
+		return true
+	}
+	return false
 }
 
 // isNumericType 判断该类型能否按裸数字字面量写出。
@@ -986,7 +1060,7 @@ func BuildSQLRollback(p *plan, snap *Snapshot) string {
 	if p.Action != actUpdate {
 		exclude = nil
 	}
-	return buildTableRollback(p.Action, meta, locator, snap.Rows, exclude, "")
+	return buildTableRollback(p.Action, meta, locator, snap.Rows, exclude, "", mysqlFromMeta(meta))
 }
 
 // buildInsertRollback 生成 INSERT 的回滚：按执行后读回的主键删。
@@ -1035,7 +1109,7 @@ func buildJoinedRollback(p *plan, snap *Snapshot) string {
 			// 哪些列属于这张表，宁可判为无法回滚。
 			return ""
 		}
-		s := buildTableRollback(p.Action, m, locator, ts.Rows, exclude, ts.Name)
+		s := buildTableRollback(p.Action, m, locator, ts.Rows, exclude, ts.Name, mysqlFromMeta(m))
 		if s == "" {
 			if len(ts.Rows) > 0 {
 				return ""
@@ -1069,8 +1143,12 @@ func allRowsKeyed(meta *adapter.TableMeta, locator string, rows []RowSnapshot) b
 // 不适用（无法生成）时返回空串。name 非空时（多表）在语句前加一行表名注释；
 // 一行都没命中时返回空串，由调用方决定怎么说明。
 // exclude 是这张表被改的列（UPDATE 无主键时定位行要排除，见 rowPredicate）。
+//
+// 参数里带 mysql 是因为回滚语句要原样拼回目标库：快照里存的字面量在生成时就按当时方言定形了，
+// 但**存量快照**（迁移前落库的）里可能还是 RFC3339 的时间字符串，这里按方言再兜一次，
+// 否则 MySQL 的重插会一直报 Error 1292（见 timeLiteralFor）。
 func buildTableRollback(action rowAction, meta *adapter.TableMeta, locator string, rows []RowSnapshot,
-	exclude []string, name string) string {
+	exclude []string, name string, mysql bool) string {
 	if meta == nil || action == actInsert || len(rows) == 0 {
 		return ""
 	}
@@ -1082,11 +1160,10 @@ func buildTableRollback(action rowAction, meta *adapter.TableMeta, locator strin
 		for _, r := range rows {
 			sets := make([]string, 0, len(meta.Columns))
 			for _, c := range meta.Columns {
-				v, ok := r.Values[c.Name]
-				if !ok || v == nil {
+				if v, ok := r.Values[c.Name]; !ok || v == nil {
 					continue
 				}
-				sets = append(sets, meta.Quote(c.Name)+" = "+*v)
+				sets = append(sets, meta.Quote(c.Name)+" = "+rollbackValueLiteral(r, c, mysql))
 			}
 			where, ok := rowPredicate(meta, locator, r, r.Values, exclude)
 			if !ok {
@@ -1101,12 +1178,11 @@ func buildTableRollback(action rowAction, meta *adapter.TableMeta, locator strin
 			cols := make([]string, 0, len(meta.Columns))
 			vals := make([]string, 0, len(meta.Columns))
 			for _, c := range meta.Columns {
-				v, ok := r.Values[c.Name]
-				if !ok || v == nil {
+				if v, ok := r.Values[c.Name]; !ok || v == nil {
 					continue
 				}
 				cols = append(cols, meta.Quote(c.Name))
-				vals = append(vals, *v)
+				vals = append(vals, rollbackValueLiteral(r, c, mysql))
 			}
 			stmts = append(stmts, fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
 				meta.Qualified, strings.Join(cols, ", "), strings.Join(vals, ", ")))
@@ -1123,6 +1199,49 @@ func buildTableRollback(action rowAction, meta *adapter.TableMeta, locator strin
 	// 注释与第一条语句连在一起（不单独成段）：回滚执行按分号拆批，纯注释段会被丢掉，
 	// 而「注释;」会拆出一条空语句。
 	return fmt.Sprintf("-- 表 %s（%d 行）\n%s", name, len(stmts), strings.Join(stmts, ";\n"))
+}
+
+// rollbackValueLiteral 取一行快照里某列的字面量，并按方言兜一次时间写法。
+//
+// 快照里的字面量在采集时已经按方言定形（见 timeLiteralFor），这里主要照顾**存量快照**：
+// 迁移前落库的时间值一律是 RFC3339（`'2025-08-18T16:27:18Z'`），MySQL 重插 / 还原时
+// 报 Error 1292 Incorrect datetime value，回滚整条事务失败。列类型不在快照里
+// （StoredTableMeta 只存列名），所以只按「值的形态」判断：整串是一个时间字面量才改写，
+// 常量名之类的普通字符串不受影响。
+func rollbackValueLiteral(r RowSnapshot, col adapter.ColumnMeta, mysql bool) string {
+	v := r.Values[col.Name]
+	if v == nil {
+		return "NULL"
+	}
+	s := *v
+	if mysql && looksLikeTimeLiteral(s) {
+		return "'" + fromRFC3339(strings.Trim(s, "'")) + "'"
+	}
+	return s
+}
+
+// looksLikeTimeLiteral 判断一个字面量是不是「带 T 的 ISO 时间」（`'2025-08-18T16:27:18Z'`）。
+//
+// 只认 RFC3339 这一种形态：它是平台自己曾经生成过的写法，改写是安全的；
+// 其它字符串原样保留，不做猜测。
+func looksLikeTimeLiteral(s string) bool {
+	if len(s) < 20 || s[0] != '\'' || s[len(s)-1] != '\'' {
+		return false
+	}
+	body := s[1 : len(s)-1]
+	// 2025-08-18T16:27:18Z：前 4 位年、第 5 位 '-'、第 11 位 'T'
+	if body[4] != '-' || body[7] != '-' || body[10] != 'T' {
+		return false
+	}
+	for i := 0; i < 10; i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if body[i] < '0' || body[i] > '9' {
+			return false
+		}
+	}
+	return len(body) > 11
 }
 
 // rowPredicate 生成「定位这一行」的 WHERE，按定位方式二选一：

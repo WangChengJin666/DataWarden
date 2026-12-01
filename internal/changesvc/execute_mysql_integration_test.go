@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,6 +163,73 @@ func TestExecuteChange_MySQLInsertRollbackIntegration(t *testing.T) {
 	}
 	if out.RollbackSQL != "" || out.RollbackWarning == "" {
 		t.Fatalf("UUID 主键应告警且不生成回滚：rb=%q warn=%q", out.RollbackSQL, out.RollbackWarning)
+	}
+}
+
+// MySQL 时间列的回滚重插：
+//
+// 快照取原值时，驱动（parseTime=true）把 DATETIME 回成 time.Time，adapter.normalizeRow 为了
+// JSON 可读格式化成 RFC3339，于是回滚语句里出现了 `'2025-08-18T16:27:18Z'`——MySQL 严格模式
+// 直接 Error 1292 Incorrect datetime value，整条回滚事务失败，删掉的行永远还原不回来。
+// 只有真库能抓住：单测里替身给的字符串形态可以随便编。
+func TestExecuteChange_MySQLTimeColumnRollbackIntegration(t *testing.T) {
+	ad := mysqlAdapterFromEnv(t)
+	defer ad.Close()
+	ctx := context.Background()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := adapter.ExecChange(ctx, ad, execDB(t), sql); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+	table := fmt.Sprintf("dw_it_time_%d", time.Now().UnixNano())
+	exec("DROP TABLE IF EXISTS " + table)
+	exec(fmt.Sprintf("CREATE TABLE %s ("+
+		"id BIGINT PRIMARY KEY, create_time DATETIME NOT NULL, update_time TIMESTAMP NULL, d DATE NULL, "+
+		"test_name VARCHAR(32)) ENGINE=InnoDB", table))
+	t.Cleanup(func() {
+		_, _ = adapter.ExecChange(context.Background(), ad, execDB(t), "DROP TABLE IF EXISTS "+table)
+	})
+	exec(fmt.Sprintf("INSERT INTO %s VALUES (1, '2025-08-18 16:27:18', '2025-08-18 16:27:18', '2025-08-18', '测试')", table))
+
+	s := &Service{Timeout: 30 * time.Second}
+	target := Target{DatasourceID: 1, Type: model.TypeMySQL, Database: execDB(t)}
+	backend := &Backend{SQL: ad}
+
+	// DELETE 的回滚是整行重插：时间列写法不对就插不回去
+	del := fmt.Sprintf("DELETE FROM %s WHERE id = 1", table)
+	snap, _ := s.SnapshotChange(ctx, target, backend, del)
+	out := s.ExecuteChange(ctx, target, backend, del, snap)
+	if out.Err != nil {
+		t.Fatalf("delete: %v", out.Err)
+	}
+	if out.RollbackSQL == "" {
+		t.Fatalf("DELETE 没有生成回滚（warn=%q）", out.RollbackWarning)
+	}
+	if strings.Contains(out.RollbackSQL, "T16:27:18Z") {
+		t.Fatalf("回滚语句里出现了 RFC3339 时间（MySQL 会 Error 1292）：%s", out.RollbackSQL)
+	}
+	if _, err := adapter.ExecChange(ctx, ad, execDB(t), out.RollbackSQL); err != nil {
+		t.Fatalf("rollback %q: %v", out.RollbackSQL, err)
+	}
+	if got := countRowsMySQL(t, ad, table); got != 1 {
+		t.Fatalf("回滚后行数 = %d, want 1（rb=%q）", got, out.RollbackSQL)
+	}
+
+	// UPDATE 的回滚是 SET 回原值：同样不能带 T / Z
+	upd := fmt.Sprintf("UPDATE %s SET test_name = '改过' WHERE id = 1", table)
+	snap, _ = s.SnapshotChange(ctx, target, backend, upd)
+	out = s.ExecuteChange(ctx, target, backend, upd, snap)
+	if out.Err != nil || out.RollbackSQL == "" {
+		t.Fatalf("update: %+v", out)
+	}
+	if _, err := adapter.ExecChange(ctx, ad, execDB(t), out.RollbackSQL); err != nil {
+		t.Fatalf("rollback %q: %v", out.RollbackSQL, err)
+	}
+	q, _ := ad.(adapter.PendingQuery)
+	res, err := q.QueryInDatabaseWithArgs(ctx, execDB(t), "SELECT test_name FROM "+table+" WHERE id = 1", nil, 1)
+	if err != nil || res.RowCount != 1 || fmt.Sprint(res.Rows[0][0]) != "测试" {
+		t.Fatalf("回滚没有还原 test_name：%v %v", err, res)
 	}
 }
 

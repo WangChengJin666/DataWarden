@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
 )
@@ -267,6 +268,8 @@ func TestParseChangeSQL_DeleteLimit(t *testing.T) {
 func TestLiteralFor(t *testing.T) {
 	num := adapter.ColumnMeta{Name: "n", DataType: "int"}
 	str := adapter.ColumnMeta{Name: "v", DataType: "varchar"}
+	ts := adapter.ColumnMeta{Name: "t", DataType: "timestamp"}
+	date := adapter.ColumnMeta{Name: "d", DataType: "date"}
 	cases := []struct {
 		in   any
 		col  adapter.ColumnMeta
@@ -279,11 +282,39 @@ func TestLiteralFor(t *testing.T) {
 		{int64(7), num, "7"},
 		{true, str, "TRUE"},
 		{"a\nb", str, "'a\nb'"},
+		// 时间列：MySQL 不认 RFC3339（Error 1292），必须用库自己的写法
+		{time.Date(2025, 8, 18, 16, 27, 18, 0, time.UTC), ts, "'2025-08-18 16:27:18'"},
+		{time.Date(2025, 8, 18, 0, 0, 0, 0, time.UTC), date, "'2025-08-18 00:00:00'"},
+		{time.Date(2025, 8, 18, 16, 27, 18, 123456000, time.UTC), ts, "'2025-08-18 16:27:18.123456'"},
+		{"2025-08-18T16:27:18Z", ts, "'2025-08-18 16:27:18'"},
+		// 非时间列上的同形字符串不动：拿时间类型建模的常量列可能长这样
+		{"2025-08-18T16:27:18Z", str, "'2025-08-18T16:27:18Z'"},
 	}
 	for _, c := range cases {
 		if got := literalFor(c.in, c.col); got != c.want {
 			t.Errorf("literalFor(%v) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+// 存量快照的兜底：迁移前落库的时间值都是 RFC3339，MySQL 回滚要能把 T 与 Z 换成库认的写法。
+func TestRollbackValueLiteral_LegacyTime(t *testing.T) {
+	meta := &adapter.TableMeta{
+		Schema: "test", Table: "test_db", Qualified: "`test`.`test_db`",
+		Quote:   func(s string) string { return "`" + s + "`" },
+		Columns: []adapter.ColumnMeta{{Name: "id", DataType: "bigint"}, {Name: "create_time", DataType: "datetime"}},
+		Key:     []string{"id"},
+	}
+	old := "'2025-08-18T16:27:18Z'"
+	rows := []RowSnapshot{{Values: map[string]*string{"id": ptr2("1957358630901223426"), "create_time": &old}}}
+	got := buildTableRollback(actDelete, meta, "key", rows, nil, "", true)
+	want := "INSERT INTO `test`.`test_db` (`id`, `create_time`) VALUES (1957358630901223426, '2025-08-18 16:27:18')"
+	if got != want {
+		t.Fatalf("rollback = %q, want %q", got, want)
+	}
+	// PostgreSQL 保留原样（RFC3339 是合法输入，改写反而可能动到时区语义）
+	if got := rollbackValueLiteral(rows[0], meta.Columns[1], false); got != old {
+		t.Fatalf("pg rollback literal = %q, want %q", got, old)
 	}
 }
 
