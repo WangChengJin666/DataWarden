@@ -759,6 +759,18 @@ func parseCreateIndex(sql string, c clauses, d Dialect) *plan {
 	if !ok {
 		return ddlReject("无法识别 CREATE INDEX … ON 后面的表名")
 	}
+	// 三段名（catalog.schema.table）：PostgreSQL 当前库就是 catalog，写了反而与回滚拼出的名字对不上
+	if d != DialectMySQL && skipBlank(tn, c) < len(sql) && sql[skipBlank(tn, c)] == '.' {
+		return ddlReject("CREATE INDEX … ON 后面只能是 表名 或 schema名.表名，不支持带 catalog 的三段名")
+	}
+	rawSchema := ""
+	if ref.Database != "" {
+		_, sRaw, _, ok := readIdentifier(sql, tablePos)
+		if !ok {
+			return ddlReject("无法识别 CREATE INDEX … ON 后面的表名")
+		}
+		rawSchema = sRaw
+	}
 	// 表名之后：[USING 方法] (列清单) [选项]。列清单后面只能跟选项，再出现别的词就拒（见 ddlCheckIndexTail）。
 	tc := newClauses(sql[skipBlank(tn, c):], d == DialectMySQL)
 	tpos := 0
@@ -772,7 +784,7 @@ func parseCreateIndex(sql string, c clauses, d Dialect) *plan {
 	if err := ddlCheckIndexTailAt(tc, tpos); err != nil {
 		return ddlReject("CREATE INDEX … ON 表 " + err.Error() + "：正确写法 CREATE [UNIQUE] INDEX 索引名 ON 表 (列…)")
 	}
-	return &plan{Action: actCreateIndex, Table: ref, RawName: raw, IndexName: nameRaw, IndexConcurrent: concurrent, Dialect: d}
+	return &plan{Action: actCreateIndex, Table: ref, RawName: raw, RawSchema: rawSchema, IndexName: nameRaw, IndexConcurrent: concurrent, Dialect: d}
 }
 
 // ddlWord 返回 pos 处（跳过空白与注释）的裸词与它之后的下标；不是裸词时返回空串。

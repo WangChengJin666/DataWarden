@@ -126,6 +126,9 @@ type plan struct {
 	// IndexName / IndexConcurrent 是 CREATE INDEX 的索引名原文与是否 CONCURRENTLY（决定回滚形态）。
 	IndexName       string
 	IndexConcurrent bool
+	// RawSchema 是 CREATE INDEX 目标表所在 schema 的**原文**（可能带引号、引号里可能有点）：
+	// PG 把索引建在表所在 schema 里，回滚要拼 `<RawSchema>.<IndexName>`，用去引号的名字重拼会丢引号。
+	RawSchema string
 
 	// Joined 表示多表语句（JOIN 更新 / 多表删除 / UPDATE ... FROM、DELETE ... USING）。
 	// 它涉及的每张表都在 Tables 里，被改动的在 Modified 里。
@@ -222,6 +225,11 @@ func parseChangeSQLStripped(sql string, d Dialect, stripped bool) (*plan, error)
 			return nil, err
 		}
 		p.Table = ref
+		if s.Action == sqlparser.ReplaceStr {
+			// REPLACE 命中唯一键时先删旧行再插新行：被删的旧行平台没拍快照，按 INSERT 回滚只删得掉新行
+			p.Why = "REPLACE INTO 命中唯一键时会删掉原有的行，平台没有这些行的快照，无法还原；请拆成 DELETE + INSERT 两条工单"
+			return p, nil
+		}
 		if s.OnDup != nil {
 			p.Why = "INSERT ... ON DUPLICATE KEY UPDATE 会改写已存在的行（无法预知哪些行命中了唯一键），" +
 				"请拆成 INSERT + UPDATE 两条工单"

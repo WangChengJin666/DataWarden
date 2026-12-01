@@ -75,6 +75,8 @@ func TestParseDDL_Supported(t *testing.T) {
 			"cfg", "", "ALTER TABLE cfg DROP INDEX idx2"},
 		{"MySQL 约束式唯一索引不带索引名用约束名", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE KEY (a)", DialectMySQL, actAlterTable, "cfg", nil,
 			"cfg", "", "ALTER TABLE cfg DROP INDEX uq"},
+		{"PG 建索引 schema 与表名引号里都带点", `CREATE INDEX i ON "a.b"."t.u" (a)`, DialectGeneric, actCreateIndex, `"a.b"."t.u"`, nil,
+			"t.u", "a.b", `DROP INDEX "a.b".i`},
 		{"PG 建索引 ON ONLY 表", "CREATE INDEX i ON ONLY cfg (a)", DialectGeneric, actCreateIndex, "cfg", nil,
 			"cfg", "", "DROP INDEX i"},
 		{"PG 默认值里双写引号与逗号 DROP 字样", `ALTER TABLE cfg ADD COLUMN a TEXT DEFAULT 'x'', DROP COLUMN b'`, DialectGeneric, actAlterTable, "cfg", []string{"a"},
@@ -231,6 +233,7 @@ func TestParseDDL_Rejected(t *testing.T) {
 		{"引号不闭合", "ALTER TABLE cfg ADD COLUMN `c INT", "没闭合", DialectGeneric},
 		// 第五轮复核补充：PG 标识符允许高字节，`é$tag$` 不是美元引用；USING 不是索引名
 		{"PG 高字节紧贴美元引用后藏分号", "CREATE TABLE t (é$tag$ int, b int); DROP TABLE u; SELECT 1 -- x$tag$)", "一条子单只能有一条语句", DialectGeneric},
+		{"PG 建索引三段名", "CREATE INDEX i ON catalog.public.cfg (a)", "三段名", DialectGeneric},
 		{"MySQL 约束式唯一索引 USING 后不是方法名", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE KEY USING 8 (a)", "USING 后面只能是 BTREE 或 HASH", DialectMySQL},
 		{"ALTER 非 TABLE", "ALTER VIEW cfg AS SELECT 1", "ALTER 只支持 ALTER TABLE", DialectGeneric},
 		{"ALTER INDEX", "ALTER INDEX idx RENAME TO idx2", "ALTER 只支持 ALTER TABLE", DialectGeneric},

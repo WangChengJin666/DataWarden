@@ -124,6 +124,11 @@ func TestParseChangeSQL_InsertSpecialForms(t *testing.T) {
 	if p.Why == "" {
 		t.Fatal("INSERT ... ON DUPLICATE KEY UPDATE must carry a reason")
 	}
+	// REPLACE 命中唯一键时会删旧行，平台没拍旧行的快照
+	p, err = parseChangeSQL("REPLACE INTO cfg (id) VALUES (1)")
+	if err != nil || p.Why == "" || !strings.Contains(p.Why, "REPLACE INTO") {
+		t.Fatalf("REPLACE INTO must carry a Why, got %+v err=%v", p, err)
+	}
 	if IsInsertStatement("INSERT INTO cfg (id) SELECT id FROM other") != true {
 		t.Fatal("still an insert statement")
 	}

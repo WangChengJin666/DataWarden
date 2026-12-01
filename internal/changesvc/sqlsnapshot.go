@@ -900,8 +900,8 @@ func BuildSQLRollback(p *plan, snap *Snapshot) string {
 		// PostgreSQL 把索引建在表所在的 schema 里（CREATE INDEX 不能给索引名带 schema）：
 		// `ON other.t` 建出来的索引是 other.i，回滚不带 schema 时 search_path 里找不到它
 		schema := ""
-		if p.Table.Database != "" && strings.HasSuffix(p.RawName, "."+p.Table.Table) {
-			schema = strings.TrimSuffix(p.RawName, "."+p.Table.Table) + "."
+		if p.RawSchema != "" {
+			schema = p.RawSchema + "."
 		} else if p.Table.Database != "" {
 			schema = p.Table.Database + "."
 		}
