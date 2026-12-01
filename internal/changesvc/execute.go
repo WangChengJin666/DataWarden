@@ -245,6 +245,12 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 			meta = snap.MetaFor()
 		}
 		p, perr := parseChangeSQL(sqlText, DialectOfType(t.Type))
+		// 带 Why 的 INSERT（`INSERT ... ON DUPLICATE KEY UPDATE`）生成不了回滚。新工单提交时已拒；存量工单
+		// （修复前提交成功的）执行到这里不能静默跳过——把原因写进告警，让审批人 / DBA 看到这条没有回滚。
+		if perr == nil && p.Action == actInsert && p.Why != "" {
+			out.RollbackWarning = p.Why
+			return out
+		}
 		if perr == nil && p.Action == actInsert {
 			if meta == nil && snap != nil {
 				return out

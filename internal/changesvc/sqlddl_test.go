@@ -50,8 +50,17 @@ func TestParseDDL_Supported(t *testing.T) {
 			DialectMySQL, actAlterTable, "cfg", []string{"a", "b"}, "cfg", "", "ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a"},
 		{"MySQL 列级 UNIQUE / PRIMARY KEY 随列撤回", "ALTER TABLE cfg ADD COLUMN a INT NOT NULL UNIQUE, ADD COLUMN b INT PRIMARY KEY",
 			DialectMySQL, actAlterTable, "cfg", []string{"a", "b"}, "cfg", "", "ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a"},
-		{"MySQL 索引名大小写敏感不重复", "ALTER TABLE cfg ADD INDEX I (a), ADD INDEX i (b)", DialectMySQL, actAlterTable, "cfg", nil,
-			"cfg", "", "ALTER TABLE cfg DROP INDEX i, DROP INDEX I"},
+		// 第三轮复核补充：PG 部分索引 / 约束的 WHERE 表达式里括号任意
+		{"PG 部分索引 WHERE 带括号", `CREATE INDEX i ON cfg (a) WHERE (a > 1 AND lower(b) = 'x') OR a IN (1,2,3)`, DialectGeneric, actCreateIndex, "cfg", nil,
+			"cfg", "", "DROP INDEX i"},
+		{"PG 约束 WHERE 带函数", `ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE (a) WITH (fillfactor=70) WHERE coalesce(a, 0) > 0 DEFERRABLE`, DialectGeneric, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP CONSTRAINT uq"},
+		{"PG WHERE 里 EXISTS 子查询", `CREATE INDEX i ON cfg (a) WHERE EXISTS (SELECT 1 FROM u WHERE u.id = cfg.id)`, DialectGeneric, actCreateIndex, "cfg", nil,
+			"cfg", "", "DROP INDEX i"},
+		{"字符串里的双横线与井号", "ALTER TABLE cfg ADD COLUMN a INT COMMENT 'x--y#1'", DialectMySQL, actAlterTable, "cfg", []string{"a"},
+			"cfg", "", "ALTER TABLE cfg DROP COLUMN a"},
+		{"MySQL 建索引尾随 # 注释", "CREATE INDEX i ON cfg (a) # 备注\n", DialectMySQL, actCreateIndex, "cfg", nil,
+			"cfg", "", "DROP INDEX i ON cfg"},
 		{"括号写法带反引号列名", "ALTER TABLE cfg ADD COLUMN (`index` INT, `b` VARCHAR(10))", DialectMySQL, actAlterTable, "cfg", []string{"index", "b"},
 			"cfg", "", "ALTER TABLE cfg DROP COLUMN `b`, DROP COLUMN `index`"},
 		{"PG ONLY 后接引号表名", `ALTER TABLE ONLY "Cfg" ADD COLUMN a int`, DialectGeneric, actAlterTable, `"Cfg"`, []string{"a"},
@@ -274,6 +283,12 @@ func TestParseDDL_Rejected(t *testing.T) {
 		{"建表右括号后接逗号改动", "CREATE TABLE cfg (a INT) ENGINE=InnoDB, DROP TABLE u", "「DROP」", DialectMySQL},
 		{"建表右括号后接分号改动", "CREATE TABLE cfg (a INT); DROP TABLE u", "一条子单只能有一条语句", DialectGeneric},
 		{"建表括号不闭合", "CREATE TABLE cfg (a INT", "没有闭合", DialectGeneric},
+		// 第三轮复核补充
+		{"MySQL 索引名不区分大小写重复", "ALTER TABLE cfg ADD INDEX I (a), ADD INDEX i (b)", "重复新增 i", DialectMySQL},
+		{"MySQL 带引号索引名不区分大小写重复", "ALTER TABLE cfg ADD INDEX `Uq` (a), ADD CONSTRAINT uq UNIQUE (b)", "重复新增", DialectMySQL},
+		{"PG 表空间名是数字后接 DROP", "CREATE INDEX i ON cfg (a) TABLESPACE 8 DROP INDEX", "TABLESPACE」后面缺名字", DialectGeneric},
+		{"PARSER 后缺名字", "ALTER TABLE cfg ADD FULLTEXT INDEX ft (v) WITH PARSER (b)", "PARSER」后面缺名字", DialectMySQL},
+		{"WHERE 后接 CHECK", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE (a) WHERE 1=1 CHECK (a > 0)", "「CHECK」", DialectGeneric},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

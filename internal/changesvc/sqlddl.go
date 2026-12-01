@@ -22,7 +22,9 @@
 // 「回滚只撤回这张工单做过的事」是工单模型的底线。
 //
 // 列定义里带 UNIQUE / PRIMARY KEY（`ADD COLUMN a INT UNIQUE`）不单独拦截：索引随列一起建、随列一起删，
-// 回滚 DROP COLUMN 就够了。MySQL 可执行注释 `/*! … */` 与代码里的分号在入口拒（见 ddlEntryRejected）；
+// 回滚 DROP COLUMN 就够。已知误拒（都是低频写法，拒了只会让申请人改写法）：列级 `PRIMARY KEY USING INDEX
+// TABLESPACE x` / `CONSTRAINT 名 CHECK (…)`（列定义拒 INDEX / CONSTRAINT 词）、PG 临时表 `ON COMMIT DROP`、
+// WHERE 表达式里不带引号叫 index / key / lock 的列、`COMMENT '/*!'`。MySQL 可执行注释 `/*! … */` 与代码里的分号在入口拒（见 ddlEntryRejected）；
 // 索引 / 约束的列清单之后只认选项（见 ddlCheckIndexTail），再接别的改动就拒。
 package changesvc
 
@@ -70,8 +72,9 @@ func ddlEntryRejected(sql string, c clauses) string {
 	}
 	// 词中间夹注释（`DR/*x*/OP`、`DR-- x\nOP`、MySQL 的 `DR#x OP`）：数据库把注释当空白，拼起来还是 DROP，
 	// 遮罩后平台看到的却是 DR、OP 两个词。词里不该有注释，一律拒。
+	// 「前一个字节」看遮罩：字符串 / 注释正文 / 引号标识符里的内容在遮罩里已是空白，不会误伤
 	for i := 0; i < len(sql)-1; i++ {
-		if i == 0 || !isIdentByte(sql[i-1]) {
+		if i == 0 || !isIdentByte(c.masked[i-1]) {
 			continue
 		}
 		switch {
@@ -319,16 +322,17 @@ func ddlParenSegmentIsColumn(c clauses, from int, part string) bool {
 	return !ddlObjectKeywords[upper] && upper != "DROP"
 }
 
-// ddlDupName 是重复检测用的名字：PostgreSQL 不带引号的名字折成小写（`ADD INDEX I` 与 `ADD INDEX i` 同名），
-// MySQL 的索引 / 约束名大小写敏感（`I` 与 `i` 是两个索引），只有列名不敏感；带引号的名字一律按原样比。
+// ddlDupName 是重复检测用的名字：不带引号的名字按数据库的折叠规则比较——PostgreSQL 折成小写，
+// MySQL 的列 / 索引 / 约束名在任何平台都不区分大小写（参考手册「Identifier Case Sensitivity」），
+// 两者都折成小写。带引号的名字按原样比：PG 里 `"A"` 与 `a` 是两个对象。
 func ddlDupName(a ddlAction, d Dialect) string {
+	if d == DialectMySQL {
+		return strings.ToLower(a.plain)
+	}
 	if a.raw != a.plain {
 		return a.plain
 	}
-	if a.kind == ddlAddColumn || d != DialectMySQL {
-		return strings.ToLower(a.plain)
-	}
-	return a.plain
+	return strings.ToLower(a.plain)
 }
 
 // parseColumnDef 解析一条列定义 `列名 类型…`，只取列名；类型与约束交给数据库裁决。
@@ -436,13 +440,14 @@ func ddlScanTail(c clauses, from int, p ddlTailPolicy, where string) error {
 		}
 		return fmt.Errorf("%s出现了%s：%s；请把其它改动拆成单独的语句提交", where, what, p.hint)
 	}
-	depth, free, skipNext := 0, false, false
+	depth, free := 0, false
 	prev := ""
 	for i := from; i < len(c.masked); i++ {
 		ch := c.masked[i]
 		switch {
 		case ch == '(':
-			if depth == 0 && p.parenAfter != nil && !p.parenAfter[prev] {
+			// 表达式（WHERE …）里括号任意；只在外面（选项区）要求括号跟在 WITH / INCLUDE / KEY_BLOCK_SIZE 之后
+			if depth == 0 && !free && p.parenAfter != nil && !p.parenAfter[prev] {
 				return bad("多余的括号")
 			}
 			depth++
@@ -476,11 +481,6 @@ func ddlScanTail(c clauses, from int, p ddlTailPolicy, where string) error {
 			continue
 		}
 		switch {
-		case skipNext:
-			// 正在跳的那个名字就是当前词（裸词形态）
-			skipNext = false
-			prev = upper
-			continue
 		case free:
 			if p.deny[upper] {
 				return bad("「" + word + "」")
@@ -488,13 +488,15 @@ func ddlScanTail(c clauses, from int, p ddlTailPolicy, where string) error {
 		case p.free[upper]:
 			free = true
 		case p.skipIdent[upper]:
-			// 后面跟一个名字：带引号时在遮罩里是空白、不会被当成词扫到，所以按原文直接跳过它
-			if _, _, n, ok := readIdentifier(c.sql, skipBlank(j, c)); ok {
-				i = n - 1
-				prev = upper
-				continue
+			// 后面跟一个名字：带引号时在遮罩里是空白、不会被当成词扫到，所以按原文直接跳过它。
+			// 读不出标识符（数字 / 括号 / 结束）直接拒：表空间名 / 解析器名不可能不是标识符。
+			_, _, n, ok := readIdentifier(c.sql, skipBlank(j, c))
+			if !ok {
+				return bad(fmt.Sprintf("「%s」后面缺名字", word))
 			}
-			skipNext = true
+			i = n - 1
+			prev = upper
+			continue
 		case p.allow != nil:
 			if !p.allow[upper] {
 				return bad("无法识别的「" + word + "」")
@@ -547,6 +549,7 @@ var ddlDDLVerbs = map[string]bool{
 	"DROP": true, "ADD": true, "MODIFY": true, "CHANGE": true, "ALTER": true, "RENAME": true, "CREATE": true,
 	"TRUNCATE": true, "REFERENCES": true, "FOREIGN": true, "CONSTRAINT": true, "INDEX": true, "PARTITION": true,
 	"REPLACE": true, "INSERT": true, "DELETE": true, "UPDATE": true, "SET": true, "ON": true,
+	"CHECK": true, "EXCLUDE": true,
 	"USING": true, "WITH": true, "TABLESPACE": true, "COMMENT": true, "PRIMARY": true, "UNIQUE": true, "KEY": true,
 	"VISIBLE": true, "INVISIBLE": true, "ALGORITHM": true, "LOCK": true,
 }
@@ -719,7 +722,7 @@ func parseCreateIndex(sql string, c clauses, d Dialect) *plan {
 		return ddlReject("无法识别 CREATE INDEX … ON 后面的表名")
 	}
 	// 表名之后：[USING 方法] (列清单) [选项]。列清单后面只能跟选项，再出现别的词就拒（见 ddlCheckIndexTail）。
-	tc := newClauses(sql[skipBlank(tn, c):], false)
+	tc := newClauses(sql[skipBlank(tn, c):], d == DialectMySQL)
 	tpos := 0
 	if strings.EqualFold(tc.word(0), "USING") {
 		_, _, n, ok := readIdentifier(tc.sql, skipBlank(len("USING"), tc))
