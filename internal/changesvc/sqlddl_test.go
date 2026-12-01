@@ -92,6 +92,15 @@ func TestParseDDL_Supported(t *testing.T) {
 			"cfg", "public", `DROP INDEX "Idx"`},
 		{"PG 并发建唯一索引", "CREATE UNIQUE INDEX CONCURRENTLY IF_ON_X ON cfg USING gin (j)", DialectGeneric, actCreateIndex, "cfg", nil,
 			"cfg", "", "DROP INDEX CONCURRENTLY IF_ON_X"},
+		// 审查补充：选项放行
+		{"MySQL 建索引 USING 在前 + 部分索引", "CREATE INDEX i ON cfg USING btree (a) WHERE v IS NOT NULL", DialectMySQL, actCreateIndex, "cfg", nil,
+			"cfg", "", "DROP INDEX i ON cfg"},
+		{"MySQL 表名 only.t 不剥 ONLY", "ALTER TABLE only.t ADD COLUMN a INT", DialectMySQL, actAlterTable, "only.t", []string{"a"},
+			"t", "only", "ALTER TABLE only.t DROP COLUMN a"},
+		{"PG 带表空间的唯一约束", `ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE (a) USING INDEX TABLESPACE fast_ts NOT VALID`, DialectGeneric, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP CONSTRAINT uq"},
+		{"MySQL 带解析器与注释的索引", "ALTER TABLE cfg ADD FULLTEXT INDEX ft (v) WITH PARSER ngram COMMENT 'a,b'", DialectMySQL, actAlterTable, "cfg", nil,
+			"cfg", "", "ALTER TABLE cfg DROP INDEX ft"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -181,6 +190,33 @@ func TestParseDDL_Rejected(t *testing.T) {
 		{"RENAME TABLE", "RENAME TABLE cfg TO cfg2", "结构变更", DialectGeneric},
 		{"DROP INDEX", "DROP INDEX idx ON cfg", "结构变更", DialectGeneric},
 		{"CREATE TABLE 缺表名", "CREATE TABLE (id INT)", "表名", DialectGeneric},
+		// 审查补充：括号写法里的表级约束不是列
+		{"括号写法里的主键", "ALTER TABLE cfg ADD COLUMN (a INT, PRIMARY KEY (a))", "只能写列定义", DialectMySQL},
+		{"括号写法里的唯一键", "ALTER TABLE cfg ADD COLUMN (a INT, UNIQUE KEY (a))", "只能写列定义", DialectMySQL},
+		{"括号写法里删列", "ALTER TABLE cfg ADD COLUMN (a INT, DROP COLUMN b)", "只能写列定义", DialectMySQL},
+		// 审查补充：列清单后面的尾巴
+		{"建索引后接逗号", "CREATE INDEX i ON cfg (a), DROP TABLE cfg", "多余的逗号", DialectGeneric},
+		{"建索引后接第二个 ON", "CREATE INDEX i ON cfg (a) ON u (b)", "无法识别的「ON」", DialectGeneric},
+		{"加索引后接 DROP", "ALTER TABLE cfg ADD INDEX i (a) DROP COLUMN b", "无法识别的「DROP」", DialectMySQL},
+		{"加索引缺列清单", "ALTER TABLE cfg ADD INDEX i", "缺列清单", DialectMySQL},
+		{"加主键缺列清单", "ALTER TABLE cfg ADD PRIMARY KEY", "缺列清单", DialectMySQL},
+		{"约束后接多余动作", "ALTER TABLE cfg ADD CONSTRAINT uq UNIQUE (a) RENAME TO x", "无法识别的「RENAME」", DialectGeneric},
+		// 审查补充：可执行注释与多语句
+		{"建索引里的可执行注释", "CREATE INDEX i ON cfg (a) /*!40100 , DROP TABLE u */", "可执行注释", DialectMySQL},
+		{"加列里的可执行注释", "ALTER TABLE cfg ADD COLUMN a INT /*!40101 , DROP COLUMN b */", "可执行注释", DialectMySQL},
+		{"建索引多条语句", "CREATE INDEX i ON cfg (a); DROP TABLE cfg", "一条子单只能有一条语句", DialectGeneric},
+		{"建表多条语句", "CREATE TABLE cfg (id INT); DROP TABLE u", "一条子单只能有一条语句", DialectGeneric},
+		// 审查补充：重复动作
+		{"重复索引名", "ALTER TABLE cfg ADD INDEX i (a), ADD INDEX i (b)", "重复新增 i", DialectMySQL},
+		{"重复主键", "ALTER TABLE cfg ADD PRIMARY KEY (id), ADD PRIMARY KEY (id2)", "重复新增 PRIMARY", DialectMySQL},
+		{"重复列", "ALTER TABLE cfg ADD COLUMN a INT, ADD COLUMN a INT", "重复新增 a", DialectGeneric},
+		{"PG 重复约束名", "ALTER TABLE cfg ADD CONSTRAINT pk PRIMARY KEY (id), ADD CONSTRAINT pk UNIQUE (a)", "重复新增 pk", DialectGeneric},
+		// 审查补充：其它
+		{"列名带点", "ALTER TABLE cfg ADD a.b INT", "以 . 开头", DialectGeneric},
+		{"算法子句", "ALTER TABLE cfg ADD COLUMN a INT, ALGORITHM=INPLACE, LOCK=NONE", "ALGORITHM 子句", DialectMySQL},
+		{"锁子句", "ALTER TABLE cfg ADD COLUMN a INT, LOCK=NONE", "LOCK 子句", DialectMySQL},
+		{"无法识别的动作", "ALTER TABLE cfg ADD COLUMN a INT, (b INT)", "无法识别的动作", DialectGeneric},
+		{"MySQL 不剥 ONLY", "ALTER TABLE ONLY cfg ADD COLUMN a INT", "不支持「CFG」", DialectMySQL},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -20,6 +20,10 @@
 // `_2` 后缀，PostgreSQL 的主键约束名自动生成为 `t_pkey`）：它们让「目标已存在 / 回滚该删谁」不确定。
 // 目标已存在时前向不报错也不生效，回滚却会把执行前就存在的表 / 列 / 索引删掉——
 // 「回滚只撤回这张工单做过的事」是工单模型的底线。
+//
+// 列定义里带 UNIQUE / PRIMARY KEY（`ADD COLUMN a INT UNIQUE`）不单独拦截：索引随列一起建、随列一起删，
+// 回滚 DROP COLUMN 就够了。MySQL 可执行注释 `/*! … */` 与代码里的分号在入口拒（见 ddlEntryRejected）；
+// 索引 / 约束的列清单之后只认选项（见 ddlCheckIndexTail），再接别的改动就拒。
 package changesvc
 
 import (
@@ -30,7 +34,14 @@ import (
 // parseDDLText 识别一条以 ALTER / CREATE 开头的语句。受支持的形态返回可回滚的 plan，
 // 其余结构变更返回 DDL=true 的 plan（调用方按 Why 拒绝提交）。不是 ALTER / CREATE 时 ok=false。
 func parseDDLText(sql string, c clauses, d Dialect) (*plan, bool) {
-	switch strings.ToUpper(c.word(0)) {
+	head := strings.ToUpper(c.word(0))
+	if head != "ALTER" && head != "CREATE" {
+		return nil, false
+	}
+	if why := ddlEntryRejected(sql, c); why != "" {
+		return ddlReject(why), true
+	}
+	switch head {
 	case "ALTER":
 		return parseAlterTable(sql, c, d), true
 	case "CREATE":
@@ -42,6 +53,22 @@ func parseDDLText(sql string, c clauses, d Dialect) (*plan, bool) {
 		return parseCreateTable(sql, c, d), true
 	}
 	return nil, false
+}
+
+// ddlEntryRejected 是所有结构变更共同的入口守卫，返回拒绝原因（空串表示通过）。
+//
+//   - `/*! … */` 是 MySQL 的可执行注释：数据库会执行里面的内容，遮罩却把它当普通注释抹成空白。
+//     `ADD COLUMN a INT /*!40101 , DROP COLUMN b */` 会被解析成只加了列，回滚里没有 DROP COLUMN 的还原。
+//   - 代码部分出现分号即多条语句：一条子单只能是一条语句，回滚只按第一条生成。
+func ddlEntryRejected(sql string, c clauses) string {
+	if strings.Contains(sql, "/*!") {
+		return "不支持 MySQL 可执行注释 /*! … */：数据库会执行注释里的内容，平台却把它当注释忽略，" +
+			"生成的回滚会漏掉其中的改动；请去掉 /*! */ 只保留里面的语句后重新提交"
+	}
+	if strings.Contains(c.masked, ";") {
+		return "一条子单只能有一条语句：请把用分号隔开的多条语句拆成多条分别提交"
+	}
+	return ""
 }
 
 // ddlReject 返回「这类结构变更不能提交」的 plan。
@@ -110,10 +137,12 @@ func parseAlterTable(sql string, c clauses, d Dialect) *plan {
 		return ddlReject("不支持 ALTER TABLE IF EXISTS：表不存在时语句不生效，回滚语句却会报错，" +
 			"平台无法保证「回滚对应一次真实的新增」；请去掉 IF EXISTS 后提交")
 	}
-	// PostgreSQL 的 ONLY（不含继承子表）是修饰词。紧跟 ADD 时 only 是表名：PG 里 ADD 是保留字、
-	// 不能当表名，`ALTER TABLE only ADD COLUMN ...` 只能是给名为 only 的表加列（见 dropOnly 同类判断）。
-	if strings.EqualFold(c.word(pos), "only") {
-		if next := skipBlank(pos+len("only"), c); !strings.EqualFold(c.word(next), "ADD") {
+	// PostgreSQL 的 ONLY（不含继承子表）是修饰词。三种情况不是：MySQL 没有 ONLY（`ALTER TABLE only ADD …`
+	// 的 only 就是表名）；后面紧跟 `.`（`only.t` 是带库名的表）；后面紧跟 ADD（PG 里 ADD 是保留字、
+	// 不能当表名，`ALTER TABLE only ADD COLUMN ...` 只能是给名为 only 的表加列）。
+	if w := c.word(pos); strings.EqualFold(w, "only") && d != DialectMySQL {
+		next := skipBlank(pos+len("only"), c)
+		if (next >= len(sql) || sql[next] != '.') && !strings.EqualFold(c.word(next), "ADD") {
 			pos = next
 		}
 	}
@@ -133,7 +162,14 @@ func parseAlterTable(sql string, c clauses, d Dialect) *plan {
 		return ddlReject("ALTER TABLE 后面没有任何新增动作：只支持 ADD COLUMN 列名 类型 / ADD INDEX 索引名 (列…) / " +
 			"ADD PRIMARY KEY (列…) / ADD CONSTRAINT 约束名 PRIMARY KEY | UNIQUE (列…)")
 	}
+	// 同一张语句里重复新增同一个对象：前向本身会报错（MySQL 整条 ALTER 失败），回滚也会拼出两个一样的 DROP。
+	seen := map[string]bool{}
 	for _, a := range p.AlterActions {
+		key := fmt.Sprintf("%d:%s", a.kind, strings.ToLower(a.plain))
+		if seen[key] {
+			return ddlReject(fmt.Sprintf("同一条 ALTER TABLE 里重复新增 %s：每个列 / 索引 / 约束只能出现一次", a.plain))
+		}
+		seen[key] = true
 		if a.kind == ddlAddColumn {
 			p.Columns = append(p.Columns, a.plain)
 		}
@@ -153,6 +189,14 @@ func ddlUnsupported(what string) error {
 func parseAlterAction(text string, d Dialect) ([]ddlAction, error) {
 	w, next := leadingWord(text)
 	if !strings.EqualFold(w, "ADD") {
+		if w == "" {
+			return nil, fmt.Errorf("ALTER TABLE 里有一个无法识别的动作「%s」：只支持 ADD 的新增类动作", strings.TrimSpace(text))
+		}
+		switch strings.ToUpper(w) {
+		case "ALGORITHM", "LOCK", "ORDER", "FORCE", "DISABLE", "ENABLE":
+			return nil, fmt.Errorf("不支持 ALTER TABLE 的 %s 子句：它调整的是执行算法 / 索引开关，不是结构变更，平台无法生成回滚语句；"+
+				"请去掉后提交（需要时由 DBA 在目标库上单独执行）", strings.ToUpper(w))
+		}
 		return nil, ddlUnsupported("「" + strings.ToUpper(w) + "」")
 	}
 	rest := strings.TrimSpace(text[next:])
@@ -172,13 +216,16 @@ func parseAlterAction(text string, d Dialect) ([]ddlAction, error) {
 			return nil, fmt.Errorf("PostgreSQL 的 ADD PRIMARY KEY 请写成 ADD CONSTRAINT 约束名 PRIMARY KEY (列…)：" +
 				"不带约束名时主键约束名由数据库自动生成（通常是 表名_pkey），回滚时无法确定要删哪个")
 		}
+		if err := ddlCheckIndexTail(rest, d); err != nil {
+			return nil, err
+		}
 		return []ddlAction{{kind: ddlAddPrimaryKey, plain: "PRIMARY", raw: "PRIMARY"}}, nil
 	case "UNIQUE", "FULLTEXT", "SPATIAL", "INDEX", "KEY":
 		if d != DialectMySQL {
 			return nil, fmt.Errorf("PostgreSQL 的 ALTER TABLE 不支持 ADD %s：普通索引请用 CREATE INDEX 索引名 ON 表 (列…)，" +
 				"唯一索引请用 ALTER TABLE 表 ADD CONSTRAINT 约束名 UNIQUE (列…)", strings.ToUpper(w))
 		}
-		a, err := parseAddIndex(rest)
+		a, err := parseAddIndex(rest, d)
 		if err != nil {
 			return nil, err
 		}
@@ -186,14 +233,12 @@ func parseAlterAction(text string, d Dialect) ([]ddlAction, error) {
 	case "FOREIGN", "CHECK", "PARTITION":
 		return nil, ddlUnsupported(" ADD " + strings.ToUpper(w))
 	}
-	if w != "" && ddlObjectKeywords[strings.ToUpper(w)] {
-		return nil, ddlUnsupported(" ADD " + strings.ToUpper(w))
-	}
 	return parseAddColumn(rest, d == DialectMySQL)
 }
 
 // ddlObjectKeywords 是 ALTER TABLE … ADD 后面可能跟的其它对象关键字（与 sqlparser 的 alter_object_type 同口径）。
-// 新增列 / 索引 / 主键 / 约束之外的形态一律拒；真有列名叫 index / key 的请加引号（`ADD `index` INT` 不受影响）。
+// 用于识别「不是列名」的词：括号写法里以这些词开头的段是表级约束 / 索引，约束名也不能是它们。
+// 真有列名叫 index / key 的请加引号（`ADD `index` INT` 不受影响）。
 var ddlObjectKeywords = map[string]bool{
 	"INDEX": true, "KEY": true, "PRIMARY": true, "UNIQUE": true, "CONSTRAINT": true,
 	"FOREIGN": true, "FULLTEXT": true, "SPATIAL": true, "PARTITION": true, "CHECK": true,
@@ -210,6 +255,8 @@ func parseAddColumn(rest string, hashComment bool) ([]ddlAction, error) {
 			"而回滚语句 DROP COLUMN 会把执行前就存在的这一列删掉；请确认列不存在后去掉 IF NOT EXISTS 再提交")
 	}
 	// MySQL 的 ADD COLUMN (a INT, b INT)：括号里每个逗号段是一条列定义。
+	// 括号里也允许写表级约束（PRIMARY KEY (a) / UNIQUE KEY … / CONSTRAINT … / FOREIGN KEY …）甚至 DROP COLUMN，
+	// 它们不是列，不能当成列名去拼 DROP COLUMN：以对象关键字或 DROP 开头的段一律拒。
 	if strings.HasPrefix(rest, "(") {
 		if !strings.HasSuffix(rest, ")") {
 			return nil, fmt.Errorf("ADD COLUMN (…) 的括号没有闭合")
@@ -217,6 +264,12 @@ func parseAddColumn(rest string, hashComment bool) ([]ddlAction, error) {
 		inner := newClauses(rest[1:len(rest)-1], hashComment)
 		var actions []ddlAction
 		for _, part := range splitAlterActions(inner, 0) {
+			pw, _ := leadingWord(part)
+			upper := strings.ToUpper(pw)
+			if pw == "" || ddlObjectKeywords[upper] || upper == "DROP" {
+				return nil, fmt.Errorf("ADD COLUMN (…) 的括号里只能写列定义：不支持在括号里写 %s，"+
+					"索引 / 主键 / 约束请写成独立的 ADD 子句，删除列不能提交为工单", part)
+			}
 			a, err := parseColumnDef(part)
 			if err != nil {
 				return nil, err
@@ -241,15 +294,24 @@ func parseColumnDef(text string) (ddlAction, error) {
 	if !ok {
 		return ddlAction{}, fmt.Errorf("ADD COLUMN 后面缺列名，或列名写得不对（带引号的标识符要闭合）")
 	}
-	if strings.TrimSpace(text[next:]) == "" {
+	rest := strings.TrimSpace(text[next:])
+	if rest == "" {
 		return ddlAction{}, fmt.Errorf("新增的列 %s 缺类型定义", name)
+	}
+	// `ADD a.b INT`：a 被读成列名、`.b INT` 当成类型，回滚会拼出 DROP COLUMN a。类型不会以点号开头。
+	if strings.HasPrefix(rest, ".") {
+		return ddlAction{}, fmt.Errorf("无法识别新增的列 %s 的类型定义（以 . 开头）：请写成 列名 类型", name)
 	}
 	return ddlAction{kind: ddlAddColumn, plain: name, raw: raw}, nil
 }
 
-// parseAddIndex 解析 MySQL 的 `[UNIQUE|FULLTEXT|SPATIAL] [INDEX|KEY] 名字 (列…) [USING …]`。
+// parseAddIndex 解析 MySQL 的 `[UNIQUE|FULLTEXT|SPATIAL] [INDEX|KEY] 名字 (列…) [选项]`。
 // rest 是 ADD 之后的部分；索引名必须显式写出（见文件头的说明）。
-func parseAddIndex(rest string) (ddlAction, error) {
+func parseAddIndex(rest string, d Dialect) (ddlAction, error) {
+	unnamed := func() error {
+		return fmt.Errorf("ADD INDEX 必须显式写索引名：不写时 MySQL 按第一列自动取名（重名时带 _2、_3 后缀），" +
+			"平台无法确定回滚时要删哪个索引；请写成 ADD [UNIQUE] INDEX 索引名 (列…)")
+	}
 	w, next := leadingWord(rest)
 	switch strings.ToUpper(w) {
 	case "UNIQUE", "FULLTEXT", "SPATIAL":
@@ -257,10 +319,8 @@ func parseAddIndex(rest string) (ddlAction, error) {
 		w, next = leadingWord(rest)
 	}
 	if w == "" {
-		return ddlAction{}, fmt.Errorf("ADD INDEX 必须显式写索引名：不写时 MySQL 按第一列自动取名（重名时带 _2、_3 后缀），" +
-			"平台无法确定回滚时要删哪个索引；请写成 ADD [UNIQUE] INDEX 索引名 (列…)")
+		return ddlAction{}, unnamed()
 	}
-
 	if !strings.EqualFold(w, "INDEX") && !strings.EqualFold(w, "KEY") {
 		return ddlAction{}, fmt.Errorf("MySQL 的 ADD INDEX 写法：ADD [UNIQUE|FULLTEXT|SPATIAL] INDEX 索引名 (列…)，" +
 			"不支持 ADD %s", strings.ToUpper(w))
@@ -268,13 +328,116 @@ func parseAddIndex(rest string) (ddlAction, error) {
 	rest = strings.TrimSpace(rest[next:])
 	name, raw, n, ok := readIdentifier(rest, 0)
 	if !ok {
-		return ddlAction{}, fmt.Errorf("ADD INDEX 必须显式写索引名：不写时 MySQL 按第一列自动取名（重名时带 _2、_3 后缀），" +
-			"平台无法确定回滚时要删哪个索引；请写成 ADD INDEX 索引名 (列…)")
+		return ddlAction{}, unnamed()
 	}
 	if tail := strings.TrimSpace(rest[n:]); tail != "" && tail[0] != '(' && !strings.EqualFold(firstWord(tail), "USING") {
 		return ddlAction{}, fmt.Errorf("索引名 %s 后面应该是列清单：ADD INDEX 索引名 (列…)", name)
 	}
+	if err := ddlCheckIndexTail(rest, d); err != nil {
+		return ddlAction{}, err
+	}
 	return ddlAction{kind: ddlAddIndex, plain: name, raw: raw}, nil
+}
+
+// ddlIndexOptionWords 是索引 / 约束列清单之后允许出现的顶层裸词：选项关键字与它们有限的取值。
+// 不在里面的一律拒（见 ddlCheckIndexTail）；WHERE / WITH PARSER / TABLESPACE 后面跟表达式或名字，
+// 进入后不再逐词核对。
+var ddlIndexOptionWords = map[string]bool{
+	"USING": true, "BTREE": true, "HASH": true, "RTREE": true, "GIN": true, "GIST": true, "SPGIST": true, "BRIN": true, "HNSW": true, "IVFFLAT": true,
+	"ALGORITHM": true, "INPLACE": true, "COPY": true, "DEFAULT": true, "INSTANT": true, "NONE": true,
+	"LOCK": true, "EXCLUSIVE": true, "SHARED": true,
+	"KEY_BLOCK_SIZE": true, "WITH": true, "PARSER": true, "COMMENT": true, "VISIBLE": true, "INVISIBLE": true,
+	"TABLESPACE": true, "INCLUDE": true, "NULLS": true, "DISTINCT": true, "FIRST": true, "LAST": true, "NOT": true,
+	"WHERE": true, "IS": true, "TRUE": true, "FALSE": true, "UNKNOWN": true, "AND": true, "OR": true, "IN": true,
+	"VALID": true, "DEFERRABLE": true, "INITIALLY": true, "DEFERRED": true, "IMMEDIATE": true,
+	"INDEX": true,
+}
+
+// ddlCheckIndexTail 检查一个索引 / 主键 / 约束子句里**列清单之后**的部分（rest 是整段子句）。
+//
+// 列清单 `(…)` 的括号按遮罩配对；括号之后只允许跟索引 / 约束的选项（USING / WITH / TABLESPACE / WHERE /
+// COMMENT / ALGORITHM / LOCK / NOT VALID / DEFERRABLE …），选项内部的逗号与括号不管。顶层再出现逗号、分号、
+// 或一个不是选项的词（`CREATE INDEX i ON t (a) ON u (b)` 的第二个 ON、`ADD INDEX i (a) DROP COLUMN b`），
+// 都说明后面的内容平台没有解析——那里可能藏着另一条改动，回滚就不再完整。没有括号同样拒：
+// `ADD INDEX i` 不带列清单不是合法语句。
+func ddlCheckIndexTail(rest string, d Dialect) error {
+	return ddlCheckIndexTailAt(newClauses(rest, d == DialectMySQL), 0)
+}
+
+// ddlCheckIndexTailAt 是 ddlCheckIndexTail 的位置版：从 from 起找第一个 `(` 当列清单，检查它之后的部分。
+func ddlCheckIndexTailAt(c clauses, from int) error {
+	open := strings.IndexByte(c.masked[from:], '(')
+	if open >= 0 {
+		open += from
+	}
+	if open < 0 {
+		return fmt.Errorf("索引 / 主键 / 约束后面缺列清单：请写成 … (列1, 列2)")
+	}
+	end := ddlParenEnd(c, open)
+	if end < 0 {
+		return fmt.Errorf("列清单的括号没有闭合")
+	}
+	bad := func(what string) error {
+		return fmt.Errorf("%s：索引 / 约束的列清单后面只能跟 USING / WITH / WHERE / COMMENT 等选项，"+
+			"不能再接其它改动；请把其它改动拆成单独的语句提交", what)
+	}
+	depth := 0
+	// free：进入了带自由标识符 / 表达式的选项（WHERE expr、WITH PARSER 名、TABLESPACE 名），
+	// 里面的词不再逐个核对，但仍不能出现顶层逗号与分号。
+	free, skipNext := false, false
+	for i := end; i < len(c.masked); i++ {
+		ch := c.masked[i]
+		switch {
+		case ch == '(':
+			depth++
+		case ch == ')':
+			depth--
+		case depth > 0:
+			// 选项内部的括号（WITH (fillfactor = 70)）不看
+		case ch == ',' || ch == ';':
+			return bad("列清单后面出现了多余的逗号或分号")
+		case isIdentByte(ch):
+			j := i
+			for j < len(c.masked) && isIdentByte(c.masked[j]) {
+				j++
+			}
+			word := strings.ToUpper(c.masked[i:j])
+			if skipNext {
+				// TABLESPACE 名：名字本身不核对
+				skipNext = false
+			} else if !free {
+				switch word {
+				case "WHERE", "PARSER":
+					free = true
+				case "TABLESPACE":
+					skipNext = true
+				default:
+					if !ddlIndexOptionWords[word] {
+						return bad(fmt.Sprintf("列清单后面出现了无法识别的「%s」", c.masked[i:j]))
+					}
+				}
+			}
+			i = j - 1
+		}
+	}
+	return nil
+}
+
+// ddlParenEnd 返回 open（必须是 `(`）对应的闭括号之后的下标；遮罩里配对不上返回 -1。
+func ddlParenEnd(c clauses, open int) int {
+	depth := 0
+	for i := open; i < len(c.masked); i++ {
+		switch c.masked[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
 }
 
 // parseAddConstraint 解析 ADD CONSTRAINT 约束名 PRIMARY KEY | UNIQUE (…)（rest 是 CONSTRAINT 之后的部分）。
@@ -294,22 +457,30 @@ func parseAddConstraint(rest string, d Dialect) (ddlAction, error) {
 	if w == "" {
 		return ddlAction{}, fmt.Errorf("ADD CONSTRAINT 约束名 %s 后面缺 PRIMARY KEY 或 UNIQUE：只支持 ADD CONSTRAINT 约束名 PRIMARY KEY | UNIQUE (列…)", name)
 	}
+	var a ddlAction
 	switch strings.ToUpper(w) {
 	case "PRIMARY":
 		if w2, _ := leadingWord(strings.TrimSpace(tail[wnext:])); !strings.EqualFold(w2, "KEY") {
 			return ddlAction{}, ddlUnsupported(" ADD CONSTRAINT " + name + " " + strings.ToUpper(w))
 		}
 		if d == DialectMySQL {
-			return ddlAction{kind: ddlAddPrimaryKey, plain: "PRIMARY", raw: "PRIMARY"}, nil
+			a = ddlAction{kind: ddlAddPrimaryKey, plain: "PRIMARY", raw: "PRIMARY"}
+		} else {
+			a = ddlAction{kind: ddlAddConstraint, plain: name, raw: raw}
 		}
-		return ddlAction{kind: ddlAddConstraint, plain: name, raw: raw}, nil
 	case "UNIQUE":
 		if d == DialectMySQL {
-			return ddlAction{kind: ddlAddIndex, plain: name, raw: raw}, nil
+			a = ddlAction{kind: ddlAddIndex, plain: name, raw: raw}
+		} else {
+			a = ddlAction{kind: ddlAddConstraint, plain: name, raw: raw}
 		}
-		return ddlAction{kind: ddlAddConstraint, plain: name, raw: raw}, nil
+	default:
+		return ddlAction{}, ddlUnsupported(" ADD CONSTRAINT " + name + " " + strings.ToUpper(w))
 	}
-	return ddlAction{}, ddlUnsupported(" ADD CONSTRAINT " + name + " " + strings.ToUpper(w))
+	if err := ddlCheckIndexTail(rest, d); err != nil {
+		return ddlAction{}, err
+	}
+	return a, nil
 }
 
 // parseCreateTable 解析 CREATE TABLE，只接受写出完整列定义的建表语句。
@@ -387,9 +558,16 @@ func parseCreateIndex(sql string, c clauses, d Dialect) *plan {
 	if !ok {
 		return ddlReject("无法识别 CREATE INDEX … ON 后面的表名")
 	}
-	tail := strings.TrimSpace(sql[skipBlank(tn, c):])
-	if tail == "" || (tail[0] != '(' && !strings.EqualFold(firstWord(tail), "USING")) {
-		return ddlReject("CREATE INDEX … ON 表 后面缺列清单：CREATE [UNIQUE] INDEX 索引名 ON 表 (列…)")
+	// 表名之后：[USING 方法] (列清单) [选项]。列清单后面只能跟选项，再出现别的词就拒（见 ddlCheckIndexTail）。
+	tc := newClauses(sql[skipBlank(tn, c):], false)
+	tpos := 0
+	if strings.EqualFold(tc.word(0), "USING") {
+		if _, _, n, ok := readIdentifier(tc.sql, skipBlank(len("USING"), tc)); ok {
+			tpos = n
+		}
+	}
+	if err := ddlCheckIndexTailAt(tc, tpos); err != nil {
+		return ddlReject("CREATE INDEX … ON 表 " + err.Error() + "：正确写法 CREATE [UNIQUE] INDEX 索引名 ON 表 (列…)")
 	}
 	return &plan{Action: actCreateIndex, Table: ref, RawName: raw, IndexName: nameRaw, IndexConcurrent: concurrent, Dialect: d}
 }

@@ -898,6 +898,12 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		{"ALTER 删列不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a DROP COLUMN b"}`, http.StatusBadRequest, "不支持「DROP」"},
 		{"CREATE TABLE IF NOT EXISTS 不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE TABLE IF NOT EXISTS b (id INT)"}`, http.StatusBadRequest, "IF NOT EXISTS"},
 		{"CREATE INDEX 无名不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX ON a (x)"}`, http.StatusBadRequest, "显式写索引名"},
+		{"ADD INDEX 无名不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX (x)"}`, http.StatusBadRequest, "显式写索引名"},
+		{"MySQL 不支持 CONCURRENTLY 建索引", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX CONCURRENTLY i ON a (x)"}`, http.StatusBadRequest, "MySQL 不支持"},
+		{"CREATE INDEX IF NOT EXISTS 不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX IF NOT EXISTS i ON a (x)"}`, http.StatusBadRequest, "IF NOT EXISTS"},
+		{"加索引与删列混写", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), DROP COLUMN y"}`, http.StatusBadRequest, "不支持「DROP」"},
+		{"可执行注释", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD COLUMN x INT /*!40101 , DROP COLUMN y */"}`, http.StatusBadRequest, "可执行注释"},
+		{"重复索引名", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
 		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD FOREIGN KEY (x) REFERENCES t (id)"}]}`, http.StatusBadRequest, "第 2 条"},
 	}
 	for _, c := range cases {
@@ -1237,6 +1243,52 @@ func TestChangeTicket_DDL_AddColumnAndCreateTable(t *testing.T) {
 		"CREATE TABLE cfg_log (id BIGINT PRIMARY KEY, v TEXT)",
 		"DROP TABLE cfg_log",
 		"ALTER TABLE cfg DROP COLUMN b, DROP COLUMN a",
+	}
+	if len(f.stub.got) != len(executed) {
+		t.Fatalf("executed = %v", f.stub.got)
+	}
+	for i := range executed {
+		if f.stub.got[i] != executed[i] {
+			t.Fatalf("executed[%d] = %q, want %q (all: %v)", i, f.stub.got[i], executed[i], f.stub.got)
+		}
+	}
+}
+
+// PostgreSQL 数据源上的索引类结构变更：ADD CONSTRAINT … UNIQUE / CREATE INDEX 走「提交 → 审批执行 → 整单回滚」，
+// 回滚按方言生成 DROP CONSTRAINT / DROP INDEX，并核对下发到目标库的语句顺序。
+func TestChangeTicket_DDL_Index_Postgres(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	f.datasrc.items = []model.Datasource{{ID: 1, Name: "pg", Type: model.TypePostgreSQL}}
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	f.stub.tableMissing = true
+	body := `{"datasource_id":1,"database":"shop","title":"加索引","reason":"r","statements":[` +
+		`{"sql_text":"CREATE INDEX idx_a ON cfg (a DESC) WHERE a IS NOT NULL"},` +
+		`{"sql_text":"ALTER TABLE cfg ADD COLUMN b int, ADD CONSTRAINT uq_b UNIQUE (b)"}]}`
+	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %v", code, resp)
+	}
+	id := int64(resp["id"].(float64))
+	want := []string{"DROP INDEX idx_a", "ALTER TABLE cfg DROP CONSTRAINT uq_b, DROP COLUMN b"}
+	for seq, w := range want {
+		if it := itemOf(t, f.tickets, id, seq+1); it.RollbackSQL != w || it.RollbackWarning != "" {
+			t.Fatalf("item %d = %+v", seq+1, it)
+		}
+	}
+	bob := bobToken(f, t)
+	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK || resp["status"] != string(model.TicketExecuted) {
+		t.Fatalf("approve = %d %v", code, resp)
+	}
+	code, resp = f.do(t, bob, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/rollback", id), `{}`)
+	if code != http.StatusOK || resp["status"] != string(model.TicketRolledBack) {
+		t.Fatalf("rollback = %d %v", code, resp)
+	}
+	executed := []string{
+		"CREATE INDEX idx_a ON cfg (a DESC) WHERE a IS NOT NULL",
+		"ALTER TABLE cfg ADD COLUMN b int, ADD CONSTRAINT uq_b UNIQUE (b)",
+		"ALTER TABLE cfg DROP CONSTRAINT uq_b, DROP COLUMN b",
+		"DROP INDEX idx_a",
 	}
 	if len(f.stub.got) != len(executed) {
 		t.Fatalf("executed = %v", f.stub.got)

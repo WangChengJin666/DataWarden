@@ -879,6 +879,10 @@ func trimFloat(f float64) string {
 //   - 多表语句：每张被改表各一组上述语句；多表删除按删除书写顺序的**逆序**重插
 //     （见 buildJoinedRollback）——有外键时请把子表写在父表前面，回滚时父表先插回。
 func BuildSQLRollback(p *plan, snap *Snapshot) string {
+	// 被拒的结构变更（DDL=true 且带 Why）不生成回滚：不依赖 ddlReject 不设 Action 这一隐含约定。
+	if p.DDL || p.Why != "" {
+		return ""
+	}
 	if p.Action == actAlterTable {
 		clauses := make([]string, 0, len(p.AlterActions))
 		for i := len(p.AlterActions) - 1; i >= 0; i-- {

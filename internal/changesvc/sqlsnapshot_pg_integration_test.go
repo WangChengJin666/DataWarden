@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -232,7 +233,7 @@ func TestSnapshotSQL_PostgresDDLRollbackIntegration(t *testing.T) {
 	// indexes 返回表上的索引名（逗号拼接）
 	indexes := func(table string) string {
 		t.Helper()
-		res, err := ad.Query(ctx, "SELECT indexname FROM pg_indexes WHERE tablename = '"+table+"' ORDER BY indexname", 100)
+		res, err := ad.Query(ctx, "SELECT indexname FROM pg_indexes WHERE tablename = '"+table+"'", 100)
 		if err != nil {
 			t.Fatalf("query: %v", err)
 		}
@@ -240,6 +241,8 @@ func TestSnapshotSQL_PostgresDDLRollbackIntegration(t *testing.T) {
 		for _, r := range res.Rows {
 			parts = append(parts, fmt.Sprint(r[0]))
 		}
+		// 在 Go 侧按字节序排序：ORDER BY indexname 走库的 collation，大小写顺序会随 locale 变
+		sort.Strings(parts)
 		return strings.Join(parts, ",")
 	}
 	// 3. CREATE INDEX → DROP INDEX；执行前就有的主键索引不动
