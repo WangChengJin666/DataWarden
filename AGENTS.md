@@ -157,8 +157,10 @@ docs/superpowers/         # plans / specs，内部设计资料
   （回滚 `DROP CONSTRAINT 名`）、`CREATE TABLE 表名 (列定义 …)`（回滚 `DROP TABLE`）、`CREATE [UNIQUE] INDEX 名 ON 表 (…)`
   （回滚 MySQL `DROP INDEX 名 ON 表` / PG `DROP INDEX [CONCURRENTLY] 名`）。同一 ALTER 多个动作回滚**逆序**；
   无名索引 / 主键 / 约束一律拒（名字自动生成，回滚不知删谁）。
-  同一 ALTER 重复新增同名对象拒（回滚会拼出两个一样的 DROP）；索引 / 约束的列清单之后只认选项
-  （`ddlCheckIndexTail`），再接别的改动拒；入口拒 MySQL 可执行注释 `/*!` 与代码里的分号（`ddlEntryRejected`）。它们的回滚只看语句本身，不读表结构、不取行快照
+  同一 ALTER 重复新增同名对象拒（回滚会拼出两个一样的 DROP）。语句的结构化部分之后统一过 `ddlScanTail`：索引 /
+  约束列清单后只认选项（`WHERE` 之后只拒改结构的动词）、列定义与建表表选项拒 DDL 动词与 `REFERENCES`；
+  再接别的改动就拒。入口拒 MySQL 可执行注释 `/*!`、代码里的分号、词中间夹注释（`ddlEntryRejected`）。
+  **不要再用「选项白名单 + 进入 WHERE 后全放行」的写法**：第二轮审查证实 `WHERE 1=1 DROP COLUMN b` 会漏。它们的回滚只看语句本身，不读表结构、不取行快照
   （`changesvc/sqlddl.go` 自写解析——sqlparser 不认 `ALTER TABLE … ADD COLUMN c INT`，ALTER / CREATE
   在 `parseChangeSQLStripped` 里先于 sqlparser 分流）。`IF EXISTS` / `IF NOT EXISTS` 一律拒绝：目标已存在时
   前向不报错也不生效，回滚却会删掉原有的表 / 列。禁止 `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` / `TRUNCATE`

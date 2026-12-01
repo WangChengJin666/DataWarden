@@ -102,10 +102,12 @@ func RollbackForDiagnose(sqlText string, snap *Snapshot, dialect ...Dialect) str
 	return BuildSQLRollback(p, snap)
 }
 
-// IsInsertStatement 判断是不是 INSERT（回滚要等执行后读回主键的那类）。
+// IsInsertStatement 判断是不是「执行后才拿得到回滚」的 INSERT（主键由数据库生成）。
+// 带 Why 的 INSERT（`INSERT ... ON DUPLICATE KEY UPDATE`）不算：它生成不了回滚，提交时必须按 Why 拒，
+// 不能当成「执行后补回滚」的插入放过去。
 func IsInsertStatement(sqlText string) bool {
 	p, err := parseChangeSQL(sqlText)
-	return err == nil && p.Action == actInsert
+	return err == nil && p.Action == actInsert && p.Why == "" && !p.DDL
 }
 
 // SnapshotChange 在提交工单时采集前置状态并生成回滚语句。

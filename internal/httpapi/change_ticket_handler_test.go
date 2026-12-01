@@ -904,6 +904,7 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		{"加索引与删列混写", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), DROP COLUMN y"}`, http.StatusBadRequest, "不支持「DROP」"},
 		{"可执行注释", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD COLUMN x INT /*!40101 , DROP COLUMN y */"}`, http.StatusBadRequest, "可执行注释"},
 		{"重复索引名", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
+		{"ON DUPLICATE KEY UPDATE 提交时拒", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"INSERT INTO a (id, v) VALUES (1, 'x') ON DUPLICATE KEY UPDATE v = 'y'"}`, http.StatusBadRequest, "ON DUPLICATE KEY UPDATE"},
 		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD FOREIGN KEY (x) REFERENCES t (id)"}]}`, http.StatusBadRequest, "第 2 条"},
 	}
 	for _, c := range cases {
@@ -1271,7 +1272,7 @@ func TestChangeTicket_DDL_Index_Postgres(t *testing.T) {
 	id := int64(resp["id"].(float64))
 	want := []string{"DROP INDEX idx_a", "ALTER TABLE cfg DROP CONSTRAINT uq_b, DROP COLUMN b"}
 	for seq, w := range want {
-		if it := itemOf(t, f.tickets, id, seq+1); it.RollbackSQL != w || it.RollbackWarning != "" {
+		if it := itemOf(t, f.tickets, id, seq+1); it.RollbackSQL != w || it.RollbackWarning != "" || it.RollbackSource != model.RollbackAuto || !strings.Contains(string(it.Snapshot), `"kind":"ddl"`) {
 			t.Fatalf("item %d = %+v", seq+1, it)
 		}
 	}

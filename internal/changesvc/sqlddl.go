@@ -68,6 +68,22 @@ func ddlEntryRejected(sql string, c clauses) string {
 	if strings.Contains(c.masked, ";") {
 		return "一条子单只能有一条语句：请把用分号隔开的多条语句拆成多条分别提交"
 	}
+	// 词中间夹注释（`DR/*x*/OP`、`DR-- x\nOP`、MySQL 的 `DR#x OP`）：数据库把注释当空白，拼起来还是 DROP，
+	// 遮罩后平台看到的却是 DR、OP 两个词。词里不该有注释，一律拒。
+	for i := 0; i < len(sql)-1; i++ {
+		if i == 0 || !isIdentByte(sql[i-1]) {
+			continue
+		}
+		switch {
+		case sql[i] == '/' && sql[i+1] == '*':
+		case sql[i] == '-' && sql[i+1] == '-':
+		case sql[i] == '#' && c.hash:
+		default:
+			continue
+		}
+		return "不支持在词中间夹注释（如 DR/*x*/OP）：数据库会把注释当空白拼成一个词，平台却把它拆成两个，" +
+			"解析结果与数据库不一致；请去掉词中间的注释后提交"
+	}
 	return ""
 }
 
@@ -140,9 +156,9 @@ func parseAlterTable(sql string, c clauses, d Dialect) *plan {
 	// PostgreSQL 的 ONLY（不含继承子表）是修饰词。三种情况不是：MySQL 没有 ONLY（`ALTER TABLE only ADD …`
 	// 的 only 就是表名）；后面紧跟 `.`（`only.t` 是带库名的表）；后面紧跟 ADD（PG 里 ADD 是保留字、
 	// 不能当表名，`ALTER TABLE only ADD COLUMN ...` 只能是给名为 only 的表加列）。
-	if w := c.word(pos); strings.EqualFold(w, "only") && d != DialectMySQL {
-		next := skipBlank(pos+len("only"), c)
-		if (next >= len(sql) || sql[next] != '.') && !strings.EqualFold(c.word(next), "ADD") {
+	if start := skipBlank(pos, c); strings.EqualFold(ddlBareWord(c, start), "only") && d != DialectMySQL {
+		next := skipBlank(start+len("only"), c)
+		if (next >= len(sql) || sql[next] != '.') && !strings.EqualFold(ddlBareWord(c, next), "ADD") {
 			pos = next
 		}
 	}
@@ -151,8 +167,8 @@ func parseAlterTable(sql string, c clauses, d Dialect) *plan {
 		return ddlReject("无法识别 ALTER TABLE 的目标表，平台不能确定回滚范围")
 	}
 	p := &plan{Action: actAlterTable, Table: ref, RawName: raw, Dialect: d}
-	for _, clause := range splitAlterActions(c, skipBlank(next, c)) {
-		actions, err := parseAlterAction(clause, d)
+	for _, seg := range splitAlterActions(c, skipBlank(next, c)) {
+		actions, err := parseAlterAction(c.code(seg[0], seg[1]), d)
 		if err != nil {
 			return ddlReject(err.Error())
 		}
@@ -165,7 +181,7 @@ func parseAlterTable(sql string, c clauses, d Dialect) *plan {
 	// 同一张语句里重复新增同一个对象：前向本身会报错（MySQL 整条 ALTER 失败），回滚也会拼出两个一样的 DROP。
 	seen := map[string]bool{}
 	for _, a := range p.AlterActions {
-		key := fmt.Sprintf("%d:%s", a.kind, strings.ToLower(a.plain))
+		key := fmt.Sprintf("%d:%s", a.kind, ddlDupName(a, d))
 		if seen[key] {
 			return ddlReject(fmt.Sprintf("同一条 ALTER TABLE 里重复新增 %s：每个列 / 索引 / 约束只能出现一次", a.plain))
 		}
@@ -263,14 +279,13 @@ func parseAddColumn(rest string, hashComment bool) ([]ddlAction, error) {
 		}
 		inner := newClauses(rest[1:len(rest)-1], hashComment)
 		var actions []ddlAction
-		for _, part := range splitAlterActions(inner, 0) {
-			pw, _ := leadingWord(part)
-			upper := strings.ToUpper(pw)
-			if pw == "" || ddlObjectKeywords[upper] || upper == "DROP" {
+		for _, seg := range splitAlterActions(inner, 0) {
+			part := inner.code(seg[0], seg[1])
+			if !ddlParenSegmentIsColumn(inner, seg[0], part) {
 				return nil, fmt.Errorf("ADD COLUMN (…) 的括号里只能写列定义：不支持在括号里写 %s，"+
 					"索引 / 主键 / 约束请写成独立的 ADD 子句，删除列不能提交为工单", part)
 			}
-			a, err := parseColumnDef(part)
+			a, err := parseColumnDef(part, hashComment)
 			if err != nil {
 				return nil, err
 			}
@@ -281,15 +296,44 @@ func parseAddColumn(rest string, hashComment bool) ([]ddlAction, error) {
 		}
 		return actions, nil
 	}
-	a, err := parseColumnDef(rest)
+	a, err := parseColumnDef(rest, hashComment)
 	if err != nil {
 		return nil, err
 	}
 	return []ddlAction{a}, nil
 }
 
+// ddlParenSegmentIsColumn 判断 ADD COLUMN (…) 括号里的一个逗号段是不是列定义：首词从遮罩读
+// （原文里 `DR/*x*/OP` 会被注释拆成 DR），带引号的名字去引号后不能是对象关键字。
+func ddlParenSegmentIsColumn(c clauses, from int, part string) bool {
+	w := c.word(from)
+	if w == "" {
+		// 引号包住的名字在遮罩里是空白：按原文读；读不出（空段 / 以符号开头）就不是列定义
+		name, _, _, ok := readIdentifier(part, 0)
+		if !ok {
+			return false
+		}
+		w = name
+	}
+	upper := strings.ToUpper(w)
+	return !ddlObjectKeywords[upper] && upper != "DROP"
+}
+
+// ddlDupName 是重复检测用的名字：PostgreSQL 不带引号的名字折成小写（`ADD INDEX I` 与 `ADD INDEX i` 同名），
+// MySQL 的索引 / 约束名大小写敏感（`I` 与 `i` 是两个索引），只有列名不敏感；带引号的名字一律按原样比。
+func ddlDupName(a ddlAction, d Dialect) string {
+	if a.raw != a.plain {
+		return a.plain
+	}
+	if a.kind == ddlAddColumn || d != DialectMySQL {
+		return strings.ToLower(a.plain)
+	}
+	return a.plain
+}
+
 // parseColumnDef 解析一条列定义 `列名 类型…`，只取列名；类型与约束交给数据库裁决。
-func parseColumnDef(text string) (ddlAction, error) {
+// 列名之后的顶层词不能是改结构的动词（见 ddlColumnTail）：`ADD COLUMN a INT DROP COLUMN b` 不是列定义。
+func parseColumnDef(text string, hashComment bool) (ddlAction, error) {
 	name, raw, next, ok := readIdentifier(text, 0)
 	if !ok {
 		return ddlAction{}, fmt.Errorf("ADD COLUMN 后面缺列名，或列名写得不对（带引号的标识符要闭合）")
@@ -302,6 +346,9 @@ func parseColumnDef(text string) (ddlAction, error) {
 	if strings.HasPrefix(rest, ".") {
 		return ddlAction{}, fmt.Errorf("无法识别新增的列 %s 的类型定义（以 . 开头）：请写成 列名 类型", name)
 	}
+	if err := ddlScanTail(newClauses(rest, hashComment), 0, ddlColumnTail, "列 "+name+" 的定义里"); err != nil {
+		return ddlAction{}, err
+	}
 	return ddlAction{kind: ddlAddColumn, plain: name, raw: raw}, nil
 }
 
@@ -313,17 +360,19 @@ func parseAddIndex(rest string, d Dialect) (ddlAction, error) {
 			"平台无法确定回滚时要删哪个索引；请写成 ADD [UNIQUE] INDEX 索引名 (列…)")
 	}
 	w, next := leadingWord(rest)
-	switch strings.ToUpper(w) {
+	written := strings.ToUpper(w)
+	switch written {
 	case "UNIQUE", "FULLTEXT", "SPATIAL":
 		rest = strings.TrimSpace(rest[next:])
 		w, next = leadingWord(rest)
+		written += " " + strings.ToUpper(w)
 	}
 	if w == "" {
 		return ddlAction{}, unnamed()
 	}
 	if !strings.EqualFold(w, "INDEX") && !strings.EqualFold(w, "KEY") {
 		return ddlAction{}, fmt.Errorf("MySQL 的 ADD INDEX 写法：ADD [UNIQUE|FULLTEXT|SPATIAL] INDEX 索引名 (列…)，" +
-			"不支持 ADD %s", strings.ToUpper(w))
+			"不支持 ADD %s", written)
 	}
 	rest = strings.TrimSpace(rest[next:])
 	name, raw, n, ok := readIdentifier(rest, 0)
@@ -339,20 +388,6 @@ func parseAddIndex(rest string, d Dialect) (ddlAction, error) {
 	return ddlAction{kind: ddlAddIndex, plain: name, raw: raw}, nil
 }
 
-// ddlIndexOptionWords 是索引 / 约束列清单之后允许出现的顶层裸词：选项关键字与它们有限的取值。
-// 不在里面的一律拒（见 ddlCheckIndexTail）；WHERE / WITH PARSER / TABLESPACE 后面跟表达式或名字，
-// 进入后不再逐词核对。
-var ddlIndexOptionWords = map[string]bool{
-	"USING": true, "BTREE": true, "HASH": true, "RTREE": true, "GIN": true, "GIST": true, "SPGIST": true, "BRIN": true, "HNSW": true, "IVFFLAT": true,
-	"ALGORITHM": true, "INPLACE": true, "COPY": true, "DEFAULT": true, "INSTANT": true, "NONE": true,
-	"LOCK": true, "EXCLUSIVE": true, "SHARED": true,
-	"KEY_BLOCK_SIZE": true, "WITH": true, "PARSER": true, "COMMENT": true, "VISIBLE": true, "INVISIBLE": true,
-	"TABLESPACE": true, "INCLUDE": true, "NULLS": true, "DISTINCT": true, "FIRST": true, "LAST": true, "NOT": true,
-	"WHERE": true, "IS": true, "TRUE": true, "FALSE": true, "UNKNOWN": true, "AND": true, "OR": true, "IN": true,
-	"VALID": true, "DEFERRABLE": true, "INITIALLY": true, "DEFERRED": true, "IMMEDIATE": true,
-	"INDEX": true,
-}
-
 // ddlCheckIndexTail 检查一个索引 / 主键 / 约束子句里**列清单之后**的部分（rest 是整段子句）。
 //
 // 列清单 `(…)` 的括号按遮罩配对；括号之后只允许跟索引 / 约束的选项（USING / WITH / TABLESPACE / WHERE /
@@ -361,66 +396,182 @@ var ddlIndexOptionWords = map[string]bool{
 // 都说明后面的内容平台没有解析——那里可能藏着另一条改动，回滚就不再完整。没有括号同样拒：
 // `ADD INDEX i` 不带列清单不是合法语句。
 func ddlCheckIndexTail(rest string, d Dialect) error {
-	return ddlCheckIndexTailAt(newClauses(rest, d == DialectMySQL), 0)
+	if err := ddlCheckIndexTailAt(newClauses(rest, d == DialectMySQL), 0); err != nil {
+		return err
+	}
+	return nil
 }
 
-// ddlCheckIndexTailAt 是 ddlCheckIndexTail 的位置版：从 from 起找第一个 `(` 当列清单，检查它之后的部分。
+// ddlCheckIndexTailAt 是 ddlCheckIndexTail 的位置版：从 from 起找第一个 `(` 当列清单，检查它之后的部分
+// （策略见 ddlIndexTail）。
 func ddlCheckIndexTailAt(c clauses, from int) error {
 	open := strings.IndexByte(c.masked[from:], '(')
-	if open >= 0 {
-		open += from
-	}
 	if open < 0 {
-		return fmt.Errorf("索引 / 主键 / 约束后面缺列清单：请写成 … (列1, 列2)")
+		return fmt.Errorf("后面缺列清单：请写成 … (列1, 列2)")
 	}
+	open += from
 	end := ddlParenEnd(c, open)
 	if end < 0 {
 		return fmt.Errorf("列清单的括号没有闭合")
 	}
+	return ddlScanTail(c, end, ddlIndexTail, "列清单后面")
+}
+
+// ddlScanTail 扫描 c[from:] 在括号外的裸词（字符串 / 注释 / 引号标识符在遮罩里是空白，天然跳过），
+// 按策略 p 判断「这里还能出现什么」。它只做一件事：保证语句在结构化部分之后**没有藏着别的改动**——
+// 回滚是按平台识别出来的部分生成的，识别不到的改动回滚就漏掉。
+//
+//   - p.allow 非空（白名单）：顶层裸词必须是选项关键字或其取值；p.free 里的词（WHERE）之后是表达式，
+//     只拒 p.deny；p.skipIdent 里的词（TABLESPACE / PARSER）后面跟一个名字，不核对。
+//   - p.allow 为空（黑名单）：只拒 p.deny（列定义、建表的表选项用这种——取值太杂，列不出白名单）。
+//   - 以数字开头的词（KEY_BLOCK_SIZE 8 的 8）不核对。
+//   - 顶层逗号 / 分号一律拒（p.allowComma 时逗号放行）；多余的右括号拒；p.parenAfter 非空时
+//     括号只能跟在这些词之后（WITH (…) / INCLUDE (…)），`TABLESPACE ts USING BTREE (b)` 这种拒。
+//
+// where 用于拼拒绝文案（「列清单后面」/「列定义里」/「建表选项里」）。
+func ddlScanTail(c clauses, from int, p ddlTailPolicy, where string) error {
 	bad := func(what string) error {
-		return fmt.Errorf("%s：索引 / 约束的列清单后面只能跟 USING / WITH / WHERE / COMMENT 等选项，"+
-			"不能再接其它改动；请把其它改动拆成单独的语句提交", what)
+		if p.hint == "" {
+			return fmt.Errorf("%s出现了%s：平台没有解析这部分，生成的回滚可能不完整；请把其它改动拆成单独的语句提交", where, what)
+		}
+		return fmt.Errorf("%s出现了%s：%s；请把其它改动拆成单独的语句提交", where, what, p.hint)
 	}
-	depth := 0
-	// free：进入了带自由标识符 / 表达式的选项（WHERE expr、WITH PARSER 名、TABLESPACE 名），
-	// 里面的词不再逐个核对，但仍不能出现顶层逗号与分号。
-	free, skipNext := false, false
-	for i := end; i < len(c.masked); i++ {
+	depth, free, skipNext := 0, false, false
+	prev := ""
+	for i := from; i < len(c.masked); i++ {
 		ch := c.masked[i]
 		switch {
 		case ch == '(':
+			if depth == 0 && p.parenAfter != nil && !p.parenAfter[prev] {
+				return bad("多余的括号")
+			}
 			depth++
+			continue
 		case ch == ')':
 			depth--
+			if depth < 0 {
+				return bad("多余的右括号")
+			}
+			continue
 		case depth > 0:
-			// 选项内部的括号（WITH (fillfactor = 70)）不看
-		case ch == ',' || ch == ';':
-			return bad("列清单后面出现了多余的逗号或分号")
-		case isIdentByte(ch):
-			j := i
-			for j < len(c.masked) && isIdentByte(c.masked[j]) {
-				j++
+			continue
+		case ch == ',':
+			if p.allowComma {
+				continue
 			}
-			word := strings.ToUpper(c.masked[i:j])
-			if skipNext {
-				// TABLESPACE 名：名字本身不核对
-				skipNext = false
-			} else if !free {
-				switch word {
-				case "WHERE", "PARSER":
-					free = true
-				case "TABLESPACE":
-					skipNext = true
-				default:
-					if !ddlIndexOptionWords[word] {
-						return bad(fmt.Sprintf("列清单后面出现了无法识别的「%s」", c.masked[i:j]))
-					}
-				}
-			}
-			i = j - 1
+			return bad("多余的逗号")
+		case ch == ';':
+			return bad("分号")
+		case !isIdentByte(ch):
+			continue
 		}
+		j := i
+		for j < len(c.masked) && isIdentByte(c.masked[j]) {
+			j++
+		}
+		word := c.masked[i:j]
+		upper := strings.ToUpper(word)
+		i = j - 1
+		if isDigit(word[0]) {
+			continue
+		}
+		switch {
+		case skipNext:
+			// 正在跳的那个名字就是当前词（裸词形态）
+			skipNext = false
+			prev = upper
+			continue
+		case free:
+			if p.deny[upper] {
+				return bad("「" + word + "」")
+			}
+		case p.free[upper]:
+			free = true
+		case p.skipIdent[upper]:
+			// 后面跟一个名字：带引号时在遮罩里是空白、不会被当成词扫到，所以按原文直接跳过它
+			if _, _, n, ok := readIdentifier(c.sql, skipBlank(j, c)); ok {
+				i = n - 1
+				prev = upper
+				continue
+			}
+			skipNext = true
+		case p.allow != nil:
+			if !p.allow[upper] {
+				return bad("无法识别的「" + word + "」")
+			}
+		default:
+			if p.deny[upper] {
+				return bad("「" + word + "」")
+			}
+		}
+		prev = upper
 	}
 	return nil
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+// ddlTailPolicy 是 ddlScanTail 的策略。
+type ddlTailPolicy struct {
+	allow      map[string]bool // 非空 = 白名单模式
+	deny       map[string]bool // 黑名单模式与 free 模式要拒的词
+	skipIdent  map[string]bool // 这些词后面跟一个名字，不核对
+	free       map[string]bool // 这些词之后是表达式，只拒 deny
+	parenAfter map[string]bool // 非空时括号只能跟在这些词之后
+	allowComma bool
+	hint       string
+}
+
+// ddlIndexTail 是索引 / 主键 / 约束列清单之后的策略：只认选项。WHERE 之后是表达式，但不能再出现
+// 改结构的词（`WHERE 1=1 DROP COLUMN b`）或任何选项关键字（防止 WHERE 当成万能通行证）。
+var ddlIndexTail = ddlTailPolicy{
+	allow: map[string]bool{
+		"USING": true, "BTREE": true, "HASH": true, "RTREE": true, "GIN": true, "GIST": true, "SPGIST": true, "BRIN": true, "HNSW": true, "IVFFLAT": true,
+		"ALGORITHM": true, "INPLACE": true, "COPY": true, "DEFAULT": true, "INSTANT": true, "NONE": true,
+		"LOCK": true, "EXCLUSIVE": true, "SHARED": true,
+		"KEY_BLOCK_SIZE": true, "WITH": true, "PARSER": true, "COMMENT": true, "VISIBLE": true, "INVISIBLE": true,
+		"TABLESPACE": true, "INCLUDE": true, "NULLS": true, "DISTINCT": true, "NOT": true, "VALID": true,
+		"DEFERRABLE": true, "INITIALLY": true, "DEFERRED": true, "IMMEDIATE": true, "INDEX": true,
+		"ASC": true, "DESC": true, "FIRST": true, "LAST": true,
+	},
+	deny:       ddlDDLVerbs,
+	skipIdent:  map[string]bool{"TABLESPACE": true, "PARSER": true},
+	free:       map[string]bool{"WHERE": true},
+	parenAfter: map[string]bool{"WITH": true, "INCLUDE": true, "KEY_BLOCK_SIZE": true},
+	hint:       "索引 / 约束的列清单后面只能跟 USING / WITH / WHERE / COMMENT 等选项",
+}
+
+// ddlDDLVerbs 是改结构的动词：出现在选项表达式（WHERE …）或列定义里都不是合法语法，
+// 唯一的来源是「后面还接了一条改动」。PRIMARY / UNIQUE / KEY / ON 等在列定义里合法，不在这里。
+var ddlDDLVerbs = map[string]bool{
+	"DROP": true, "ADD": true, "MODIFY": true, "CHANGE": true, "ALTER": true, "RENAME": true, "CREATE": true,
+	"TRUNCATE": true, "REFERENCES": true, "FOREIGN": true, "CONSTRAINT": true, "INDEX": true, "PARTITION": true,
+	"REPLACE": true, "INSERT": true, "DELETE": true, "UPDATE": true, "SET": true, "ON": true,
+	"USING": true, "WITH": true, "TABLESPACE": true, "COMMENT": true, "PRIMARY": true, "UNIQUE": true, "KEY": true,
+	"VISIBLE": true, "INVISIBLE": true, "ALGORITHM": true, "LOCK": true,
+}
+
+// ddlColumnTail 是列定义（列名之后）的策略：类型与列选项的取值太多（字符集、排序规则、生成列表达式），
+// 列不出白名单，只拒改结构的动词。`REFERENCES`（列级外键，约束名自动生成）也拒：MySQL 删列会因
+// 外键依赖失败，回滚撤不回。`ON UPDATE / ON DELETE` 是列选项，所以 UPDATE / DELETE 不在拒表里。
+var ddlColumnTail = ddlTailPolicy{
+	deny: map[string]bool{
+		"DROP": true, "ADD": true, "MODIFY": true, "CHANGE": true, "ALTER": true, "RENAME": true, "CREATE": true,
+		"TRUNCATE": true, "REFERENCES": true, "FOREIGN": true, "CONSTRAINT": true, "INDEX": true, "PARTITION": true,
+		"REPLACE": true, "INSERT": true,
+	},
+	hint: "列定义里只能写类型与列选项",
+}
+
+// ddlTableTail 是 CREATE TABLE 右括号之后的表选项（ENGINE / CHARSET / COMMENT / PARTITION BY / INHERITS …）的策略。
+// MySQL 允许表选项之间用逗号，所以逗号放行。
+var ddlTableTail = ddlTailPolicy{
+	deny: map[string]bool{
+		"DROP": true, "ADD": true, "MODIFY": true, "CHANGE": true, "ALTER": true, "RENAME": true, "CREATE": true,
+		"TRUNCATE": true, "DELETE": true, "UPDATE": true, "INSERT": true, "REPLACE": true, "REFERENCES": true,
+	},
+	allowComma: true,
+	hint:       "建表语句的右括号后面只能跟表选项",
 }
 
 // ddlParenEnd 返回 open（必须是 `(`）对应的闭括号之后的下标；遮罩里配对不上返回 -1。
@@ -503,9 +654,17 @@ func parseCreateTable(sql string, c clauses, d Dialect) *plan {
 	if !ok {
 		return ddlReject("无法识别 CREATE TABLE 的表名")
 	}
-	if body := skipBlank(next, c); body >= len(sql) || sql[body] != '(' {
+	body := skipBlank(next, c)
+	if body >= len(sql) || sql[body] != '(' {
 		return ddlReject("CREATE TABLE 只支持写出完整列定义的建表语句（CREATE TABLE 表名 (列定义 ...)），" +
 			"不支持 LIKE / AS SELECT / PARTITION OF 等形态；如需复制别的表的结构请写出完整列定义")
+	}
+	end := ddlParenEnd(c, body)
+	if end < 0 {
+		return ddlReject("CREATE TABLE 的列定义括号没有闭合")
+	}
+	if err := ddlScanTail(c, end, ddlTableTail, "建表语句的右括号后面"); err != nil {
+		return ddlReject(err.Error())
 	}
 	return &plan{Action: actCreateTable, Table: ref, RawName: raw, Dialect: d}
 }
@@ -550,8 +709,9 @@ func parseCreateIndex(sql string, c clauses, d Dialect) *plan {
 		return ddlReject("CREATE INDEX 必须显式写索引名：PostgreSQL 允许不写（按 表名_列名_idx 自动生成），" +
 			"平台无法确定回滚时要删哪个索引；请写成 CREATE INDEX 索引名 ON 表 (列…)")
 	}
+	// 索引名之后必须紧跟 ON（中间只能有空白与注释）：`CREATE INDEX i foo ON t (a)` 的 ON 不能拿来凑数
 	onPos := c.index("ON", next)
-	if onPos < 0 {
+	if onPos < 0 || skipBlank(next, c) != onPos {
 		return ddlReject("CREATE INDEX 的写法：CREATE [UNIQUE] INDEX 索引名 ON 表 (列…)，索引名后面必须是 ON 表")
 	}
 	raw, ref, tn, ok := readQualifiedName(sql, skipBlank(onPos+2, c))
@@ -562,9 +722,11 @@ func parseCreateIndex(sql string, c clauses, d Dialect) *plan {
 	tc := newClauses(sql[skipBlank(tn, c):], false)
 	tpos := 0
 	if strings.EqualFold(tc.word(0), "USING") {
-		if _, _, n, ok := readIdentifier(tc.sql, skipBlank(len("USING"), tc)); ok {
-			tpos = n
+		_, _, n, ok := readIdentifier(tc.sql, skipBlank(len("USING"), tc))
+		if !ok {
+			return ddlReject("CREATE INDEX … ON 表 USING 后面缺索引方法名：请写成 ON 表 USING btree (列…)")
 		}
+		tpos = n
 	}
 	if err := ddlCheckIndexTailAt(tc, tpos); err != nil {
 		return ddlReject("CREATE INDEX … ON 表 " + err.Error() + "：正确写法 CREATE [UNIQUE] INDEX 索引名 ON 表 (列…)")
@@ -588,13 +750,14 @@ func ddlBareWord(c clauses, start int) string {
 	return c.word(start)
 }
 
-// splitAlterActions 按顶层逗号（括号外、字符串与注释外）把 sql[from:] 切成几段，去掉空段与尾部注释。
-func splitAlterActions(c clauses, from int) []string {
-	var out []string
+// splitAlterActions 按顶层逗号（括号外、字符串与注释外）把 sql[from:] 切成几段，去掉空段，
+// 返回每段在原文里的起止位置 [start, end)（尾部注释仍在段内，取文本用 c.code）。
+func splitAlterActions(c clauses, from int) [][2]int {
+	var out [][2]int
 	start := from
 	cut := func(end int) {
 		if part := c.code(start, end); part != "" {
-			out = append(out, part)
+			out = append(out, [2]int{start, end})
 		}
 		start = end + 1
 	}
