@@ -224,8 +224,13 @@ export interface ChangeTicket {
   datasource_name?: string
   /** 目标库。MySQL 是库名；PostgreSQL 是 schema；MongoDB 是库名；Redis 是 db 号。 */
   database: string
+  /** 申请人填写的变更说明（为什么改、改什么、影响范围）。早先拆成标题 + 原因两栏。 */
+  description: string
+  /**
+   * 说明的首行，仅列表展示用（平台从 description 推导，不是用户另填的一栏）。
+   * 历史工单由迁移 0017 从旧说明补齐。
+   */
   title: string
-  reason: string
   /** 用户提交的整段原文；执行的是 items[i].sql_text。 */
   sql_text: string
   status: ChangeTicketStatus

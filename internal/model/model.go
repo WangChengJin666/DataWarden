@@ -416,9 +416,10 @@ type ChangeTicket struct {
 	DatasourceName string `json:"datasource_name,omitempty"`
 	// Database 是目标库。MySQL 用它在专用连接上 USE；PostgreSQL 的这个值
 	// 是 schema，只用于鉴权，SQL 里的表名需要自己带 schema 前缀。
-	Database      string             `json:"database"`
-	Title         string             `json:"title"`
-	Reason        string             `json:"reason"`
+	Database string `json:"database"`
+	// Description 是变更说明：申请人写的「为什么改、改什么、影响范围」。
+	// 早先拆成 title / reason 两栏，提交页合并成一栏后由它承载。
+	Description   string             `json:"description"`
 	SQLText       string             `json:"sql_text"`
 	Status        ChangeTicketStatus `json:"status"`
 	ReviewerID    *int64             `json:"reviewer_id,omitempty"`

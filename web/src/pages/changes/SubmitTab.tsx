@@ -91,10 +91,12 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
     // （后端建单不做幂等）。
     if (submitting) return
     setSubmitting(true)
-    const values = await form.validateFields(['datasource_id', 'database', 'title', 'reason', 'sql_text']).then(
-      (v) => v,
-      () => null,
-    )
+    const values = await form
+      .validateFields(['datasource_id', 'database', 'description', 'sql_text'])
+      .then(
+        (v) => v,
+        () => null,
+      )
     if (!values) {
       setSubmitting(false)
       return
@@ -105,8 +107,7 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
       await createChangeTicket({
         datasource_id: values.datasource_id as number,
         database: (values.database as string).trim(),
-        title: (values.title as string).trim(),
-        reason: (values.reason as string).trim(),
+        description: (values.description as string).trim(),
         statements: stmts.map((s) => ({ sql_text: s })),
       })
       message.success(
@@ -171,19 +172,16 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
         </Form.Item>
       </Space>
       <Form.Item
-        label="标题"
-        name="title"
-        rules={[{ required: true, whitespace: true, message: '请填写标题' }]}
-        style={{ maxWidth: 600 }}
+        label="变更说明"
+        name="description"
+        rules={[{ required: true, whitespace: true, message: '请填写变更说明' }]}
       >
-        <Input placeholder="一句话说明这次变更做什么" maxLength={100} />
-      </Form.Item>
-      <Form.Item
-        label="变更原因"
-        name="reason"
-        rules={[{ required: true, whitespace: true, message: '请填写变更原因' }]}
-      >
-        <Input.TextArea rows={2} maxLength={2000} placeholder="为什么要改、影响范围、是否已通知业务方" />
+        <Input.TextArea
+          rows={3}
+          maxLength={2000}
+          showCount
+          placeholder="为什么改、改什么、影响范围、是否已通知业务方"
+        />
       </Form.Item>
       <Form.Item
         label={isSQL ? '变更语句' : textLabelOf(dsType)}

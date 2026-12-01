@@ -58,7 +58,7 @@ func NewChangeTicketStore(pool *pgxpool.Pool) *ChangeTicketStore {
 
 const changeTicketSelect = `
 	SELECT t.id, t.user_id, u.username, t.datasource_id, d.name, t.database,
-	       t.title, t.reason, t.sql_text, t.status,
+	       t.description, t.sql_text, t.status,
 	       t.reviewer_id, t.review_comment, t.reviewed_at,
 	       t.rollback_at, t.rollback_by, COALESCE(t.rollback_affected_rows, 0), t.rollback_error,
 	       t.created_at
@@ -79,7 +79,7 @@ func scanChangeTicket(row interface{ Scan(dest ...any) error }) (*model.ChangeTi
 	var t model.ChangeTicket
 	err := row.Scan(
 		&t.ID, &t.UserID, &t.Username, &t.DatasourceID, &t.DatasourceName, &t.Database,
-		&t.Title, &t.Reason, &t.SQLText, &t.Status,
+		&t.Description, &t.SQLText, &t.Status,
 		&t.ReviewerID, &t.ReviewComment, &t.ReviewedAt,
 		&t.RollbackAt, &t.RollbackBy, &t.RollbackAffectedRows, &t.RollbackError,
 		&t.CreatedAt,
@@ -124,9 +124,9 @@ func (s *ChangeTicketStore) CreateTicket(ctx context.Context, t *model.ChangeTic
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO change_ticket (user_id, datasource_id, database, title, reason, sql_text, status)
-		 VALUES ($1, $2, $3, $4, $5, $6, 'pending') RETURNING id`,
-		t.UserID, t.DatasourceID, t.Database, t.Title, t.Reason, t.SQLText,
+		`INSERT INTO change_ticket (user_id, datasource_id, database, description, sql_text, status)
+		 VALUES ($1, $2, $3, $4, $5, 'pending') RETURNING id`,
+		t.UserID, t.DatasourceID, t.Database, t.Description, t.SQLText,
 	).Scan(&t.ID); err != nil {
 		return 0, fmt.Errorf("insert change ticket: %w", err)
 	}

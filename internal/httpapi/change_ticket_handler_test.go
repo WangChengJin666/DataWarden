@@ -818,7 +818,7 @@ func (f *changeFixture) do(t *testing.T, token, method, path, body string) (int,
 func seed(f *changeFixture, t *testing.T, sqls ...string) int64 {
 	t.Helper()
 	alice := loginAndGetToken(t, f.engine, "alice", "correct")
-	body := `{"datasource_id":1,"database":"shop","title":"上线","reason":"r","statements":[` +
+	body := `{"datasource_id":1,"database":"shop","description":"上线","statements":[` +
 		strings.Join(mapStatements(sqls), ",") + `]}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
 	if code != http.StatusCreated {
@@ -833,7 +833,7 @@ func seed(f *changeFixture, t *testing.T, sqls ...string) int64 {
 func seedDirect(t *testing.T, m *memTickets, uid int64, stmts ...[2]string) int64 {
 	t.Helper()
 	tk := &model.ChangeTicket{
-		UserID: uid, DatasourceID: 1, Database: "shop", Title: "改配置", Reason: "r",
+		UserID: uid, DatasourceID: 1, Database: "shop", Description: "改配置",
 	}
 	sqls := make([]string, 0, len(stmts))
 	for _, p := range stmts {
@@ -887,7 +887,7 @@ func results(t *testing.T, resp map[string]any) []map[string]any {
 	return out
 }
 
-const validTicket = `{"datasource_id":1,"database":"shop","title":"改配置","reason":"运营要求",` +
+const validTicket = `{"datasource_id":1,"database":"shop","description":"改配置：运营要求",` +
 	`"sql_text":"UPDATE cfg SET v = 2 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 1 WHERE id = 1"}`
 
 // 提交校验：单条里塞多条语句要报条数；DROP TABLE 要拒；Redis 要拒。
@@ -898,38 +898,38 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 		want     int
 		contains string
 	}{
-		{"单条里塞多条语句", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1; UPDATE b SET y = 2;","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "当前包含 2 条；请改用逐条填写"},
-		{"DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"DROP TABLE a","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "DROP TABLE"},
+		{"单条里塞多条语句", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1; UPDATE b SET y = 2;","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "当前包含 2 条；请改用逐条填写"},
+		{"DROP TABLE", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"DROP TABLE a","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "DROP TABLE"},
 		// 回滚语句不再由任何人填写：只校验变更语句本身
-		{"只给变更语句即可", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1"}`, http.StatusCreated, ""},
+		{"只给变更语句即可", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1"}`, http.StatusCreated, ""},
 		// 旧调用方带来的 rollback_sql 被忽略，不会覆盖平台自动生成的语句
-		{"旧的 rollback_sql 被忽略", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusCreated, ""},
-		{"旧的 rollback_sql 不合法也忽略", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"TRUNCATE TABLE a"}`, http.StatusCreated, ""},
+		{"旧的 rollback_sql 被忽略", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusCreated, ""},
+		{"旧的 rollback_sql 不合法也忽略", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","rollback_sql":"TRUNCATE TABLE a"}`, http.StatusCreated, ""},
 		// 「不支持的类型」现在不再存在：四种数据源都能提工单。这条改测「语句形态与类型不匹配」，
 		// Redis 上写 SQL 会被命令白名单拒掉。
-		{"Redis 上写 SQL", `{"datasource_id":2,"database":"0","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "Redis 变更命令不合法"},
-		{"缺原因", `{"datasource_id":1,"database":"shop","title":"t","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "变更原因"},
+		{"Redis 上写 SQL", `{"datasource_id":2,"database":"0","description":"t","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "Redis 变更命令不合法"},
+		{"缺说明", `{"datasource_id":1,"database":"shop","sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "变更说明"},
 		// statements 形式
-		{"第 2 条语句为空", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1"},{"sql_text":"  "}]}`, http.StatusBadRequest, "第 2 条"},
-		{"第 2 条是 DROP TABLE", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"DROP TABLE b","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "第 2 条"},
-		{"超过上限", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[` + strings.Repeat(`{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"},`, maxChangeBatch+1) + `{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "一次最多提交"},
+		{"第 2 条语句为空", `{"datasource_id":1,"database":"shop","description":"t","statements":[{"sql_text":"UPDATE a SET x = 1"},{"sql_text":"  "}]}`, http.StatusBadRequest, "第 2 条"},
+		{"第 2 条是 DROP TABLE", `{"datasource_id":1,"database":"shop","description":"t","statements":[{"sql_text":"UPDATE a SET x = 1","rollback_sql":"UPDATE a SET x = 0"},{"sql_text":"DROP TABLE b","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "第 2 条"},
+		{"超过上限", `{"datasource_id":1,"database":"shop","description":"t","statements":[` + strings.Repeat(`{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"},`, maxChangeBatch+1) + `{"sql_text":"UPDATE a SET x = 1","rollback_sql":"SELECT 1"}]}`, http.StatusBadRequest, "一次最多提交"},
 		{"未传 statements 时按单条处理", validTicket, http.StatusCreated, ""},
-		{"statements 为空数组时回退到单条", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[],"sql_text":"UPDATE a SET x = 1"}`, http.StatusCreated, ""},
-		{"两种写法同时给", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1","statements":[{"sql_text":"UPDATE b SET y = 2"}]}`, http.StatusBadRequest, "只能用一种写法"},
+		{"statements 为空数组时回退到单条", `{"datasource_id":1,"database":"shop","description":"t","statements":[],"sql_text":"UPDATE a SET x = 1"}`, http.StatusCreated, ""},
+		{"两种写法同时给", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","statements":[{"sql_text":"UPDATE b SET y = 2"}]}`, http.StatusBadRequest, "只能用一种写法"},
 		// 结构变更只放开「新增字段」与「建表」：其余 DDL 生成不了回滚，提交时就拒
-		{"ALTER 删列不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a DROP COLUMN b"}`, http.StatusBadRequest, "不支持「DROP」"},
-		{"CREATE TABLE IF NOT EXISTS 不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE TABLE IF NOT EXISTS b (id INT)"}`, http.StatusBadRequest, "IF NOT EXISTS"},
-		{"CREATE INDEX 无名不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX ON a (x)"}`, http.StatusBadRequest, "显式写索引名"},
-		{"ADD INDEX 无名不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX (x)"}`, http.StatusBadRequest, "显式写索引名"},
-		{"MySQL 不支持 CONCURRENTLY 建索引", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX CONCURRENTLY i ON a (x)"}`, http.StatusBadRequest, "MySQL 不支持"},
-		{"CREATE INDEX IF NOT EXISTS 不支持", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"CREATE INDEX IF NOT EXISTS i ON a (x)"}`, http.StatusBadRequest, "IF NOT EXISTS"},
-		{"加索引与删列混写", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), DROP COLUMN y"}`, http.StatusBadRequest, "不支持「DROP」"},
-		{"可执行注释", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD COLUMN x INT /*!40101 , DROP COLUMN y */"}`, http.StatusBadRequest, "可执行注释"},
-		{"重复索引名", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX i (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
-		{"MySQL 索引名大小写不同也算重复", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"ALTER TABLE a ADD INDEX I (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
-		{"ON DUPLICATE KEY UPDATE 提交时拒", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"INSERT INTO a (id, v) VALUES (1, 'x') ON DUPLICATE KEY UPDATE v = 'y'"}`, http.StatusBadRequest, "ON DUPLICATE KEY UPDATE"},
-		{"REPLACE INTO 提交时拒", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"REPLACE INTO a (id, v) VALUES (1, 'x')"}`, http.StatusBadRequest, "REPLACE INTO"},
-		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","title":"t","reason":"r","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD FOREIGN KEY (x) REFERENCES t (id)"}]}`, http.StatusBadRequest, "第 2 条"},
+		{"ALTER 删列不支持", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"ALTER TABLE a DROP COLUMN b"}`, http.StatusBadRequest, "不支持「DROP」"},
+		{"CREATE TABLE IF NOT EXISTS 不支持", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"CREATE TABLE IF NOT EXISTS b (id INT)"}`, http.StatusBadRequest, "IF NOT EXISTS"},
+		{"CREATE INDEX 无名不支持", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"CREATE INDEX ON a (x)"}`, http.StatusBadRequest, "显式写索引名"},
+		{"ADD INDEX 无名不支持", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"ALTER TABLE a ADD INDEX (x)"}`, http.StatusBadRequest, "显式写索引名"},
+		{"MySQL 不支持 CONCURRENTLY 建索引", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"CREATE INDEX CONCURRENTLY i ON a (x)"}`, http.StatusBadRequest, "MySQL 不支持"},
+		{"CREATE INDEX IF NOT EXISTS 不支持", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"CREATE INDEX IF NOT EXISTS i ON a (x)"}`, http.StatusBadRequest, "IF NOT EXISTS"},
+		{"加索引与删列混写", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"ALTER TABLE a ADD INDEX i (x), DROP COLUMN y"}`, http.StatusBadRequest, "不支持「DROP」"},
+		{"可执行注释", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"ALTER TABLE a ADD COLUMN x INT /*!40101 , DROP COLUMN y */"}`, http.StatusBadRequest, "可执行注释"},
+		{"重复索引名", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"ALTER TABLE a ADD INDEX i (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
+		{"MySQL 索引名大小写不同也算重复", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"ALTER TABLE a ADD INDEX I (x), ADD INDEX i (y)"}`, http.StatusBadRequest, "重复新增"},
+		{"ON DUPLICATE KEY UPDATE 提交时拒", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"INSERT INTO a (id, v) VALUES (1, 'x') ON DUPLICATE KEY UPDATE v = 'y'"}`, http.StatusBadRequest, "ON DUPLICATE KEY UPDATE"},
+		{"REPLACE INTO 提交时拒", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"REPLACE INTO a (id, v) VALUES (1, 'x')"}`, http.StatusBadRequest, "REPLACE INTO"},
+		{"多条里第 2 条是不支持的 DDL", `{"datasource_id":1,"database":"shop","description":"t","statements":[{"sql_text":"CREATE TABLE b (id INT)"},{"sql_text":"ALTER TABLE a ADD FOREIGN KEY (x) REFERENCES t (id)"}]}`, http.StatusBadRequest, "第 2 条"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -948,11 +948,66 @@ func TestChangeTicket_Create_Validation(t *testing.T) {
 	}
 }
 
+// 变更说明只有一栏：description 是唯一来源；老的 title / reason 只为兼容保留，
+// 两者都不带时才用它兜底拼成一段，且解释器不把它当成两栏。
+func TestChangeTicket_Create_DescriptionOnly(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "只给 description",
+			body: `{"datasource_id":1,"database":"shop","description":"清一次缓存","sql_text":"UPDATE a SET x = 1"}`,
+			want: "清一次缓存",
+		},
+		{
+			name: "老调用方只带 title",
+			body: `{"datasource_id":1,"database":"shop","title":"清缓存","sql_text":"UPDATE a SET x = 1"}`,
+			want: "清缓存",
+		},
+		{
+			name: "老调用方带 title 与 reason",
+			body: `{"datasource_id":1,"database":"shop","title":"清缓存","reason":"运营要求","sql_text":"UPDATE a SET x = 1"}`,
+			want: "清缓存：运营要求",
+		},
+		{
+			name: "description 优先于老字段",
+			body: `{"datasource_id":1,"database":"shop","description":"以这个为准","title":"旧标题","reason":"旧原因","sql_text":"UPDATE a SET x = 1"}`,
+			want: "以这个为准",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newChangeFixture(t, "developer", false)
+			code, body := f.do(t, loginAndGetToken(t, f.engine, "alice", "correct"), http.MethodPost, "/api/v1/change-tickets", c.body)
+			if code != http.StatusCreated {
+				t.Fatalf("status = %d, body = %v", code, body)
+			}
+			tk := f.tickets.items[int64(body["id"].(float64))]
+			if tk.Description != c.want {
+				t.Fatalf("description = %q, want %q", tk.Description, c.want)
+			}
+		})
+	}
+}
+
+// 说明超长要拒：审批人看到的第一屏就是它，2000 字是上限。
+func TestChangeTicket_Create_DescriptionTooLong(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	body := `{"datasource_id":1,"database":"shop","description":"` + strings.Repeat("很", maxDescriptionRunes+1) +
+		`","sql_text":"UPDATE a SET x = 1"}`
+	code, resp := f.do(t, loginAndGetToken(t, f.engine, "alice", "correct"), http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusBadRequest || !strings.Contains(resp["error"].(string), "变更说明") {
+		t.Fatalf("status = %d, body = %v", code, resp)
+	}
+}
+
 // 开发者提交必须先过库级查询授权（Create 的安全门禁，handler.go 约 196-210）：
 // 未授权回 400（不是 403，前端把 403 当掉线会强制重登）；鉴权器未配置回 503；
 // 管理角色不走这条门禁。
 func TestChangeTicket_Create_Permission(t *testing.T) {
-	valid := `{"datasource_id":1,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE a SET x = 1"}`
+	valid := `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1"}`
 	t.Run("未授权的库", func(t *testing.T) {
 		f := newChangeFixture(t, "developer", false)
 		f.enf.allowed = false
@@ -1018,25 +1073,25 @@ func TestChangeTicket_Create_AllDatasourceTypes(t *testing.T) {
 		wantStoredDB  string
 		wantFactoryDB int
 	}{
-		{"postgresql", `{"datasource_id":1,"database":"public","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated, "", "public", -1},
-		{"redis", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"SET a 1\nHSET h f v","rollback_sql":"DEL a"}`, http.StatusCreated, "", "3", 3},
+		{"postgresql", `{"datasource_id":1,"database":"public","description":"t","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated, "", "public", -1},
+		{"redis", `{"datasource_id":2,"database":"3","description":"t","sql_text":"SET a 1\nHSET h f v","rollback_sql":"DEL a"}`, http.StatusCreated, "", "3", 3},
 		// db 号归一：前导零对库级授权 ds:<id>:3:* 才对得上，落库与展示也只留 "3"
-		{"redis db 号前导零归一", `{"datasource_id":2,"database":"03","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusCreated, "", "3", 3},
+		{"redis db 号前导零归一", `{"datasource_id":2,"database":"03","description":"t","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusCreated, "", "3", 3},
 		// db 号由申请人选，必须是纯十进制非负整数。下面几条在 Create 里就拒，
 		// 连接一次都不该建（wantFactoryDB = -1 表示工厂未被调用）。
-		{"redis db 号不是整数", `{"datasource_id":2,"database":"abc","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
-		{"redis db 号是负数", `{"datasource_id":2,"database":"-1","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
+		{"redis db 号不是整数", `{"datasource_id":2,"database":"abc","description":"t","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
+		{"redis db 号是负数", `{"datasource_id":2,"database":"-1","description":"t","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
 		// 带路径前缀的写法：宽松解析会取尾段 5，而授权对象拼的是原始串
 		// （"3:x/5" 能命中 ds:<id>:3:*），两者指向不同的 db。必须整体拒绝。
-		{"redis db 号带路径前缀", `{"datasource_id":2,"database":"3:x/5","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
-		{"redis db 号超出范围", `{"datasource_id":2,"database":"99999999999999999999","title":"t","reason":"r","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的 db 号超出范围", "", -1},
-		{"mongodb", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 2}})","rollback_sql":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 1}})"}`, http.StatusCreated, "", "shop", -1},
-		{"mysql", `{"datasource_id":4,"database":"shop","title":"t","reason":"r","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated, "", "shop", -1},
+		{"redis db 号带路径前缀", `{"datasource_id":2,"database":"3:x/5","description":"t","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的目标库是 db 号", "", -1},
+		{"redis db 号超出范围", `{"datasource_id":2,"database":"99999999999999999999","description":"t","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusBadRequest, "Redis 的 db 号超出范围", "", -1},
+		{"mongodb", `{"datasource_id":3,"database":"shop","description":"t","sql_text":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 2}})","rollback_sql":"db.users.updateOne({\"_id\": 1}, {\"$set\": {\"a\": 1}})"}`, http.StatusCreated, "", "shop", -1},
+		{"mysql", `{"datasource_id":4,"database":"shop","description":"t","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated, "", "shop", -1},
 		// 命令不在白名单 / 操作不受支持
-		{"redis 只读命令", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"GET a","rollback_sql":"DEL a"}`, http.StatusBadRequest, "", "", -1},
-		{"redis 清库", `{"datasource_id":2,"database":"3","title":"t","reason":"r","sql_text":"FLUSHALL","rollback_sql":"DEL a"}`, http.StatusBadRequest, "", "", -1},
-		{"mongo aggregate", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.aggregate([])","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "", "", -1},
-		{"mongo 无条件删除", `{"datasource_id":3,"database":"shop","title":"t","reason":"r","sql_text":"db.users.deleteMany({})","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "", "", -1},
+		{"redis 只读命令", `{"datasource_id":2,"database":"3","description":"t","sql_text":"GET a","rollback_sql":"DEL a"}`, http.StatusBadRequest, "", "", -1},
+		{"redis 清库", `{"datasource_id":2,"database":"3","description":"t","sql_text":"FLUSHALL","rollback_sql":"DEL a"}`, http.StatusBadRequest, "", "", -1},
+		{"mongo aggregate", `{"datasource_id":3,"database":"shop","description":"t","sql_text":"db.users.aggregate([])","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "", "", -1},
+		{"mongo 无条件删除", `{"datasource_id":3,"database":"shop","description":"t","sql_text":"db.users.deleteMany({})","rollback_sql":"SELECT 1"}`, http.StatusBadRequest, "", "", -1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1082,7 +1137,7 @@ func TestChangeTicket_Redis_ExecuteAndRollbackUseTicketDb(t *testing.T) {
 		return nil, errors.New("test: stop before connecting")
 	}
 	id, err := f.tickets.CreateTicket(context.Background(), &model.ChangeTicket{
-		UserID: 1, DatasourceID: 2, Database: "3", Title: "改缓存", Reason: "r",
+		UserID: 1, DatasourceID: 2, Database: "3", Description: "改缓存",
 		Items: []model.ChangeTicketItem{{SQLText: "SET a 1", RollbackSQL: "DEL a"}},
 	})
 	if err != nil {
@@ -1127,7 +1182,7 @@ func TestChangeTicket_Redis_LegacyDbStopsExecuteButAllowsRollback(t *testing.T) 
 		return nil, errors.New("test: stop before connecting")
 	}
 	id, err := f.tickets.CreateTicket(context.Background(), &model.ChangeTicket{
-		UserID: 1, DatasourceID: 2, Database: "cache/3", Title: "旧工单", Reason: "r",
+		UserID: 1, DatasourceID: 2, Database: "cache/3", Description: "旧工单",
 		Items: []model.ChangeTicketItem{{SQLText: "SET a 1", RollbackSQL: "DEL a"}},
 	})
 	if err != nil {
@@ -1175,7 +1230,7 @@ func TestChangeTicket_Create_AutoRollback(t *testing.T) {
 
 	// 表结构与「命中的行」都由替身提供：update 能自动生成回滚，insert 要等执行后补。
 	f.stub.snapshotRows = [][]any{{int64(1), "old"}}
-	body := `{"datasource_id":1,"database":"shop","title":"改配置","reason":"r",` +
+	body := `{"datasource_id":1,"database":"shop","description":"改配置",` +
 		`"sql_text":"UPDATE cfg SET v = 'new' WHERE id = 1"}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
 	if code != http.StatusCreated {
@@ -1198,7 +1253,7 @@ func TestChangeTicket_Create_AutoRollback(t *testing.T) {
 	f.stub.keyCount = 2
 	// 之前那条 UPDATE 用的是 affected=5，这里改回 2 行让「读回几个主键」与它对上
 	f.stub.affected = 2
-	body = `{"datasource_id":1,"database":"shop","title":"插一行","reason":"r",` +
+	body = `{"datasource_id":1,"database":"shop","description":"插一行",` +
 		`"sql_text":"INSERT INTO cfg (v) VALUES ('a'), ('b')"}`
 	code, resp = f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
 	if code != http.StatusCreated {
@@ -1234,7 +1289,7 @@ func TestChangeTicket_DDL_AddColumnAndCreateTable(t *testing.T) {
 	f.stub.tableMissing = true
 	f.stub.snapshotRows = nil
 
-	body := `{"datasource_id":1,"database":"shop","title":"加列并建表","reason":"r","statements":[` +
+	body := `{"datasource_id":1,"database":"shop","description":"加列并建表","statements":[` +
 		`{"sql_text":"ALTER TABLE cfg ADD COLUMN a INT NOT NULL DEFAULT 0 COMMENT 'x,y', ADD COLUMN b VARCHAR(20)"},` +
 		`{"sql_text":"CREATE TABLE cfg_log (id BIGINT PRIMARY KEY, v TEXT)"}]}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
@@ -1286,7 +1341,7 @@ func TestChangeTicket_DDL_Index_Postgres(t *testing.T) {
 	f.datasrc.items = []model.Datasource{{ID: 1, Name: "pg", Type: model.TypePostgreSQL}}
 	alice := loginAndGetToken(t, f.engine, "alice", "correct")
 	f.stub.tableMissing = true
-	body := `{"datasource_id":1,"database":"shop","title":"加索引","reason":"r","statements":[` +
+	body := `{"datasource_id":1,"database":"shop","description":"加索引","statements":[` +
 		`{"sql_text":"CREATE INDEX idx_a ON cfg (a DESC) WHERE a IS NOT NULL"},` +
 		`{"sql_text":"ALTER TABLE cfg ADD COLUMN b int, ADD CONSTRAINT uq_b UNIQUE (b)"}]}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
@@ -1329,7 +1384,7 @@ func TestChangeTicket_DDL_Index_Postgres(t *testing.T) {
 func TestChangeTicket_Create_MultiStatementOneTicket(t *testing.T) {
 	f := newChangeFixture(t, "developer", false)
 	alice := loginAndGetToken(t, f.engine, "alice", "correct")
-	body := `{"datasource_id":1,"database":"shop","title":"上线","reason":"r","statements":[` +
+	body := `{"datasource_id":1,"database":"shop","description":"上线","statements":[` +
 		`{"sql_text":"UPDATE a SET v = 1 WHERE id = 1"},` +
 		`{"sql_text":"UPDATE b SET v = 2 WHERE id = 1"}]}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
@@ -1341,7 +1396,7 @@ func TestChangeTicket_Create_MultiStatementOneTicket(t *testing.T) {
 		t.Fatalf("response must not carry batch fields: %v", resp)
 	}
 	tk := f.tickets.items[id]
-	if tk.Title != "上线" || len(tk.Items) != 2 || tk.Items[0].Seq != 1 || tk.Items[1].Seq != 2 || len(f.tickets.items) != 1 {
+	if tk.Description != "上线" || len(tk.Items) != 2 || tk.Items[0].Seq != 1 || tk.Items[1].Seq != 2 || len(f.tickets.items) != 1 {
 		t.Fatalf("ticket = %+v", tk)
 	}
 	if tk.SQLText != "UPDATE a SET v = 1 WHERE id = 1;\nUPDATE b SET v = 2 WHERE id = 1" {

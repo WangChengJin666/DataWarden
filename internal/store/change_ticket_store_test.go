@@ -36,7 +36,7 @@ func seedTicket(t *testing.T, pool *pgxpool.Pool, s *ChangeTicketStore, n int, s
 	}
 	tk := &model.ChangeTicket{
 		UserID: uid, DatasourceID: dsID, Database: "shop",
-		Title: "t", SQLText: strings.Join(sqls, ";\n"),
+		Description: "t", SQLText: strings.Join(sqls, ";\n"),
 	}
 	for _, sql := range sqls {
 		tk.Items = append(tk.Items, model.ChangeTicketItem{SQLText: sql, RollbackSQL: "UPDATE a SET x = 0"})
@@ -1017,7 +1017,7 @@ func TestChangeTicketStore_SnapshotAndGeneratedRollback(t *testing.T) {
 		t.Fatalf("seed datasource: %v", err)
 	}
 	id, err := s.CreateTicket(ctx, &model.ChangeTicket{
-		UserID: uid, DatasourceID: dsID, Database: "shop", Title: "t2",
+		UserID: uid, DatasourceID: dsID, Database: "shop", Description: "t2",
 		SQLText: "INSERT INTO a (v) VALUES (1)",
 		Items: []model.ChangeTicketItem{{
 			SQLText: "INSERT INTO a (v) VALUES (1)", RollbackSQL: "SELECT 1",

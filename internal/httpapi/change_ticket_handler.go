@@ -98,8 +98,14 @@ type changeStatementReq struct {
 type createChangeTicketReq struct {
 	DatasourceID int64  `json:"datasource_id" binding:"required"`
 	Database     string `json:"database" binding:"required"`
-	Title        string `json:"title" binding:"required"`
-	Reason       string `json:"reason"`
+	// Description 是变更说明：为什么改、改什么、影响范围，一段话说完。
+	// 它取代了早先分开的 title / reason 两个字段（申请页只填一栏）。
+	Description string `json:"description"`
+	// Deprecated: 已合并进 description，仍接收但忽略（旧前端 / 脚本还会带）。
+	// 只在两者都没给时用它兜底，让老调用方不至于一律 400。
+	Title string `json:"title"`
+	// Deprecated: 同上，已合并进 description。
+	Reason string `json:"reason"`
 	// 单条写法（兼容旧前端）：sql_text 直接给。
 	SQLText string `json:"sql_text"`
 	// Deprecated: 已忽略，回滚语句由平台生成。
@@ -113,6 +119,24 @@ type createChangeTicketReq struct {
 // 条数越多请求越长（见前端 CHANGE_TICKET_HTTP_TIMEOUT_MS），也越难让审批人看懂。
 const maxChangeBatch = 20
 
+// maxDescriptionRunes 是变更说明的字数上限（按字符算，不是字节）。
+// 说明是审批人唯一的判断依据，太短没用、太长没人看。
+const maxDescriptionRunes = 2000
+
+// mergeTitleReason 把旧接口的 title / reason 拼成一段变更说明。
+//
+// 只为兼容老调用方保留：两段都有时用「：」隔开，只有一段时原样返回。
+func mergeTitleReason(title, reason string) string {
+	switch {
+	case title == "":
+		return reason
+	case reason == "":
+		return title
+	default:
+		return title + "：" + reason
+	}
+}
+
 // Create 提交工单：一张父单 + N 条子单（每条语句一个子单）。
 //
 // 校验顺序刻意把便宜的放前面：语句形态 → 数据源类型 → 开发者授权 →
@@ -124,7 +148,11 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		return
 	}
 	req.Database = strings.TrimSpace(req.Database)
-	req.Title = strings.TrimSpace(req.Title)
+	req.Description = strings.TrimSpace(req.Description)
+	// 老调用方只带 title / reason：拼成一段说明，别让他们平白吃 400。
+	if req.Description == "" {
+		req.Description = mergeTitleReason(strings.TrimSpace(req.Title), strings.TrimSpace(req.Reason))
+	}
 
 	// 归一成语句列表：单条写法等价于只有一个子单的工单。
 	// 两种写法同时给时直接拒：静默丢掉其中一半，会让申请人以为另一半天提交了。
@@ -139,8 +167,8 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("一次最多提交 %d 条语句，当前 %d 条", maxChangeBatch, n)})
 		return
 	}
-	if req.Reason == "" || len([]rune(req.Reason)) > 2000 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "变更原因必填，且不超过 2000 字"})
+	if req.Description == "" || len([]rune(req.Description)) > maxDescriptionRunes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("变更说明必填，且不超过 %d 字", maxDescriptionRunes)})
 		return
 	}
 
@@ -252,8 +280,7 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		UserID:       uid,
 		DatasourceID: req.DatasourceID,
 		Database:     req.Database,
-		Title:        req.Title,
-		Reason:       req.Reason,
+		Description:  req.Description,
 		// 整段原文按提交顺序拼回去：详情展示与审计用，真正执行的是子单的 sql_text。
 		SQLText: strings.Join(sqlList, ";\n"),
 	}
@@ -319,7 +346,7 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	auditEventCtx(actx, c, uid, username, "change.submit", req.DatasourceID, map[string]any{
 		"ticket_id":  id,
 		"database":   req.Database,
-		"title":      req.Title,
+		"description": req.Description,
 		"statements": n,
 		"sql":        parent.Items[0].SQLText,
 		"sql_list":   sqlList,

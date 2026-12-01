@@ -205,7 +205,13 @@ export default function ChangesPage() {
 
   const columns = (mode: 'mine' | 'review'): ColumnsType<ChangeTicket> => [
     { title: 'ID', dataIndex: 'id', width: 60 },
-    { title: '标题', dataIndex: 'title', width: 180, ellipsis: true },
+    {
+      title: '变更说明',
+      // 列里只放一行：说明可能很长，完整内容在详情弹窗里
+      dataIndex: 'description',
+      width: 220,
+      ellipsis: true,
+    },
     { title: '数据源', dataIndex: 'datasource_name', width: 120 },
     { title: '目标库', dataIndex: 'database', width: 110, render: (v: string) => <Text code>{v}</Text> },
     { title: '申请人', dataIndex: 'username', width: 90 },
@@ -379,10 +385,10 @@ export default function ChangesPage() {
               {detail.username} · {detail.datasource_name} / <Text code>{detail.database}</Text> ·{' '}
               {dayjs(detail.created_at).format('YYYY-MM-DD HH:mm')}
             </Text>
-            <p style={{ margin: '8px 0' }}>
-              <Text strong>{detail.title}</Text>
+            <p style={{ margin: '8px 0', whiteSpace: 'pre-wrap' }}>
+              <Text type="secondary">变更说明：</Text>
+              {detail.description}
             </p>
-            <Text type="secondary">原因：{detail.reason}</Text>
             <SqlBlock title="变更语句（整段原文）" value={detail.sql_text} />
             {detail.review_comment ? <p>审批意见：{detail.review_comment}</p> : null}
 
@@ -488,10 +494,10 @@ export default function ChangesPage() {
             <Text type="secondary">
               {review.ticket.username} · {review.ticket.datasource_name} / <Text code>{review.ticket.database}</Text>
             </Text>
-            <p style={{ margin: '8px 0' }}>
-              <Text strong>{review.ticket.title}</Text>
+            <p style={{ margin: '8px 0', whiteSpace: 'pre-wrap' }}>
+              <Text type="secondary">变更说明：</Text>
+              {review.ticket.description}
             </p>
-            <Text type="secondary">原因：{review.ticket.reason}</Text>
             <SqlBlock title="变更语句（整段原文）" value={review.ticket.sql_text} />
             {review.action === 'approve' &&
               review.ticket.items.map((it) => (

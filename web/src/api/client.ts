@@ -629,8 +629,8 @@ export const CHANGE_LIST_LIMIT = 200
 export async function createChangeTicket(payload: {
   datasource_id: number
   database: string
-  title: string
-  reason: string
+  /** 变更说明：为什么改、改什么、影响范围，一段话写完。 */
+  description: string
   /** 只提交变更语句：回滚语句由平台生成，接口不再接收。 */
   statements: { sql_text: string }[]
 }): Promise<{ id: number }> {

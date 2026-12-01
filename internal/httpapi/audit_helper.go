@@ -206,6 +206,8 @@ var publicFieldNames = map[string]struct{}{
 	"old_password": {}, "new_password": {},
 	// 数据更新工单。SQL 正文（sql_text / rollback_sql）只露字段名，
 	// 值不会进提示——不过值本来就是用户自己写的，这里只是保持「只报名字」的统一做法。
+	// description 沿用上面「数据源 / 组」那一栏已登记的同名键；它的两个前身
+	// title / reason 仍登记：老调用方还在带，提示语要能报出名字。
 	"datasource_id": {}, "database": {}, "title": {}, "reason": {},
 	"sql_text": {}, "rollback_sql": {},
 	// 批次提交的语句列表（每项是 sql_text / rollback_sql），同样只报名字。

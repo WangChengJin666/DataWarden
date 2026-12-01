@@ -187,7 +187,10 @@ docs/superpowers/         # plans / specs，内部设计资料
   不认的话 `UPDATE user SET status = 1 # x` 换行接 `WHERE` 会被拆成不带 WHERE 的全表更新；
   反过来对 PG 认 `#` 会把 `SET a = 1 # 2; WHERE` 的后半截当注释吞掉。**前端调用这些函数、且知道目标库类型时必须传 `dialect`**。
 - **一张工单 = 一个父单 + N 条子单（迁移 0015）**：`change_ticket` 是父单（用户眼里的那一张单子：
-  标题 / 原因 / 审批 / 整体状态 / 整单回滚），`change_ticket_item` 是子单（一条语句：执行 / 快照 / 回滚的粒度）。
+  变更说明 / 审批 / 整体状态 / 整单回滚），`change_ticket_item` 是子单（一条语句：执行 / 快照 / 回滚的粒度）。
+  **变更说明只有一栏 `description`（迁移 0017）**：早先分开的 `title` / `reason` 已合并，接口只认
+  `description`（旧调用方带 `title` / `reason` 时由 `mergeTitleReason` 拼成一段兜底）。父单 `title`
+  列保留给列表展示，值从说明首行推导（截 100 字），不是用户填的另一栏。
   **所有工单都是「父 + N 子」，N=1 是常态，代码里没有单语句 / 多语句两个分支。** 前端一个编辑器直接提交，
   不拆单、不确认顺序；`statements` 数组按书写顺序给出，**后端不拆分**，`CreateTicket` 单事务建父单 + 全部子单，
   上限 20 条。父单 `sql_text` 是整段原文（展示与审计），执行的是子单的 `sql_text`。
