@@ -219,22 +219,30 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
             placeholder={dsType === 'redis' ? 'db 号，例如 0；可从列表选' : '输入关键词筛选，或直接输入库名'}
             options={dbOptions}
             // 输入框里的内容既是搜索词也是最终提交的值：打完字按回车 / 点一下别处即落定。
-            // 候选多（几万个库）时筛不出来就手输全名。
+            // 候选多（几万个库）时筛不出来就手输全名。Redis 的 db 号候选由后端探测
+            // （CONFIG 给出的 0..N-1，最好还给非空的标「有数据」），此处只负责筛选。
             allowClear
             filterOption={(input, opt) => {
               // 输入框里的内容就是搜索词：打什么筛什么，下拉只剩匹配项。
               // 不打字时 q 为空 → 全部候选（未筛选）。
-              //
-              // 修正：此前多加了一个 `q === 已选中的库名` 就跳过筛选的条件，本意是让
-              // 候选完整展示，实际它的后果是——输入框里的库名正是已选值，于是**每次
-              // 都跳过筛选**，打了关键词下拉纹丝不动。判断「用户有没有在搜索」只能
-              // 看输入框空不空，不能拿它跟已选值比。
               const q = input.trim()
               if (q === '') return true
-              // Redis 的候选是 db 号，按前缀筛（输入 "1" 不该混进 10 / 21）；
-              // 其余库名按包含筛（只打中间一段也能命中），不区分大小写。
               const value = String(opt?.value ?? '')
-              return dsType === 'redis' ? value.startsWith(q) : value.toLowerCase().includes(q.toLowerCase())
+              if (dsType === 'redis') {
+                // Redis 必须放行「当前已选中的 db 号」：它是默认值（"0"）而不是搜索词，
+                // 候选是 "0".."15"，以 "0" 开头的前缀只有它自己 → 下拉只剩「0」，
+                // 看着像「实例上只有一个 db」。查询页的 Redis db 下拉同样这么处理。
+                //
+                // 这里与下面库名的取舍不同（库名那边恰好相反：命中已选值会跳过筛选，
+                // 导致打了关键词下拉纹丝不动）。区别在于两者的「已选值」来源：
+                // 库名的已选值来自用户选择/输入，db 号则是自动填的默认值，
+                // 用户没打字时它就是候选之一，不该当筛选条件。
+                if (q === (database ?? '').trim()) return true
+                // 按前缀筛：输入 "1" 不该混进 10 / 21
+                return value.startsWith(q)
+              }
+              // 库名按包含筛（只打中间一段也能命中），不区分大小写
+              return value.toLowerCase().includes(q.toLowerCase())
             }}
             // 候选里没有用户要的库时，让他知道「直接输下去就行」，别以为填错了
             notFoundContent={
