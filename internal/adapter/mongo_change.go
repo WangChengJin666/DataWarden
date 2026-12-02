@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
 	"strings"
@@ -142,9 +143,9 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 // ParseMongoRollback 解析**回滚脚本**里的一条命令。
 //
 // 与 ParseMongoChange 的唯一区别：额外放行只由平台生成的形态
-// （createCollection / createIndex，drop 回滚的组成部分）。
+// （createCollection / dropIndex，以及 drop 回滚里的 createIndex）。
 // 用户提交入口（Prepare / SnapshotChange）必须用 ParseMongoChange，
-// 否则用户就能靠手写 createIndex 塞进结构变更。
+// 否则用户就能手写 dropIndex 删掉执行前就存在的索引（那种改动没有回滚）。
 func ParseMongoRollback(raw string) (*MongoChange, error) {
 	return parseMongoChange(raw, true)
 }
@@ -255,6 +256,16 @@ func parseMongoChange(raw string, rollback bool) (*MongoChange, error) {
 		if len(parts) == 0 {
 			return nil, fmt.Errorf("createIndex 需要索引键定义参数，例如 db.users.createIndex({\"a\":1}, {\"name\":\"a_1\"})")
 		}
+		// 第三个参数只能是写进 JSON 的 commitQuorum（mongosh 的签名是
+		// createIndex(keys, options, commitQuorum)）。以前只取前两段、其余静默丢弃：
+		// `createIndex({"a":1}, {"name":"ia"}, {"unique":true})` 会当成普通索引建出来，
+		// 用户以为建了唯一索引——多写的参数必须报出来，而不是猜它想表达什么。
+		// 老式 Node callback（function () {...}）同样属于「写了但不生效」，一并拒绝。
+		if len(parts) > 2 {
+			return nil, fmt.Errorf("%w: createIndex 只接受两个参数（索引键定义、选项），多出来的第 %d 个参数会被忽略；"+
+				"选项请并进第二个参数，例如 db.users.createIndex({\"a\":1}, {\"name\":\"ia\", \"unique\":true})",
+				ErrMongoUnsupported, len(parts)-1)
+		}
 		// 两条分支都要过 mongoIndexKeys：它除了规范化键定义，还校验「键的取值」
 		// （只认 1 / -1 / "text" / "hashed"）。合并分支只把选项拼进去就 break，
 		// 会把 {"status": 0} 这种服务端不认的写法放过去。
@@ -268,11 +279,15 @@ func parseMongoChange(raw string, rollback bool) (*MongoChange, error) {
 		} else {
 			spec = parts[0]
 		}
-		keys, err := mongoIndexKeys(spec)
+		keys, err := mongoIndexKeys(spec, rollback, optionFieldNames(parts[1:]))
 		if err != nil {
 			return nil, err
 		}
 		ch.IndexKeys = keys
+		// IndexKeys 是「键 + 选项同层」的扁平文档，mongoIndexKeys 的处理决定了哪个 name
+		// 才是索引名（例如 {"name":1,"name":"idx"} 里键名的那个不算）。交给它一并取出，
+		// 不在这里重新 findMongoDocKey——两处各判一次迟早会分叉。
+		ch.IndexName = mongoIndexNameOf(keys)
 	case MongoDropIndex:
 		// 建索引的回滚。只认「一个字符串参数」的写法：
 		//   db.users.dropIndex("idx_status")
@@ -349,21 +364,17 @@ func parseMongoChange(raw string, rollback bool) (*MongoChange, error) {
 		}
 	}
 	if op == MongoCreateIndex {
-		ch.IndexName = mongoIndexName(ch.IndexKeys)
-		// name 写错类型（数字 / 布尔）时 mongoIndexName 取不出来，会落到下面的
-		// 「必须显式写索引名」——文案对不上「明明写了」。这里先单独拦一次。
-		if keysDoc, kerr := mongoDocArg(ch.IndexKeys); kerr == nil {
-			if kv, ok := findMongoDocKey(keysDoc, "name"); ok {
-				if s, ok := kv.Value.(string); !ok || s == "" {
-					return nil, fmt.Errorf("索引选项 name 必须是非空字符串")
-				}
-			}
-		}
+		// IndexName 已在 case MongoCreateIndex 里由 mongoIndexKeys 的同一份解析取出
+		// （见 mongoIndexNameOf），这里只做「必须显式写名字」的策略判断。
+		//
 		// 用户提交必须显式写 name：不写时服务端按「字段_方向」拼默认名（status_1），
 		// 平台算得出名字却算不准——text / hashed / 嵌套字段的默认名规则各不相同，
 		// 集合里已有同名索引时服务端还会另起名字。回滚是按名字删的，
 		// 名字不确定就删不掉，甚至可能删掉执行前就在的同名索引。
 		// 与 SQL 侧「索引必须显式写名字」同一口径。
+		//
+		// name 类型不对（数字 / 布尔 / 空串）已在 mongoIndexKeys 的
+		// validateMongoIndexOptions 里报过（那里对回滚路径同样生效），这里不再重复判断。
 		//
 		// 回滚路径（rollback=true）不要求：drop 的回滚清单里 name 来自快照，
 		// 早期采集的快照可能没有 name，那时只能由服务端自动命名。
@@ -477,6 +488,7 @@ func mergeIndexOptions(keysArg, optsArg string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("索引选项不合法：%w", err)
 	}
+	seenOpts := make(map[string]bool, len(opts))
 	for _, kv := range opts {
 		if strings.HasPrefix(kv.Key, "$") {
 			return "", fmt.Errorf("索引选项里不能有 %s 这类操作符，只支持 name / unique / sparse / hidden / expireAfterSeconds / partialFilterExpression", kv.Key)
@@ -490,8 +502,21 @@ func mergeIndexOptions(keysArg, optsArg string) (string, error) {
 				kv.Key)
 		}
 		if _, dup := findMongoDocKey(keys, kv.Key); dup {
-			return "", fmt.Errorf("索引选项 %s 同时写在了键定义与选项里，请只保留一处", kv.Key)
+			// 绝大多数是「同一个选项写了两遍」。但有一类写法也走到这里：
+			// createIndex({"name":1}, {"name":"idx"})——用户要索引的字段本身就叫 name。
+			// 平台分不出这两种意图，只能要求二选一，并给出后者的出路。
+			return "", fmt.Errorf("索引选项 %s 同时写在了键定义与选项里，请只保留一处"+
+				"（若你要索引的字段本身就叫 %s，平台无法区分它和索引选项，请由 DBA 在目标库上直接建）",
+				kv.Key, kv.Key)
 		}
+		if !seenOpts[kv.Key] {
+			seenOpts[kv.Key] = true
+			continue
+		}
+		// 选项**自身**重复（{"name":"x","name":"y"}）：上面的检查只比「键定义 vs 选项」，
+		// 抓不到这一种。mongosh 的对象字面量取最后一个，平台按 findMongoDocKey 取第一个，
+		// 两边对同一个名字的理解不同——执行建的与回滚删的可能不是一个索引。
+		return "", fmt.Errorf("索引选项 %s 写了多次，无法判断以哪个为准，请只保留一处", kv.Key)
 	}
 	merged := make(bson.D, 0, len(keys)+len(opts))
 	merged = append(merged, keys...)
@@ -513,17 +538,47 @@ func findMongoDocKey(doc bson.D, key string) (bson.E, bool) {
 	return bson.E{}, false
 }
 
-// mongoIndexName 从索引定义（扁平文档）里取 name 选项。
-func mongoIndexName(spec string) string {
-	doc, err := mongoDocArg(spec)
+// mongoIndexNameOf 从「键 + 选项同层」的扁平文档里取**索引名**：每个 name 字段里，
+// 取值是字符串的那个才是索引选项里的 name。
+//
+// 不能简单地取第一个 name 字段：createIndex({"name":1,"name":"idx"}) 里第一个 name
+// 是**键名**（取值 1），第二个才是索引名。按「取值必须是字符串」区分与 mongosh 的
+// 解析一致——JS 对象字面量里同名键后者覆盖前者，所以最终生效的 name 就是那个字符串。
+//
+// 调用方保证文档已经过 mongoIndexKeys（重复 / 类型都校验过），这里只取不校验。
+func mongoIndexNameOf(keys string) string {
+	doc, err := mongoDocArg(keys)
 	if err != nil {
 		return ""
 	}
-	if kv, ok := findMongoDocKey(doc, "name"); ok {
-		s, _ := kv.Value.(string)
-		return s
+	for _, kv := range doc {
+		if kv.Key != "name" {
+			continue
+		}
+		if s, ok := kv.Value.(string); ok {
+			return s
+		}
 	}
 	return ""
+}
+
+// optionFieldNames 收集「来自选项参数」的字段名，供 mongoIndexKeys 区分同名歧义。
+//
+// 合并之后的文档、来源信息已经丢失，所以必须在合并前记下来。
+// 解析失败时返回空集合：那种情况由 mergeIndexOptions 自己报错，不会走到同名判定。
+func optionFieldNames(optArgs []string) map[string]bool {
+	out := map[string]bool{}
+	if len(optArgs) == 0 {
+		return out
+	}
+	doc, err := mongoDocArg(optArgs[0])
+	if err != nil {
+		return out
+	}
+	for _, kv := range doc {
+		out[kv.Key] = true
+	}
+	return out
 }
 
 // mongoIndexKeys 把 createIndex 的第一个参数规范成**索引键定义文档**的文本。
@@ -536,7 +591,25 @@ func mongoIndexName(spec string) string {
 //
 // 历史形态里以 "key" 字段的形式给出键定义；新形态里没有 key 字段，整段就是键定义。
 // 两种都还原成「键定义 + 同级选项」的扁平文档，执行时直接喂给 Indexes().CreateOne。
-func mongoIndexKeys(arg string) (string, error) {
+//
+// 返回值是**规范化后的扁平文档文本**。索引名必须从这里取（见 mongoIndexNameOf）：
+// 键名恰好叫 name 时（{"name":1,"name":"idx"}）原始文本里有两个 name，只有这里
+// 知道哪个是键、哪个是选项。
+//
+// rollback 为 true 时才接受历史形态：{"key":…} 只会由旧快照生成，用户提交这种写法
+// 说明他是从 getIndexes() 的输出里抄来的，而 ListIndexes 的形态里还有 v / ns / key
+// 这些**不是键也不是选项**的字段——照着摊平会把它们当成被索引的字段建出错索引。
+// 用户提交一律按「键 + 选项同层」校验，历史兼容只留给回滚。
+// fromOptions 是**第二个参数（选项）带来的字段名**。
+//
+// 只有它能区分两种同名情况：
+//   - `createIndex({"name": 1}, {"name": "x"})`：第一个参数想要索引一个叫 name 的字段，
+//     第二个参数给索引起名 —— 语义有歧义，拒绝（见下面的 hasKey 分支）；
+//   - `createIndex({}, {"name": "x"})`：第一个参数空着，name 只来自选项 ——
+//     那是「键定义为空」的普通错误，必须报「没有可索引的字段」，不能报同名字段。
+//
+// 合并之后的文档丢失了这个来源信息，所以由调用方传进来。
+func mongoIndexKeys(arg string, rollback bool, fromOptions map[string]bool) (string, error) {
 	doc, err := mongoDocArg(arg)
 	if err != nil {
 		return "", fmt.Errorf("索引键定义不合法：%w", err)
@@ -546,20 +619,51 @@ func mongoIndexKeys(arg string) (string, error) {
 	}
 	keys := doc
 	if doc[0].Key == "key" {
+		if !rollback {
+			return "", fmt.Errorf("%w: createIndex 的键定义请直接写字段，不要套一层 {\"key\": …}"+
+				"（那是 ListIndexes 的输出形态），例如 db.users.createIndex({\"status\": 1}, {\"name\": \"idx\"})",
+				ErrMongoUnsupported)
+		}
 		if sub, ok := doc[0].Value.(bson.D); ok {
 			rest := doc[1:]
 			out := make(bson.D, 0, len(sub)+len(rest))
 			out = append(out, sub...)
 			out = append(out, rest...)
+			// 摊平后可能出现同名字段（{"key":{"a":1},"a":1}），bson.D 允许重复 key，
+			// 而服务端按「重复字段」报错；在下面统一查重。
 			keys = out
 		}
 	}
+	// bson.D 允许重复 key（UnmarshalExtJSON 不报），而 createIndex 的服务端不接受
+	// 重复字段。用户提交的 {"a":1,"a":-1} 若放过，执行时报英文错误；更糟的是
+	// 平台各处 findMongoDocKey 取第一个、mongosh 取最后一个，两边理解不同。
+	seenKeys := make(map[string]bool, len(keys))
+	// optionNames 记下「被当成选项跳过的那些字段名」。hasKey 为 false 时用它区分
+	// 两种不同的原因：「压根只写了选项」与「要索引的字段恰好叫 name / unique …」。
+	optionNames := make([]string, 0, len(keys))
+	// keyFieldNames 只记「来自键定义参数、但名字与选项同名」的字段。
+	// 必须排除 fromOptions 里的：那是第二个参数里的真选项，合并后与键定义同处一层，
+	// 不排除就会把 createIndex({}, {"name":"x"}) 误报成「字段名叫 name」。
+	keyFieldNames := make([]string, 0, len(keys))
 	// 校验：至少要有一个非选项字段（键定义），否则 createIndex 会报「no keys」
 	hasKey := false
 	for _, kv := range keys {
 		if strings.HasPrefix(kv.Key, "$") || isMongoIndexOption(kv.Key) {
+			optionNames = append(optionNames, kv.Key)
+			// 只有「取值像键」的才算歧义：{"name": 1} 是「想索引一个叫 name 的字段」，
+			// 而 {"name": "idx_x"} 是用户写了索引名（本该放第二个参数或同层），
+			// 后者报「没有可索引的字段」并提示补上字段，比报「同名字段」更贴切。
+			if !fromOptions[kv.Key] && mongoIndexValues()[indexKeyValueText(kv.Value)] {
+				keyFieldNames = append(keyFieldNames, kv.Key)
+			}
 			continue
 		}
+		// 历史形态摊平后用户可能重复写同一个键（{"key":{"a":1},"a":1}）；
+		// ListIndexes 的每个文档本来就不带重复字段，这里只是防御。
+		if seenKeys[kv.Key] {
+			return "", fmt.Errorf("索引键定义里字段 %s 写了多次，无法判断以哪个为准，请只保留一处", kv.Key)
+		}
+		seenKeys[kv.Key] = true
 		// 键的取值也校验：服务端只认 1 / -1 / "text" / "hashed"，写错时在这里给中文提示，
 		// 而不是等执行时报 "Values in the index key pattern cannot be 0"。
 		if !mongoIndexValues()[indexKeyValueText(kv.Value)] {
@@ -568,7 +672,49 @@ func mongoIndexKeys(arg string) (string, error) {
 		hasKey = true
 	}
 	if !hasKey {
-		return "", fmt.Errorf("索引键定义里没有可索引的字段，例如 {\"status\":1}")
+		// 字段名与选项同名：这个键在「键 / 选项划分」里必然被当成选项，平台根区分不了
+		// 用户是要「索引一个叫 name 的字段」还是「给索引起名叫 name」。按取值猜类型更危险
+		// （{"name":"text"} 本意是给 name 字段建 text 索引，会被读成索引名 "text"，
+		// 建出一个语义完全不同的索引），所以这里明确拒绝并交出出路。
+		//
+		// 注意这条对**回滚重建**同样生效：原集合上「字段名叫 name 的单字段索引」在 drop
+		// 的回滚里会进 IndexesSkipped（有告警，不会静默丢），需要 DBA 手工补。
+		// 判据只有一条：**键定义参数**里出现了与选项同名的字段（且取值像键，见上面的
+		// 收集条件）。不再额外要求「同时写了索引名」——`{"name": 1}` 这种单参数写法，
+		// 用户就是想索引一个叫 name 的字段，平台同样分不清，必须给出同样的出路。
+		// 而 `createIndex({}, {"name":"x"})` 的 name 全来自选项参数，不会被收集，
+		// 自然走下面的「键定义里没有可索引的字段」。
+		if len(keyFieldNames) > 0 {
+			// 出路按取值分两种：数字方向（1/-1）改写成嵌套路径仍能表达同样的语义，
+			// 而 text / hashed 是对字段本身的处理，改名就等于换了一个索引，不能这样引导。
+			hint := "或改用嵌套路径如 {\"a.name\": 1}"
+			for _, kv := range keys {
+				if !isMongoIndexOption(kv.Key) {
+					continue
+				}
+				if _, ok := kv.Value.(string); ok && mongoIndexValues()[indexKeyValueText(kv.Value)] {
+					hint = "（text / hashed 不能靠改字段名绕过，请直接由 DBA 在目标库上建）"
+					break
+				}
+			}
+			return "", fmt.Errorf("字段名与索引选项同名（%s）时，平台无法区分它是键还是选项，因此不能在本平台建这个索引；"+
+				"请由 DBA 在目标库上直接建（这类索引的 drop 回滚也不会自动重建，需要手工补）%s",
+				strings.Join(keyFieldNames, " / "), hint)
+		}
+		// 这个报错绝大多数来自「只写了选项」的文档（{"name":"x"}），但有一类合法写法
+		// 会走到这里：顶层只有一个 { "$**": 1 } 的通配索引。**已知限制**：`$**` 以 `$`
+		// 开头，被上面的循环当成操作符跳过，于是判成「没有可索引的字段」。
+		// 不放开它是因为 keyValueFrom 判不出 `$**` 与普通字段的边界，放开就得为
+		// 「哪些 $ 开头的字段算键」再写一套规则——写错会把 wildcardProjection 之类
+		// 的真选项当成键。需要通配索引请让 DBA 在目标库上建。
+		return "", fmt.Errorf("索引键定义里没有可索引的字段，例如 {\"status\":1}" +
+			"（通配索引 {\"$**\": 1} 暂不支持，请由 DBA 在目标库上直接创建）")
+	}
+	// 选项的**取值**也要在提交时校验：unique:"false"、expireAfterSeconds:"3600" 这类写法
+	// 在服务端必报错，但以前要到执行时由 splitMongoIndexModel 才发现——审批通过之后才失败。
+	// 这里复用执行侧同一个函数，保证「提交时能过的，执行时不会因为选项形状失败」。
+	if err := validateMongoIndexOptions(keys); err != nil {
+		return "", err
 	}
 	b, err := bson.MarshalExtJSON(keys, false, false)
 	if err != nil {
@@ -700,6 +846,59 @@ func splitMongoIndexModel(spec string) (keys bson.D, opts *options.IndexOptionsB
 		}
 	}
 	return keys, opts, nil
+}
+
+// validateMongoIndexOptions 校验「键 + 选项同层」文档里每一个选项的取值。
+//
+// 与 splitMongoIndexModel 的 switch **必须一一对应**：那边是执行时真正下发的代码，
+// 这边是提交时的提前拦截。以前只有那边校验，导致 unique:"false"、
+// expireAfterSeconds:"3600" 这类写法提交能过、审批通过后执行必败。
+//
+// 复用方式不是直接调 splitMongoIndexModel：那边顺带拆键、构造 options.Index()，
+// 而解析阶段只需要「能不能过」。两边判据（类型 / 整数 / int32 范围）保持一致。
+func validateMongoIndexOptions(doc bson.D) error {
+	for _, kv := range doc {
+		if !isMongoIndexOption(kv.Key) {
+			continue
+		}
+		switch kv.Key {
+		case "name":
+			if v, ok := kv.Value.(string); !ok || v == "" {
+				return fmt.Errorf("索引选项 name 必须是非空字符串")
+			}
+		case "unique", "sparse", "hidden":
+			if _, ok := kv.Value.(bool); !ok {
+				return fmt.Errorf("索引选项 %s 必须是布尔值（true / false），例如 {\"%s\": true}", kv.Key, kv.Key)
+			}
+		case "expireAfterSeconds":
+			var secs int64
+			switch v := kv.Value.(type) {
+			case int32:
+				secs = int64(v)
+			case int64:
+				secs = v
+			case float64:
+				if math.Trunc(v) != v {
+					return fmt.Errorf("索引选项 expireAfterSeconds 必须是整数秒")
+				}
+				secs = int64(v)
+			default:
+				return fmt.Errorf("索引选项 expireAfterSeconds 必须是数字（秒），例如 {\"expireAfterSeconds\": 3600}")
+			}
+			if secs < 0 {
+				// TTL 语义要求非负：负数服务端不接受，也不存在「过期时间在过去的合法索引」
+				return fmt.Errorf("索引选项 expireAfterSeconds 不能是负数")
+			}
+			if secs > math.MaxInt32 {
+				return fmt.Errorf("索引选项 expireAfterSeconds=%d 超出范围（最大 %d）", secs, math.MaxInt32)
+			}
+		case "partialFilterExpression":
+			if _, ok := kv.Value.(bson.D); !ok {
+				return fmt.Errorf("索引选项 partialFilterExpression 必须是文档，例如 {\"status\": {\"$exists\": true}}")
+			}
+		}
+	}
+	return nil
 }
 
 // unquoteJSString 解掉一个 JS 字符串字面量的引号并处理常见转义。
@@ -921,6 +1120,42 @@ type MongoExecResult struct {
 	Affected int64
 }
 
+// MongoIndexCreation 是一次「建索引」执行后才知道的事实。
+//
+// 为什么要回报：索引名可能与语句里写的**不一样**——集合里已有同名索引时执行侧会
+// 改名为 `<名字>_dwrollback`（见 mongoFreeIndexName）。而回滚语句（`dropIndex 名字`）
+// 在提交时就已经生成并落库了，那时用的是提交时的快照，与执行那一刻的索引列可能不同
+// （审批期间别人建了 / 删了同名索引）。不回报的话，回滚可能删掉别人的索引，或因为
+// 名字对不上而失败、把整单卡死在回滚上。
+//
+// 所以执行成功后由调用方用 UseName 重新生成回滚语句（见 changesvc.ExecuteChange），
+// 与 INSERT 执行后补主键是同一套机制。
+type MongoIndexCreation struct {
+	// WantName 是语句里写的索引名（快照里记的那个）。
+	WantName string
+	// UseName 是执行时实际建成的索引名。与 WantName 不同即说明发生了改名。
+	UseName string
+}
+
+// Renamed 表示执行时发生了改名。
+func (c *MongoIndexCreation) Renamed() bool {
+	return c != nil && c.WantName != "" && c.UseName != "" && c.WantName != c.UseName
+}
+
+// MongoIndexCreator 是「执行变更时能回报实际索引名」的可选能力。
+//
+// 做成可选接口而不是改 ExecMongoChangeOn 的签名：那条签名被四个地方共用
+// （前向执行、回滚脚本逐条执行、测试替身），加返回值要全改一遍，而只有
+// 「用户提交的建索引」这一个场景需要这份信息。
+//
+// 实现方是具体的 mongo 适配器（它自己知道怎么建连接）；changesvc 拿到 Backend 后
+// 用类型断言取它，取不到就退回原路径「执行完不回报」（回滚保留提交时那份）。
+type MongoIndexCreator interface {
+	// ExecIndexed 执行一条脚本，并回报「建索引」那次的实际索引名。
+	// 脚本里没有建索引命令时 created 为 nil。
+	ExecIndexed(ctx context.Context, database, script string) (int64, *MongoIndexCreation, error)
+}
+
 // MaxMongoScriptStatements 是一条工单回滚脚本允许的最大命令数。
 //
 // 与 MaxMongoInsertDocs 同源：insertMany 最多 1000 个文档，回滚就是 1000 条 deleteOne。
@@ -942,9 +1177,45 @@ const MaxMongoScriptStatements = 2000
 // 已跑过的命令不会自动撤回（它们是撤回本身，撤回它们等于再做一次前向变更）。
 // 不开启事务：单机 MongoDB 不支持多文档事务，开事务会让这条路径在某些部署上直接不可用。
 func ExecMongoScript(ctx context.Context, ad Adapter, database, script string) (int64, error) {
-	return execMongoScript(script, func(_ int, ch *MongoChange) (int64, error) {
-		return ExecMongoChange(ctx, ad, ch)
+	n, _, err := ExecMongoScriptIndexed(ctx, ad, database, script)
+	return n, err
+}
+
+// ExecMongoScriptIndexed 与 ExecMongoScript 相同，但额外回报执行时产生的索引名。
+//
+// 只有「前向执行一条建索引命令」会带回 created（回滚脚本里的命令都没有它）。
+// 单独开一个函数而不是加参数：ExecMongoScript 还被回滚路径与测试用着，
+// 它们不关心索引名，也没有理由被迫传一个 nil。
+func ExecMongoScriptIndexed(ctx context.Context, ad Adapter, database, script string) (int64, *MongoIndexCreation, error) {
+	var created *MongoIndexCreation
+	n, err := execMongoScript(script, func(_ int, ch *MongoChange) (int64, error) {
+		target, terr := MongoChangeTarget(ad, ch.Database, ch.Collection)
+		if terr != nil {
+			return 0, terr
+		}
+		defer target.Close()
+		if ch.Op == MongoCreateIndex {
+			n, c, cerr := ExecMongoChangeIndexedOn(ctx, target, ch)
+			if c != nil {
+				created = c
+			}
+			return n, cerr
+		}
+		return execMongoChangeCore(ctx, target, ch)
 	}, database)
+	if err != nil {
+		return n, nil, err
+	}
+	return n, created, nil
+}
+
+// ExecIndexed 实现 MongoIndexCreator：在 mongoAdapter 自身上建连接并执行脚本。
+//
+// 直接复用 ExecMongoScriptIndexed（它除了「回报索引名」与普通执行完全相同）。
+// 不在这里另写一份执行循环：两条路径一旦分叉，「前向执行」与「回滚执行」
+// 对同一条命令的处理迟早会不一致。
+func (a *mongoAdapter) ExecIndexed(ctx context.Context, database, script string) (int64, *MongoIndexCreation, error) {
+	return ExecMongoScriptIndexed(ctx, a, database, script)
 }
 
 // SplitChangeCommands 把用户提交的**变更脚本**拆成单条命令（工单的子单粒度）。
@@ -1172,6 +1443,56 @@ func ExecMongoChange(ctx context.Context, ad Adapter, ch *MongoChange) (int64, e
 
 // ExecMongoChangeOn 在指定的客户端上执行变更（调用方负责 Close target）。
 func ExecMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoChange) (int64, error) {
+	if ch.Op == MongoCreateIndex {
+		// 建索引走带回报的那条路径，丢掉回报（这里没有调用方需要它）
+		n, _, err := ExecMongoChangeIndexedOn(ctx, target, ch)
+		return n, err
+	}
+	return execMongoChangeCore(ctx, target, ch)
+}
+
+// ExecMongoChangeIndexedOn 执行一条变更，并在建索引时回报**实际使用的索引名**。
+//
+// 只有 MongoCreateIndex 会带回报（其余操作 affected 之外没有「执行后才知道」的事实）。
+// 抽成独立入口是为了让 changesvc 在前向执行成功后能按真实索引名重写回滚语句。
+func ExecMongoChangeIndexedOn(ctx context.Context, target *ChangeTarget, ch *MongoChange) (int64, *MongoIndexCreation, error) {
+	if ch.Op != MongoCreateIndex {
+		n, err := execMongoChangeCore(ctx, target, ch)
+		return n, nil, err
+	}
+	coll := target.Client.Database(target.Database).Collection(target.Collection)
+	// mongosh 的 createIndex 与驱动的 Indexes().CreateOne 参数形态不同：前者是
+	// **一个**「键 + 选项同层」的文档，后者要求把「键」与「选项」拆到
+	// IndexModel.Keys / IndexModel.Options 两处。直接整段塞进 Keys 会把
+	// name / unique 当成被索引的字段（建出来的索引是错的），所以这里先拆。
+	keys, opts, err := splitMongoIndexModel(ch.IndexKeys)
+	if err != nil {
+		return 0, nil, err
+	}
+	// 名字被占用时改名，否则 CreateOne 报 IndexOptionsConflict / IndexKeySpecsConflict，
+	// 整条工单失败。**改名的结果必须回报**：回滚是按名字删的，名字变了回滚就得跟着变。
+	useName, err := mongoFreeIndexName(ctx, coll, ch.IndexName, keys)
+	if err != nil {
+		return 0, nil, err
+	}
+	if useName != "" {
+		// 必须覆盖而不是新加选项——opts 可能是 nil，SetName 会自己建。
+		if opts == nil {
+			opts = options.Index()
+		}
+		opts.SetName(useName)
+	} else {
+		useName = ch.IndexName
+	}
+	if _, err := coll.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: keys, Options: opts}); err != nil {
+		return 0, nil, fmt.Errorf("mongo createIndex: %w", err)
+	}
+	// 建索引不改文档，按 0 记（与 SQL 的 DDL 一致）
+	return 0, &MongoIndexCreation{WantName: ch.IndexName, UseName: useName}, nil
+}
+
+// execMongoChangeCore 是除建索引之外的执行实现。
+func execMongoChangeCore(ctx context.Context, target *ChangeTarget, ch *MongoChange) (int64, error) {
 	coll := target.Client.Database(target.Database).Collection(target.Collection)
 	switch ch.Op {
 	case MongoInsertOne:
@@ -1283,48 +1604,44 @@ func ExecMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoChang
 		}
 		return 0, nil
 	case MongoCreateIndex:
-		// 两个来源共用这一段：
-		//   - drop 的回滚最后一步（按快照重建索引）；
-		//   - 用户提交的建索引工单。
-		// mongosh 的 createIndex 与驱动的 Indexes().CreateOne 参数形态不同：前者是
-		// **一个**「键 + 选项同层」的文档，后者要求把「键」与「选项」拆到
-		// IndexModel.Keys / IndexModel.Options 两处。直接整段塞进 Keys 会把
-		// name / unique 当成被索引的字段（重建出的索引是错的），所以这里先拆。
-		keys, opts, err := splitMongoIndexModel(ch.IndexKeys)
-		if err != nil {
-			return 0, err
-		}
-		name, err := mongoFreeIndexName(ctx, coll, ch.IndexName)
-		if err != nil {
-			return 0, err
-		}
-		if name != "" {
-			// 名字被占用时要改名，否则 CreateOne 报 IndexOptionsConflict /
-			// IndexKeySpecsConflict，整条工单失败。执行侧改名的索引与语句里写的名字
-			// 不同，是**预期行为**：回滚按「执行时用的那一个」删（见 BuildMongoRollback）。
-			// 这里必须覆盖而不是新加选项——opts 可能是 nil，SetName 会自己建。
-			if opts == nil {
-				opts = options.Index()
-			}
-			opts.SetName(name)
-		}
-		if _, err := coll.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: keys, Options: opts}); err != nil {
-			return 0, fmt.Errorf("mongo createIndex: %w", err)
-		}
-		// 建索引不改文档，按 0 记（与 SQL 的 DDL 一致）
-		return 0, nil
+		// 已在 ExecMongoChangeIndexedOn 里处理（它要回报实际索引名）。
+		// 走到这里说明调用方绕过了那个入口，属于编码错误，不能静默当成成功。
+		return 0, fmt.Errorf("内部错误：createIndex 必须走 ExecMongoChangeIndexedOn")
 	case MongoDropIndex:
-		// 建索引工单的回滚。按名字删：本次建出来的就是这个名字（撞名时执行侧已改名，
-		// 回滚语句里写的也是改名后的那个，见 indexNameForRollback）。
+		// 建索引工单的回滚。按名字删：本次建出来的就是这个名字
+		// （撞名时执行侧已改名，回滚语句在执行后会用实际名字重写，见 changesvc.ExecuteChange）。
 		if ch.IndexName == "" {
 			return 0, fmt.Errorf("dropIndex 缺少索引名")
 		}
 		if err := coll.Indexes().DropOne(ctx, ch.IndexName); err != nil {
+			// 索引已经不在了（被别人删了 / 上一次回滚已成功）时按成功处理：
+			// 「把这个索引删掉」的目标已经达成，再报错会让整单回滚停在这里，
+			// 前面已撤的子单不受影响、后面的子单撤不掉。与 MongoDrop 对
+			// 「drop 一个不存在的集合」的容忍口径一致（那边靠驱动吞 NamespaceNotFound）。
+			// **只容忍这一种**：权限不足、网络错误仍然照常报出来。
+			if mongoIndexNotFound(err) {
+				// 记一条日志：这是「回滚报成功、但其实什么都没删」的唯一线索。
+				// 不改成返回错误（会重新引入整单卡死），也不塞进 affected（0 已经表达
+				// 「没删到东西」）；DBA 看到 affected=0 且这条日志，就知道索引早已不在。
+				log.Printf("mongo dropIndex %s: 索引已不存在，按成功处理（回滚目标已达成）", ch.IndexName)
+				return 0, nil
+			}
 			return 0, fmt.Errorf("mongo dropIndex %s: %w", ch.IndexName, err)
 		}
 		return 0, nil
 	}
 	return 0, fmt.Errorf("%w: %s", ErrMongoUnsupported, ch.Op)
+}
+
+// mongoIndexNotFound 判断错误是不是「索引不存在」（服务端错误码 27 IndexNotFound）。
+//
+// 不能用字符串匹配错误文案：驱动与服务端的英文措辞会随版本变。
+func mongoIndexNotFound(err error) bool {
+	var de mongo.CommandError
+	if errors.As(err, &de) {
+		return de.Code == 27 || de.Name == "IndexNotFound"
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,10 +1680,15 @@ type MongoChangeSnapshot struct {
 	// IndexesSkipped 是**没能采集到**的索引名（例如只有选项没有键的坏索引）。
 	// 非空时回滚会少建这几个索引，必须告警，不能静默「成功」。
 	IndexesSkipped []string `json:"indexes_skipped,omitempty"`
-	// IndexNameTaken 表示建索引的工单在执行前，集合里**已经有同名的索引**。
-	// 执行侧会改用 <索引名>_dwrollback（见 mongoFreeIndexName），回滚删的就是那个改名后的索引；
-	// 审批人要知道「执行后的索引名与语句里写的不一样」，否则会以为建错了。
-	IndexNameTaken bool `json:"index_name_taken,omitempty"`
+	// IndexNameUsed 是**执行时实际建成的索引名**。
+	//
+	// 提交阶段它是空的（那时还没执行，也不知道会不会撞名）；执行成功后由
+	// changesvc.ExecuteChange 填入实际名字并据此重写回滚语句（见 MongoIndexCreation）。
+	// 落库后这一份就是审计与回滚的唯一依据：回滚删的是这个名字，不是语句里写的那个。
+	//
+	// 以前的 IndexNameTaken 只记「提交时有没有同名索引」这个布尔值，执行期却按
+	// 执行那一刻的列表重新判定，两边隔着审批会对不上——那个字段已删除。
+	IndexNameUsed string `json:"index_name_used,omitempty"`
 }
 
 // MaxMongoSnapshotDocs 是一次变更可自动回滚的文档数上限。
@@ -1473,8 +1795,15 @@ func SnapshotMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoC
 			}
 		}
 	case MongoCreateIndex:
-		// 建索引不动文档，只记「名字有没有被占用」：占了的话执行侧会改名，
-		// 回滚与新名字对应（见 mongoFreeIndexName 与 BuildMongoRollback）。
+		// 建索引不动文档，也不需要在提交时判断会不会撞名。
+		//
+		// 撞名判定必须发生在**执行那一刻**（见 mongoFreeIndexName）：提交到执行隔着
+		// 审批，期间别人建了 / 删了同名索引都很正常，提交时的判定到执行时已经过期。
+		// 所以快照里不记这个布尔值，IndexNameUsed 留空，等执行成功后由
+		// changesvc.ExecuteChange 用实际建成的名字填上并重写回滚语句。
+		//
+		// 这里仍然把索引列表读一遍并记进 Indexes：审批人需要知道「执行前这个集合上
+		// 已经有哪些索引」，否则看到执行后多出一个 `_dwrollback` 会以为是建错了。
 		cur, err := coll.Indexes().List(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("mongo list indexes: %w", err)
@@ -1484,16 +1813,7 @@ func SnapshotMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoC
 		if err := cur.All(ctx, &items); err != nil {
 			return nil, fmt.Errorf("mongo list indexes: %w", err)
 		}
-		for _, idx := range items {
-			kv, ok := findMongoDocKey(idx, "name")
-			if !ok {
-				continue
-			}
-			if s, ok := kv.Value.(string); ok && s == ch.IndexName {
-				snap.IndexNameTaken = true
-				break
-			}
-		}
+		snap.Indexes, snap.IndexesSkipped = mongoIndexSpecsWithSkipped(items)
 	case MongoUpdateOne, MongoUpdateMany, MongoReplaceOne, MongoDeleteOne, MongoDeleteMany:
 		filter, err := mongoDocArg(ch.Filter)
 		if err != nil {
@@ -1742,7 +2062,8 @@ func mongoIndexSpecsWithSkipped(items []bson.D) (specs []string, skipped []strin
 //   - insert 的文档：deleteOne({_id}) —— _id 由平台在执行后从插入结果里补上
 //   - drop 的集合：create 集合 + 逐条 insertOne + 重建索引
 //   - createIndex 建的索引：dropIndex(名字) —— 名字被占用时执行侧会改名，
-//     这里按执行时实际用的那个名字删（见 indexNameForRollback）
+//     这里按**执行时实际建成的**那个名字删（snap.IndexNameUsed，执行后由
+//     changesvc.ExecuteChange 填好并重算）
 //
 // 返回的 Warning 非空表示无法完全自动回滚。
 func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs []string) (cmds []string, warning string) {
@@ -1851,52 +2172,61 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 // 沿用原名字会直接冲突。
 const mongoRollbackIndexSuffix = "_dwrollback"
 
-// indexNameForRollback 返回回滚要删的索引名 = **执行时实际用的名字**。
+// 回滚要删的索引名**不由快照推断**：MongoChangeSnapshot.IndexNameUsed 由执行期回报，
+// 提交时生成的那一份只是预览（名字取语句里写的那个）。
 //
-// 快照在提交时采集，执行在审批之后，所以不能只看「提交时有没有同名索引」：
-//   - 提交时没有、别人在执行前建了同名索引 → 执行侧会改名，回滚必须删改名后的那个；
-//   - 提交时有同名索引、执行前被别人删了 → 执行侧用原名，回滚就删原名。
-//
-// 两种情况的判据同一条：**执行时集合里在不在这个名字**。与执行侧（mongoFreeIndexName）
-// 共用同一份逻辑，改一边必须改另一边。
-func indexNameForRollback(snap *MongoChangeSnapshot, name string) string {
-	if name == "" {
-		return ""
-	}
-	taken := snap != nil && snap.IndexNameTaken
-	return freeIndexNameFrom(taken, name)
-}
+// 为什么不推断——这里踩过坑：以前按提交时快照的 IndexNameTaken 推，而执行期按执行
+// 那一刻的索引列表重新判定要不要改名（mongoFreeIndexName）。两者隔着审批：
+//   - 提交时没占用、执行前别人建了同名索引 → 执行建成 `<名字>_dwrollback`，
+//     而落库的回滚仍写原名 → **删掉别人执行前就有的索引**；
+//   - 提交时占用了、执行前又被删掉 → 执行建成原名，回滚却写 `<名字>_dwrollback`
+//     → IndexNotFound，整单回滚卡死。
+// 现在由执行期回报实际名字（MongoIndexCreation），changesvc.ExecuteChange 在执行
+// 成功后重写回滚语句，与 INSERT 执行后补主键是同一套机制。
 
-// freeIndexNameFrom 由「这个名字是否已被占用」推出实际使用的索引名。
+// freeIndexNameFrom 由「这个名字是否已被占用」推出第 1 个候选索引名。
 //
-// 抽成纯函数是因为生成侧（indexNameForRollback，依据提交时的快照）与执行侧
-// （mongoFreeIndexName，依据执行时的实际索引列表）必须给出同一个答案——
-// 两边各写一份字符串拼接，迟早会有一边改了后缀、另一边没改。
+// 只是 indexNameCandidate(want, 1) 的布尔包装，留作单测与「只有一个候选」的调用方
+// 使用。**真正的分配逻辑在 mongoFreeIndexName**（它会继续往后找空闲名）。
 func freeIndexNameFrom(taken bool, want string) string {
 	if want == "" || !taken {
 		return want
 	}
-	return want + mongoRollbackIndexSuffix
+	return indexNameCandidate(want, 1)
 }
 
 // buildCreateIndexRollback 生成「建索引」这条变更的回滚：删掉本次建的那个索引。
 //
-// 只按名字删，不比较键定义：用户名下只有一个索引名，删掉它就是把结构恢复成执行前
-// 的样子。**为什么不担心误删执行前就在的同名索引**：那种情况下执行侧已经改了名
-// （mongoFreeIndexName），本次建出来的是 <名>_dwrollback，这里删的也是它。
+// 删哪个名字由 snap.IndexNameUsed 决定（执行成功后由 changesvc.ExecuteChange 填入
+// 实际建成的名字），而不是在这里用提交时的快照重新推断——提交时快照里的占用情况
+// 与执行那一刻可能不同（审批期间别人建了 / 删了同名索引），推断出来的名字会与
+// 执行结果对不上：轻则回滚 IndexNotFound 卡死整单，重则把别人执行前就有的索引删掉。
+//
+// **为什么不比较键定义**：用户名下只有一个索引名，删掉它就是把结构恢复成执行前
+// 的样子；同名索引若在执行前就存在，执行侧会改名（mongoFreeIndexName），
+// 本次建出来的就是改名后的那个，这里删的也正是它。
 func buildCreateIndexRollback(ch *MongoChange, res string, snap *MongoChangeSnapshot) ([]string, string) {
-	name := indexNameForRollback(snap, ch.IndexName)
+	name := ""
+	if snap != nil {
+		name = snap.IndexNameUsed
+	}
 	if name == "" {
-		// 没有索引名（只可能来自早期快照生成的回滚清单）：删不了，如实告警。
+		// 没有实际索引名：提交时生成的这一份只是「预览」，执行后会被真实名字覆盖
+		// （见 changesvc.ExecuteChange）。预览用语句里写的名字，与实际不一致时
+		// 由执行后的重写纠正。
+		name = ch.IndexName
+	}
+	if name == "" {
+		// 连语句里都没写名字（只可能来自早期快照生成的回滚清单）：删不了，如实告警。
 		return nil, "这条建索引命令没有记录索引名，平台无法生成回滚语句"
 	}
 	cmd := fmt.Sprintf(`db.%s.dropIndex(%s)`, res, jsQuote(name))
 	warn := ""
-	if snap != nil && snap.IndexNameTaken {
-		// 执行侧会改名——审批人看到的是「执行后的索引名与语句里写的不一样」，
+	if snap != nil && snap.IndexNameUsed != "" && ch.IndexName != "" && snap.IndexNameUsed != ch.IndexName {
+		// 执行时改了名——审批人看到的是「执行后的索引名与语句里写的不一样」，
 		// 这件事必须说出来，否则会以为建错了、或者以为回滚删错了索引。
-		warn = fmt.Sprintf("执行前集合里已有名为 %s 的索引，执行时会改名为 %s，回滚删除的是改名后的索引",
-			ch.IndexName, name)
+		warn = fmt.Sprintf("执行前集合里已有名为 %s 的索引，本次建成的是 %s，回滚删除的是 %s",
+			ch.IndexName, snap.IndexNameUsed, snap.IndexNameUsed)
 	}
 	return []string{cmd}, warn
 }
@@ -1906,46 +2236,111 @@ func buildCreateIndexRollback(ch *MongoChange, res string, snap *MongoChangeSnap
 // 返回空串表示「按 IndexKeys 里原有的名字建」——集合里没有同名索引时保持原样，
 // 这是绝大多数情况（drop 的回滚重建、用户建一个全新的索引）。
 //
-// 名字已被占用时追加 mongoRollbackIndexSuffix（拼接规则见 freeIndexNameFrom，
-// 与回滚生成侧共用）。
+// 名字已被占用时依次试 `<名字>_dwrollback`、`<名字>_dwrollback_2`…
+// （拼接规则见 indexNameCandidate，与执行侧共用）。
 //
 // **为什么不能直接报错**：drop 的回滚会先 createCollection 再重建索引，
 // 若中途失败后重试（或集合被别的进程抢先建出来并带了同名索引），报错会让整单
 // 回滚失败；改名能建出一个语义等价的索引，且回滚语句里写的是「执行时用的名字」，
 // 再回滚时删的正是这一个，不会误删原有的同名索引。
 //
-// 不检查**键相同**的索引：那种情况 CreateOne 会报 IndexOptionsConflict（同名同键
-// 但选项不同）或直接复用（完全一致）。前者由执行错误暴露给 DBA，后者是幂等成功；
-// 两种情况都不至于删错东西，所以不在这里猜。
-func mongoFreeIndexName(ctx context.Context, coll *mongo.Collection, want string) (string, error) {
+// **为什么候选名本身也要查**：`<名字>_dwrollback` 可能已经存在（上一张撞名工单
+// 执行过还没回滚、或 DBA 手工建过）。以前只加一次后缀，这种情况 CreateOne 直接
+// 冲突、整单失败；而且建不成时回滚仍指向那个名字，会把别人原有的索引删掉。
+//
+// 占位者与本次**键相同**时**不改名**：那种情况下用户的意图是「确认/补一个同名索引」，
+// 让 CreateOne 走服务端语义——键与选项都一致就幂等成功（返回已有索引），选项不同则
+// 报 IndexOptionsConflict 暴露给 DBA。改名建出来的会是一个**键完全相同的重复索引**
+// （MongoDB 允许，额外占用存储与写放大），而用户以为自己只是确认了一下。
+// 只有键不同才是「别人的索引」，才需要改名避开。
+func mongoFreeIndexName(ctx context.Context, coll *mongo.Collection, want string, keys bson.D) (string, error) {
 	if want == "" {
 		// 没写名字（老快照）：交给服务端自动命名。若它也要撞名，那只能由执行错误兜底。
 		return "", nil
 	}
 	cur, err := coll.Indexes().List(ctx)
 	if err != nil {
-		// 读不到索引列表时不要凭猜测改名：保持原名字，冲突由执行错误暴露。
-		return "", nil
+		// 读不到索引列表就**不能**猜「名字没被占用」：猜错的后果是 CreateOne 冲突
+		// （整单失败）或建成原名、而回滚指向改名后的名字（回滚必失败）。
+		// 如实报错，让 DBA 看到「读不到索引列表」而不是一句莫名其妙的 IndexOptionsConflict。
+		// 之前这里静默返回空串，签名里的 error 永远为 nil、调用方的判断是死代码。
+		return "", fmt.Errorf("读取集合索引列表失败（无法判断索引名是否被占用，可能是账号缺少 listIndexes 权限或连接超时）：%w", err)
 	}
 	defer cur.Close(ctx)
 	var items []bson.D
 	if err := cur.All(ctx, &items); err != nil {
-		return "", nil
+		return "", fmt.Errorf("读取集合索引列表失败（无法判断索引名是否被占用）：%w", err)
 	}
 	taken := make(map[string]bool, len(items))
+	// sameKeys 记下「名字相同且键也相同」的索引：这类不改名（见函数头注释）。
+	sameKeys := make(map[string]bool, 1)
 	for _, idx := range items {
-		if kv, ok := findMongoDocKey(idx, "name"); ok {
-			if s, ok := kv.Value.(string); ok {
-				taken[s] = true
+		kv, ok := findMongoDocKey(idx, "name")
+		if !ok {
+			continue
+		}
+		name, ok := kv.Value.(string)
+		if !ok {
+			continue
+		}
+		taken[name] = true
+		if keyDoc, ok := findMongoDocKey(idx, "key"); ok {
+			if sub, ok := keyDoc.Value.(bson.D); ok && mongoKeysEqual(sub, keys) {
+				sameKeys[name] = true
 			}
 		}
+	}
+	if sameKeys[want] {
+		// 同键同名：交给 CreateOne 走服务端语义（幂等成功或报选项冲突），不改名
+		return "", nil
 	}
 	if !taken[want] {
 		return "", nil
 	}
-	// 名字拼接与生成侧共用 freeIndexNameFrom：两处各写一份，改一边漏一边就是
-	// 「执行建了 X、回滚删 Y」。
-	return freeIndexNameFrom(true, want), nil
+	// 候选名同样要查：连 `<名字>_dwrollback` 都被占用时继续往后找。
+	for i := 1; ; i++ {
+		cand := indexNameCandidate(want, i)
+		if !taken[cand] {
+			return cand, nil
+		}
+		// 上限只是保险：集合里不可能有无限多个同名候选，正常几次就命中。
+		// 真到了这里说明集合上有上百个 `_dwrollback` 系列索引，那是数据异常，
+		// 报错比继续猜更安全（建一个名字怪异的索引反而更难排查）。
+		if i > 100 {
+			return "", fmt.Errorf("集合里已有过多与 %s 同名的回滚索引，无法为本次建索引分配名字；请先清理这些索引后重试", want)
+		}
+	}
+}
+
+// mongoKeysEqual 判断两个索引键定义是否等价（顺序敏感、方向值按数值比较）。
+//
+// 为什么按数值比而不是按字节比：服务端存的 `key: {"a": 1}` 读回来可能是 int32、
+// 用户写的是 int64（或 1.0 double），三者语义完全一样。按字节比会把它们判成不同键，
+// 于是「明明同键」的索引被当成撞名改名，建出一个重复索引。
+func mongoKeysEqual(a, b bson.D) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Key != b[i].Key {
+			return false
+		}
+		if indexKeyValueText(a[i].Value) != indexKeyValueText(b[i].Value) {
+			return false
+		}
+	}
+	return true
+}
+
+// indexNameCandidate 返回撞名时第 i 个候选索引名（i 从 1 起）。
+//
+// 与回滚生成侧共用：执行期算出的名字会被回报并写进回滚语句，两边若各写一份
+// 拼接规则，改一边漏一边就是「执行建了 X、回滚删 Y」。
+func indexNameCandidate(want string, i int) string {
+	if i <= 1 {
+		return want + mongoRollbackIndexSuffix
+	}
+	return fmt.Sprintf("%s%s_%d", want, mongoRollbackIndexSuffix, i)
 }
 
 // mongoNoopRollback 生成「零命中 / 集合不存在」时的回滚：**一条无害的空操作语句**。

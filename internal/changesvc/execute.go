@@ -59,6 +59,21 @@ type Outcome struct {
 	// 只在 ExecuteChange 内部用来推自增区间，不落库、不给调用方看。
 	seqBefore int64
 	seqRead   bool
+
+	// indexUsed 是执行「建索引」时实际建成的索引名与语句里写的名字。
+	// 只在 ExecuteChange 内部用来重写回滚语句（见 MongoCreateIndex 分支），不落库。
+	indexUsed *adapter.MongoIndexCreation
+}
+
+// IndexUsed 返回建索引工单执行后实际建成的索引名（未建索引 / 无回报时为空）。
+//
+// 给审计用：执行时若发生了改名（集合里已有同名索引），审批人与事后排查都需要知道
+// 「库里那个索引到底叫什么」——只看语句会以为建的就是 written 的那个名字。
+func (o *Outcome) IndexUsed() (want, use string) {
+	if o == nil || o.indexUsed == nil {
+		return "", ""
+	}
+	return o.indexUsed.WantName, o.indexUsed.UseName
 }
 
 // Prepare 校验一条变更语句并解释它（给提交时的预览与回滚提示用）。
@@ -257,6 +272,47 @@ func (s *Service) ExecuteChange(ctx context.Context, t Target, b *Backend, sqlTe
 		if err != nil {
 			return out
 		}
+		if ch.Op == adapter.MongoCreateIndex {
+			// 回滚语句（dropIndex 名字）在提交时按**提交那一刻**的索引列表生成，而执行期
+			// 按**执行那一刻**的列表决定要不要改名（撞名 → `<名字>_dwrollback`）。两者之间
+			// 隔着审批，索引被人建了或删了都会对不上：
+			//   - 提交时没占用、执行时占用了 → 执行建的是改名后的，落库的回滚却要删原名
+			//     → 回滚会删掉别人执行前就有的索引；
+			//   - 提交时占用了、执行时又被删了 → 执行建的是原名，回滚却要删改名后的
+			//     → IndexNotFound，整单回滚卡死。
+			// 所以执行成功后按**实际建成的名字**重写。索引名来自 out.indexUsed，
+			// 由 executeRaw 在执行那一刻记下（不能在这里重新执行一次语句）。
+			if out.indexUsed == nil {
+				// 执行成功了，却拿不到「实际建成的索引名」——这只能说明装配错了
+				// （适配器没实现 MongoIndexCreator，于是走了不带回报的路径）。
+				// 不能静默保留提交时那份「预览」：那份名字在撞名时一定是错的，
+				// 落库后回滚会删错索引。如实报错，让装配问题在第一次执行就暴露。
+				// 注：executeRaw 已保证 createIndex 只有命中 MongoIndexCreator 才走那条路，
+				// 所以走到这里说明适配器实现与接口约定不一致。
+				out.Err = fmt.Errorf("内部错误：建索引执行成功但未回报实际索引名，无法生成可靠的回滚语句；" +
+					"请把该数据源的工单标记为「无需回滚」并人工核实索引名")
+				out.RollbackWarning = out.Err.Error()
+				return out
+			}
+			// 用实际建成的名字重算回滚。拷一份快照再改，不动调用方传进来的那份
+			// （它同时被 handler 拿去落库，改坏了会把「实际名字」当成提交时的状态）。
+			msnap := &adapter.MongoChangeSnapshot{}
+			if snap != nil && snap.Mongo != nil {
+				copied := *snap.Mongo
+				msnap = &copied
+			}
+			if msnap.Collection == "" {
+				msnap.Collection = ch.Collection
+			}
+			if msnap.Database == "" {
+				msnap.Database = ch.Database
+			}
+			msnap.IndexNameUsed = out.indexUsed.UseName
+			cmds, warn := adapter.BuildMongoRollback(ch, msnap, nil)
+			out.RollbackSQL = strings.Join(cmds, ";\n")
+			out.RollbackWarning = warn
+			return out
+		}
 		if ch.Op != adapter.MongoInsertOne && ch.Op != adapter.MongoInsertMany {
 			return out
 		}
@@ -425,7 +481,29 @@ func (s *Service) executeRaw(ctx context.Context, t Target, b *Backend, sqlText 
 		// ExecMongoChange，而 ParseMongoChange 只认第一条命令、后面的被静默丢弃，
 		// 于是「插了 2 条、回滚只删 1 条」，而且执行侧还报成功。
 		// 前向路径（ExecuteChange）也走这里，语句本身只有一条，逐条无副作用。
-		n, err := adapter.ExecMongoScript(execCtx, b.SQL, t.Database, sqlText)
+		//
+		// 建索引另走一条：适配器若能回报「实际建成的索引名」（MongoIndexCreator），
+		// 用它——执行成功后要按那个名字重写回滚语句（见 ExecuteChange）。
+		// 取不到回报能力时退回普通路径，回滚保留提交时那份。
+		//
+		// **只在语句真的是 createIndex 时才走带回报的路径**：那条路径会为每条命令
+		// 调一次 MongoChangeTarget，而数据源配了 readPreference 时它每次都 newMongo
+		// 造一个新客户端（见 DirectClient）。回滚清单动辄上千条 dropIndex / deleteOne，
+		// 无条件走那条路会把回滚变慢几十倍、还可能打满连接。
+		var (
+			n   int64
+			err error
+		)
+		if mch, perr := adapter.ParseMongoChange(sqlText); perr == nil && mch.Op == adapter.MongoCreateIndex {
+			if ic, ok := b.SQL.(adapter.MongoIndexCreator); ok {
+				var created *adapter.MongoIndexCreation
+				n, created, err = ic.ExecIndexed(execCtx, t.Database, sqlText)
+				out := finishOutcome(start, n, err, execCtx)
+				out.indexUsed = created
+				return out
+			}
+		}
+		n, err = adapter.ExecMongoScript(execCtx, b.SQL, t.Database, sqlText)
 		return finishOutcome(start, n, err, execCtx)
 
 	default:

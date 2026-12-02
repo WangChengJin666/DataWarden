@@ -54,4 +54,28 @@ db.orders.insertOne({"_id": {"tenant": 1, "no": 2}, "order_no": "SO-comp"})`
     const script = `db.orders.insertMany([{"_id": 1, "a": "x"}, {"_id": 2, "a": "y"}])`
     expect(splitMongoCommands(script)).toEqual([script])
   })
+
+  // createIndex 的两个参数里都有逗号和花括号：拆分规则靠「括号内不切」把它保住。
+  // 一旦有人把 depth 判断简化掉，这里会先红——而不是等用户提交后被后端判成两条命令。
+  it('createIndex 的键定义与选项参数不被逗号拆开', () => {
+    const cmd = `db.users.createIndex({"a": 1}, {"name": "idx_a"})`
+    expect(splitMongoCommands(cmd)).toEqual([cmd])
+  })
+
+  it('createIndex 键与选项同层的单个参数也能原样返回', () => {
+    const cmd = `db.users.createIndex({"a": 1, "name": "idx_a"})`
+    expect(splitMongoCommands(cmd)).toEqual([cmd])
+  })
+
+  it('createIndex 的 partialFilterExpression 里的嵌套文档不被拆开', () => {
+    const cmd = `db.users.createIndex({"a": 1}, {"name": "idx_a", "partialFilterExpression": {"x": {"$gt": 1}}})`
+    expect(splitMongoCommands(cmd)).toEqual([cmd])
+  })
+
+  it('两条 createIndex 按换行 / 分号拆成两条', () => {
+    const a = `db.users.createIndex({"a": 1}, {"name": "idx_a"})`
+    const b = `db.users.createIndex({"b": 1}, {"name": "idx_b"})`
+    expect(splitMongoCommands(`${a}\n${b}`)).toEqual([a, b])
+    expect(splitMongoCommands(`${a};${b}`)).toEqual([a, b])
+  })
 })

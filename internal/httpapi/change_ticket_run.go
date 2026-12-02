@@ -921,7 +921,7 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	// 建在 runItem 开头的话，语句一超过预算审计就必然写不进去，等于没修。
 	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
 	defer acancel()
-	auditEventCtx(actx, c, uid, username, action, t.DatasourceID, map[string]any{
+	ev := map[string]any{
 		"ticket_id": t.ID,
 		"seq":       it.Seq,
 		"item_id":   it.ID,
@@ -935,7 +935,15 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 		"outcome_unknown": unknown,
 		"persist_failed":  persistErr != nil,
 		"persist_error":   errString(persistErr),
-	})
+	}
+	// 建索引时执行期可能改了名（集合里已有同名索引 → 建成 <名字>_dwrollback）。
+	// 只在真改名时记：审计要能回答「库里那个索引到底叫什么」，否则事后对着语句
+	// 去库里找，会以为索引没建上。没改名时不记，避免给绝大多数工单加噪音。
+	if want, use := execOut.IndexUsed(); use != "" && want != use {
+		ev["index_want"] = want
+		ev["index_used"] = use
+	}
+	auditEventCtx(actx, c, uid, username, action, t.DatasourceID, ev)
 	return runOutcome{body: gin.H{
 		"seq":           it.Seq,
 		"status":        finalStatus,

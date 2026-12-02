@@ -1,10 +1,12 @@
 package adapter
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 // 支持的写操作都能被解析成「集合 + 操作 + 条件」。
@@ -512,6 +514,9 @@ func TestParseMongoChangeCreateIndex(t *testing.T) {
 		{`db.users.createIndex({"at": 1}, {"name": "idx_ttl", "expireAfterSeconds": 3600})`, "users", "idx_ttl"},
 		// 写库前缀同样成立
 		{`db.shop.users.createIndex({"a": 1}, {"name": "ia"})`, "shop.users", "ia"},
+		// 嵌套路径里出现选项名不冲突：它是一整段路径，不会被切成选项
+		{`db.users.createIndex({"a.name": 1}, {"name": "idx_an"})`, "users", "idx_an"},
+		{`db.users.createIndex({"meta.unique": -1}, {"name": "idx_mu"})`, "users", "idx_mu"},
 	}
 	for _, c := range ok {
 		ch, err := ParseMongoChange(c.in)
@@ -563,12 +568,101 @@ func TestParseMongoChangeCreateIndex(t *testing.T) {
 		// 键定义不是文档 / 为空
 		{`db.users.createIndex([{"a": 1}], {"name": "x"})`, "索引键定义不合法"},
 		{`db.users.createIndex({}, {"name": "x"})`, "没有可索引的字段"},
-		{`db.users.createIndex({"name": "x"}, {"unique": true})`, "没有可索引的字段"},
+		// 只写了选项、没有任何键定义（不是「字段名叫 name」，文案要能区分开）
+		{`db.users.createIndex({"name": "x"})`, "没有可索引的字段"},
+		// 选项取值类型不对：以前要到执行时（splitMongoIndexModel）才报，提交能过
+		{`db.users.createIndex({"a": 1}, {"name": "x", "unique": "false"})`, "必须是布尔值"},
+		{`db.users.createIndex({"a": 1, "unique": "false", "name": "x"})`, "必须是布尔值"},
+		{`db.users.createIndex({"a": 1}, {"name": "x", "sparse": 1})`, "必须是布尔值"},
+		{`db.users.createIndex({"a": 1}, {"name": "x", "hidden": "yes"})`, "必须是布尔值"},
+		{`db.users.createIndex({"a": 1}, {"name": "x", "expireAfterSeconds": "3600"})`, "必须是数字"},
+		{`db.users.createIndex({"a": 1}, {"name": "x", "expireAfterSeconds": 1.5})`, "整数秒"},
+		{`db.users.createIndex({"a": 1}, {"name": "x", "expireAfterSeconds": -1})`, "不能是负数"},
+		{`db.users.createIndex({"a": 1}, {"name": "x", "partialFilterExpression": "a>1"})`, "必须是文档"},
+		// 第三个参数：留着不生效（commitQuorum / 老式 callback），也容易被当成「多写一个选项」
+		{`db.users.createIndex({"a": 1}, {"name": "x"}, {"unique": true})`, "只接受两个参数"},
+		{`db.users.createIndex({"a": 1}, {"name": "x"}, "majority")`, "只接受两个参数"},
+		{`db.users.createIndex({"a": 1}, {"name": "x"}, function(){ return 1 })`, "只接受两个参数"},
+		// 键与选项同层的写法同样要校验取值类型（合并分支必须过同一套校验）
+		{`db.users.createIndex({"a": 1, "expireAfterSeconds": -1, "name": "x"})`, "不能是负数"},
+		{`db.users.createIndex({"a": 1, "partialFilterExpression": "a>1", "name": "x"})`, "必须是文档"},
+		// 重复字段：bson.D 允许，服务端不接受；平台各处取第一个、mongosh 取最后一个
+		{`db.users.createIndex({"a": 1, "a": -1}, {"name": "x"})`, "写了多次"},
+		{`db.users.createIndex({"a": 1}, {"name": "x", "name": "y"})`, "写了多次"},
+		{`db.users.createIndex({"a": 1}, {"name": "x", "unique": true, "unique": false})`, "写了多次"},
+		// 用户提交不接受 ListIndexes 的 {"key": …} 形态（回滚路径才兼容）
+		{`db.users.createIndex({"key": {"status": 1}, "name": "st"})`, "不要套一层"},
+		{`db.users.createIndex({"key": {"status": 1}, "name": "st", "unique": true})`, "不要套一层"},
+		// 字段名与索引选项同名：平台分不出「键」还是「选项」，明确拒绝并交出出路
+		// （不能靠取值猜类型——{"name":"text"} 会被读成索引名 "text"，建出语义不同的索引）
+		{`db.users.createIndex({"name": 1})`, "字段名与索引选项同名"},
+		{`db.users.createIndex({"name": 1}, {"name": "idx_name"})`, "请只保留一处"},
+		{`db.users.createIndex({"name": "text"}, {"name": "idx_name"})`, "请只保留一处"},
+		{`db.users.createIndex({"unique": 1}, {"name": "idx_u"})`, "字段名与索引选项同名"},
+		{`db.users.createIndex({"sparse": 1, "hidden": 1}, {"name": "idx_s"})`, "字段名与索引选项同名"},
+		// 区分「同名歧义」与「压根没写键」：name 的取值是**字符串**说明用户写的是索引名
+		// （本该放第二个参数或同层），要报「没有可索引的字段」并提示补字段，
+		// 而不是报「字段名叫 name」。这两个 case 曾经互相误判，是同一处判据的两面。
+		{`db.users.createIndex({"name": "idx_x"})`, "没有可索引的字段"},
+		{`db.users.createIndex({}, {"name": "x"})`, "没有可索引的字段"},
+		// 注意 {"name": "-1"} 不算「没写键」：indexKeyValueText 对数字 -1 返回 "-1"，
+		// 所以字符串 "-1" 在平台看来是合法键值，仍按「同名歧义」处理（见上面的判据）。
 	}
 	for _, c := range bad {
 		_, err := ParseMongoChange(c.in)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Fatalf("%s => err = %v，want 包含 %q", c.in, err, c.want)
+		}
+	}
+
+	// 键值写成 double（1.0）与 int（1）在 createIndex 里等价，平台必须同样接受：
+	// BSON 解出来是 float64，走 indexKeyValueText 的 float64 分支（mongoIndexValues 只认 "1"/"-1"）。
+	// 这条分支以前零覆盖，删掉它不会有任何测试变红。
+	dbl, err := ParseMongoChange(`db.users.createIndex({"a": 1.0}, {"name": "idx_dbl"})`)
+	if err != nil {
+		t.Fatalf("1.0（double）写法必须被接受：%v", err)
+	}
+	if dbl.IndexName != "idx_dbl" {
+		t.Fatalf("name = %q", dbl.IndexName)
+	}
+	if _, _, err := splitMongoIndexModel(dbl.IndexKeys); err != nil {
+		t.Fatalf("1.0 的索引定义执行侧拆不开：%v", err)
+	}
+	if _, err := ParseMongoChange(`db.users.createIndex({"a": 1.5}, {"name": "idx_f"})`); err == nil ||
+		!strings.Contains(err.Error(), "索引类型不支持") {
+		t.Fatalf("1.5 不是合法索引方向，必须被拒，err = %v", err)
+	}
+}
+
+// dropIndex 只能由平台在「建索引」工单的回滚里生成，用户提交必须被拒。
+//
+// 删索引要重建就得知道执行前的索引定义，而平台不采集它（删完就没了），
+// 所以回滚无从谈起——与 SQL 侧拒绝 DROP INDEX 同一口径。
+// 这条护栏以前没有任何测试：删掉 parseMongoChange 里的 `if !rollback` 测试全绿。
+func TestParseMongoChangeRejectsDropIndex(t *testing.T) {
+	bad := []string{
+		`db.users.dropIndex("idx_status")`,
+		`db.users.dropIndex({"status": 1})`, // 按键定义删同样不收
+		`db.users.dropIndexes()`,
+	}
+	for _, in := range bad {
+		if _, err := ParseMongoChange(in); err == nil {
+			t.Fatalf("%s 不能由用户直接提交", in)
+		}
+	}
+
+	// 回滚路径必须认它（生成侧产出的就是这个名字形态），否则建索引工单永远回滚不了
+	back, err := ParseMongoRollback(`db.users.dropIndex("idx_status")`)
+	if err != nil {
+		t.Fatalf("回滚路径必须放行 dropIndex：%v", err)
+	}
+	if back.Op != MongoDropIndex || back.IndexName != "idx_status" || back.Collection != "users" {
+		t.Fatalf("dropIndex 解析成 %s.%s(%s)", back.Collection, back.Op, back.IndexName)
+	}
+	// 按键定义删、空参数在回滚路径里也不认：生成侧只会产出「一个字符串名字」
+	for _, in := range []string{`db.users.dropIndex({"status": 1})`, `db.users.dropIndex()`} {
+		if _, err := ParseMongoRollback(in); err == nil || !strings.Contains(err.Error(), "索引名") {
+			t.Fatalf("%s 在回滚路径也必须被拒，err = %v", in, err)
 		}
 	}
 }
@@ -600,13 +694,19 @@ func TestMongoCreateIndexRollbackRoundTrip(t *testing.T) {
 		t.Fatalf("回滚解析成 %s.%s(%s)", back.Collection, back.Op, back.IndexName)
 	}
 
-	// 名字已被占用：执行侧会改名，回滚必须删改名后的那个，不能误删原有的同名索引
-	taken := &MongoChangeSnapshot{Collection: "users", Existed: true, IndexNameTaken: true}
-	cmds, warn = BuildMongoRollback(ch, taken, nil)
+	// 撞名改名：执行侧把实际建成的名字回报进快照（IndexNameUsed），
+	// 回滚必须删改名后的那个，不能误删执行前就在的同名索引。
+	// 不再按「提交时快照里有没有同名索引」推断——那是本次修掉的缺陷。
+	renamed := &MongoChangeSnapshot{
+		Collection:    "users",
+		Existed:       true,
+		IndexNameUsed: "idx_status" + mongoRollbackIndexSuffix,
+	}
+	cmds, warn = BuildMongoRollback(ch, renamed, nil)
 	if len(cmds) != 1 || cmds[0] != `db.users.dropIndex("idx_status`+mongoRollbackIndexSuffix+`")` {
 		t.Fatalf("撞名时的回滚 = %v", cmds)
 	}
-	if !strings.Contains(warn, "改名") {
+	if !strings.Contains(warn, "改名") && !strings.Contains(warn, "本次建成的是") {
 		t.Fatalf("改名必须告警（审批人要知道执行后的索引名变了），warn=%q", warn)
 	}
 	if _, err := ParseMongoRollback(cmds[0]); err != nil {
@@ -633,5 +733,103 @@ func TestMongoCreateIndexRollbackRoundTrip(t *testing.T) {
 	back, err = ParseMongoRollback(cmds[0])
 	if err != nil || back.Collection != "sys.log" || back.Database != "" {
 		t.Fatalf("带点集合名的回滚解析不回来：%v %+v", err, back)
+	}
+}
+
+// dropIndex 回滚的目标「索引已经不在」时按成功处理：回滚是幂等的。
+//
+// 判据靠服务端错误码（27 IndexNotFound）而不是英文文案；其它错误（权限 / 网络）
+// 必须照常报出来，不能被当成「已经删了」。这里直接喂构造出来的 CommandError。
+func TestMongoIndexNotFoundIsOnlyIndexNotFound(t *testing.T) {
+	notFound := mongo.CommandError{Code: 27, Name: "IndexNotFound", Message: "index not found with name [idx_status]"}
+	if !mongoIndexNotFound(notFound) {
+		t.Fatalf("错误码 27 必须被识别为 IndexNotFound")
+	}
+	// 驱动会把命令错误包一层（例如 %w 包装），errors.As 要能穿透
+	if !mongoIndexNotFound(fmt.Errorf("mongo dropIndex: %w", notFound)) {
+		t.Fatalf("包装后的 IndexNotFound 也必须被识别")
+	}
+	for _, other := range []mongo.CommandError{
+		{Code: 13, Name: "Unauthorized"},
+		{Code: 26, Name: "NamespaceNotFound"},
+		{Code: 8000, Name: "AtlasError"},
+	} {
+		if mongoIndexNotFound(other) {
+			t.Fatalf("%s（code %d）不能被当成「索引已不存在」", other.Name, other.Code)
+		}
+	}
+	if mongoIndexNotFound(nil) || mongoIndexNotFound(fmt.Errorf("network timeout")) {
+		t.Fatalf("非命令错误不能命中 IndexNotFound")
+	}
+}
+
+// isMongoIndexOption 与 splitMongoIndexModel 的 switch 必须一一对应。
+//
+// 这条约定以前只写在 AGENTS.md 里靠人守：新增一个索引选项时若只改了白名单、
+// 忘了执行侧的 switch，splitMongoIndexModel 的 default 分支会在**运行期**才报
+// 「未知索引选项」——提交时一切正常，审批通过后执行必败。
+// 这里对白名单里的每个选项喂一个合法值，断言执行侧都能建出 IndexModel。
+func TestMongoIndexOptionsAreAllExecutable(t *testing.T) {
+	// 每个选项的合法取值，键名与白名单保持同一份清单
+	cases := map[string]string{
+		"name":                    `"idx_x"`,
+		"unique":                  `true`,
+		"sparse":                  `true`,
+		"hidden":                  `true`,
+		"expireAfterSeconds":      `3600`,
+		"partialFilterExpression": `{"status": {"$exists": true}}`,
+	}
+	for opt, val := range cases {
+		if !isMongoIndexOption(opt) {
+			t.Fatalf("用例里的 %s 已不在白名单里，请同步本测试", opt)
+		}
+		spec := `{"a": 1, "` + opt + `": ` + val + `}`
+		keys, opts, err := splitMongoIndexModel(spec)
+		if err != nil {
+			t.Fatalf("白名单里的选项 %s 执行侧重建不了（提交能过、执行必败）：%v", opt, err)
+		}
+		if len(keys) != 1 || keys[0].Key != "a" {
+			t.Fatalf("选项 %s 混进了键定义：%v", opt, keys)
+		}
+		if opts == nil {
+			t.Fatalf("选项 %s 没被设置上去（重建出来的索引会丢这个语义）", opt)
+		}
+	}
+	// 反向：白名单里的每个选项都必须被 validateMongoIndexOptions 覆盖到类型校验。
+	// 用一个「类型错误」的值喂进去，能被拒才说明它真的在管这个选项。
+	for opt := range cases {
+		if err := validateMongoIndexOptions(bson.D{{Key: opt, Value: bson.A{}}}); err == nil {
+			t.Fatalf("选项 %s 的类型校验缺失：数组值应当被拒", opt)
+		}
+	}
+}
+
+// 撞名时：键相同**不改名**（交给服务端幂等 / 报选项冲突），键不同才改名。
+//
+// 回归点：只看名字就改名会把用户的「确认这里有个同名索引」变成「再建一个键完全
+// 相同的重复索引」——MongoDB 允许，但多占存储、多一份写放大，而用户毫不知情。
+func TestMongoKeysEqual(t *testing.T) {
+	cases := []struct {
+		a, b bson.D
+		want bool
+	}{
+		{bson.D{{Key: "a", Value: int32(1)}}, bson.D{{Key: "a", Value: int32(1)}}, true},
+		// 服务端读回来是 int32、用户写 int64 / double：语义相同
+		{bson.D{{Key: "a", Value: int32(1)}}, bson.D{{Key: "a", Value: int64(1)}}, true},
+		{bson.D{{Key: "a", Value: int32(1)}}, bson.D{{Key: "a", Value: float64(1)}}, true},
+		// 方向不同
+		{bson.D{{Key: "a", Value: int32(1)}}, bson.D{{Key: "a", Value: int32(-1)}}, false},
+		// 字段不同
+		{bson.D{{Key: "a", Value: int32(1)}}, bson.D{{Key: "b", Value: int32(1)}}, false},
+		// 复合索引字段顺序不同（MongoDB 视为不同索引）
+		{bson.D{{Key: "a", Value: int32(1)}, {Key: "b", Value: int32(1)}},
+			bson.D{{Key: "b", Value: int32(1)}, {Key: "a", Value: int32(1)}}, false},
+		// 长度不同
+		{bson.D{{Key: "a", Value: int32(1)}}, bson.D{{Key: "a", Value: int32(1)}, {Key: "b", Value: int32(1)}}, false},
+	}
+	for _, c := range cases {
+		if got := mongoKeysEqual(c.a, c.b); got != c.want {
+			t.Fatalf("%v vs %v => %v，want %v", c.a, c.b, got, c.want)
+		}
 	}
 }
