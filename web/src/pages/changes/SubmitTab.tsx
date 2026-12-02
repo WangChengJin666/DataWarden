@@ -47,6 +47,10 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   const sqlText: string = Form.useWatch('sql_text', form) ?? ''
   // `#` 到行尾是否算注释取决于目标库（仅 MySQL），拆分与校验都要按所选数据源的方言来
   const datasourceId: number | undefined = Form.useWatch('datasource_id', form)
+  // 必须在组件顶层调用：`useWatch` 是 hook，若写在 JSX 的 Tabs items 里，
+  // 只有切到 Redis 时才会执行 → 与上一次渲染的 hook 数量不一致，React 直接抛
+  // "Rendered more hooks than during the previous render"。
+  const database: string | undefined = Form.useWatch('database', form)
   const dsType = datasources.find((d) => d.id === datasourceId)?.type as DatasourceType | undefined
   // Redis / MongoDB 的「语句」不是 SQL：不拆分、不做 SQL 词法校验，由后端按命令白名单校验。
   const isSQL = splittableSql(dsType)
@@ -268,7 +272,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
               children: (
                 <RedisValueEditor
                   datasourceId={datasourceId}
-                  database={Form.useWatch('database', form)}
+                  database={database}
                   presetKey={initial?.key}
                   active={redisMode === 'form'}
                   onChange={setRedisChange}
