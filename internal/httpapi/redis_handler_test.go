@@ -471,6 +471,16 @@ func TestRedisQuery_FactoryDbMismatchIsServerError(t *testing.T) {
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
 	}
+	// 前端弹的是 body 里的 error 文案（axios 拦截器取 response.data.error），
+	// 只断状态码会让「消息为空 / 不可读」这类问题漏过去
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := got["error"].(string)
+	if msg == "" {
+		t.Error("500 必须带可读的 error 文案，前端直接展示它")
+	}
 }
 
 // Queryer 是可替换接口：替身 / 未来的实现返回 (nil, nil) 时 handler 不能

@@ -246,21 +246,28 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 
 	kv, ttlMs, count, err := target.Query.FetchKey(c.Request.Context(), req.Key)
 	if errors.Is(err, redisq.ErrUnsupportedValueType) {
-		// 产品限制，不是故障：回 200 并把类型告出去，前端据 READONLY_HINT 给出原因。
-		// 回 500 的话前端只能弹一句 unsupported redis type，用户不知道该怎么办。
-		auditEvent(c, uid, username, "redis.change_preview", req.DatasourceID, map[string]any{
-			"db":     target.Database,
-			"key":    req.Key,
-			"reason": "unsupported_type",
-		})
+		// 类型名先定下来，再决定这次是「产品限制」还是「故障」——审计必须跟着真实结果走。
+		// 之前审计写在判定之前，unknown 分支回 500 却记了一条成功的 change_preview，
+		// 排查「用户说点了取值报错」时会被它误导。
 		typ := kvTypeOrUnknown(kv)
 		if typ == "unknown" {
 			// 类型拿不到是故障，不是「产品限制」：不能回 200 + unsupported_type，
 			// 否则前端会把 exists 判成 false 切到「新建」模式，
 			// 用户在那里写值就等于用 SET 覆盖掉一个 stream/geo —— 恰好是界面想避免的事。
+			auditEvent(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
+				"db":     target.Database,
+				"key":    req.Key,
+				"reason": "unknown_type",
+			})
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "无法识别该 key 的类型，请稍后重试或改用「高级：直接写命令」"})
 			return
 		}
+		// 产品限制，不是故障：回 200 并把类型告出去，前端据 READONLY_HINT 给出原因。
+		auditEvent(c, uid, username, "redis.change_preview", req.DatasourceID, map[string]any{
+			"db":     target.Database,
+			"key":    req.Key,
+			"reason": "unsupported_type",
+		})
 		c.JSON(http.StatusOK, redisPreviewResp{
 			DB:     target.Database,
 			Key:    req.Key,

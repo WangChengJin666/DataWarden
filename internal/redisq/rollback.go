@@ -27,12 +27,22 @@ import (
 const MaxSnapshotElements = 1000
 
 // TTLKind 表示原 key 的过期语义。
+//
+// Deprecated: **不要再用它判分支**，改成看 TTLMs / TTLSeconds 哪个 > 0。
+//
+// 原因：历史上这个枚举的第二项叫 TTLSeconds（值 1），改成毫秒后第二项叫 TTLMs，
+// 数值仍是 1。库里存的老快照 {"ttl_kind":1,"ttl_seconds":300} 反序列化后
+// TTLKind 恰好等于 TTLMs、而 TTLMs 字段是 0——按枚举判分支会把历史工单的
+// 「恢复 300 秒过期」变成「永不过期」。
+//
+// 现在保留它只为两件事：让旧 JSON 能原样读进来（多一个字段不影响解码），
+// 以及让 Snapshot 写出的快照形状与历史一致、便于对照排查。
 type TTLKind int
 
 const (
 	// TTLNone：key 不过期，或原本不存在（新建的 key 回滚时应删除）。
 	TTLNone TTLKind = iota
-	// TTLMs：带过期时间，值为剩余毫秒数。
+	// TTLMs：带过期时间，值为剩余毫秒数。仅用于标记，判分支请看 TTLMs 字段。
 	TTLMs
 )
 
