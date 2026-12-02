@@ -292,6 +292,13 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 		return
 	}
 	if kv == nil {
+		// err == nil 但结果为空：同样是「没拿到该拿的值」的一次故障，
+		// 必须留审计——否则排查时只看到「用户说报错」却查不到任何记录。
+		auditEvent(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
+			"db":     target.Database,
+			"key":    req.Key,
+			"reason": "empty_result",
+		})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis preview returned no result"})
 		return
 	}

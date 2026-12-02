@@ -9,6 +9,8 @@
  * 那会变成两套规则、迟早漂移；拼错的命令由后端 400 兜住。
  */
 
+import { MAX_STATEMENTS } from './shared'
+
 export type RedisType = 'string' | 'hash' | 'list' | 'set' | 'zset'
 
 /** 取值接口里编辑器真正用到的字段（不整体透传响应）。 */
@@ -45,8 +47,14 @@ export type RedisChange =
   | { mode: 'create'; key: string; type: RedisType; initial: RedisInitial; ttlSeconds: number }
   | { mode: 'update'; key: string; original: RedisKeyState; edits: RedisEdit[] }
 
-/** 一张工单最多多少条命令，与后端 maxChangeBatch 一致。 */
-export const MAX_COMMANDS = 20
+/**
+ * 一张工单最多多少条命令。
+ *
+ * 直接用 shared 的 MAX_STATEMENTS，不再另写一个 20：
+ * 两个常量各自硬编码同一个后端上限（maxChangeBatch），改一个漏一个时
+ * 「预览说超限、按钮却可点」这类不一致很难查。
+ */
+export const MAX_COMMANDS = MAX_STATEMENTS
 
 /**
  * 需要加引号的字符集。
