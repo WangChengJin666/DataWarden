@@ -301,10 +301,25 @@ const MaxMongoScriptStatements = 2000
 // ExecMongoChange 解析，ParseMongoChange 只认第一条、后面的全被丢掉——
 // 表现就是「insertMany 插了 2 条，回滚只删掉 1 条」，而且执行侧还报成功。
 //
+// **返回值是受影响的行数（文档数），不是命令条数**（551fa43 之后发现的回归）：
+// 一条 `insertMany([{…}, {…}])` 是 1 条命令但插入 2 个文档，工单上「影响行数」
+// 显示的是后者。前向语句也走这里（它本来就是单条命令），所以必须按文档数累计。
+//
 // 与 SQL 侧 execSQL 同一个取舍：中途失败就停下并报告「已执行到第几条」，
 // 已跑过的命令不会自动撤回（它们是撤回本身，撤回它们等于再做一次前向变更）。
 // 不开启事务：单机 MongoDB 不支持多文档事务，开事务会让这条路径在某些部署上直接不可用。
 func ExecMongoScript(ctx context.Context, ad Adapter, database, script string) (int64, error) {
+	return execMongoScript(script, func(_ int, ch *MongoChange) (int64, error) {
+		return ExecMongoChange(ctx, ad, ch)
+	}, database)
+}
+
+// execMongoScript 是 ExecMongoScript 去掉连接的部分：切分、逐条解析、按文档数累计。
+//
+// 抽出来是为了让测试能注入「每条命令返回多少个文档」，从而固定计数语义——
+// 真连库没法断言「insertMany 的返回值该是几」，而这正是出过两次错的地方。
+// run 的入参是命令序号（0 起）与解析后的命令；错误时 run 仍可带回已生效的文档数。
+func execMongoScript(script string, run func(i int, ch *MongoChange) (int64, error), database string) (int64, error) {
 	stmts := SplitMongoStatements(script)
 	if len(stmts) == 0 {
 		return 0, nil
@@ -312,23 +327,27 @@ func ExecMongoScript(ctx context.Context, ad Adapter, database, script string) (
 	if len(stmts) > MaxMongoScriptStatements {
 		return 0, fmt.Errorf("回滚脚本有 %d 条命令，超过上限 %d，请分批手工回滚", len(stmts), MaxMongoScriptStatements)
 	}
-	var done int64
+	var affected, done int64
 	for i, stmt := range stmts {
 		ch, err := ParseMongoChange(stmt)
 		if err != nil {
-			return done, fmt.Errorf("回滚脚本第 %d/%d 条无法解析（已执行 %d 条）：%w", i+1, len(stmts), done, err)
+			return affected, fmt.Errorf("回滚脚本第 %d/%d 条无法解析（已执行 %d 条）：%w", i+1, len(stmts), done, err)
 		}
 		// 每条命令都按工单的目标库回落：回滚语句里没写库前缀时用父单的 database，
 		// 与变更语句同一口径（见 BuildMongoRollback 的 mongoCollectionName）。
 		if ch.Database == "" {
 			ch.Database = database
 		}
-		if _, err := ExecMongoChange(ctx, ad, ch); err != nil {
-			return done, fmt.Errorf("回滚脚本第 %d/%d 条执行失败（前 %d 条已执行，不再继续）：%w", i+1, len(stmts), done, err)
+		n, err := run(i, ch)
+		if err != nil {
+			// 部分插入失败时驱动仍会回已写入的 _id（见 ExecMongoChangeOn），
+			// 那几条确实进了库，要计入影响行数。
+			return affected + n, fmt.Errorf("回滚脚本第 %d/%d 条执行失败（前 %d 条已执行，不再继续）：%w", i+1, len(stmts), done, err)
 		}
+		affected += n
 		done++
 	}
-	return done, nil
+	return affected, nil
 }
 
 // SplitMongoStatements 把回滚脚本切成单条命令。

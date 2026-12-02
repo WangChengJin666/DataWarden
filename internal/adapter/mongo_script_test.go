@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -158,5 +159,52 @@ func TestExecMongoScriptTooManyStatements(t *testing.T) {
 	_, err := ExecMongoScript(context.Background(), &recordingAdapter{}, "", script)
 	if err == nil || !strings.Contains(err.Error(), "超过上限") {
 		t.Fatalf("err = %v，应拒绝超上限的脚本", err)
+	}
+}
+
+// 返回值必须是**受影响文档数**，不是命令条数。
+//
+// 回归点：一条 `insertMany([{…}, {…}])` 只有 1 条命令但插入 2 个文档，
+// 工单页「影响行数」显示的是后者。第一版按 `done++` 统计命令数，
+// 表现就是「插了 2 条，影响行数显示 1」。
+func TestExecMongoScriptCountsDocuments(t *testing.T) {
+	// 单条 insertMany：1 条命令、2 个文档
+	insertMany := `db.orders.insertMany([{"_id": 1, "a": "x"}, {"_id": 2, "a": "y"}])`
+	n, err := execMongoScript(insertMany, func(_ int, ch *MongoChange) (int64, error) {
+		// 真实执行器返回 len(res.InsertedIDs)，即文档数
+		return int64(len(ch.Docs)), nil
+	}, "")
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("insertMany 插 2 个文档，影响行数应为 2，实际 %d", n)
+	}
+
+	// 多条命令（回滚清单）：每条返回自己的文档数，合计相加
+	rollback := "db.a.deleteOne({\"_id\": 1});\ndb.a.deleteOne({\"_id\": 2})"
+	n, err = execMongoScript(rollback, func(int, *MongoChange) (int64, error) { return 1, nil }, "")
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("两条 deleteOne 各删 1 个文档，合计应为 2，实际 %d", n)
+	}
+}
+
+// 中途失败时，已生效的文档数仍要带回（部分插入失败时驱动会回已写入的 _id）。
+func TestExecMongoScriptCountsOnFailure(t *testing.T) {
+	script := "db.a.insertMany([{\"_id\": 1}, {\"_id\": 2}]);\ndb.a.deleteOne({\"_id\": 9})"
+	n, err := execMongoScript(script, func(i int, _ *MongoChange) (int64, error) {
+		if i == 0 {
+			return 2, nil
+		}
+		return 0, errors.New("boom")
+	}, "")
+	if err == nil {
+		t.Fatal("第 2 条失败必须报错")
+	}
+	if n != 2 {
+		t.Fatalf("第 1 条插了 2 个文档，失败时也要带回 2，实际 %d", n)
 	}
 }
