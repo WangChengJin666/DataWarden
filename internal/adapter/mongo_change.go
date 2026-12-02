@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,11 +64,11 @@ const (
 	MongoDeleteMany MongoWriteOp = "deleteMany"
 	MongoDrop       MongoWriteOp = "drop"
 	MongoDropColl   MongoWriteOp = "dropCollection"
-	// MongoCreateColl 是 `db.createCollection("名称")`，只出现在**平台生成的回滚语句**里
-	// （drop 的回滚第一步就是重建被删的集合）。与 replaceOne 同理：生成侧产出什么，
-	// 解析白名单里就必须有什么，否则「drop 能提交、点回滚一定失败」——
-	// 而且失败在第 1 条上，后面逐条 insertOne 也不会执行（整体失败，数据不会删一半）。
-	MongoCreateColl MongoWriteOp = "createCollection"
+	// MongoCreateColl / MongoCreateIndex 只出现在**平台生成的回滚语句**里
+	// （drop 的回滚 = 重建集合 → 逐条恢复文档 → 重建索引）。与 replaceOne 同理：
+	// 生成侧产出什么，解析白名单里就必须有什么，否则「drop 能提交、点回滚一定失败」。
+	MongoCreateColl  MongoWriteOp = "createCollection"
+	MongoCreateIndex MongoWriteOp = "createIndex"
 )
 
 // MongoChange 是一条解析后的变更操作。
@@ -82,6 +84,10 @@ type MongoChange struct {
 	Update string
 	// Docs 是 insertOne / insertMany 的文档原文（保持原始文本以便审计展示）。
 	Docs []string
+	// IndexKeys 是 createIndex 的**键定义文档**（已拆掉历史快照那种外层 {"key":…} 包装），
+	// 例如 {"status":1} 或 {"status":1,"unique":true}。
+	// 只在回滚清单里出现（drop 之后重建索引）。
+	IndexKeys string
 	// Raw 是原始命令，用于审计与展示。
 	Raw string
 }
@@ -91,16 +97,17 @@ func (c *MongoChange) Signature() string { return c.Collection + "." + string(c.
 
 // mongoChangeRe 匹配 db.<collection>.<op>，与 ParseMongoQuery 同一形态。
 var mongoChangeOps = map[string]MongoWriteOp{
-	"insertone":      MongoInsertOne,
-	"insertmany":     MongoInsertMany,
-	"updateone":      MongoUpdateOne,
-	"replaceone":     MongoReplaceOne,
-	"updatemany":     MongoUpdateMany,
-	"deleteone":      MongoDeleteOne,
-	"deletemany":     MongoDeleteMany,
-	"drop":           MongoDrop,
-	"dropcollection": MongoDropColl,
+	"insertone":        MongoInsertOne,
+	"insertmany":       MongoInsertMany,
+	"updateone":        MongoUpdateOne,
+	"replaceone":       MongoReplaceOne,
+	"updatemany":       MongoUpdateMany,
+	"deleteone":        MongoDeleteOne,
+	"deletemany":       MongoDeleteMany,
+	"drop":             MongoDrop,
+	"dropcollection":   MongoDropColl,
 	"createcollection": MongoCreateColl,
+	"createindex":      MongoCreateIndex,
 }
 
 // ParseMongoChange 解析并校验一条 MongoDB 变更命令。
@@ -109,6 +116,21 @@ var mongoChangeOps = map[string]MongoWriteOp{
 // 在真正执行时由驱动解析（此处提前解析一遍，是为了在提交时就指出
 // 「JSON 写错了」，而不是等审批通过之后才失败）。
 func ParseMongoChange(raw string) (*MongoChange, error) {
+	return parseMongoChange(raw, false)
+}
+
+// ParseMongoRollback 解析**回滚脚本**里的一条命令。
+//
+// 与 ParseMongoChange 的唯一区别：额外放行只由平台生成的形态
+// （createCollection / createIndex，drop 回滚的组成部分）。
+// 用户提交入口（Prepare / SnapshotChange）必须用 ParseMongoChange，
+// 否则用户就能靠手写 createIndex 塞进结构变更。
+func ParseMongoRollback(raw string) (*MongoChange, error) {
+	return parseMongoChange(raw, true)
+}
+
+// parseMongoChange 是两者的实现。rollback 为 true 时放行平台生成的回滚专用形态。
+func parseMongoChange(raw string, rollback bool) (*MongoChange, error) {
 	input := strings.TrimSpace(raw)
 	input = strings.TrimSuffix(input, ";")
 	input = strings.TrimSpace(input)
@@ -130,6 +152,11 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 	// 正则匹配不到它。它只在 drop 的回滚清单里出现，必须先于下面的正则分支处理，
 	// 否则回滚脚本第 1 条就报「期望 db.<集合>.<操作>(...)」，drop 的工单永远回滚不了。
 	if ch, ok, err := parseCreateCollection(input); ok || err != nil {
+		if ok && !rollback && err == nil {
+			// 用户提交入口不接受它：createCollection 是 drop 回滚的一环，
+			// 由平台生成；用户手写属于结构变更，回滚要 DROP，不在本次设计范围。
+			return nil, fmt.Errorf("%w: createCollection 只由平台在 drop 的回滚里生成，不能直接提交", ErrMongoUnsupported)
+		}
 		return ch, err
 	}
 
@@ -147,9 +174,16 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 		return nil, fmt.Errorf("%w: %s（只支持 insertOne / insertMany / updateOne / updateMany / replaceOne / deleteOne / deleteMany / drop）", ErrMongoUnsupported, m[3])
 	}
 	if op == MongoCreateColl {
-		// createCollection 是库级命令，只有 db.createCollection("x") 一种写法；
-		// db.<集合>.createCollection(...) 的语义是「在哪建什么」说不清，直接拒绝。
+		// 走到这里说明写成了 db.<集合>.createCollection(...)——createCollection 是库级命令，
+		// 只有 db.createCollection("x") 一种写法，这种形态的语义说不清，一律拒绝。
 		return nil, fmt.Errorf("%w: createCollection 请写成 db.createCollection(\"集合名\")", ErrMongoUnsupported)
+	}
+	if op == MongoCreateIndex && !rollback {
+		// createIndex 不在用户的变更白名单里：它是 drop 回滚的一环，由平台生成。
+		// 用户直接建索引属于结构变更，回滚要做 DROP INDEX，与「新增类结构变更」
+		// 的完整设计（见 SQL 侧 sqlddl.go）一起考虑，不能从这个口子漏进来。
+		return nil, fmt.Errorf("%w: %s（用户可提交的变更只支持 insertOne / insertMany / updateOne / updateMany / replaceOne / deleteOne / deleteMany / drop）",
+			ErrMongoUnsupported, m[3])
 	}
 
 	// 集合名的拆分：只有**不带引号**的 db.shop.users 形态才把前缀当库。
@@ -157,11 +191,34 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 	// （sys.log 是很常见的集合名）。不区分这两种写法的话，
 	// 回滚语句会变成 db.sys.log.deleteOne —— 库名拼错，回滚直接失效。
 	dbName, collName := "", coll
+	if m[1] != "" {
+		// getCollection("...") 形式：**整个字符串就是集合名**，点号属于名字本身
+		// （sys.log 是很常见的集合名）。库一律由工单目标库决定。
+		//
+		// 但「库前缀 + 带点名字」的组合（shop.sys.log）必须拒绝：执行侧拿到的是
+		// (Database="", Collection="shop.sys.log")，若哪里再按最后一个点拆一次库，
+		// 就会变成「shop.sys 库里的 log」——与回滚语句里的同一个名字解释不同，
+		// 两边写到不同的集合。这种歧义在语句层面无法消除，只能要求用户明确。
+		// 判据：带点即合法的集合名写法，但名字里出现「两个及以上点」时，
+		// 无法判断是不是「库.库.集合」，拒绝并给出明确写法。
+		if strings.Count(coll, ".") >= 2 {
+			return nil, fmt.Errorf("%w: getCollection(%q) 的名字里有多个点，无法判断是集合名还是「库.集合」；"+
+				"请只写集合名（库由工单的目标库决定）", ErrMongoUnsupported, coll)
+		}
+	}
 	if named := m[1]; named == "" {
 		var err error
 		dbName, collName, err = SplitDBCollection(coll, "")
 		if err != nil {
 			return nil, err
+		}
+		// db.a.b.c.op() 有三段以上：谁指库、谁指集合说不清。
+		// 回滚会拼成 getCollection("a.b.c")（当成集合名），与执行侧按
+		// 「最后一段是集合、前面全是库」拆出来的结果对不上——直接拒绝，
+		// 要求用 getCollection("a.b.c") 明确写成「一个集合名」。
+		if strings.Contains(dbName, ".") {
+			return nil, fmt.Errorf("%w: %q 有多段库前缀，无法确定库与集合的边界；"+
+				"若它其实是集合名请写成 db.getCollection(%q)", ErrMongoUnsupported, coll, coll)
 		}
 	}
 
@@ -174,6 +231,19 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 		if strings.TrimSpace(strings.Trim(args, "() ;")) != "" {
 			return nil, fmt.Errorf("%w: drop() 不接受参数", ErrMongoUnsupported)
 		}
+	case MongoCreateIndex:
+		// 回滚清单的一环（drop 之后重建索引）。第二个参数是 options，平台会忽略：
+		// mongoIndexSpecs 采集时已把 name / unique / partialFilterExpression 等
+		// 放进第一个参数里，重建语义不依赖 options 那一段。
+		parts := callArgs(args)
+		if len(parts) == 0 {
+			return nil, fmt.Errorf("createIndex 需要索引键定义参数，例如 db.users.createIndex({\"a\":1})")
+		}
+		keys, err := mongoIndexKeys(parts[0])
+		if err != nil {
+			return nil, err
+		}
+		ch.IndexKeys = keys
 	case MongoInsertOne:
 		doc, err := firstDocArg(args)
 		if err != nil {
@@ -248,29 +318,31 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 // 回滚清单里平台只会生成裸名称形态。
 func parseCreateCollection(input string) (ch *MongoChange, ok bool, err error) {
 	const head = "createCollection"
-	rest := input
-	dbName := ""
+	rest := strings.TrimSpace(input)
 
-	// 允许 db.createCollection(...)：库由工单目标库决定（回滚与变更在同一个库执行）
+	// 必须写成 db.createCollection(...)：库级命令，库由工单目标库决定。
+	// 允许 db. 与方法名之间有空白（db . createCollection("x") 在 JS 里合法）。
+	if !strings.HasPrefix(rest, "db") {
+		return nil, false, nil
+	}
+	rest = strings.TrimLeft(rest[2:], " \t\r\n")
+	if !strings.HasPrefix(rest, ".") {
+		return nil, false, nil
+	}
+	rest = strings.TrimLeft(rest[1:], " \t\r\n")
 	if !strings.HasPrefix(rest, head) {
-		const withDB = "db."
-		if !strings.HasPrefix(rest, withDB) {
-			return nil, false, nil
-		}
-		rest = rest[len(withDB):]
-		if !strings.HasPrefix(rest, head) {
-			return nil, false, nil
-		}
+		return nil, false, nil
 	}
 	rest = rest[len(head):]
 	// 与其它命令同一个边界判断：createCollectionX( 不是它
-	if rest != "" && (isJSIdentChar(rest[0])) {
+	if rest != "" && isJSIdentChar(rest[0]) {
 		return nil, false, nil
 	}
 	rest = strings.TrimLeft(rest, " \t\r\n")
 	if !strings.HasPrefix(rest, "(") {
 		return nil, false, nil
 	}
+	// rest[1:] 已去掉开头的括号，matchBracketParen 从这里找配对的右括号
 	close := matchBracketParen(rest[1:])
 	if close < 0 {
 		return nil, true, fmt.Errorf("%s( 的括号未闭合", head)
@@ -281,23 +353,282 @@ func parseCreateCollection(input string) (ch *MongoChange, ok bool, err error) {
 	if strings.ContainsAny(inner, "{}") || len(splitTopLevelArgs(inner)) > 1 {
 		return nil, true, fmt.Errorf("createCollection 只支持单个集合名参数，带 options 的写法不支持")
 	}
-	name := strings.TrimSpace(inner)
 	// 必须带引号：裸名（createCollection(orders)）在 mongosh 里是「引用变量 orders」，
 	// 那个变量是什么值平台无从得知，照着字面拼出集合名就是猜。
-	quoted := len(name) >= 2 && (name[0] == '"' || name[0] == '\'') && name[len(name)-1] == name[0]
-	if !quoted {
+	name := strings.TrimSpace(inner)
+	if len(name) < 2 || (name[0] != '"' && name[0] != '\'') || name[len(name)-1] != name[0] {
 		return nil, true, fmt.Errorf("createCollection 的参数必须是集合名字符串，例如 db.createCollection(\"orders\")")
 	}
-	name = name[1 : len(name)-1]
-	if name == "" || strings.ContainsAny(name, "\"'") {
-		return nil, true, fmt.Errorf("createCollection 的参数必须是集合名字符串，例如 db.createCollection(\"orders\")")
+	// 解转义：mongosh 建的是解析后的名字（"\u006frders" 就是 orders），
+	// 平台记录的名字必须与之一致，否则回滚会去建一个别人看不见的集合。
+	unq, uerr := unquoteJSString(name)
+	if uerr != nil {
+		return nil, true, uerr
 	}
-	collName := name
-	// 集合名里可以带库前缀（db.createCollection("shop.orders")），按点拆一次
-	if dbName, collName, err = SplitDBCollection(name, ""); err != nil {
-		return nil, true, err
+	if unq == "" {
+		return nil, true, fmt.Errorf("createCollection 的集合名不能为空")
 	}
-	return &MongoChange{Database: dbName, Collection: collName, Op: MongoCreateColl, Raw: input}, true, nil
+	// **不按点拆库**：带引号的写法在 mongosh 里就是一个完整的集合名字面量，
+	// 点号属于名字本身（sys.log 是很常见的集合名，见 ParseMongoChange 的同款处理），
+	// MongoDB 也没有「库.集合」这种命名空间写法——createCollection("shop.orders")
+	// 建的是名字里带点的集合，不是 shop 库里的 orders。库一律由工单目标库决定。
+	return &MongoChange{Collection: unq, Op: MongoCreateColl, Raw: input}, true, nil
+}
+
+// mongoIndexKeys 把 createIndex 的第一个参数规范成**索引键定义文档**的文本。
+//
+// 要处理两种形态：
+//   - 新的：`{"status":1,"name":"status_1","unique":true}`（键与选项在同一层）
+//   - 历史的：`{"key":{"status":1},"name":"status_1"}`（mongoIndexSpecs 修正之前的旧快照，
+//     以及 ListIndexes 原始形态）。旧快照会一直留在已提交的工单里，
+//     不兼容它等于让那些工单点回滚就失败。
+//
+// 历史形态里以 "key" 字段的形式给出键定义；新形态里没有 key 字段，整段就是键定义。
+// 两种都还原成「键定义 + 同级选项」的扁平文档，执行时直接喂给 Indexes().CreateOne。
+func mongoIndexKeys(arg string) (string, error) {
+	doc, err := mongoDocArg(arg)
+	if err != nil {
+		return "", fmt.Errorf("索引键定义不合法：%w", err)
+	}
+	if len(doc) == 0 {
+		return "", fmt.Errorf("索引键定义不能为空，例如 {\"status\":1}")
+	}
+	keys := doc
+	if doc[0].Key == "key" {
+		if sub, ok := doc[0].Value.(bson.D); ok {
+			rest := doc[1:]
+			out := make(bson.D, 0, len(sub)+len(rest))
+			out = append(out, sub...)
+			out = append(out, rest...)
+			keys = out
+		}
+	}
+	// 校验：至少要有一个非选项字段（键定义），否则 createIndex 会报「no keys」
+	hasKey := false
+	for _, kv := range keys {
+		if !strings.HasPrefix(kv.Key, "$") && !isMongoIndexOption(kv.Key) {
+			hasKey = true
+			break
+		}
+	}
+	if !hasKey {
+		return "", fmt.Errorf("索引键定义里没有可索引的字段，例如 {\"status\":1}")
+	}
+	b, err := bson.MarshalExtJSON(keys, false, false)
+	if err != nil {
+		return "", fmt.Errorf("索引键定义序列化失败：%w", err)
+	}
+	return string(b), nil
+}
+
+// splitMongoIndexModel 把「键 + 选项同层」的索引文档拆成 IndexModel 的两部分。
+//
+// mongosh: db.c.createIndex({"status":1, "name":"st", "unique":true})
+// 驱动:    IndexModel{Keys: {"status":1}, Options: {name:"st", unique:true}}
+// 两者必须分开——把 name 当成键，建出来的就是 status_1_name_1_unique_true 这种错索引。
+func splitMongoIndexModel(spec string) (keys bson.D, opts *options.IndexOptionsBuilder, err error) {
+	doc, err := mongoDocArg(spec)
+	if err != nil {
+		return nil, nil, fmt.Errorf("索引键定义不合法：%w", err)
+	}
+	optDoc := bson.D{}
+	for _, kv := range doc {
+		if isMongoIndexOption(kv.Key) {
+			optDoc = append(optDoc, kv)
+			continue
+		}
+		if isKnownUnsupportedIndexOption(kv.Key) {
+			return nil, nil, fmt.Errorf("索引选项 %s 暂不支持自动重建（会改变索引语义），请手工重建该索引", kv.Key)
+		}
+		keys = append(keys, kv)
+	}
+	if len(keys) == 0 {
+		return nil, nil, fmt.Errorf("索引键定义里没有可索引的字段")
+	}
+	if len(optDoc) == 0 {
+		return keys, nil, nil
+	}
+	// **每一个选项都必须被设置上去**：静默丢掉一个（比如 TTL 的 expireAfterSeconds、
+	// 部分索引的 partialFilterExpression），重建出来的索引语义就变了，
+	// 而且不会有任何报错——用户以为索引回来了，其实是个残次品。
+	// 所以下面的 default 分支一律报错，宁可不回滚成功，也不静默建错。
+	opts = options.Index()
+	for _, kv := range optDoc {
+		switch kv.Key {
+		case "name":
+			v, ok := kv.Value.(string)
+			if !ok || v == "" {
+				return nil, nil, fmt.Errorf("索引选项 name 必须是字符串")
+			}
+			opts.SetName(v)
+		case "unique":
+			v, ok := kv.Value.(bool)
+			if !ok {
+				return nil, nil, fmt.Errorf("索引选项 unique 必须是布尔值")
+			}
+			opts.SetUnique(v)
+		case "sparse":
+			v, ok := kv.Value.(bool)
+			if !ok {
+				return nil, nil, fmt.Errorf("索引选项 sparse 必须是布尔值")
+			}
+			opts.SetSparse(v)
+		case "hidden":
+			v, ok := kv.Value.(bool)
+			if !ok {
+				return nil, nil, fmt.Errorf("索引选项 hidden 必须是布尔值")
+			}
+			opts.SetHidden(v)
+		case "expireAfterSeconds":
+			// BSON 数字可能是 int32 / int64 / double（mongosh 里写 3600 是 int32，
+			// 但扩展 JSON 反序列化后可能是 int32 或 int64），三种都要认
+			var secs int64
+			switch v := kv.Value.(type) {
+			case int32:
+				secs = int64(v)
+			case int64:
+				secs = v
+			case float64:
+				// 驱动只接受 int32；小数秒与超范围都是「静默改变语义」，直接拒
+				if math.Trunc(v) != v {
+					return nil, nil, fmt.Errorf("索引选项 expireAfterSeconds 必须是整数秒")
+				}
+				secs = int64(v)
+			default:
+				return nil, nil, fmt.Errorf("索引选项 expireAfterSeconds 必须是数字")
+			}
+			if secs < math.MinInt32 || secs > math.MaxInt32 {
+				return nil, nil, fmt.Errorf("索引选项 expireAfterSeconds=%d 超出范围，请手工重建该索引", secs)
+			}
+			opts.SetExpireAfterSeconds(int32(secs))
+		case "partialFilterExpression":
+			v, ok := kv.Value.(bson.D)
+			if !ok {
+				return nil, nil, fmt.Errorf("索引选项 partialFilterExpression 必须是文档")
+			}
+			opts.SetPartialFilterExpression(v)
+		default:
+			return nil, nil, fmt.Errorf("索引选项 %s 暂不支持自动重建（会改变索引语义，不能静默丢弃）", kv.Key)
+		}
+	}
+	return keys, opts, nil
+}
+
+// unquoteJSString 解掉一个 JS 字符串字面量的引号并处理常见转义。
+//
+// 只处理 \\ \" \' \n \t \r \uXXXX：这是 mongosh 里集合名可能出现的全部形态。
+// 不做成完整的 JS 词法器——用不到，而漏解 \uXXXX 会让平台记录的名字与
+// mongosh 实际建出来的不一致（"\u006frders" 实际是 orders）。
+func unquoteJSString(lit string) (string, error) {
+	if len(lit) < 2 {
+		return "", fmt.Errorf("不是合法的字符串字面量")
+	}
+	quote := lit[0]
+	if quote != '"' && quote != '\'' {
+		return "", fmt.Errorf("不是合法的字符串字面量")
+	}
+	if lit[len(lit)-1] != quote {
+		return "", fmt.Errorf("字符串未闭合")
+	}
+	body := lit[1 : len(lit)-1]
+	var b strings.Builder
+	b.Grow(len(body))
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c != '\\' {
+			// 未转义的另一种引号视为出错：引号本身必须转义
+			if c == quote {
+				return "", fmt.Errorf("字符串里有未转义的 %q", string(quote))
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if i+1 >= len(body) {
+			return "", fmt.Errorf("字符串以反斜杠结尾")
+		}
+		i++
+		switch body[i] {
+		case 'n':
+			b.WriteByte('\n')
+		case 't':
+			b.WriteByte('\t')
+		case 'r':
+			b.WriteByte('\r')
+		case '\\', '"', '\'', '`':
+			b.WriteByte(body[i])
+		case 'u':
+			if i+4 >= len(body) {
+				return "", fmt.Errorf("\\u 转义不完整")
+			}
+			v, err := strconv.ParseUint(body[i+1:i+5], 16, 32)
+			if err != nil {
+				return "", fmt.Errorf("\\u 转义不合法：%w", err)
+			}
+			b.WriteRune(rune(v))
+			i += 4
+		default:
+			// 其它转义（\x41、\0 等）不猜，原样保留反斜杠
+			b.WriteByte('\\')
+			b.WriteByte(body[i])
+		}
+	}
+	return b.String(), nil
+}
+
+// jsQuote 把一个字符串写成 mongosh 里的双引号字面量（转义反斜杠与双引号）。
+//
+// 生成 drop 回滚的 createCollection 参数用：集合名可能含点号、空格甚至引号，
+// 直接 fmt.Sprintf("%s") 拼进去会生成语法错误的语句。
+func jsQuote(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// isMongoIndexOption 判断字段名是不是 createIndex 的**选项**而非被索引的键。
+//
+// 这决定了「索引里到底有哪些键」：options 字段不能被当成键去建索引，
+// 否则重建出来的索引与原来的语义不同（例如把 name:"status_1" 当成一个键）。
+//
+// 只列**执行侧真的会重建**的选项（见 splitMongoIndexModel 的 switch）。
+// 不认识的字段不要塞进这个名单：塞进来等于「识别为选项 → 执行时 default 分支报错」
+// 或者（更糟）漏进 keys 变成被索引的字段。两边保持一一对应。
+func isMongoIndexOption(k string) bool {
+	switch k {
+	case "name", "unique", "sparse", "hidden", "expireAfterSeconds", "partialFilterExpression":
+		return true
+	}
+	return false
+}
+
+// isKnownUnsupportedIndexOption 是「确实是索引选项、但执行侧不重建」的字段。
+//
+// 必须单独认出来再拒绝：漏进 keys 会把 collation / weights 当成被索引的字段，
+// 建出一个完全不同的索引；而静默丢弃又会让索引语义变样。所以遇到就报错。
+func isKnownUnsupportedIndexOption(k string) bool {
+	switch k {
+	case "collation", "weights", "default_language", "language_override", "textIndexVersion",
+		"storageEngine", "wildcardProjection", "bits", "min", "max", "2dsphereIndexVersion",
+		"background":
+		return true
+	}
+	return false
 }
 
 // callArgs 取括号内的参数原文，按顶层逗号切成几段。
@@ -455,7 +786,7 @@ func execMongoScript(script string, run func(i int, ch *MongoChange) (int64, err
 	}
 	var affected, done int64
 	for i, stmt := range stmts {
-		ch, err := ParseMongoChange(stmt)
+		ch, err := ParseMongoRollback(stmt)
 		if err != nil {
 			return affected, fmt.Errorf("回滚脚本第 %d/%d 条无法解析（已执行 %d 条）：%w", i+1, len(stmts), done, err)
 		}
@@ -592,10 +923,11 @@ func MongoChangeTarget(ad Adapter, database, collection string) (*ChangeTarget, 
 	if !ok {
 		return nil, fmt.Errorf("adapter is not a mongo adapter")
 	}
-	dbName, collName, err := SplitDBCollection(collection, database)
-	if err != nil {
-		return nil, err
-	}
+	// 入参**已经是拆好的**库与集合（调用方给的是 ch.Database / ch.Collection，
+	// 那是 ParseMongoChange 拆完的结果）。这里再 SplitDBCollection 一次会把
+	// 集合名里的点当库前缀再拆一遍：名为 "sys.log" 的集合被改成「sys 库里的 log」，
+	// 变更与快照都落到错误的库，而回滚语句写的是 sys.log——两边指向不同集合。
+	dbName, collName := database, collection
 	if dbName == "" {
 		dbName = m.dbName
 	}
@@ -623,10 +955,8 @@ func mongoNamespace(ad Adapter, database, collection string) (*mongo.Collection,
 	if !ok {
 		return nil, fmt.Errorf("adapter is not a mongo adapter")
 	}
-	dbName, collName, err := SplitDBCollection(collection, database)
-	if err != nil {
-		return nil, err
-	}
+	// 同上：入参已是拆好的库与集合，不能再按点拆（集合名里的点属于名字本身）
+	dbName, collName := database, collection
 	if dbName == "" {
 		dbName = m.dbName
 	}
@@ -764,6 +1094,19 @@ func ExecMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoChang
 			return 0, fmt.Errorf("mongo createCollection: %w", err)
 		}
 		return 0, nil
+	case MongoCreateIndex:
+		// drop 的回滚最后一步。mongosh 的 createIndex 与驱动的 Indexes().CreateOne
+		// 参数形态不同：前者是**一个**「键 + 选项同层」的文档，后者要求把「键」与「选项」
+		// 拆到 IndexModel.Keys / IndexModel.Options 两处。直接整段塞进 Keys 会把
+		// name / unique 当成被索引的字段（重建出的索引是错的），所以这里先拆。
+		keys, opts, err := splitMongoIndexModel(ch.IndexKeys)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := coll.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: keys, Options: opts}); err != nil {
+			return 0, fmt.Errorf("mongo createIndex: %w", err)
+		}
+		return 0, nil
 	}
 	return 0, fmt.Errorf("%w: %s", ErrMongoUnsupported, ch.Op)
 }
@@ -799,6 +1142,9 @@ type MongoChangeSnapshot struct {
 	NoMatchHint string `json:"no_match_hint,omitempty"`
 	// Indexes 是 drop 前采集的索引（回滚时重建）。
 	Indexes []string `json:"indexes,omitempty"`
+	// IndexesSkipped 是**没能采集到**的索引名（例如只有选项没有键的坏索引）。
+	// 非空时回滚会少建这几个索引，必须告警，不能静默「成功」。
+	IndexesSkipped []string `json:"indexes_skipped,omitempty"`
 }
 
 // MaxMongoSnapshotDocs 是一次变更可自动回滚的文档数上限。
@@ -901,7 +1247,7 @@ func SnapshotMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoC
 		if idx, err := coll.Indexes().List(ctx); err == nil {
 			var items []bson.D
 			if err := idx.All(ctx, &items); err == nil {
-				snap.Indexes = mongoIndexSpecs(items)
+				snap.Indexes, snap.IndexesSkipped = mongoIndexSpecsWithSkipped(items)
 			}
 		}
 	case MongoUpdateOne, MongoUpdateMany, MongoReplaceOne, MongoDeleteOne, MongoDeleteMany:
@@ -955,10 +1301,20 @@ func mongoNoMatchHint(ctx context.Context, coll *mongo.Collection, filter bson.D
 	if len(filter) == 0 {
 		return head
 	}
-
+	// 试查是**诊断**，不能拖慢提交：零命中恰恰意味着用不上索引（COLLSCAN），
+	// 逐键试查是 1+2N 次全表扫描。所以既限总预算，也限条件个数——
+	// 条件多到 4 个以上时，拆分结果对用户也没多大指导意义。
+	const (
+		hintBudget   = 800 * time.Millisecond
+		hintMaxKeys  = 3
+		hintPerQuery = 300 * time.Millisecond
+	)
+	budget := time.Now().Add(hintBudget)
 	count := func(f bson.D) (int64, bool) {
-		// 用独立短上下文：试查是诊断，不能把工单提交的时限吃光
-		c, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if time.Now().After(budget) {
+			return 0, false
+		}
+		c, cancel := context.WithTimeout(ctx, hintPerQuery)
 		defer cancel()
 		n, err := coll.CountDocuments(c, f)
 		if err != nil {
@@ -966,8 +1322,16 @@ func mongoNoMatchHint(ctx context.Context, coll *mongo.Collection, filter bson.D
 		}
 		return n, true
 	}
+	// 条件多时不做拆分试查：结果对用户也没有指导意义，还白花预算
+	if len(filter) > hintMaxKeys {
+		return head + "条件里有多个字段，建议逐个去掉后在查询页试查，确认是哪个条件筛空的结果。"
+	}
 	full, ok := count(filter)
-	if !ok || full > 0 {
+	if !ok {
+		// 试查没跑完（超预算 / 报错）：不要把它说成「确认没命中」，改为建议手工核对
+		return head + "集合较大或条件较复杂，平台没能在限定时间内逐字段试查，请到查询页确认条件是否筛空。"
+	}
+	if full > 0 {
 		return ""
 	}
 
@@ -1060,7 +1424,16 @@ func marshalExtJSONValue(v any) (string, error) {
 
 // mongoIndexSpecs 从 ListIndexes 结果里取出可重建的索引（跳过 _id_ 默认索引）。
 func mongoIndexSpecs(items []bson.D) []string {
-	var out []string
+	out, _ := mongoIndexSpecsWithSkipped(items)
+	return out
+}
+
+// mongoIndexSpecsWithSkipped 与 mongoIndexSpecs 相同，另外返回**没能采集到**的索引名。
+//
+// 采集不到的索引在回滚里就不会被重建，而回滚本身会「成功」——用户以为集合恢复了，
+// 其实少了几个索引。所以上层要拿这个列表给出告警，而不是静默跳过。
+func mongoIndexSpecsWithSkipped(items []bson.D) (specs []string, skipped []string) {
+	out := specs
 	for _, idx := range items {
 		var name string
 		for _, kv := range idx {
@@ -1071,32 +1444,52 @@ func mongoIndexSpecs(items []bson.D) []string {
 		if name == "_id_" {
 			continue
 		}
-		// 只保留 key 定义：name / unique 之外的选项（部分索引的 partialFilterExpression、
+		// 只保留键定义：name / unique 之外的选项（部分索引的 partialFilterExpression、
 		// collation 等）一并带上——丢一个就会让重建出来的索引语义不同。
-		keys := bson.D{}
-		var opts bson.D
+		//
+		// 输出形态是 **一个扁平的文档**（键 + 选项同一层，如 {"status":1,"unique":true}），
+		// 因为它直接对应 mongosh 的 `db.x.createIndex({...})`；早先在这里包了一层
+		// {"key":{...},"name":"..."}，生成的回滚语句就变成了
+		// `createIndex({"key":{...}})`——把 key / name 当成被索引的字段，重建出的索引是错的。
+		spec := bson.D{}
 		for _, kv := range idx {
 			switch kv.Key {
 			case "v", "ns":
+				// v 是索引格式版本、ns 是命名空间：createIndex 不接受它们（也不会改变语义）
 				continue
 			case "key":
+				// ListIndexes 把键定义放在 key 字段里，摊平到顶层
 				if sub, ok := kv.Value.(bson.D); ok {
-					keys = sub
+					spec = append(spec, sub...)
 				}
 				continue
 			default:
-				opts = append(opts, bson.E{Key: kv.Key, Value: kv.Value})
+				spec = append(spec, bson.E{Key: kv.Key, Value: kv.Value})
 			}
 		}
-		spec := bson.D{{Key: "key", Value: keys}}
-		spec = append(spec, opts...)
-		b, err := bson.MarshalExtJSON(spec, false, false)
-		if err != nil {
+		if len(spec) == 0 {
+			skipped = append(skipped, name)
 			continue
 		}
-		out = append(out, string(b))
+		b, err := bson.MarshalExtJSON(spec, false, false)
+		if err != nil {
+			skipped = append(skipped, name)
+			continue
+		}
+		text := string(b)
+		// **生成侧必须与执行侧共用同一个判定**：采到的索引里有些形态执行时一定重建不了
+		// （不支持的选项如 collation / weights / 2dsphereIndexVersion，或者压根没有键定义）。
+		// 以前这里不判，回滚脚本照样生成，等到执行到那条才报错——而 execMongoScript 是
+		// 「解析失败即中止」，前面的文档已经恢复了、后面的索引一个都不建，
+		// 整单标成回滚失败，集合停在「有数据、缺索引」的半残状态。
+		// 现在在这里就过滤掉并记进 skipped，由调用方告警。
+		if _, _, rerr := splitMongoIndexModel(text); rerr != nil {
+			skipped = append(skipped, name)
+			continue
+		}
+		out = append(out, text)
 	}
-	return out
+	return out, skipped
 }
 
 // BuildMongoRollback 根据前置快照生成回滚命令（mongosh 写法）。
@@ -1136,11 +1529,8 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 		return parts, ""
 
 	case MongoUpdateOne, MongoUpdateMany, MongoReplaceOne:
-		if !snap.Existed {
-			return nil, "集合不存在，这条命令没有改动任何数据"
-		}
-		if len(snap.Docs) == 0 {
-			return nil, mongoEmptyDocsWarning(snap, "更新")
+		if !snap.Existed || len(snap.Docs) == 0 {
+			return mongoNoopRollback(ch, res, snap, "更新")
 		}
 		var parts []string
 		for _, d := range snap.Docs {
@@ -1149,11 +1539,8 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 		return parts, ""
 
 	case MongoDeleteOne, MongoDeleteMany:
-		if !snap.Existed {
-			return nil, "集合不存在，这条命令没有删除任何数据"
-		}
-		if len(snap.Docs) == 0 {
-			return nil, mongoEmptyDocsWarning(snap, "删除")
+		if !snap.Existed || len(snap.Docs) == 0 {
+			return mongoNoopRollback(ch, res, snap, "删除")
 		}
 		var parts []string
 		for _, d := range snap.Docs {
@@ -1163,9 +1550,22 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 
 	case MongoDrop, MongoDropColl:
 		if !snap.Existed {
-			return nil, "集合不存在，这条命令没有删除任何数据"
+			// **不能复用 mongoNoopRollback**：它的空操作语句是 deleteMany，
+			// 而 write 操作作用在不存在的集合上会**隐式创建一个空集合**——
+			// 「回滚」反而造出一个原本不存在的集合。
+			// 这里用 updateMany：它同样匹配 0 条（upsert 默认 false），
+			// 且不会创建集合。drop 一个不存在的集合本就无事可回头。
+			return []string{fmt.Sprintf(`db.%s.updateMany({"_id": {"$in": []}}, {"$set": {}})`, res)},
+				"执行前集合不存在，这条命令没有删除任何数据（平台回滚语句是空操作）。"
 		}
-		parts := []string{fmt.Sprintf(`db.createCollection("%s")`, snap.Collection)}
+		// createCollection 的参数是**集合名**，不是命名空间：库由工单目标库决定，
+		// 名字里的点属于名字本身。所以这里用 snap.Collection / ch.Collection 的
+		// 纯名字，不能把 db. 前缀拼进去（拼了会建出 "shop.orders" 这种名字）。
+		collName := snap.Collection
+		if collName == "" && ch != nil {
+			collName = ch.Collection
+		}
+		parts := []string{fmt.Sprintf(`db.createCollection(%s)`, jsQuote(collName))}
 		for _, d := range snap.Docs {
 			parts = append(parts, fmt.Sprintf(`db.%s.insertOne(%s)`, res, d.Doc))
 		}
@@ -1176,23 +1576,52 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 		if len(snap.Docs) >= MaxMongoSnapshotDocs {
 			warn = fmt.Sprintf("集合文档数达到快照上限 %d，回滚只能恢复这些文档", MaxMongoSnapshotDocs)
 		}
+		if len(snap.IndexesSkipped) > 0 {
+			// 少建索引也要说出来：回滚会「成功」，但集合不是原来的样子
+			extra := "以下索引没能采集到定义，回滚不会重建它们，请执行后手工重建：" + strings.Join(snap.IndexesSkipped, "、")
+			if warn != "" {
+				warn += "；" + extra
+			} else {
+				warn = extra
+			}
+		}
 		return parts, warn
 	}
 	return nil, "这种操作不支持自动生成回滚"
 }
 
-// mongoEmptyDocsWarning 是「命中 0 条文档」时的说明。
+// mongoNoopRollback 生成「零命中 / 集合不存在」时的回滚：**一条无害的空操作语句**。
 //
-// 为什么不再返回空串：handler 把「回滚语句为空」一律当成「这条变更回滚不了，不能提交」，
-// 于是一条本来合法的 update / delete（只是当前没有符合条件的文档）也被拒绝，
-// 而且报的是「第 N 条：这条变更无法生成回滚语句」——用户会去改语句形态，
-// 而真正的原因是条件筛空了（常见于 NumberDecimal 之类的类型不匹配）或者集合不存在。
-// 零命中的变更**不需要**回滚，提交侧按这个 Warning 放行（见 changesvc.SnapshotChange）。
-func mongoEmptyDocsWarning(snap *MongoChangeSnapshot, act string) string {
+// 为什么不返回空清单（这是与 SQL 侧对齐的关键）：
+// 平台上「回滚语句为空」是一个有语义的哨兵——`RollbackNone + 空串` 表示
+// 「这条没有回滚手段」，提交会被拒；就算放行，整单回滚走到这一条时也没有语句可执行，
+// 父单会被算成「已回滚」而这一条的改动不会撤回。**绝不能把「当前没命中」当成「永远没命中」**：
+// 提交到审批可能隔几小时，期间别人插入了符合条件的数据，执行时就会真的删改 N 条，
+// 那时的空回滚等于「数据被删了、回滚还报成功」。
+//
+// SQL 侧（sqlsnapshot.go 的 BuildSQLRollback）对同一情况的处理是产出一条注释
+// `-- 执行前没有命中任何行…`：非空、可读、执行时无害。MongoDB 没有注释语法，
+// 所以产出一条**保证匹配不到任何文档**的 deleteMany：
+//
+//	db.<集合>.deleteMany({"_id": {"$in": []}})
+//
+// 它在解析白名单内（deleteOne/deleteMany 本来就认），执行时影响 0 条，
+// 且不会像注释那样在 SplitMongoStatements 里被当成空片段丢掉。
+//
+// Warning 仍然返回给审批人：它解释了「为什么这条回滚是空操作」。
+func mongoNoopRollback(ch *MongoChange, res string, snap *MongoChangeSnapshot, act string) ([]string, string) {
+	why := ""
 	if snap != nil && snap.NoMatchHint != "" {
-		return snap.NoMatchHint
+		why = snap.NoMatchHint
+	} else if snap != nil && !snap.Existed {
+		why = fmt.Sprintf("执行前集合不存在，这条命令不会%s任何数据（平台回滚语句是空操作）。", act)
+	} else {
+		why = fmt.Sprintf("按查询条件没有命中文档，这条命令不会%s任何数据（平台回滚语句是空操作）。", act)
 	}
-	return fmt.Sprintf("按查询条件没有命中文档，这条命令不会%s任何数据，平台无需生成回滚语句", act)
+	// 集合写法直接复用调用方算好的 res（= mongoCollectionName(ch.Database, coll)）：
+	// 自己再拼一遍就会漏掉「带点集合名要走 getCollection」那条分支，
+	// 拼出 db.sys.log.deleteMany 这种指向了别的库的语句。
+	return []string{fmt.Sprintf(`db.%s.deleteMany({"_id": {"$in": []}})`, res)}, why
 }
 
 // mongoCollectionName 返回回滚语句里 `db.` 之后的集合写法。
@@ -1200,11 +1629,48 @@ func mongoEmptyDocsWarning(snap *MongoChangeSnapshot, act string) string {
 // 库名只来自「命令里显式写了 db.shop.users」这一种情况（见 ParseMongoChange）；
 // 没写库时用裸集合名 —— 回滚语句与变更语句在同一个数据源、同一个工单目标库下执行，
 // 拼一个空库名会变成 db..users.deleteOne，语法就是错的。
+//
+// **集合名带点时不能写 db.a.b.op()**：ParseMongoChange 会把最后一段当集合、
+// 前面的当库（这是 db.shop.users 的既定语义），于是名为 "sys.log" 的集合
+// 会被回滚成「sys 库里的 log」——建到错误的库、写到别的库。带点的名字必须用
+// getCollection("sys.log") 这种显式写法，它与 db.<集合> 同为合法形态且不会被拆。
 func mongoCollectionName(db, coll string) string {
+	// 先看**集合名本身**是否需要显式写法：带点 / 非标识符字符时，
+	// db.<名> 会被解析成「库.集合」，必须走 getCollection。
+	if coll == "" || strings.Contains(coll, ".") || !isBareMongoName(coll) {
+		return fmt.Sprintf("getCollection(%s)", jsQuote(joinNamespace(db, coll)))
+	}
 	if db == "" {
 		return coll
 	}
 	return db + "." + coll
+}
+
+// joinNamespace 拼出「库.集合」的完整名字（getCollection 的参数形态）。
+func joinNamespace(db, coll string) string {
+	if db == "" {
+		return coll
+	}
+	return db + "." + coll
+}
+
+// isBareMongoName 判断名字能否直接写在 db. 之后（只含标识符字符与连字符）。
+//
+// 比 mongoShellRe 的 `[\w.\-]+` **更严**：额外把点号判为「不能裸写」——
+// 因为 db.a.b.op() 里前面的 a 会被当成库名（见 mongoCollectionName 的注释），
+// 所以带点的名字只能走 getCollection("...")。
+func isBareMongoName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' || c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // ProbeWrite 探测 MongoDB 账号是否有写权限。
