@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   Alert,
   AutoComplete,
@@ -502,6 +503,8 @@ export default function QueryPage() {
   // 拿到前用后端默认值 200，避免首屏把输入框上限算成 0。
   const [redisScanMaxKeys, setRedisScanMaxKeys] = useState(200)
   const [redisResult, setRedisResult] = useState<RedisQueryResult | null>(null)
+  // Redis 结果表的「编辑并发起工单」：用路由 state 带上目标（key 里可能有 ? & #）
+  const nav = useNavigate()
   // Redis 值详情弹窗：集合（list/set/zset）与二进制（bitmap/HLL）共用，
   // 存被点开的那一条，null 表示关闭
   const [redisDetail, setRedisDetail] = useState<RedisKeyValue | null>(null)
@@ -1178,6 +1181,32 @@ export default function QueryPage() {
             width: 100,
             render: (v: number) =>
               v > 0 ? <Text type="secondary">{v}s</Text> : <Text type="secondary">永久</Text>,
+          },
+          {
+            title: '操作',
+            width: 130,
+            render: (_: unknown, r: RedisKeyValue) =>
+              // 不存在的 key 与读取失败的占位行没有可编辑的对象
+              r.type === 'none' || r.type === 'error' ? null : (
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0, height: 'auto' }}
+                  onClick={() =>
+                    nav('/changes/new', {
+                      state: {
+                        // db 用后端回填的那个，不是输入框里的当前值：
+                        // 用户查完可能已经改了输入框，结果必须对应查询那一刻的 db
+                        database: String(redisResult?.db ?? 0),
+                        key: r.key,
+                        datasourceId,
+                      },
+                    })
+                  }
+                >
+                  编辑并发起工单
+                </Button>
+              ),
           },
         ]}
         scroll={{ x: 'max-content', y: 420 }}
