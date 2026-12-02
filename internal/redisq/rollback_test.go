@@ -1,6 +1,7 @@
 package redisq
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -99,12 +100,46 @@ func TestBuildRollback_NoTTLUsesPersist(t *testing.T) {
 	}
 }
 
-// 历史快照（毫秒精度上线前只写了 TTLSeconds）仍要能回滚
-func TestBuildRollback_LegacySecondsSnapshot(t *testing.T) {
-	plan := BuildRollback([]RedisSnapshot{{Key: "k", Type: "string", Value: "djE=", TTLKind: TTLNone, TTLSeconds: 300}})
+// 历史快照必须从**真实 JSON** 反序列化后再验证，不能手工构造结构体。
+//
+// 这条测试的意义在于踩过的坑：手工构造写成 `TTLKind: TTLNone, TTLSeconds: 300`，
+// 那个组合在真实数据里根本不存在——库里存的是 `"ttl_kind":1,"ttl_seconds":300`。
+// 旧枚举 TTLSeconds 与新的 TTLMs 数值都是 1，反序列化后 TTLKind 会等于 TTLMs
+// 而 TTLMs 字段是 0，按枚举判分支会三个都不命中、落到 PERSIST，
+// 把历史工单的回滚从「恢复 300 秒过期」改成「永不过期」。
+// 手工构造的结构体绕过了这个歧义，所以测试是绿的而 bug 还在。
+func TestBuildRollback_LegacyJSONSnapshotKeepsTTL(t *testing.T) {
+	raw := `{"key":"k","type":"string","value":"djE=","ttl_kind":1,"ttl_seconds":300}`
+	var snap RedisSnapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	// 前提：确认这个 JSON 确实落进了「枚举撞车」的形状
+	if snap.TTLMs != 0 || snap.TTLSeconds != 300 {
+		t.Fatalf("测试前提不成立: TTLMs=%d TTLSeconds=%d", snap.TTLMs, snap.TTLSeconds)
+	}
+
+	plan := BuildRollback([]RedisSnapshot{snap})
 	joined := strings.Join(plan.Commands, "\n")
 	if !strings.Contains(joined, "EXPIRE k 300") {
-		t.Errorf("历史秒级快照应回退到 EXPIRE，实际:\n%s", joined)
+		t.Errorf("历史快照应恢复 300 秒过期，实际:\n%s", joined)
+	}
+	if strings.Contains(joined, "PERSIST") {
+		t.Errorf("历史快照有 TTL，绝不能发 PERSIST（那会变成永不过期）:\n%s", joined)
+	}
+}
+
+// 新快照（带毫秒字段）用 PEXPIRE，不能退化成 PERSIST
+func TestBuildRollback_MillisSnapshotFromJSON(t *testing.T) {
+	raw := `{"key":"k","type":"string","value":"djE=","ttl_kind":1,"ttl_ms":600}`
+	var snap RedisSnapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	plan := BuildRollback([]RedisSnapshot{snap})
+	joined := strings.Join(plan.Commands, "\n")
+	if !strings.Contains(joined, "PEXPIRE k 600") {
+		t.Errorf("新快照应 PEXPIRE 600，实际:\n%s", joined)
 	}
 }
 

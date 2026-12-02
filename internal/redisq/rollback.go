@@ -55,8 +55,11 @@ type RedisSnapshot struct {
 	TTLKind TTLKind `json:"ttl_kind"`
 	// TTLMs 是剩余毫秒数（TTLMs 时有效）。
 	TTLMs int64 `json:"ttl_ms,omitempty"`
-	// TTLSeconds 是历史快照字段（毫秒精度上线前写入的），只在 TTLMs 为 0 时兜底读取。
+	// TTLSeconds 是历史快照字段（毫秒精度上线前写入的）。
+	//
 	// 保留它是因为库里已经存了按这个字段生成的快照，删掉字段会让老工单回滚不了。
+	// 注意：**BuildRollback 按「哪个字段 > 0」判分支，不看 TTLKind**——
+	// 旧枚举 TTLSeconds 与新的 TTLMs 数值都是 1，看枚举会把历史快照判错。
 	TTLSeconds int64 `json:"ttl_seconds,omitempty"`
 }
 
@@ -286,10 +289,20 @@ func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
 		//   2) 更重要的是「剩 600 毫秒」换算成 0 秒，而 EXPIRE key 0 等价于 DEL，
 		//      回滚会把 key 直接删掉。
 		// PERSIST 处理「原来不过期、现在被 EXPIRE 设了过期」的情况。
+		// 判据只用「哪个数值字段有值」，**不看 TTLKind**。
+		//
+		// 原因是枚举值撞车：毫秒精度上线前 TTLSeconds 的数值是 1，
+		// 而新的 TTLMs 也是 1（都是从 TTLNone=0 往后数）。库里存的旧快照
+		// {"ttl_kind":1,"ttl_seconds":300} 反序列化后 TTLKind==TTLMs 但 TTLMs==0，
+		// 按枚举分支走会三个都不命中、落到 PERSIST —— 把历史工单的回滚
+		// 从「恢复 300 秒过期」变成「永不过期」。
+		//
+		// 数值字段没有这个歧义：新快照只有 TTLMs>0，历史快照只有 TTLSeconds>0，
+		// 两者互斥（Snapshot 的赋值语句保证）。
 		switch {
-		case s.TTLKind == TTLMs && s.TTLMs > 0:
+		case s.TTLMs > 0:
 			cmds = append(cmds, fmt.Sprintf("PEXPIRE %s %d", quoteKey(s.Key), s.TTLMs))
-		case s.TTLKind == TTLNone && s.TTLSeconds > 0:
+		case s.TTLSeconds > 0:
 			// 历史快照（毫秒精度上线前写的）：只有秒数，退回 EXPIRE。
 			// 这类快照的秒数一定 > 0（写入时判过 n > 0），不会出现 EXPIRE 0。
 			cmds = append(cmds, fmt.Sprintf("EXPIRE %s %d", quoteKey(s.Key), s.TTLSeconds))

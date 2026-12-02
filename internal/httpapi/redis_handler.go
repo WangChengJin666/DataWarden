@@ -254,15 +254,23 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 			"reason": "unsupported_type",
 		})
 		typ := kvTypeOrUnknown(kv)
+		if typ == "unknown" {
+			// 类型拿不到是故障，不是「产品限制」：不能回 200 + unsupported_type，
+			// 否则前端会把 exists 判成 false 切到「新建」模式，
+			// 用户在那里写值就等于用 SET 覆盖掉一个 stream/geo —— 恰好是界面想避免的事。
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "无法识别该 key 的类型，请稍后重试或改用「高级：直接写命令」"})
+			return
+		}
 		c.JSON(http.StatusOK, redisPreviewResp{
 			DB:     target.Database,
 			Key:    req.Key,
-			// 不硬编码 true：类型不支持的前提是 key 存在，但类型名仍要真实
-			Exists: typ != "none" && typ != "unknown",
+			// 走到这里 typ 一定是真实类型名（unknown 上面已拒），key 确实存在
+			Exists: typ != "none",
 			Type:   typ,
-			// 不支持类型时不查 TTL（Fetch 都没读成功），-2 与「未读到」同义，
-			// 前端只在 ttl_ms > 0 时才用它，不会误导
-			TTLMs:           -2,
+			// 不支持类型时 Fetch 没读成功，TTL 是「没读到」而不是「不存在」或「永不过期」。
+			// 用 -3（TTLUnknown）：-2 会被前端判成「key 不存在」，而这里 key 明明存在；
+			// 也不能用 -1，那会被显示成「永不过期」。
+			TTLMs:           redisq.TTLUnknown,
 			UnsupportedType: typ,
 		})
 		return

@@ -25,6 +25,8 @@ type stubRedisQueryer struct {
 	// 供 /redis/key/preview 的测试用
 	previewCalled bool
 	gotPreviewKey string
+	// 类型不支持时 FetchKey 应带回真实类型名（生产里它单独 TYPE 一次）
+	unsupportedT string
 }
 
 func (s *stubRedisQueryer) Query(ctx context.Context, req redisq.QueryRequest) (*redisq.QueryResponse, error) {
@@ -37,7 +39,8 @@ func (s *stubRedisQueryer) FetchKey(ctx context.Context, key string) (*redisq.Ke
 	s.previewCalled = true
 	s.gotPreviewKey = key
 	if s.err != nil {
-		return nil, 0, 0, s.err
+		// 类型不支持时也要把类型名带回来，与生产的 FetchKey 行为一致
+		return &redisq.KeyValue{Key: key, Type: s.unsupportedT}, -2, 0, s.err
 	}
 	return &redisq.KeyValue{Key: key, Type: "string", Value: "v"}, -1, 0, nil
 }
@@ -594,7 +597,11 @@ func TestRedisPreview_UsesPrefixCandidate(t *testing.T) {
 // 必须回 200 + 类型名，前端才能给出「请切到命令模式」的引导。
 // 回 500 的话前端只会弹一句 unsupported redis type，用户不知道该怎么办。
 func TestRedisPreview_UnsupportedTypeIsNotAnError(t *testing.T) {
-	q := &stubRedisQueryer{err: fmt.Errorf("%w: type \"stream\" for key k", redisq.ErrUnsupportedValueType)}
+	// stub 要在「类型不支持」时也把真实类型带回来（生产里 FetchKey 会单独 TYPE 一次）
+	q := &stubRedisQueryer{
+		err:          fmt.Errorf("%w: type \"stream\" for key k", redisq.ErrUnsupportedValueType),
+		unsupportedT: "stream",
+	}
 	r := redisRouter(t, true, q)
 	tok := loginAndGetToken(t, r, "alice", "pw")
 
@@ -613,5 +620,22 @@ func TestRedisPreview_UnsupportedTypeIsNotAnError(t *testing.T) {
 	// 没有可编辑的值：exists 为真但界面不能当普通值渲染
 	if got["type"] == "" || got["type"] == nil {
 		t.Errorf("type 应带上真实类型，got %v", got["type"])
+	}
+}
+
+// 类型名拿不到（二次 TYPE 失败 / 未知）时必须回 500，不能回 200 + unsupported_type。
+//
+// 回 200 的话前端会把 exists 判成 false 切到「新建」模式，用户在那里写值
+// 等于用一个 SET 覆盖掉 stream/geo —— 恰好是这套界面想避免的事。
+func TestRedisPreview_UnknownTypeIsServerError(t *testing.T) {
+	// unsupportedT 留空：模拟「类型名没取到」
+	q := &stubRedisQueryer{err: fmt.Errorf("%w: unknown", redisq.ErrUnsupportedValueType)}
+	r := redisRouter(t, true, q)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 1, "db": 0, "key": "k"})
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
 	}
 }
