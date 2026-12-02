@@ -98,6 +98,16 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 	if input == "" {
 		return nil, fmt.Errorf("变更命令不能为空")
 	}
+	// 一次只认一条命令。多行塞进同一条时，下面的正则只会匹配到第一个
+	// `db.<集合>.<操作>(…)`，其余命令被静默丢弃——「写两条 insertOne、回滚只删一条」
+	// 就是这么来的。这里直接拒绝并指出拆分方式，避免执行侧报成功而事实只做了一半。
+	//
+	// 用 SplitMongoStatements 而不是简单数分号：换行也是分隔符，而命令里的文档
+	// 可以跨行书写，字符串值里也可能有分号。
+	if stmts := SplitMongoStatements(input); len(stmts) > 1 {
+		return nil, fmt.Errorf("%w: 一次只能写一条命令，当前有 %d 条（多条命令请分行写，平台会按行拆成多个子单）",
+			ErrMongoUnsupported, len(stmts))
+	}
 
 	m := mongoShellRe.FindStringSubmatch(input)
 	if m == nil {
@@ -313,6 +323,18 @@ func ExecMongoScript(ctx context.Context, ad Adapter, database, script string) (
 		return ExecMongoChange(ctx, ad, ch)
 	}, database)
 }
+
+// SplitChangeCommands 把用户提交的**变更脚本**拆成单条命令（工单的子单粒度）。
+//
+// 与 SplitMongoStatements 同一套分隔规则（分号 / 换行，括号与字符串内不切），
+// 之所以单独给一个名字，是因为这里承载的是「一条语句 = 一个子单」的契约：
+// 提交时按它拆成 N 个子单，回滚时按子单逐条还原。
+//
+// 为什么要拦：ParseMongoChange 只认**第一个** `db.<集合>.<操作>(…)`，
+// 后面几行会被静默丢弃。前端把 MongoDB 的内容当成「一条语句」整体提交时，
+// 用户写两行 insertOne 只会执行 / 回滚第一行——「两条只回滚一条」正是这么来的。
+// 因此提交入口要求拆分后的条数必须等于用户实际写的命令数，不能把多行塞进一个子单。
+func SplitChangeCommands(script string) []string { return SplitMongoStatements(script) }
 
 // execMongoScript 是 ExecMongoScript 去掉连接的部分：切分、逐条解析、按文档数累计。
 //

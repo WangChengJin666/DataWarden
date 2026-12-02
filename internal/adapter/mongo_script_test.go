@@ -77,6 +77,54 @@ func TestMongoInsertManyRollbackIsMultiStatement(t *testing.T) {
 	}
 }
 
+// 用户报的形态：两行 insertOne，其中一行的 _id 是 NumberLong、一行是复合文档。
+// 拆成两条后各自能解析、各自生成一条 deleteOne 回滚——「只回滚一条」的回归点。
+func TestSplitChangeCommandsTwoInsertOne(t *testing.T) {
+	script := `db.orders.insertOne({"_id": NumberLong("9007199254740993"), "order_no": "SO-big"})
+db.orders.insertOne({"_id": {"tenant": 1, "no": 2}, "order_no": "SO-comp"})`
+
+	stmts := SplitChangeCommands(script)
+	if len(stmts) != 2 {
+		t.Fatalf("拆出 %d 条，want 2：%q", len(stmts), stmts)
+	}
+	for i, s := range stmts {
+		ch, err := ParseMongoChange(s)
+		if err != nil {
+			t.Fatalf("第 %d 条解析失败：%v", i+1, err)
+		}
+		if ch.Op != MongoInsertOne || ch.Collection != "orders" {
+			t.Fatalf("第 %d 条 = %s.%s", i+1, ch.Collection, ch.Op)
+		}
+		ids := InsertedIDs(ch)
+		if len(ids) != 1 {
+			t.Fatalf("第 %d 条 _id 应为 1 个，实际 %v", i+1, ids)
+		}
+		cmds, warn := BuildMongoRollback(ch, &MongoChangeSnapshot{}, ids)
+		if warn != "" || len(cmds) != 1 {
+			t.Fatalf("第 %d 条回滚 = %v (warn=%q)", i+1, cmds, warn)
+		}
+	}
+}
+
+// 把多条命令塞进一条语句必须被拒：ParseMongoChange 只认第一个命令，
+// 放过去就会出现「执行了一条、回滚也只回滚一条」，而用户以为两条都改了。
+func TestParseMongoChangeRejectsMultipleCommands(t *testing.T) {
+	script := `db.orders.insertOne({"_id": 1, "a": "x"})
+db.orders.insertOne({"_id": 2, "a": "y"})`
+	_, err := ParseMongoChange(script)
+	if err == nil {
+		t.Fatal("多条命令必须被拒绝，不能被静默截断成第一条")
+	}
+	if !strings.Contains(err.Error(), "一次只能写一条命令") {
+		t.Fatalf("err = %v，应说明只允许一条命令", err)
+	}
+
+	// 单条 + 末尾分号仍是单条（不能因为多一个分号就报「2 条」）
+	if _, err := ParseMongoChange(`db.a.deleteOne({"_id": 1});`); err != nil {
+		t.Fatalf("单条命令带末尾分号应当被接受：%v", err)
+	}
+}
+
 // 拆脚本：分号与换行都在括号外才算分隔符，字符串里的分号不拆。
 func TestSplitMongoStatements(t *testing.T) {
 	cases := []struct {

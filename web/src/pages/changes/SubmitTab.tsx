@@ -7,6 +7,7 @@ import { createChangeTicket, listDatabasesWithMeta, listMyDatasources } from '@/
 import type { DatasourceBrief, DatasourceType } from '@/api/types'
 import { splitStatements } from '@/sql/parse'
 import type { SqlDialect } from '@/sql/parse'
+import { splitMongoCommands } from '@/sql/mongo'
 import {
   CHANGE_SUPPORTED,
   MAX_STATEMENTS,
@@ -64,10 +65,17 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
 
   // 拆分只认代码部分的分号（字符串 / 注释里的不算），结果就是将要提交的子单与执行顺序。
   // dialect 换了（改选数据源）要重算：`#` 在 MySQL 里是注释、在 PostgreSQL 里是操作符。
+  // 拆分只认代码部分的分号（字符串 / 注释里的不算），结果就是将要提交的子单与执行顺序。
+  // dialect 换了（改选数据源）要重算：`#` 在 MySQL 里是注释、在 PostgreSQL 里是操作符。
+  //
+  // MongoDB 单独一路：命令按**分号或换行**拆（mongosh 的惯性是一行一条命令），
+  // 与后端 adapter.SplitMongoStatements 同一套规则。不拆的话整块内容会成为一个子单，
+  // 而后端只认第一个 db.<集合>.<操作>(…)，第二行既不执行也不回滚。
   const stmts = useMemo(() => {
     if (dsType === 'redis') {
       return redisMode === 'form' ? formCommands : (sqlText ?? '').trim() ? [(sqlText ?? '').trim()] : []
     }
+    if (dsType === 'mongodb') return splitMongoCommands(sqlText ?? '')
     return isSQL ? splitStatements(sqlText ?? '', dialect) : (sqlText ?? '').trim() ? [(sqlText ?? '').trim()] : []
   }, [dsType, redisMode, formCommands, sqlText, dialect, isSQL])
   const tooMany = stmts.length > MAX_STATEMENTS
