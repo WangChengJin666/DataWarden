@@ -298,7 +298,10 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		}
 		// 「执行后才知道主键」的插入类变更允许先空着：执行成功会补上。
 		pending := source == model.RollbackNone && insertPendingRollback(ds.Type, st.SQLText)
-		if gen == "" && !pending {
+		// 「零命中」也允许空着：快照采到了、命中文档数为 0，执行后不会改动任何数据，
+		// 回滚本就该是空操作（changesvc 已把这种情况的 gen 置空、Warning 置成说明）。
+		noop := source == model.RollbackNone && mongoNoopSnapshot(ds.Type, snap)
+		if gen == "" && !pending && !noop {
 			msg := prefix + "这条变更无法生成回滚语句，不能提交"
 			if snap != nil && snap.Warning != "" {
 				msg = prefix + snap.Warning
@@ -311,9 +314,14 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 			// 「执行后才有回滚语句」而不是「这条回滚不了」。
 			snap.Warning = ""
 		}
+		// 零命中（noop）时 snap.Warning 保留原样：它就是「为什么没有回滚语句」的说明，
+		// 要挂到子单的 rollback_warning 上给审批人看。
 		warn := ""
 		if snap != nil {
 			warn = snap.Warning
+			if noop {
+				warn = prefix + warn
+			}
 		}
 		// 快照落库。序列化失败只记日志：它影响的是「以后能不能自动回滚」，
 		// 不该让工单提交失败（回滚语句此时已经生成好了，人是看得到的）。
@@ -426,6 +434,25 @@ func insertPendingRollback(t model.DatasourceType, sqlText string) bool {
 		return len(adapter.InsertedIDs(ch)) > 0
 	}
 	return false
+}
+
+// mongoNoopSnapshot 判断这条 MongoDB 变更提交时**本就没有可回滚的东西**。
+//
+// 与 changesvc 的判定同源（changesvc 已据此把 gen 置空并写入说明），这里再判一次是为了
+// handler 自己决定「放行还是拒绝」时不必反查 SQL 文本：回滚语句为空且快照显示
+// 「集合不存在 / 命中文档数为 0」时，执行后也不会改动任何文档，回滚就是空操作。
+//
+// 只看 MongoDB：其它数据源的空回滚有不同的原因（Redis 快照残缺、SQL 解析失败），
+// 那些必须继续按「不可回滚」拒绝。
+func mongoNoopSnapshot(t model.DatasourceType, snap *changesvc.Snapshot) bool {
+	if t != model.TypeMongoDB || snap == nil || snap.Mongo == nil || snap.Mongo.Truncated {
+		return false
+	}
+	m := snap.Mongo
+	if !m.Existed {
+		return true
+	}
+	return len(m.Docs) == 0
 }
 
 // ListMine 返回当前用户自己的工单。

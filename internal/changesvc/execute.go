@@ -187,6 +187,13 @@ func (s *Service) SnapshotChange(ctx context.Context, t Target, b *Backend, sqlT
 			}
 		}
 		out.Warning = warn
+		// 回滚为空且**不是**「等执行后补」（插入类）时，判断它是不是「本来就没有可回滚的东西」：
+		// 零命中 / 集合不存在 / drop 一个不存在的集合，这几种情况执行后不会改动任何数据，
+		// 允许提交（回滚是空操作）。以前一律按「回滚不了」拒，用户只看到
+		// 「第 N 条：这条变更无法生成回滚语句」，会误以为是语句形态不被支持。
+		if mongoNoopRollback(ch, snap) {
+			return out, ""
+		}
 		return out, strings.Join(cmds, ";\n")
 
 	default:
@@ -202,6 +209,35 @@ func (s *Service) SnapshotChange(ctx context.Context, t Target, b *Backend, sqlT
 		rb := BuildSQLRollback(p, snap)
 		return snap, rb
 	}
+}
+
+// mongoNoopRollback 判断这条 MongoDB 变更是不是「执行后不会改动任何数据」，
+// 从而「回滚语句为空」是正确结果而非缺陷。
+//
+// 满足任一条件即可：
+//   - 采集到了前置快照，且集合不存在 / 命中 0 条文档（update / delete 的 Docs 为空）；
+//   - 集合原本存在但快照里一条都不存在、也没有被截断（drop 一个空集合）。
+//
+// 插入类不在此列（它们的回滚要等执行后按 _id 补，由 handler 的 pending 分支处理），
+// 快照失败、截断、nil 也不在此列——那些是「说不清」，必须继续按不可回滚拒绝。
+func mongoNoopRollback(ch *adapter.MongoChange, snap *adapter.MongoChangeSnapshot) bool {
+	if ch == nil || snap == nil || snap.Truncated {
+		return false
+	}
+	if ch.Op == adapter.MongoInsertOne || ch.Op == adapter.MongoInsertMany {
+		return false
+	}
+	if !snap.Existed {
+		return true
+	}
+	switch ch.Op {
+	case adapter.MongoUpdateOne, adapter.MongoUpdateMany, adapter.MongoReplaceOne,
+		adapter.MongoDeleteOne, adapter.MongoDeleteMany:
+		return len(snap.Docs) == 0
+	case adapter.MongoDrop, adapter.MongoDropColl:
+		return len(snap.Docs) == 0
+	}
+	return false
 }
 
 // redisKeysAllCaptured 判断本次涉及的所有 key 都拿到了可用的前置状态。

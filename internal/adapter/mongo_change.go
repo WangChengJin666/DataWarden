@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -702,6 +703,11 @@ type MongoChangeSnapshot struct {
 	Truncated bool `json:"truncated,omitempty"`
 	// Existed 表示集合原本就存在（drop 的回滚据此决定「重建」还是「什么都不做」）。
 	Existed bool `json:"existed"`
+	// NoMatchHint 非空表示「按查询条件一条文档都没命中」时给用户的说明，
+	// 含剔除部分条件后的试查结果（见 mongoNoMatchHint）。
+	// 它解释的是「为什么回滚语句是空的」，不是「为什么不能提交」——
+	// 零命中的变更本来就不需要回滚。
+	NoMatchHint string `json:"no_match_hint,omitempty"`
 	// Indexes 是 drop 前采集的索引（回滚时重建）。
 	Indexes []string `json:"indexes,omitempty"`
 }
@@ -837,8 +843,78 @@ func SnapshotMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoC
 			snap.Truncated = true
 			snap.Docs = nil
 		}
+		if len(snap.Docs) == 0 && !snap.Truncated {
+			// 零命中给出诊断信息：调用方据此把「回滚语句是空的」说成
+			// 「这条命令不会改动任何文档」（见 changesvc.SnapshotChange），
+			// 而不是笼统的「无法生成回滚语句」——后者让用户以为是语句形态不被支持。
+			snap.NoMatchHint = mongoNoMatchHint(ctx, coll, filter)
+		}
 	}
 	return snap, nil
+}
+
+// mongoNoMatchHint 解释「按查询条件一条都没命中」，并在条件多于一个键时做拆分试查。
+//
+// 典型场景：条件里混了一个类型对不上的值（`{"amount": {"$lt": NumberDecimal("1.00")}}`
+// 而 amount 实际存的是 double / int），MongoDB 不报错，只是永远匹配不到。
+// 逐个剔键试查能把「是哪个条件筛空了」直接说出来，比让用户自己在几百个字段里猜强。
+//
+// 只做**读**，且只试查有限的两种拆分（剔一个键 / 只留一个键），最坏多 2N 次计数查询，
+// 集合上有索引时都是毫秒级；任何一次试查出错都直接放弃提示，不影响提交。
+func mongoNoMatchHint(ctx context.Context, coll *mongo.Collection, filter bson.D) string {
+	const head = "按查询条件一条文档都没命中，这条命令不会改动任何数据（平台回滚语句是空操作）。"
+	if len(filter) == 0 {
+		return head
+	}
+
+	count := func(f bson.D) (int64, bool) {
+		// 用独立短上下文：试查是诊断，不能把工单提交的时限吃光
+		c, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		n, err := coll.CountDocuments(c, f)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	}
+	full, ok := count(filter)
+	if !ok || full > 0 {
+		return ""
+	}
+
+	var loose, tight []string
+	for i := range filter {
+		rest := make(bson.D, 0, len(filter)-1)
+		rest = append(rest, filter[:i]...)
+		rest = append(rest, filter[i+1:]...)
+		if n, ok := count(rest); ok && n > 0 {
+			loose = append(loose, filter[i].Key)
+		}
+		one := bson.D{filter[i]}
+		if n, ok := count(one); ok && n > 0 {
+			tight = append(tight, filter[i].Key)
+		}
+	}
+
+	switch {
+	case len(loose) > 0 && len(tight) == 0:
+		// 每个键单独查都有数据，合起来为空：典型的「值与字段类型对不上」
+		return head + "查询的每个字段单独都有数据，组合起来却为空——通常是条件值的类型与库里存的不一致" +
+			"（例如库里是数字 double / int，条件写成了 NumberDecimal(\"1.00\") 或字符串 \"1\"）。" +
+			"请先在查询页用同样的条件查一次，确认类型匹配。"
+	case len(loose) > 0:
+		return head + fmt.Sprintf("剔除 %s 后能查到数据，问题出在这个条件上（很可能类型或取值不匹配）。",
+			strings.Join(loose, "、"))
+	case len(tight) > 0:
+		// 只有某一个键单独能查到：其余键里至少有一个把结果筛空了
+		all := make([]string, 0, len(filter))
+		for _, kv := range filter {
+			all = append(all, kv.Key)
+		}
+		return head + fmt.Sprintf("条件里的 %s 至少要同时成立，其中有一部分永远不成立；"+
+			"可以逐个去掉字段在查询页试查，确认是哪个条件筛空的结果。", strings.Join(all, "、"))
+	}
+	return head
 }
 
 // collectMongoDocs 把游标里的文档转成快照，_id 单独提取用于回滚定位。
@@ -972,7 +1048,10 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 
 	case MongoUpdateOne, MongoUpdateMany, MongoReplaceOne:
 		if !snap.Existed {
-			return nil, ""
+			return nil, "集合不存在，这条命令没有改动任何数据"
+		}
+		if len(snap.Docs) == 0 {
+			return nil, mongoEmptyDocsWarning(snap, "更新")
 		}
 		var parts []string
 		for _, d := range snap.Docs {
@@ -982,7 +1061,10 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 
 	case MongoDeleteOne, MongoDeleteMany:
 		if !snap.Existed {
-			return nil, ""
+			return nil, "集合不存在，这条命令没有删除任何数据"
+		}
+		if len(snap.Docs) == 0 {
+			return nil, mongoEmptyDocsWarning(snap, "删除")
 		}
 		var parts []string
 		for _, d := range snap.Docs {
@@ -992,7 +1074,7 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 
 	case MongoDrop, MongoDropColl:
 		if !snap.Existed {
-			return nil, ""
+			return nil, "集合不存在，这条命令没有删除任何数据"
 		}
 		parts := []string{fmt.Sprintf(`db.createCollection("%s")`, snap.Collection)}
 		for _, d := range snap.Docs {
@@ -1008,6 +1090,20 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 		return parts, warn
 	}
 	return nil, "这种操作不支持自动生成回滚"
+}
+
+// mongoEmptyDocsWarning 是「命中 0 条文档」时的说明。
+//
+// 为什么不再返回空串：handler 把「回滚语句为空」一律当成「这条变更回滚不了，不能提交」，
+// 于是一条本来合法的 update / delete（只是当前没有符合条件的文档）也被拒绝，
+// 而且报的是「第 N 条：这条变更无法生成回滚语句」——用户会去改语句形态，
+// 而真正的原因是条件筛空了（常见于 NumberDecimal 之类的类型不匹配）或者集合不存在。
+// 零命中的变更**不需要**回滚，提交侧按这个 Warning 放行（见 changesvc.SnapshotChange）。
+func mongoEmptyDocsWarning(snap *MongoChangeSnapshot, act string) string {
+	if snap != nil && snap.NoMatchHint != "" {
+		return snap.NoMatchHint
+	}
+	return fmt.Sprintf("按查询条件没有命中文档，这条命令不会%s任何数据，平台无需生成回滚语句", act)
 }
 
 // mongoCollectionName 返回回滚语句里 `db.` 之后的集合写法。
