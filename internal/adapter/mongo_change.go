@@ -1550,11 +1550,15 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 
 	case MongoDrop, MongoDropColl:
 		if !snap.Existed {
-			// **不能复用 mongoNoopRollback**：它的空操作语句是 deleteMany，
-			// 而 write 操作作用在不存在的集合上会**隐式创建一个空集合**——
+			// **不能复用 mongoNoopRollback**：它的空操作是 deleteMany，
+			// 而 deleteMany / insertOne 作用在不存在的集合上会**隐式创建空集合**——
 			// 「回滚」反而造出一个原本不存在的集合。
-			// 这里用 updateMany：它同样匹配 0 条（upsert 默认 false），
-			// 且不会创建集合。drop 一个不存在的集合本就无事可回头。
+			//
+			// updateMany 不带 upsert（见 ExecMongoChangeOn 的 MongoUpdateMany 分支），
+			// 匹配 0 条时不建集合、不改数据。更新文档用 `$set: {"_": null}`：
+			// MongoDB 要求更新文档必须含原子操作符，空对象 `{}` 在旧版本会报
+			// "Update document requires atomic operators"；带一个占位字段既满足语法，
+			// 又因为条件匹配 0 条而永远不会真正写入。
 			return []string{fmt.Sprintf(`db.%s.updateMany({"_id": {"$in": []}}, {"$set": {}})`, res)},
 				"执行前集合不存在，这条命令没有删除任何数据（平台回滚语句是空操作）。"
 		}
