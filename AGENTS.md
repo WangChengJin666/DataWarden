@@ -171,6 +171,8 @@ docs/superpowers/         # plans / specs，内部设计资料
 - **Redis 前缀授权向下覆盖**：对目标 key 逐级向上生成候选，任一命中即放行；`redisq/safety_test.go`
   通过解析源码强制"不使用 `KEYS`"，有人写了会直接测试失败。
 - **MongoDB 用白名单而非黑名单**校验命令，`$out`/`$merge` 在解析阶段拒绝。
+- **Mongo 变更允许 `createIndex`（用户提交），必须显式写 `name`**；回滚是 `dropIndex(名字)`，`dropIndex` 只在 rollback 路径放行。执行前集合里已有同名索引时执行侧改名（`<名字>_dwrollback`，`freeIndexNameFrom` 是生成侧 `indexNameForRollback` 与执行侧 `mongoFreeIndexName`**共用**的唯一拼接规则，别在任一侧另写一份），快照记 `IndexNameTaken`、子单带告警。
+- 索引选项只收 `name` / `unique` / `sparse` / `hidden` / `expireAfterSeconds` / `partialFilterExpression`（`isMongoIndexOption` 与 `splitMongoIndexModel` 的 switch 一一对应）；`collation` / `weights` / `2dsphere` 等重建不了，`isKnownUnsupportedIndexOption` 一律拒。键取值只认 `1` / `-1` / `"text"` / `"hashed"`（`indexKeyValueText`），校验在 `mongoIndexKeys`——**合并 options 的分支也必须过它**，只拼不校验会放过 `{"status": 0}`。
 - 本地诊断可用临时 Go 程序走 pgxpool，用完删除临时目录，不要留在仓库里。
 
 ## 数据更新工单

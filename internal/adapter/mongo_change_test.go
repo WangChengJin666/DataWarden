@@ -279,10 +279,13 @@ func TestParseCreateCollection(t *testing.T) {
 	}
 
 	// 用户提交入口一律拒绝：它是平台生成的回滚语句，不是用户的变更
-	for _, in := range []string{`db.createCollection("orders")`, `db.orders.createIndex({"a":1})`} {
-		if _, err := ParseMongoChange(in); err == nil {
-			t.Fatalf("%s 不能由用户直接提交", in)
-		}
+	if _, err := ParseMongoChange(`db.createCollection("orders")`); err == nil {
+		t.Fatal(`db.createCollection("orders") 不能由用户直接提交`)
+	}
+	// createIndex 则允许用户提交，但必须写索引名（见 TestParseMongoChangeCreateIndex）
+	if _, err := ParseMongoChange(`db.orders.createIndex({"a":1})`); err == nil ||
+		!strings.Contains(err.Error(), "必须显式写索引名") {
+		t.Fatalf("不写索引名的 createIndex 必须被拒，err = %v", err)
 	}
 }
 
@@ -486,5 +489,149 @@ func TestParseMongoChangeAmbiguousNamespace(t *testing.T) {
 		if _, err := ParseMongoChange(in); err == nil {
 			t.Fatalf("%s 有歧义，必须拒绝（否则前向与回滚可能落到不同库）", in)
 		}
+	}
+}
+
+// 用户提交的 createIndex：两种 mongosh 写法都要认，且索引名必须显式写出来。
+//
+// 平台回滚按索引名 dropIndex，让服务端自动命名会带上服务端自己的规则与后缀，
+// 回滚时无法确定删哪个（与 SQL 侧「索引必须显式写名字」同一口径）。
+func TestParseMongoChangeCreateIndex(t *testing.T) {
+	ok := []struct{ in, coll, name string }{
+		// 选项写在第二个参数（mongosh 最常见的写法）
+		{`db.users.createIndex({"status": 1}, {"name": "idx_status", "unique": true})`, "users", "idx_status"},
+		// 键与选项同层
+		{`db.users.createIndex({"status": 1, "name": "idx_status"})`, "users", "idx_status"},
+		// 复合索引 + 降序
+		{`db.users.createIndex({"a": 1, "b": -1}, {"name": "idx_ab"})`, "users", "idx_ab"},
+		{`db.users.createIndex({"a": 1, "b": -1, "name": "idx_ab"})`, "users", "idx_ab"},
+		// 文本 / 哈希索引的类型取值
+		{`db.users.createIndex({"msg": "text"}, {"name": "idx_text"})`, "users", "idx_text"},
+		{`db.users.createIndex({"uid": "hashed"}, {"name": "idx_hash"})`, "users", "idx_hash"},
+		// TTL / 部分索引：选项必须被保留（丢一个索引语义就变了）
+		{`db.users.createIndex({"at": 1}, {"name": "idx_ttl", "expireAfterSeconds": 3600})`, "users", "idx_ttl"},
+		// 写库前缀同样成立
+		{`db.shop.users.createIndex({"a": 1}, {"name": "ia"})`, "shop.users", "ia"},
+	}
+	for _, c := range ok {
+		ch, err := ParseMongoChange(c.in)
+		if err != nil {
+			t.Fatalf("%s: %v", c.in, err)
+		}
+		if ch.Op != MongoCreateIndex {
+			t.Fatalf("%s: op = %s", c.in, ch.Op)
+		}
+		if ch.IndexName != c.name {
+			t.Fatalf("%s: name = %q，want %q", c.in, ch.IndexName, c.name)
+		}
+		// IndexKeys 必须是「键 + 选项同层」的扁平文档：执行侧靠它拆 IndexModel
+		keys, opts, err := splitMongoIndexModel(ch.IndexKeys)
+		if err != nil {
+			t.Fatalf("%s: 执行侧拆不开：%v", c.in, err)
+		}
+		if len(keys) == 0 {
+			t.Fatalf("%s: 键定义丢了：%s", c.in, ch.IndexKeys)
+		}
+		for _, kv := range keys {
+			if isMongoIndexOption(kv.Key) {
+				t.Fatalf("%s: 选项 %s 混进了键定义（会建出错索引）：%s", c.in, kv.Key, ch.IndexKeys)
+			}
+		}
+		if opts == nil {
+			t.Fatalf("%s: name 选项丢了，重建出来的索引名会变：%s", c.in, ch.IndexKeys)
+		}
+	}
+
+	bad := []struct{ in, want string }{
+		// 不写名字：服务端自动命名，回滚删不准
+		{`db.users.createIndex({"status": 1})`, "必须显式写索引名"},
+		{`db.users.createIndex({"status": 1}, {"unique": true})`, "必须显式写索引名"},
+		// 名字写空 / 类型不对：都按「没写名字」处理（空名的索引不存在）
+		{`db.users.createIndex({"status": 1}, {"name": ""})`, "必须是非空字符串"},
+		{`db.users.createIndex({"status": 1}, {"name": 7})`, "必须是非空字符串"},
+		// 键的取值服务端不认
+		{`db.users.createIndex({"status": 0}, {"name": "x"})`, "索引类型不支持"},
+		{`db.users.createIndex({"status": "asc"}, {"name": "x"})`, "索引类型不支持"},
+		// 两处都写同一个选项：无法判断以哪处为准
+		{`db.users.createIndex({"status": 1, "unique": false}, {"name": "x", "unique": true})`, "只保留一处"},
+		// 平台重建不了的选项（会改变索引语义）
+		{`db.users.createIndex({"a": 1}, {"name": "x", "collation": {"locale": "zh"}})`, "暂不支持"},
+		// 选项里夹操作符
+		{`db.users.createIndex({"a": 1}, {"name": "x", "$comment": "y"})`, "不能有"},
+		// 不认识的选项
+		{`db.users.createIndex({"a": 1}, {"name": "x", "foo": 1})`, "不支持的索引选项"},
+		// 键定义不是文档 / 为空
+		{`db.users.createIndex([{"a": 1}], {"name": "x"})`, "索引键定义不合法"},
+		{`db.users.createIndex({}, {"name": "x"})`, "没有可索引的字段"},
+		{`db.users.createIndex({"name": "x"}, {"unique": true})`, "没有可索引的字段"},
+	}
+	for _, c := range bad {
+		_, err := ParseMongoChange(c.in)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%s => err = %v，want 包含 %q", c.in, err, c.want)
+		}
+	}
+}
+
+// 建索引的回滚是 dropIndex，且「生成 → 喂回解析器」必须闭合。
+//
+// 这是本项目反复踩过的坑：生成侧产出什么命令形态，解析白名单就必须认什么，
+// 否则「工单能提交能执行、点回滚一定失败」。dropIndex 以前只在回滚清单里出现，
+// 现在用户也能提交 createIndex，回滚同样走这条解析路径。
+func TestMongoCreateIndexRollbackRoundTrip(t *testing.T) {
+	ch, err := ParseMongoChange(`db.users.createIndex({"status": 1}, {"name": "idx_status", "unique": true})`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	// 名字没被占用：回滚删的就是这个名字
+	cmds, warn := BuildMongoRollback(ch, &MongoChangeSnapshot{Collection: "users", Existed: true}, nil)
+	if warn != "" {
+		t.Fatalf("warn = %q", warn)
+	}
+	if len(cmds) != 1 || cmds[0] != `db.users.dropIndex("idx_status")` {
+		t.Fatalf("建索引的回滚 = %v", cmds)
+	}
+	back, err := ParseMongoRollback(cmds[0])
+	if err != nil {
+		t.Fatalf("回滚语句无法被解析（执行回滚一定失败）：%v\n%s", err, cmds[0])
+	}
+	if back.Op != MongoDropIndex || back.Collection != "users" || back.IndexName != "idx_status" {
+		t.Fatalf("回滚解析成 %s.%s(%s)", back.Collection, back.Op, back.IndexName)
+	}
+
+	// 名字已被占用：执行侧会改名，回滚必须删改名后的那个，不能误删原有的同名索引
+	taken := &MongoChangeSnapshot{Collection: "users", Existed: true, IndexNameTaken: true}
+	cmds, warn = BuildMongoRollback(ch, taken, nil)
+	if len(cmds) != 1 || cmds[0] != `db.users.dropIndex("idx_status`+mongoRollbackIndexSuffix+`")` {
+		t.Fatalf("撞名时的回滚 = %v", cmds)
+	}
+	if !strings.Contains(warn, "改名") {
+		t.Fatalf("改名必须告警（审批人要知道执行后的索引名变了），warn=%q", warn)
+	}
+	if _, err := ParseMongoRollback(cmds[0]); err != nil {
+		t.Fatalf("撞名时的回滚无法解析：%v\n%s", err, cmds[0])
+	}
+
+	// 生成侧与执行侧必须给出同一个名字：freeIndexNameFrom 是两处唯一的拼接规则
+	if got := freeIndexNameFrom(true, "idx_status"); got != "idx_status"+mongoRollbackIndexSuffix {
+		t.Fatalf("freeIndexNameFrom(true) = %q", got)
+	}
+	if got := freeIndexNameFrom(false, "idx_status"); got != "idx_status" {
+		t.Fatalf("freeIndexNameFrom(false) = %q", got)
+	}
+
+	// 带点的集合名要按 getCollection 写（否则回滚删的是另一个集合的索引）
+	dotted, err := ParseMongoChange(`db.getCollection("sys.log").createIndex({"a": 1}, {"name": "ia"})`)
+	if err != nil {
+		t.Fatalf("parse dotted: %v", err)
+	}
+	cmds, _ = BuildMongoRollback(dotted, &MongoChangeSnapshot{Collection: "sys.log", Existed: true}, nil)
+	if len(cmds) != 1 || !strings.Contains(cmds[0], `getCollection("sys.log")`) {
+		t.Fatalf("带点集合名的回滚 = %v", cmds)
+	}
+	back, err = ParseMongoRollback(cmds[0])
+	if err != nil || back.Collection != "sys.log" || back.Database != "" {
+		t.Fatalf("带点集合名的回滚解析不回来：%v %+v", err, back)
 	}
 }
