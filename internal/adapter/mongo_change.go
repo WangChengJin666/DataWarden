@@ -217,8 +217,10 @@ func parseMongoChange(raw string, rollback bool) (*MongoChange, error) {
 		// 「最后一段是集合、前面全是库」拆出来的结果对不上——直接拒绝，
 		// 要求用 getCollection("a.b.c") 明确写成「一个集合名」。
 		if strings.Contains(dbName, ".") {
-			return nil, fmt.Errorf("%w: %q 有多段库前缀，无法确定库与集合的边界；"+
-				"若它其实是集合名请写成 db.getCollection(%q)", ErrMongoUnsupported, coll, coll)
+			// 不要引导用户改写成 getCollection("a.b.c")：那个形态同样被拒
+			// （见上面 m[1] != "" 的分支），改一个仍然失败的写法比不改更糟。
+			return nil, fmt.Errorf("%w: %q 有多段库前缀，无法确定是「库.集合」还是集合名本身；"+
+				"请只写 db.<集合>.<操作>(...) 并把库留在工单的目标库上", ErrMongoUnsupported, coll)
 		}
 	}
 
@@ -1140,7 +1142,9 @@ type MongoChangeSnapshot struct {
 	// 它解释的是「为什么回滚语句是空的」，不是「为什么不能提交」——
 	// 零命中的变更本来就不需要回滚。
 	NoMatchHint string `json:"no_match_hint,omitempty"`
-	// Indexes 是 drop 前采集的索引（回滚时重建）。
+	// Indexes 是 drop 前采集、且**能在回滚里重建**的索引（扁平文档：键 + 选项同层）。
+	// 采集到但重建不了的（collation / weights 等不支持的选项、没有键定义的坏索引）
+	// 不在这个列表里，而是记进 IndexesSkipped 并告警，避免回滚跑到那条才失败。
 	Indexes []string `json:"indexes,omitempty"`
 	// IndexesSkipped 是**没能采集到**的索引名（例如只有选项没有键的坏索引）。
 	// 非空时回滚会少建这几个索引，必须告警，不能静默「成功」。
@@ -1422,16 +1426,14 @@ func marshalExtJSONValue(v any) (string, error) {
 	return s, nil
 }
 
-// mongoIndexSpecs 从 ListIndexes 结果里取出可重建的索引（跳过 _id_ 默认索引）。
-func mongoIndexSpecs(items []bson.D) []string {
-	out, _ := mongoIndexSpecsWithSkipped(items)
-	return out
-}
-
-// mongoIndexSpecsWithSkipped 与 mongoIndexSpecs 相同，另外返回**没能采集到**的索引名。
+// mongoIndexSpecsWithSkipped 从 ListIndexes 结果里取出可重建的索引（跳过 _id_ 默认索引），
+// 并返回**重建不了或采集不到**的索引名。
 //
-// 采集不到的索引在回滚里就不会被重建，而回滚本身会「成功」——用户以为集合恢复了，
-// 其实少了几个索引。所以上层要拿这个列表给出告警，而不是静默跳过。
+// 这些索引在回滚里不会被重建，而回滚本身会「成功」——用户以为集合恢复了，
+// 其实少了几个索引。所以上层必须拿这个列表给出告警，不能静默跳过。
+//
+// 「重建不了」在生成侧就判掉（复用 splitMongoIndexModel 试跑）：否则回滚脚本会带着
+// 一条执行时必失败的 createIndex，跑到那里才中止，前面的文档已恢复、后面的索引一个不建。
 func mongoIndexSpecsWithSkipped(items []bson.D) (specs []string, skipped []string) {
 	out := specs
 	for _, idx := range items {
@@ -1555,10 +1557,11 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 			// 「回滚」反而造出一个原本不存在的集合。
 			//
 			// updateMany 不带 upsert（见 ExecMongoChangeOn 的 MongoUpdateMany 分支），
-			// 匹配 0 条时不建集合、不改数据。更新文档用 `$set: {"_": null}`：
-			// MongoDB 要求更新文档必须含原子操作符，空对象 `{}` 在旧版本会报
-			// "Update document requires atomic operators"；带一个占位字段既满足语法，
-			// 又因为条件匹配 0 条而永远不会真正写入。
+			// 匹配 0 条时不建集合、不改数据。
+			//
+			// 更新文档用 `{"$set": {}}` 而不是 `{}`：后者一个操作符都没有，服务端会报
+			// "Update document requires atomic operators"；`{"$set": {}}` 带操作符、能通过
+			// 语法校验，而条件 `$in: []` 恒 0 命中，永远不会真正写字段。
 			return []string{fmt.Sprintf(`db.%s.updateMany({"_id": {"$in": []}}, {"$set": {}})`, res)},
 				"执行前集合不存在，这条命令没有删除任何数据（平台回滚语句是空操作）。"
 		}
