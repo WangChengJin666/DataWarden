@@ -13,18 +13,23 @@ import (
 
 // MongoDB 的数据变更。
 //
-// 用户写的就是 mongosh 里那段命令，平台只认四种「能推导出回滚」的操作：
+// 用户写的就是 mongosh 里那段命令，平台只认这几种「能推导出回滚」的操作：
 //
 //	db.users.insertOne({...})            插入一个文档
 //	db.users.insertMany([{...}, {...}])  批量插入
 //	db.users.updateOne({...}, {$set:{}}) 按条件改一个
 //	db.users.updateMany({...}, {...})    按条件改多个
+//	db.users.replaceOne({...}, {...})    按条件整条替换（**回滚语句用它**，用户也可手写）
 //	db.users.deleteOne({...})            按条件删一个
 //	db.users.deleteMany({...})           按条件删多个
 //	db.users.drop()                      删除整个集合
 //
+// replaceOne 必须在白名单里：update 的回滚由平台生成，生成的就是 replaceOne。
+// 少了它，回滚脚本会在「解析」阶段就被拒（「replaceOne 不受支持」），
+// 而用户提交的 updateOne 是合法的——表现为「变更能执行、回滚一定失败」。
+//
 // 每个文档的「原样」由执行前采集（见 mongochangesvc），回滚据此生成：
-// 更新 / 删除的文档按 _id 整套恢复，插入的按 _id 删除，drop 的按原内容重建。
+// 更新 / 替换 / 删除的文档按 _id 整套恢复，插入的按 _id 删除，drop 的按原内容重建。
 //
 // 不支持 aggregate 里带 $merge / $out、批量写命令（bulkWrite）、空条件的
 // updateMany / deleteMany：它们的回滚要么无从谈起（$out 会清空目标集合、
@@ -48,6 +53,10 @@ const (
 	MongoInsertMany MongoWriteOp = "insertMany"
 	MongoUpdateOne  MongoWriteOp = "updateOne"
 	MongoUpdateMany MongoWriteOp = "updateMany"
+	// MongoReplaceOne 只出现在**平台生成的回滚语句**里（update 的回滚是
+	// replaceOne 整条覆盖，避免 $unset / $inc 之类推不出逆操作）。
+	// 它同样是合法的变更操作：用户手写也会接受（与 updateOne 同一套回滚逻辑）。
+	MongoReplaceOne MongoWriteOp = "replaceOne"
 	MongoDeleteOne  MongoWriteOp = "deleteOne"
 	MongoDeleteMany MongoWriteOp = "deleteMany"
 	MongoDrop       MongoWriteOp = "drop"
@@ -79,6 +88,7 @@ var mongoChangeOps = map[string]MongoWriteOp{
 	"insertone":      MongoInsertOne,
 	"insertmany":     MongoInsertMany,
 	"updateone":      MongoUpdateOne,
+	"replaceone":     MongoReplaceOne,
 	"updatemany":     MongoUpdateMany,
 	"deleteone":      MongoDeleteOne,
 	"deletemany":     MongoDeleteMany,
@@ -120,7 +130,7 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 	opName := strings.ToLower(m[3])
 	op, ok := mongoChangeOps[opName]
 	if !ok {
-		return nil, fmt.Errorf("%w: %s（只支持 insertOne / insertMany / updateOne / updateMany / deleteOne / deleteMany / drop）", ErrMongoUnsupported, m[3])
+		return nil, fmt.Errorf("%w: %s（只支持 insertOne / insertMany / updateOne / updateMany / replaceOne / deleteOne / deleteMany / drop）", ErrMongoUnsupported, m[3])
 	}
 
 	// 集合名的拆分：只有**不带引号**的 db.shop.users 形态才把前缀当库。
@@ -157,7 +167,7 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 			return nil, err
 		}
 		ch.Docs = docs
-	case MongoUpdateOne, MongoUpdateMany, MongoDeleteOne, MongoDeleteMany:
+	case MongoUpdateOne, MongoUpdateMany, MongoReplaceOne, MongoDeleteOne, MongoDeleteMany:
 		parts := callArgs(args)
 		if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[0]) == "{}" {
 			// 无条件的 updateMany({}) / deleteMany({}) 会把整个集合改光 / 删光，
@@ -179,6 +189,18 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 			}
 			if _, err := mongoDocArg(parts[1]); err != nil {
 				return nil, fmt.Errorf("更新文档不合法：%w", err)
+			}
+			ch.Update = strings.TrimSpace(parts[1])
+		}
+		if op == MongoReplaceOne {
+			// replaceOne 的第二个参数是**完整文档**（不是 $set 更新文档）：
+			// 整条覆盖目标文档，未出现的字段会被删掉。照 update 的解析路径存进
+			// Update 字段即可——回滚（按快照 replaceOne 还原）与执行都只把它原样下发。
+			if len(parts) < 2 {
+				return nil, fmt.Errorf("replaceOne 需要第二个参数（替换后的完整文档）")
+			}
+			if _, err := mongoDocArg(parts[1]); err != nil {
+				return nil, fmt.Errorf("替换文档不合法：%w", err)
 			}
 			ch.Update = strings.TrimSpace(parts[1])
 		}
@@ -605,6 +627,30 @@ func ExecMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoChang
 			return 0, fmt.Errorf("mongo %s: %w", ch.Op, err)
 		}
 		return res.ModifiedCount, nil
+	case MongoReplaceOne:
+		// 回滚清单走这里：把目标文档整条换成快照里的原样。
+		filter, err := mongoDocArg(ch.Filter)
+		if err != nil {
+			return 0, err
+		}
+		replacement, err := mongoDocArg(ch.Update)
+		if err != nil {
+			return 0, err
+		}
+		// MongoDB 的 replaceOne 要求替换文档里**不能带** $ 开头的操作符字段
+		// （会报 "The dollar ($) prefixed field ... is not valid for storage"）。
+		// 快照里存的是真实文档，不含操作符；但用户手写时可能误把 $set 塞进来，
+		// 这里提前拦下并说清原因，比让驱动回一句英文错误好排错。
+		for _, kv := range replacement {
+			if strings.HasPrefix(kv.Key, "$") {
+				return 0, fmt.Errorf("replaceOne 的第二个参数必须是完整文档（不能带 %q 这类操作符），要局部更新请用 updateOne / updateMany", kv.Key)
+			}
+		}
+		res, err := coll.ReplaceOne(ctx, filter, replacement)
+		if err != nil {
+			return 0, fmt.Errorf("mongo replaceOne: %w", err)
+		}
+		return res.ModifiedCount, nil
 	case MongoDeleteOne, MongoDeleteMany:
 		filter, err := mongoDocArg(ch.Filter)
 		if err != nil {
@@ -763,15 +809,15 @@ func SnapshotMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoC
 				snap.Indexes = mongoIndexSpecs(items)
 			}
 		}
-	case MongoUpdateOne, MongoUpdateMany, MongoDeleteOne, MongoDeleteMany:
+	case MongoUpdateOne, MongoUpdateMany, MongoReplaceOne, MongoDeleteOne, MongoDeleteMany:
 		filter, err := mongoDocArg(ch.Filter)
 		if err != nil {
 			return nil, err
 		}
-		// updateOne / deleteOne 只会动一个文档，多查一个用于确认「命中几条」；
+		// updateOne / replaceOne / deleteOne 只会动一个文档，多查一个用于确认「命中几条」；
 		// updateMany / deleteMany 超出上限就标记不可自动回滚。
 		limit := int64(MaxMongoSnapshotDocs + 1)
-		if ch.Op == MongoUpdateOne || ch.Op == MongoDeleteOne {
+		if ch.Op == MongoUpdateOne || ch.Op == MongoReplaceOne || ch.Op == MongoDeleteOne {
 			limit = 2
 		}
 		cur, err := coll.Find(ctx, filter, options.Find().SetLimit(limit))
@@ -782,7 +828,7 @@ func SnapshotMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoC
 		if err := collectMongoDocs(ctx, cur, snap); err != nil {
 			return nil, err
 		}
-		if ch.Op == MongoUpdateOne || ch.Op == MongoDeleteOne {
+		if ch.Op == MongoUpdateOne || ch.Op == MongoReplaceOne || ch.Op == MongoDeleteOne {
 			// 只动一条，取触发的那个文档
 			if len(snap.Docs) > 1 {
 				snap.Docs = snap.Docs[:1]
@@ -924,7 +970,7 @@ func BuildMongoRollback(ch *MongoChange, snap *MongoChangeSnapshot, insertedIDs 
 		}
 		return parts, ""
 
-	case MongoUpdateOne, MongoUpdateMany:
+	case MongoUpdateOne, MongoUpdateMany, MongoReplaceOne:
 		if !snap.Existed {
 			return nil, ""
 		}

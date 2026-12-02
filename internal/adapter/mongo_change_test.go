@@ -82,7 +82,46 @@ func TestInsertedIDs(t *testing.T) {
 	}
 }
 
-// 回滚生成：更新 / 删除按 _id 还原，插入按 _id 删，drop 重建集合与索引。
+// 生成的回滚语句必须**能被平台自己解析**——执行回滚的第一件事就是 ParseMongoChange。
+//
+// 回归点：update 的回滚生成的是 replaceOne，而 replaceOne 一度不在白名单里，
+// 于是「updateOne 变更能提交能执行，点回滚一定失败」（报 replaceOne 不受支持）。
+// 这类错在生成侧看起来完全正常，只有把生成物再喂回解析器才暴露得出来，
+// 所以这里按「提交 → 快照 → 生成回滚 → 解析回滚」整条链走一遍。
+func TestMongoRollbackRoundTrip(t *testing.T) {
+	origDoc := `{"_id":{"$oid":"66f0c1aa2b1e4c0012a3b4c5"},"order_no":"SO20261202001",` +
+		`"status":"pending","amount":{"$numberDecimal":"99.50"},"tags":["vip","new"],` +
+		`"created_at":{"$date":"2026-12-02T07:30:00Z"}}`
+	snap := &MongoChangeSnapshot{
+		Database:   "shop",
+		Collection: "orders",
+		Existed:    true,
+		Docs: []MongoDocSnapshot{
+			{ID: `{"$oid":"66f0c1aa2b1e4c0012a3b4c5"}`, Doc: origDoc},
+		},
+	}
+
+	// 改动语句用的是 mongosh 写法和 $set；回滚是对整条文档的 replaceOne
+	changes := []string{
+		`db.orders.updateOne({"_id": ObjectId("66f0c1aa2b1e4c0012a3b4c5")}, {"$set": {"order_no": "SO20261202001-X", "note": "改单"}})`,
+		`db.orders.replaceOne({"_id": ObjectId("66f0c1aa2b1e4c0012a3b4c5")}, {"_id": ObjectId("66f0c1aa2b1e4c0012a3b4c5"), "order_no": "X"})`,
+	}
+	for _, raw := range changes {
+		ch, err := ParseMongoChange(raw)
+		if err != nil {
+			t.Fatalf("%s: parse: %v", raw, err)
+		}
+		cmds, warn := BuildMongoRollback(ch, snap, nil)
+		if warn != "" || len(cmds) != 1 {
+			t.Fatalf("%s: rollback = %v (warn %q)", raw, cmds, warn)
+		}
+		if _, err := ParseMongoChange(cmds[0]); err != nil {
+			t.Fatalf("%s: 生成的回滚无法被解析（执行回滚一定会失败）：%v\n回滚语句：%s", raw, err, cmds[0])
+		}
+	}
+}
+
+
 func TestBuildMongoRollback(t *testing.T) {
 	snap := &MongoChangeSnapshot{
 		Database:   "shop",

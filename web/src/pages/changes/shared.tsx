@@ -43,7 +43,7 @@ export function sqlInputHint(type?: DatasourceType) {
     case 'redis':
       return '这是「高级」方式：一行一条命令（SET / HSET / DEL 等），不支持只读命令与 FLUSHALL / CONFIG。全部命令属于同一张工单，按书写顺序逐条执行。不想手写命令请切回「值编辑」。'
     case 'mongodb':
-      return '写 mongosh 风格的命令：db.<集合>.insertOne / insertMany / updateOne / updateMany / deleteOne / deleteMany / drop。多条命令**一行一条**（分隔符是分号或换行），每条命令是一个独立子单，分别执行、分别生成回滚；文档内部的换行不会把命令拆开，插入的文档必须显式写 _id。'
+      return '写 mongosh 风格的命令：db.<集合>.insertOne / insertMany / updateOne / updateMany / replaceOne / deleteOne / deleteMany / drop。多条命令**一行一条**（分隔符是分号或换行），每条命令是一个独立子单，分别执行、分别生成回滚；文档内部的换行不会把命令拆开，插入的文档必须显式写 _id。'
     case 'mysql':
     case 'postgresql':
       return '多条语句用分号分隔，它们属于同一张工单，按书写顺序逐条执行；每条的回滚语句由平台自动生成。支持 INSERT / UPDATE / DELETE，结构变更只支持新增类：ALTER TABLE … ADD COLUMN / ADD INDEX / ADD PRIMARY KEY / ADD CONSTRAINT 名 UNIQUE（回滚按逆序 DROP COLUMN / INDEX / CONSTRAINT）、CREATE TABLE … (…)（回滚 DROP TABLE）与 CREATE [UNIQUE] INDEX 名 ON 表 (…)（回滚 DROP INDEX）；索引、约束必须显式写名字。'
