@@ -144,8 +144,7 @@ func TestBuildRollback_MillisSnapshotFromJSON(t *testing.T) {
 }
 
 // 生成的回滚命令必须能过变更白名单，否则回滚本身执行不了
-func TestBuildRollback_CommandsPassWhitelist(t *testing.T) {
-	cases := [][]RedisSnapshot{
+func TestBuildRollback_CommandsPassWhitelist(t *testing.T) {	cases := [][]RedisSnapshot{
 		{{Key: "k", Type: "string", Value: "djE=", TTLKind: TTLMs, TTLMs: 600}},
 		{{Key: "k", Type: "string", Value: "djE=", TTLKind: TTLNone}},
 		{{Key: "k", Type: "hash", Fields: map[string]string{"a": "1"}, TTLKind: TTLMs, TTLMs: 900}},
@@ -161,5 +160,60 @@ func TestBuildRollback_CommandsPassWhitelist(t *testing.T) {
 				t.Errorf("回滚命令过不了白名单: %q\n  %v", line, err)
 			}
 		}
+	}
+}
+
+// 集合类快照读到空元素时，**绝不能**只生成一条 DEL。
+//
+// 这是线上真踩过的缺陷：SET 一个 set 类型的 key，快照里 Items 是空的，
+// BuildRollback 于是只给出 `DEL <key>`，DBA 一点回滚整个集合就没了。
+// 空集合在 Redis 里本就不存在（元素删光时 key 自己会消失），
+// 「读到 0 个」只能是快照不完整——必须判为不可回滚。
+func TestBuildRollback_EmptyCollectionItemsNeverYieldsBareDel(t *testing.T) {
+	cases := []RedisSnapshot{
+		{Key: "s", Type: "set"},
+		{Key: "l", Type: "list"},
+		{Key: "h", Type: "hash"},
+		{Key: "z", Type: "zset"},
+	}
+	for _, s := range cases {
+		plan := BuildRollback([]RedisSnapshot{s})
+		for _, line := range plan.Commands {
+			if line == "DEL "+s.Key {
+				t.Errorf("%s 快照没有元素时不能生成裸 DEL（会把整个 key 删掉）:\n%v", s.Type, plan.Commands)
+			}
+		}
+		if plan.Warning == "" {
+			t.Errorf("%s 快照没有元素时必须给出「无法自动回滚」告警", s.Type)
+		}
+	}
+}
+
+// 正常 set：DEL + SADD 全量（顺序不能反，否则 WRONGTYPE 或残留旧成员）
+func TestBuildRollback_SetRestoresMembers(t *testing.T) {
+	plan := BuildRollback([]RedisSnapshot{
+		{Key: "s", Type: "set", Items: []string{"a", "b c"}, TTLMs: 5000},
+	})
+	want := []string{"DEL s", `SADD s a "b c"`, "PEXPIRE s 5000"}
+	if strings.Join(plan.Commands, "|") != strings.Join(want, "|") {
+		t.Fatalf("set 回滚不对:\n got: %q\nwant: %q", plan.Commands, want)
+	}
+	if plan.Warning != "" {
+		t.Fatalf("unexpected warning: %s", plan.Warning)
+	}
+}
+
+// 同一个 key 同时出现在「新建」与「原本存在」两条快照里时，DEL 只出现一次。
+func TestBuildRollback_DedupesRepeatedCommands(t *testing.T) {
+	plan := BuildRollback([]RedisSnapshot{
+		{Key: "k", Type: "none"},
+		{Key: "k", Type: "string", Value: "djE="},
+	})
+	joined := strings.Join(plan.Commands, "\n")
+	if strings.Count(joined, "DEL k") != 1 {
+		t.Errorf("DEL 应去重，实际:\n%s", joined)
+	}
+	if !strings.Contains(joined, "SET k v1") {
+		t.Errorf("应恢复原值，实际:\n%s", joined)
 	}
 }

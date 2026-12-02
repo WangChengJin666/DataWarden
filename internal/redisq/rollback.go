@@ -77,7 +77,21 @@ type RedisSnapshot struct {
 func (s RedisSnapshot) Exists() bool { return s.Type != "" && s.Type != "none" }
 
 // SnapshotKeys 采集一组 key 的前置状态，按 key 排序去重以保证输出稳定。
+//
+// **单个 key 采集失败不能中断整次采集**（fail-closed）：以前是遇错直接返回 err，
+// 调用方（changesvc.SnapshotChange）于是拿到「没有快照」+ 一句告警，回滚语句为空，
+// 工单照样能提交——若那张工单还有别的 key 采集成功过，回滚就只剩「新建 key 的 DEL」
+// 这一半。现在把失败的那一条记成 Truncated（BuildRollback 会为它出告警、不生成任何命令），
+// 其余 key 的快照照常返回，由调用方判断整单还能不能回滚。
+//
+// 但「客户端没装配」（c == nil / c.rdb == nil）不是单 key 失败，而是整次采集都做不了：
+// 这时返回 error 而不是一堆 unknown 快照——调用方会把它翻译成「连不上、没有自动回滚」，
+// 与「个别 key 读不到」分开报，用户才知道该去查连接还是拆工单。
 func (c *Client) SnapshotKeys(ctx context.Context, keys []string) ([]RedisSnapshot, error) {
+	if c == nil || c.rdb == nil {
+		// 客户端没装配：整次采集都做不了，如实报错。
+		return nil, fmt.Errorf("redis connection is not configured")
+	}
 	seen := map[string]bool{}
 	out := make([]RedisSnapshot, 0, len(keys))
 	for _, k := range keys {
@@ -87,7 +101,9 @@ func (c *Client) SnapshotKeys(ctx context.Context, keys []string) ([]RedisSnapsh
 		seen[k] = true
 		s, err := c.Snapshot(ctx, k)
 		if err != nil {
-			return nil, err
+			// 读不到原值：按「快照不可用」落一条，让回滚生成阶段如实告警并拒绝这条的回滚。
+			out = append(out, RedisSnapshot{Key: k, Type: "unknown", Truncated: true})
+			continue
 		}
 		out = append(out, s)
 	}
@@ -95,6 +111,11 @@ func (c *Client) SnapshotKeys(ctx context.Context, keys []string) ([]RedisSnapsh
 }
 
 // Snapshot 采集单个 key 的前置状态。
+//
+// 任何一种类型读不到元素时都**返回错误**，不能「吞掉错误、留下空 Items」：
+// BuildRollback 把空 Items 当成「这个集合本来就是空的」，生成的 DEL 会被当成
+// 完整的回滚——回滚一执行就把整个 key 删了，原内容再也回不来。
+// 读不到就说读不到，由调用方（SnapshotKeys）落成 Truncated，回滚阶段如实告警。
 func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error) {
 	if c == nil || c.rdb == nil {
 		return RedisSnapshot{}, fmt.Errorf("redis connection is not configured")
@@ -136,6 +157,11 @@ func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error
 			return s, fmt.Errorf("hgetall %s: %w", key, err)
 		}
 		s.Fields = toStringMap(v)
+		// 读回来是空：要么 hash 真是空的（Redis 里空的 hash 会被自动删除，所以基本不可能），
+		// 要么返回值解析失败。两种情况都不能声称「能还原」，按不可回滚处理。
+		if len(s.Fields) == 0 {
+			return s, fmt.Errorf("hgetall %s: 读不到字段（返回值为空或无法解析）", key)
+		}
 		if len(s.Fields) > MaxSnapshotElements {
 			s.Truncated = true
 			s.Fields = nil
@@ -146,6 +172,10 @@ func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error
 			return s, fmt.Errorf("lrange %s: %w", key, err)
 		}
 		s.Items = toStringSlice(v)
+		// TYPE 说是 list、LRANGE 却读不到元素：不能当成「空 list」——那会让回滚只发一个 DEL。
+		if len(s.Items) == 0 {
+			return s, fmt.Errorf("lrange %s: 读不到元素（返回值为空或无法解析）", key)
+		}
 		s.Truncated = len(s.Items) >= MaxSnapshotElements
 	case "set":
 		v, err := c.Read(ctx, "SMEMBERS", key)
@@ -153,6 +183,12 @@ func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error
 			return s, fmt.Errorf("smembers %s: %w", key, err)
 		}
 		s.Items = toStringSlice(v)
+		// 同上：空 set 在 Redis 里不存在，读空只可能是解析失败。
+		// 这条曾经真的踩过：快照里 set 的元素丢了、Items 为空，BuildRollback 生成的
+		// 回滚就只有 `DEL <key>`——DBA 一点回滚，整个 set 直接没了。
+		if len(s.Items) == 0 {
+			return s, fmt.Errorf("smembers %s: 读不到元素（返回值为空或无法解析）", key)
+		}
 		if len(s.Items) > MaxSnapshotElements {
 			s.Items = nil
 			s.Truncated = true
@@ -165,6 +201,9 @@ func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error
 		flat := toStringSlice(v)
 		for i := 0; i+1 < len(flat); i += 2 {
 			s.Items = append(s.Items, flat[i]+":"+flat[i+1])
+		}
+		if len(s.Items) == 0 {
+			return s, fmt.Errorf("zrange %s: 读不到元素（返回值为空或无法解析）", key)
 		}
 		s.Truncated = len(flat) >= MaxSnapshotElements*2
 	default:
@@ -214,6 +253,12 @@ type RollbackPlan struct {
 //   - hash → DEL + HSET 全量
 //   - list / set / zset → DEL + RPUSH / SADD / ZADD 全量
 //
+// 集合类（hash / list / set / zset）的「全量」必须真的读到了元素：
+// 读到 0 个元素时**整条 key 判为不可回滚**（只出告警、不生成 DEL）。历史上这里
+// 生成的是裸 `DEL <key>`——快照采集曾经把 SMEMBERS 的返回值吞成空，回滚被当成
+// 「完整还原」直接执行，一执行就把整个 key 删掉了。空集合在 Redis 里本就不存在
+// （元素被删光时 key 自己会消失），所以「读到 0 个」只可能是快照不完整。
+//
 // 顺序上先 DEL 再重建：原类型可能与现在不同（SET 覆盖了 hash），
 // 不先删掉会报 WRONGTYPE。
 //
@@ -225,13 +270,29 @@ func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
 		cmds []string
 		warn []string
 	)
+	// incomplete 预判一遍「集合类快照没有元素」的情况：这些 key 一条命令都不生成，
+	// 否则会先 DEL 一条、什么也不重建，等于把 key 删掉。
+	incomplete := func(s RedisSnapshot) bool {
+		if !s.Exists() || s.Truncated {
+			return false
+		}
+		switch s.Type {
+		case "hash":
+			return len(s.Fields) == 0
+		case "list", "set", "zset":
+			return len(s.Items) == 0
+		}
+		return false
+	}
 	// 删除类命令放前面：先清掉现存状态再重建，避免类型冲突
 	for _, s := range snaps {
-		if !s.Exists() {
+		// Truncated 要在这里单独告警：下面重建循环的第一个分支只处理「不存在」，
+		// 漏掉告警会让「无法自动回滚」变成一条静默的空清单。
+		if s.Exists() && s.Truncated {
+			warn = append(warn, fmt.Sprintf("%s（%s）内容过多或类型不支持快照", s.Key, s.Type))
 			continue
 		}
-		if s.Truncated {
-			warn = append(warn, fmt.Sprintf("%s（%s）内容过多或类型不支持快照", s.Key, s.Type))
+		if !s.Exists() || incomplete(s) {
 			continue
 		}
 		switch s.Type {
@@ -240,6 +301,10 @@ func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
 		}
 	}
 	for _, s := range snaps {
+		if incomplete(s) {
+			warn = append(warn, fmt.Sprintf("%s（%s）没有读到原内容", s.Key, s.Type))
+			continue
+		}
 		if !s.Exists() || s.Truncated {
 			// 原本不存在：上面没有 DEL，这里补一条——新建的 key 要删掉
 			if !s.Exists() {
@@ -256,43 +321,39 @@ func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
 			}
 			cmds = append(cmds, "SET "+quoteKey(s.Key)+" "+quoteArg(string(raw)))
 		case "hash":
-			if len(s.Fields) == 0 {
-				continue
-			}
 			args := []string{"HSET", quoteKey(s.Key)}
 			for _, f := range sortedMapKeys(s.Fields) {
 				args = append(args, quoteArg(f), quoteArg(s.Fields[f]))
 			}
 			cmds = append(cmds, strings.Join(args, " "))
 		case "list":
-			if len(s.Items) > 0 {
-				parts := []string{"RPUSH", quoteKey(s.Key)}
-				for _, it := range s.Items {
-					parts = append(parts, quoteArg(it))
-				}
-				cmds = append(cmds, strings.Join(parts, " "))
+			parts := []string{"RPUSH", quoteKey(s.Key)}
+			for _, it := range s.Items {
+				parts = append(parts, quoteArg(it))
 			}
+			cmds = append(cmds, strings.Join(parts, " "))
 		case "set":
-			if len(s.Items) > 0 {
-				parts := []string{"SADD", quoteKey(s.Key)}
-				for _, it := range s.Items {
-					parts = append(parts, quoteArg(it))
-				}
-				cmds = append(cmds, strings.Join(parts, " "))
+			parts := []string{"SADD", quoteKey(s.Key)}
+			for _, it := range s.Items {
+				parts = append(parts, quoteArg(it))
 			}
+			cmds = append(cmds, strings.Join(parts, " "))
 		case "zset":
-			if len(s.Items) > 0 {
-				parts := []string{"ZADD", quoteKey(s.Key)}
-				for _, it := range s.Items {
-					// 元素形态 "member:score"，按最后一个冒号切（member 可能含冒号）
-					i := strings.LastIndex(it, ":")
-					if i < 0 {
-						continue
-					}
-					parts = append(parts, it[i+1:], quoteArg(it[:i]))
+			parts := []string{"ZADD", quoteKey(s.Key)}
+			for _, it := range s.Items {
+				// 元素形态 "member:score"，按最后一个冒号切（member 可能含冒号）
+				i := strings.LastIndex(it, ":")
+				if i < 0 {
+					continue
 				}
-				cmds = append(cmds, strings.Join(parts, " "))
+				parts = append(parts, it[i+1:], quoteArg(it[:i]))
 			}
+			// member 全都切不出 score 时 ZADD 只剩 key：执行会报错，不能算作回滚
+			if len(parts) < 3 {
+				warn = append(warn, fmt.Sprintf("%s（zset）快照元素格式异常", s.Key))
+				continue
+			}
+			cmds = append(cmds, strings.Join(parts, " "))
 		}
 		// 恢复原 TTL。用 PEXPIRE（毫秒）而不是 EXPIRE（秒）：
 		//   1) 快照记的是剩余毫秒，秒级换算会丢精度；
@@ -320,12 +381,33 @@ func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
 			cmds = append(cmds, "PERSIST "+quoteKey(s.Key))
 		}
 	}
+	// 去重：一条变更可能同时碰到「原 key 被删 + 同名 key 被新建」（DEL k 后 SET k），
+	// 或 RENAME 的两端撞在同一个 key 上。同一个 key 连着两条 DEL 不算错，但回滚清单
+	// 是给人审的，重复行只会让人怀疑清单是不是自己拼错了。
+	cmds = dedupeKeepOrder(cmds)
 	plan := RollbackPlan{Commands: cmds}
 	if len(warn) > 0 {
 		plan.Warning = "以下内容无法自动生成回滚：" + strings.Join(warn, "、") +
 			"。请把这几条命令拆到单独的工单，或改用能还原的类型/命令"
 	}
 	return plan
+}
+
+// dedupeKeepOrder 去掉重复命令（保留首次出现的顺序）。
+func dedupeKeepOrder(cmds []string) []string {
+	if len(cmds) < 2 {
+		return cmds
+	}
+	out := cmds[:0]
+	seen := make(map[string]bool, len(cmds))
+	for _, c := range cmds {
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
 }
 
 // quoteKey 给 key 加引号（只在必要时）。

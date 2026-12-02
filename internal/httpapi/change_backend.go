@@ -58,11 +58,15 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.B
 		// RedisTarget.Query 在生产环境是 redisq.QueryService 包着复用的客户端。
 		// 这里只取客户端本身：变更链路需要的是「能发写命令的连接」，
 		// 而写命令的白名单在 redisq 里（见 redisq/write.go）。
-		svc, ok := target.Query.(*redisq.QueryService)
+		//
+		// 用接口断言而不是具体类型：快照采集与写命令执行只依赖 redisq.Client，
+		// 具体类型断言会把「包了一层」的实现判成不可用。客户端为 nil 时
+		// redisq 自己会返回「连接未配置」，由调用方按「没有自动回滚」处理。
+		svc, ok := target.Query.(interface{ SnapshotClient() *redisq.Client })
 		if !ok {
 			return b, nil, fmt.Errorf("redis 客户端不可用")
 		}
-		b.Redis = adapter.NewRedisExecutor(svc.Client)
+		b.Redis = adapter.NewRedisExecutor(svc.SnapshotClient())
 		// Redis 客户端是缓存复用的：这里不关闭，否则下一个人拿到的是已关闭的连接
 		return b, func() {}, nil
 

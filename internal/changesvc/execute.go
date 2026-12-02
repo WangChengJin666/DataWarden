@@ -140,6 +140,24 @@ func (s *Service) SnapshotChange(ctx context.Context, t Target, b *Backend, sqlT
 			snap.Warning = "执行前读取 Redis 原值失败，无法自动生成回滚：" + err.Error()
 			return snap, snap.Warning
 		}
+		// 客户端根本没装配（见 adapter.SnapshotRedis）时结果为空：这条路没有自动回滚。
+		// 必须在这里给出原因——只回一个空字符串的话，调用方报的是「这条变更无法生成
+		// 回滚语句」，用户不知道是「语句不支持」还是「连不上」，排错方向完全不同。
+		if len(snaps) == 0 {
+			snap.Warning = "执行前没能读取 Redis 原值（数据源连接未就绪），无法生成回滚语句"
+			return snap, snap.Warning
+		}
+		// 采到了但**有 key 没采到**时，必须整条判为不可回滚：
+		// 半套快照生成的回滚清单看着完整、其实只恢复了其中几个 key——
+		// 已有的 key 会被恢复成提交那一刻的样子，没采到的 key 则被「DEL 新建 key」
+		// 的规则误判成新建，回滚一执行就把它删了。这正是 set 变更回滚成裸 DEL 的成因。
+		if !redisKeysAllCaptured(keys, snaps) {
+			snap.Warning = "执行前没读到部分 key 的原值（共涉及 " + fmt.Sprint(len(keys)) +
+				" 个 key），无法生成可靠的回滚语句，本次未提交。请检查数据源连接后重试，" +
+				"或把这些 key 拆到单独的工单"
+			snap.Truncated = true
+			return snap, ""
+		}
 		plan := redisq.BuildRollback(snaps)
 		snap.Warning = plan.Warning
 		return snap, strings.Join(plan.Commands, "\n")
@@ -184,6 +202,25 @@ func (s *Service) SnapshotChange(ctx context.Context, t Target, b *Backend, sqlT
 		rb := BuildSQLRollback(p, snap)
 		return snap, rb
 	}
+}
+
+// redisKeysAllCaptured 判断本次涉及的所有 key 都拿到了可用的前置状态。
+//
+// 「拿到」= 在快照里有这一条，且不是 unknown / Truncated。
+// 少一个 key 都不能算数：漏采的 key 在 BuildRollback 里会被当成「原本不存在」，
+// 生成的 DEL 会把执行后新建的同名 key 删掉；若它其实早已存在，删掉的就是业务数据。
+func redisKeysAllCaptured(keys []string, snaps []redisq.RedisSnapshot) bool {
+	got := make(map[string]redisq.RedisSnapshot, len(snaps))
+	for _, s := range snaps {
+		got[s.Key] = s
+	}
+	for _, k := range keys {
+		s, ok := got[k]
+		if !ok || s.Type == "unknown" || s.Truncated {
+			return false
+		}
+	}
+	return true
 }
 
 // snapshotTimeout 是采集前置状态的时限。读几条行而已，不该等太久。

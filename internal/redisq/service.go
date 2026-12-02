@@ -275,3 +275,16 @@ func (s *QueryService) readInt(ctx context.Context, name string, args ...string)
 	}
 	return -1
 }
+
+// SnapshotClient 返回底层的只读客户端（可能为 nil）。
+//
+// 变更链路要从「为查询准备的 QueryService」里拿到同一个连接去采集快照
+// 与发写命令：连接池、AUTH、db 号必须与查询一致，另建一个客户端会落到
+// 不同的 db 上。给一个显式方法而不是让调用方断言具体类型——
+// 后者会把「包了一层」的实现（测试替身）判成不可用。
+func (s *QueryService) SnapshotClient() *Client {
+	if s == nil {
+		return nil
+	}
+	return s.Client
+}

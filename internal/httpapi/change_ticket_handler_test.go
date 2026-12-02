@@ -1058,9 +1058,15 @@ func TestChangeTicket_Create_AllDatasourceTypes(t *testing.T) {
 	f.handler.RedisFactory = func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
 		gotRedisDB = db
 		redisFactoryCalled = true
-		// 生产环境这里是 redisq.QueryService（包着复用的客户端）；测试不连库，
-		// 给一个 nil 客户端的 QueryService —— 提交阶段只用到写权限探测（替身放行）。
-		return &RedisTarget{Query: redisq.NewQueryService(nil, 0)}, nil
+		// 生产环境这里是 redisq.QueryService（包着复用的客户端）。测试不连库，
+		// 但**必须让快照采集返回可用结果**：提交阶段对 Redis 走的是「任何 key 没采到
+		// 就整单拒绝」的 fail-closed 逻辑，用 nil 客户端会让每张 Redis 工单都被判成
+		// 「没读到原值」，测试就只剩「怎么都提交不了」一种结果，提交路径等于没测。
+		// 替身把每个 key 报成「原本不存在」——回滚就是一条 DEL，与新建 key 的真实语义一致。
+		// 客户端本体必须是非 nil 的 *redisq.Client：它不会真的连库（没有 rdb），
+		// 写权限探测与快照都返回 nil 走「不拦 / 无快照」分支，提交路径只校验语句与 db 号。
+		return &RedisTarget{Query: fakeRedisSnapshotService{redisq.NewQueryService(nil, 0)}},
+			nil
 	}
 
 	// wantErr：400 时响应里必须出现的文案（证明是 Create 里的校验拦的，
@@ -2909,4 +2915,17 @@ func TestChangeTicket_AuditPerItem(t *testing.T) {
 	if submit != 1 || approveEv != 1 || len(execs) != 2 || len(rolls) != 2 {
 		t.Fatalf("submit = %d, approve = %d, executes = %v, rollbacks = %v", submit, approveEv, execs, rolls)
 	}
+}
+
+// fakeRedisSnapshotService 是提交阶段用的 Redis 替身：包住一个没有连接的
+// QueryService（生产环境的样子），只让快照采集返回「所有 key 原本不存在」。
+// 这样提交路径能真正走到「生成回滚语句」那一步，又不碰真库。
+type fakeRedisSnapshotService struct{ *redisq.QueryService }
+
+func (s fakeRedisSnapshotService) SnapshotKeys(_ context.Context, keys []string) ([]redisq.RedisSnapshot, error) {
+	out := make([]redisq.RedisSnapshot, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, redisq.RedisSnapshot{Key: k, Type: "none"})
+	}
+	return out, nil
 }
