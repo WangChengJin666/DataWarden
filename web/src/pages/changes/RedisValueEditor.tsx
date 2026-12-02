@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Alert, AutoComplete, Button, Input, InputNumber, Space, Table, Tag, Typography, message } from 'antd'
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
 import { previewRedisKey } from '@/api/client'
 import type { RedisKeyPreview } from '@/api/types'
 import {
+  renderListOps,
   ttlMsToSeconds,
   type RedisChange,
   type RedisEdit,
@@ -220,6 +221,14 @@ export interface RedisValueEditorProps {
   presetKey?: string
   /** 编辑态变化时回调；null 表示「没有可提交的改动」 */
   onChange: (change: RedisChange | null) => void
+  /**
+   * 当前是否是激活的标签页。
+   *
+   * antd 的 Tabs 默认不卸载非活动面板，所以「切到高级模式」时本组件仍然挂载、
+   * 内部状态还会变；如果照常上报，会把父组件刚清空的 redisChange 又填回去，
+   * 提交出用户以为已经清掉的内容。非激活时一律上报 null。
+   */
+  active?: boolean
 }
 
 /**
@@ -230,7 +239,13 @@ export interface RedisValueEditorProps {
  *
  * 二选一的另一侧（手写命令）由 SubmitTab 负责，切换时清空各自的状态。
  */
-export default function RedisValueEditor({ datasourceId, database, presetKey, onChange }: RedisValueEditorProps) {
+export default function RedisValueEditor({
+  datasourceId,
+  database,
+  presetKey,
+  onChange,
+  active = true,
+}: RedisValueEditorProps) {
   const [keyInput, setKeyInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [preview, setPreview] = useState<RedisKeyPreview | null>(null)
@@ -297,11 +312,18 @@ export default function RedisValueEditor({ datasourceId, database, presetKey, on
         setRows((res.items ?? []).map((it) => ({ k: it, v: '' })))
       }
     } catch (e) {
-      setPreview(null)
       const msg = (e as Error).message
       // 403 的文案已经说明了原因，这里只补一个「怎么办」
-      if (/没有读授权|no permission/.test(msg)) setForbidden(true)
-      else message.error(msg)
+      if (/没有读授权|no permission/.test(msg)) {
+        setForbidden(true)
+        // 无权限时没有可编辑的对象，清掉旧的预览
+        setPreview(null)
+        setListEdits([])
+      } else {
+        // 其他失败（连不上、超时）：**保留**当前编辑态。
+        // 用户可能已经改了几处，一次失败的取值不该把这些改动全丢掉。
+        message.error(msg)
+      }
     } finally {
       setLoading(false)
     }
@@ -417,9 +439,27 @@ export default function RedisValueEditor({ datasourceId, database, presetKey, on
     listEdits,
   ])
 
+  // 用 layout effect 而不是普通 effect：提交按钮的 disabled 与「将提交的命令」卡片
+  // 都依赖父组件的 redisChange，晚一帧就会出现「屏幕上是空的、提交的却是旧内容」。
+  // useLayoutEffect 在浏览器绘制前同步执行，把这条时序窗口压到零。
+  //
+  // 依赖里**不放假值 change**（active 为假时上报 null）：只在「真实编辑态」或
+  // 「active 变假」这两个时刻各报一次，避免每次渲染都重复上报同一个 null。
+  const reported = useRef<RedisChange | null | undefined>(undefined)
+  useLayoutEffect(() => {
+    const next = active ? change : null
+    if (reported.current === next) return
+    reported.current = next
+    onChangeRef.current(next)
+  }, [change, active])
+
+  // 卸载时清掉父组件的编辑态：否则下次挂载前父组件还留着上一次的值
   useEffect(() => {
-    onChangeRef.current(change)
-  }, [change])
+    return () => {
+      reported.current = undefined
+      onChangeRef.current(null)
+    }
+  }, [])
 
   const canEdit = !!preview && !readonlyReason
   const type = (exists ? preview?.type : createType) as RedisType | undefined
@@ -497,7 +537,16 @@ export default function RedisValueEditor({ datasourceId, database, presetKey, on
       {exists && canEdit ? (
         <Space wrap>
           <Text>过期</Text>
-          <InputNumber min={0} value={ttlSeconds} onChange={(v) => setTtlSeconds(typeof v === 'number' ? v : 0)} style={{ width: 160 }} />
+          <InputNumber
+            min={0}
+            value={ttlSeconds}
+            // 清空输入框时不要落成 0：0 的语义是「永不过期」，会把 PERSIST 发出去，
+            // 而用户可能只是想重新输入。保持原值，等用户明确填数字。
+            onChange={(v) => {
+              if (typeof v === 'number' && Number.isFinite(v) && v >= 0) setTtlSeconds(v)
+            }}
+            style={{ width: 160 }}
+          />
           <Text type="secondary">秒，0 表示永不过期</Text>
         </Space>
       ) : null}
@@ -508,7 +557,10 @@ export default function RedisValueEditor({ datasourceId, database, presetKey, on
             {deleteRequested ? '已标记删除（点此取消）' : '删除这个 key'}
           </Button>
           {deleteRequested ? (
-            <Text type="danger">提交后整个 key 会被删除，回滚会把它恢复成当前值。</Text>
+            <Text type="danger">
+              提交后整个 key 会被删除，回滚会把它恢复成当前值。
+              标记删除时，上面的值改动不会提交（只发一条 DEL）。
+            </Text>
           ) : null}
         </Space>
       ) : null}
@@ -516,45 +568,16 @@ export default function RedisValueEditor({ datasourceId, database, presetKey, on
   )
 
   /**
-   * list 的行操作 → 显式命令。
+   * list 的行操作 → 命令（逻辑全在 renderListOps 里，纯函数、有单测）。
    *
-   * 不用「前后 diff」推命令：集合超过 1000 项时 rows 只是被截断的前缀，
-   * diff 出来的删除会命中根本不在界面上的元素。这里只翻译用户按下的那个动作。
-   *
-   * 三种动作按行数变化判断：
-   *   - 少一行 → 删元素（LREM，按值删第一个匹配项）
-   *   - 多一行 → 尾部追加（RPUSH）
-   *   - 同长度 → 改某一行的值（LSET 按下标）
+   * 这里只负责把「原始列表 / 当前行 / 是否截断」三样交给它。
+   * 不在组件里就地推命令的原因：LSET 的下标依赖 LREM 之后的列表位置，
+   * 多步编辑很容易算错，而算错的表现是「静默改错元素」或 LSET 越界报错。
    */
   function setListRowsWithEdits(next: Row[]) {
-    const prev = rows
-    const nextEdits = [...listEdits]
-
-    if (next.length < prev.length) {
-      // 逐位对齐找出「被移除的那一项」：先按位置比较，第一个位置对不上的旧行就是它。
-      // 只删一行，所以循环走一次就够；用位置比较而不是按值找，
-      // 是为了在值重复时也能定位到用户实际点的那一行之前的位置。
-      let removeAt = -1
-      for (let i = 0; i < next.length; i++) {
-        if (next[i].k !== prev[i].k) {
-          removeAt = i
-          break
-        }
-      }
-      if (removeAt < 0) removeAt = prev.length - 1 // 尾部被删
-      const target = prev[removeAt]
-      // 空元素不发命令：新建时占位行是空的，删掉它不改变 Redis 里的任何东西
-      if (target && target.k !== '') nextEdits.push({ kind: 'listRemove', value: target.k })
-    } else if (next.length === prev.length + 1) {
-      const added = next[next.length - 1]
-      if (added?.k.trim()) nextEdits.push({ kind: 'listAppend', value: added.k, side: 'R' })
-    } else {
-      next.forEach((n, i) => {
-        if (prev[i] && prev[i].k !== n.k) nextEdits.push({ kind: 'listSet', index: i, value: n.k })
-      })
-    }
-
-    setListEdits(nextEdits)
+    const orig = preview?.items ?? []
+    const truncated = (preview?.element_count ?? 0) > orig.length
+    setListEdits(renderListOps(orig, next.map((r) => r.k), truncated))
     setRows(next)
   }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Alert, AutoComplete, Button, Form, Input, message, Select, Space, Tag } from 'antd'
+import { Alert, AutoComplete, Button, Card, Form, Input, message, Select, Space, Tabs, Tag } from 'antd'
 import { EditorView } from '@codemirror/view'
 import { sql } from '@codemirror/lang-sql'
 import CodeMirror from '@uiw/react-codemirror'
@@ -17,22 +17,32 @@ import {
   sqlInputHint,
   textLabelOf,
 } from './shared'
+import RedisValueEditor from './RedisValueEditor'
+import { renderCommands, tooManyCommands, type RedisChange } from './redisCommands'
 
 interface SubmitProps {
   onSubmitted: () => void
+  /** 从查询页跳转带过来的初始目标（datasourceId / database / key） */
+  initial?: { datasourceId?: number; database?: string; key?: string }
 }
 
 /**
- * 提交工单表单：一个编辑器，点提交直接走。
+ * 提交工单表单。
  *
- * 多条语句**不再确认顺序**：它们属于同一张工单，按书写顺序执行，用户无需感知拆分。
- * 这里只做两件事：实时提示「将按 N 条顺序执行」、逐条做本地预校验（禁用关键字 / 无 WHERE 的写操作）。
+ * SQL / MongoDB 是一个编辑器，点提交直接走；Redis 有两种输入方式：
+ * 「值编辑」（默认，取到当前值后在界面上改）与「高级：直接写命令」。
+ * 两者二选一：同时有内容的话，「这次到底提交了什么」说不清。
+ *
+ * 多条语句**不确认顺序**：它们属于同一张工单，按书写顺序执行，用户无需感知拆分。
  */
-export default function SubmitTab({ onSubmitted }: SubmitProps) {
+export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   const [form] = Form.useForm()
   const [datasources, setDatasources] = useState<DatasourceBrief[]>([])
   const [dbOptions, setDbOptions] = useState<{ value: string; label: string }[]>([])
   const [submitting, setSubmitting] = useState(false)
+  // Redis 的两种输入模式：值编辑（默认）/ 高级命令
+  const [redisMode, setRedisMode] = useState<'form' | 'command'>('form')
+  const [redisChange, setRedisChange] = useState<RedisChange | null>(null)
 
   const sqlText: string = Form.useWatch('sql_text', form) ?? ''
   // `#` 到行尾是否算注释取决于目标库（仅 MySQL），拆分与校验都要按所选数据源的方言来
@@ -42,12 +52,20 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
   const isSQL = splittableSql(dsType)
   const dialect: SqlDialect | undefined = isSQL ? (dsType as SqlDialect) : undefined
 
+  // Redis 值编辑模式下提交的内容是拼出来的命令；命令模式走原来的整段文本。
+  const formCommands = useMemo(
+    () => (redisChange && redisMode === 'form' ? renderCommands(redisChange) : []),
+    [redisChange, redisMode],
+  )
+
   // 拆分只认代码部分的分号（字符串 / 注释里的不算），结果就是将要提交的子单与执行顺序。
   // dialect 换了（改选数据源）要重算：`#` 在 MySQL 里是注释、在 PostgreSQL 里是操作符。
-  const stmts = useMemo(
-    () => (isSQL ? splitStatements(sqlText ?? '', dialect) : (sqlText ?? '').trim() ? [(sqlText ?? '').trim()] : []),
-    [sqlText, dialect, isSQL],
-  )
+  const stmts = useMemo(() => {
+    if (dsType === 'redis') {
+      return redisMode === 'form' ? formCommands : (sqlText ?? '').trim() ? [(sqlText ?? '').trim()] : []
+    }
+    return isSQL ? splitStatements(sqlText ?? '', dialect) : (sqlText ?? '').trim() ? [(sqlText ?? '').trim()] : []
+  }, [dsType, redisMode, formCommands, sqlText, dialect, isSQL])
   const tooMany = stmts.length > MAX_STATEMENTS
   // 每条各自校验，提示里带上序号：后端拒绝时也是按「第几条」说的
   const issues = useMemo(
@@ -56,18 +74,40 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
   )
   const hasError = tooMany || issues.some((i) => i.level === 'error')
   // 空内容也禁用提交：只有注释 / 空白时 stmts 会是空数组，别让按钮点了才吃后端 400
-  const cannotSubmit = hasError || stmts.length === 0
+  const cannotSubmit =
+    hasError || stmts.length === 0 || (dsType === 'redis' && redisMode === 'form' && tooManyCommands(stmts))
 
   useEffect(() => {
     listMyDatasources()
-      .then((items) => setDatasources(items.filter((d) => CHANGE_SUPPORTED.includes(d.type))))
+      .then((items) => {
+        setDatasources(items.filter((d) => CHANGE_SUPPORTED.includes(d.type)))
+        // 从查询页跳进来：列表到了才能选中（Select 的 value 必须是已存在的选项）
+        if (initial?.datasourceId) {
+          form.setFieldsValue({
+            datasource_id: initial.datasourceId,
+            database: initial.database ?? '0',
+          })
+          void loadDatabases(initial.datasourceId, true, items)
+        }
+      })
       .catch((e) => message.error((e as Error).message))
+    // initial 只在首次挂载时生效：之后用户自己改选数据源，不该被它拉回去
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const loadDatabases = async (id: number) => {
+  /**
+   * 拉候选库 / db 号。
+   *
+   * listOverride 用于「数据源列表刚拿到、还没渲染」的场景（从查询页跳进来时）：
+   * 那时 setDatasources 还没生效，读 datasources 状态会拿到空数组，
+   * isRedis 判成 false → db 候选缺「有数据」标记。传入刚取回的列表即可。
+   */
+  const loadDatabases = async (id: number, keepDatabase = false, listOverride?: DatasourceBrief[]) => {
     // Redis 的目标库是 db 号，数据源不绑定 db：默认值 0，用户按需改成别的 db。
-    const isRedis = datasources.find((d) => d.id === id)?.type === 'redis'
-    form.setFieldValue('database', isRedis ? '0' : undefined)
+    const pool = listOverride ?? datasources
+    const isRedis = pool.find((d) => d.id === id)?.type === 'redis'
+    // keepDatabase：从查询页跳进来时 db 已经带好了，不能在这里重置成 0
+    if (!keepDatabase) form.setFieldValue('database', isRedis ? '0' : undefined)
     try {
       const { items, nonEmpty } = await listDatabasesWithMeta(id)
       // Redis 的候选是探测出的 db 号（按授权过滤），非空的标一下；
@@ -89,9 +129,21 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
     // 校验是异步的，期间按钮还没进入 loading：没有这道门闩，连点会建出两份工单
     // （后端建单不做幂等）。
     if (submitting) return
+    // 按钮 disabled 只是视觉门闩。命令模式 / 值编辑的一帧延迟都可能让点击穿透，
+    // 这里再判一次，给出明确提示而不是默默提交一个空工单。
+    if (stmts.length === 0) {
+      message.warning(
+        dsType === 'redis' && redisMode === 'form'
+          ? '还没有任何改动：先在「值编辑」里取值并修改，或切到「高级：直接写命令」'
+          : '变更内容不能为空',
+      )
+      return
+    }
     setSubmitting(true)
     const values = await form
-      .validateFields(['datasource_id', 'database', 'description', 'sql_text'])
+      // sql_text 不在这里校验：Redis 值编辑模式下它是空着的（内容在 redisChange 里），
+      // 「值编辑有没有改动」由 cannotSubmit 的 stmts.length === 0 兜住。
+      .validateFields(['datasource_id', 'database', 'description'])
       .then(
         (v) => v,
         () => null,
@@ -199,14 +251,59 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
           placeholder="为什么改、改什么、影响范围、是否已通知业务方"
         />
       </Form.Item>
-      <Form.Item
-        label={isSQL ? '变更语句' : textLabelOf(dsType)}
-        name="sql_text"
-        extra={sqlInputHint(dsType)}
-        rules={[{ required: true, whitespace: true, message: '请填写变更语句' }]}
-      >
-        <CodeMirror height="200px" theme="light" extensions={editorExtensions} basicSetup={{ lineNumbers: true }} />
-      </Form.Item>
+      {dsType === 'redis' ? (
+        <Tabs
+          activeKey={redisMode}
+          onChange={(k) => {
+            const next = k as 'form' | 'command'
+            setRedisMode(next)
+            // 切走时清空另一侧：两边都有内容时，「这次到底提交了什么」说不清
+            if (next === 'form') form.setFieldValue('sql_text', '')
+            else setRedisChange(null)
+          }}
+          items={[
+            {
+              key: 'form',
+              label: '值编辑',
+              children: (
+                <RedisValueEditor
+                  datasourceId={datasourceId}
+                  database={Form.useWatch('database', form)}
+                  presetKey={initial?.key}
+                  active={redisMode === 'form'}
+                  onChange={setRedisChange}
+                />
+              ),
+            },
+            {
+              key: 'command',
+              label: '高级：直接写命令',
+              children: (
+                <Form.Item
+                  name="sql_text"
+                  extra={sqlInputHint(dsType)}
+                  rules={
+                    redisMode === 'command'
+                      ? [{ required: true, whitespace: true, message: '请填写变更命令' }]
+                      : undefined
+                  }
+                >
+                  <CodeMirror height="200px" theme="light" extensions={editorExtensions} basicSetup={{ lineNumbers: true }} />
+                </Form.Item>
+              ),
+            },
+          ]}
+        />
+      ) : (
+        <Form.Item
+          label={isSQL ? '变更语句' : textLabelOf(dsType)}
+          name="sql_text"
+          extra={sqlInputHint(dsType)}
+          rules={[{ required: true, whitespace: true, message: '请填写变更语句' }]}
+        >
+          <CodeMirror height="200px" theme="light" extensions={editorExtensions} basicSetup={{ lineNumbers: true }} />
+        </Form.Item>
+      )}
 
       <Alert
         type="info"
@@ -236,6 +333,13 @@ export default function SubmitTab({ onSubmitted }: SubmitProps) {
           style={{ marginBottom: 8, maxWidth: 960 }}
           message={`一张工单最多包含 ${MAX_STATEMENTS} 条语句，当前有 ${stmts.length} 条。请删掉一些或分两次提交。`}
         />
+      )}
+      {dsType === 'redis' && redisMode === 'form' && stmts.length > 0 && (
+        <Card size="small" title={`将提交的命令（${stmts.length} 条）`} style={{ marginBottom: 12, maxWidth: 960 }}>
+          <pre style={{ margin: 0, fontSize: 13, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+            {stmts.join('\n')}
+          </pre>
+        </Card>
       )}
       {issueAlerts(issues)}
 

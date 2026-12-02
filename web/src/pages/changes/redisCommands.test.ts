@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { quoteRedisArg, renderCommands, tooManyCommands } from './redisCommands'
+import { quoteRedisArg, renderCommands, renderListOps, tooManyCommands } from './redisCommands'
 import type { RedisChange, RedisEdit, RedisKeyState, RedisType } from './redisCommands'
 
 const QUOTE = quoteRedisArg
@@ -145,5 +145,91 @@ describe('tooManyCommands', () => {
   it('超过 20 条判为超限', () => {
     expect(tooManyCommands(Array.from({ length: 21 }, (_, i) => `SET k${i} v`))).toBe(true)
     expect(tooManyCommands(['SET k v'])).toBe(false)
+  })
+})
+
+describe('renderListOps', () => {
+  it('长度不变：按下标 LSET', () => {
+    expect(renderListOps(['a', 'b', 'c'], ['a', 'x', 'c'], false)).toEqual([
+      { kind: 'listSet', index: 1, value: 'x' },
+    ])
+  })
+
+  it('删中间一个：只发一条 LREM', () => {
+    expect(renderListOps(['a', 'b', 'c'], ['a', 'c'], false)).toEqual([
+      { kind: 'listRemove', value: 'b' },
+    ])
+  })
+
+  it('删尾部一个：只发一条 LREM', () => {
+    expect(renderListOps(['a', 'b', 'c'], ['a', 'b'], false)).toEqual([
+      { kind: 'listRemove', value: 'c' },
+    ])
+  })
+
+  it('尾部追加：RPUSH', () => {
+    expect(renderListOps(['a', 'b'], ['a', 'b', 'c'], false)).toEqual([
+      { kind: 'listAppend', value: 'c', side: 'R' },
+    ])
+  })
+
+  it('删中间 + 改值（长度变化）：先删后追加，不按下标改', () => {
+    // ['a','b','c'] → ['a','X']：公共前缀只有 a，中段 replaced 的是 b、c
+    // 长度变了就一律「删 + 追加」，避免 LSET 下标漂移改错元素
+    expect(renderListOps(['a', 'b', 'c'], ['a', 'X'], false)).toEqual([
+      { kind: 'listRemove', value: 'c' },
+      { kind: 'listRemove', value: 'b' },
+      { kind: 'listAppend', value: 'X', side: 'R' },
+    ])
+  })
+
+  it('删两个：从尾部往前删（顺序稳定，便于断言）', () => {
+    expect(renderListOps(['a', 'b', 'c'], ['a'], false)).toEqual([
+      { kind: 'listRemove', value: 'c' },
+      { kind: 'listRemove', value: 'b' },
+    ])
+  })
+
+  it('删掉空占位行：不发命令', () => {
+    expect(renderListOps(['a', 'b'], ['a', 'b'], false)).toEqual([])
+  })
+
+  it('截断时不按下标改，只认追加', () => {
+    const orig = Array.from({ length: 1000 }, (_, i) => `e${i}`)
+    const cur = [...orig, 'new']
+    expect(renderListOps(orig, cur, true)).toEqual([{ kind: 'listAppend', value: 'new', side: 'R' }])
+  })
+
+  it('截断且删除可见元素：按值 LREM', () => {
+    const orig = ['a', 'b', 'c']
+    expect(renderListOps(orig, ['a', 'c'], true)).toEqual([{ kind: 'listRemove', value: 'b' }])
+  })
+
+  it('没有任何改动：返回空数组', () => {
+    expect(renderListOps(['a', 'b'], ['a', 'b'], false)).toEqual([])
+  })
+})
+
+describe('renderCommands 与 renderListOps 联动', () => {
+  it('长度不变：逐位 LSET，结果与目标列表一致', () => {
+    // [a,b,c,d] → [a,c,d,x] 长度相同，逐位 LSET 得到的就是目标列表。
+    // 语义上是「改值」而不是「删 b 加 x」，但结果正确、命令条数固定、不会越界。
+    const ops = renderListOps(['a', 'b', 'c', 'd'], ['a', 'c', 'd', 'x'], false)
+    const lines = renderCommands(update('k', { type: 'list' }, ops))
+    expect(lines).toEqual(['LSET k 1 c', 'LSET k 2 d', 'LSET k 3 x'])
+  })
+
+  it('长度变短：只发 LREM，删除在 LSET 之前', () => {
+    const ops = renderListOps(['a', 'b', 'c', 'd'], ['a', 'd'], false)
+    const lines = renderCommands(update('k', { type: 'list' }, ops))
+    // 中间 b、c 被删；a、d 是公共前后缀，不产生 LSET
+    expect(lines).toEqual(['LREM k 1 c', 'LREM k 1 b'])
+    expect(lines.some((l) => l.startsWith('LSET'))).toBe(false)
+  })
+
+  it('长度变长：只发 RPUSH', () => {
+    const ops = renderListOps(['a', 'b'], ['a', 'b', 'c', 'd'], false)
+    const lines = renderCommands(update('k', { type: 'list' }, ops))
+    expect(lines).toEqual(['RPUSH k c', 'RPUSH k d'])
   })
 })

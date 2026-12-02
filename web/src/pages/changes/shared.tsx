@@ -41,7 +41,7 @@ export function textLabelOf(type?: DatasourceType) {
 export function sqlInputHint(type?: DatasourceType) {
   switch (type) {
     case 'redis':
-      return '一行一条命令（SET / HSET / DEL 等），不支持只读命令与 FLUSHALL / CONFIG。全部命令属于同一张工单，按书写顺序逐条执行。'
+      return '这是「高级」方式：一行一条命令（SET / HSET / DEL 等），不支持只读命令与 FLUSHALL / CONFIG。全部命令属于同一张工单，按书写顺序逐条执行。不想手写命令请切回「值编辑」。'
     case 'mongodb':
       return '写一条 mongosh 风格的命令：db.<集合>.insertOne / updateOne / updateMany / deleteOne / deleteMany / drop。'
     case 'mysql':

@@ -197,3 +197,76 @@ function renderCreate(c: Extract<RedisChange, { mode: 'create' }>): string[] {
 export function tooManyCommands(lines: string[]): boolean {
   return lines.length > MAX_COMMANDS
 }
+
+/**
+ * list 的「原始列表 → 当前列表」→ 命令。
+ *
+ * 为什么单独抽成纯函数：LSET 的下标指的是**命令执行完之后**的位置，而 LREM 会让
+ * 后面的元素前移。若按「用户操作顺序」累积带下标的命令，多步编辑后下标必然偏移。
+ * 所以每次都从原始列表重算一次净变更，并把顺序固定成「先删 → 再改 → 后追加」：
+ *   - 删除从尾部往前，删尾部不影响前面元素的下标；
+ *   - LSET 放在删除之后，此时列表长度已与最终一致，下标就是最终下标；
+ *   - RPUSH 最后做，不影响任何已有下标。
+ *
+ * truncated 为真（原始列表超过 1000 项被截断）时，尾部还有看不见的元素：
+ * 这时不允许按下标改值（会改到看不见的元素），只允许删除看得见的元素与追加。
+ */
+export function renderListOps(original: string[], current: string[], truncated: boolean): RedisEdit[] {
+  const edits: RedisEdit[] = []
+
+  if (truncated) {
+    // 只认追加与删除：按值删，不按下标
+    for (const v of current.slice(original.length)) {
+      if (v.trim()) edits.push({ kind: 'listAppend', value: v, side: 'R' })
+    }
+    const visible = current.slice(0, original.length)
+    for (const v of original) {
+      if (v !== '' && !visible.includes(v)) edits.push({ kind: 'listRemove', value: v })
+    }
+    return edits
+  }
+
+  if (original.length === current.length) {
+    // 长度不变：逐位比较，改了哪几行就 LSET 哪几行
+    current.forEach((v, i) => {
+      if (v !== original[i]) edits.push({ kind: 'listSet', index: i, value: v })
+    })
+    return edits
+  }
+
+  // 长度变了：对齐公共前缀 / 后缀，中间那段就是「删掉的 + 新增的」。
+  //
+  // tail 的上界必须同时减去 head 之后剩下的长度，否则前后缀会重叠：
+  // ['a','b','c','d'] → ['a','c','d','x'] 里 head=1（a 对齐），若不设这个上界，
+  // tail 会把 d 也算成公共后缀，中间那段看成「b替换成c」，于是发出 LSET k 1 c
+  // ——那会把 c 写到下标 1（b 的位置），而用户其实删了 b、在尾部加了 x。
+  let head = 0
+  while (head < original.length && head < current.length && original[head] === current[head]) head++
+  let tail = 0
+  while (
+    tail < original.length - head &&
+    tail < current.length - head &&
+    original[original.length - 1 - tail] === current[current.length - 1 - tail]
+  ) {
+    tail++
+  }
+  const removed = original.slice(head, original.length - tail)
+  const added = current.slice(head, current.length - tail)
+
+  // 先删（尾部往前，不扰动前面的下标）
+  for (let i = removed.length - 1; i >= 0; i--) {
+    if (removed[i] !== '') edits.push({ kind: 'listRemove', value: removed[i] })
+  }
+  // 中段的新值一律追加。
+  //
+  // 为什么不去猜「这一项应该是 LSET 到哪个下标」：长度变化时中段是「删了 N 个又加了 M 个」，
+  // 谁替换谁没有唯一解，猜错就是静默改错元素——而 LSET 越界还会让整条命令报错、
+  // 前面的 LREM 已经生效，得靠回滚收拾。追加是幂等的、不会改错，代价只是
+  // 语义上从「原地替换」变成「删掉旧的、末尾补新的」，对 list 这种有序容器是可接受的。
+  //
+  // 想原地改值就别增删行（长度不变的分支走 LSET，精确到下标）。
+  for (const v of added) {
+    if (v.trim()) edits.push({ kind: 'listAppend', value: v, side: 'R' })
+  }
+  return edits
+}
