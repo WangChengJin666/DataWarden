@@ -334,6 +334,56 @@ func TestGrantRequest_SelfApproveStillRejected(t *testing.T) {
 	}
 }
 
+// doCreateWithRole 与 doCreate 相同，但可指定当前登录人的角色。
+func doCreateWithRole(t *testing.T, h *GrantRequestHandler, role model.Role, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(7))
+		c.Set(ctxUsername, "someone")
+		c.Set(ctxRole, string(role))
+		c.Next()
+	})
+	r.POST("/grant/requests", h.Create)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/grant/requests", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	return w
+}
+
+// 管理角色不能提交授权申请。
+//
+// 他们本来就免授权（内置策略 ds:*:*:*），提交出来的单子又因为自审拦截
+// 永远批不掉：会一直占着待审批队列，并让该数据源在申请页上对他们
+// 一直显示「已申请」。这条用例锁住「提交时直接拒绝」，而不是把死单留在库里。
+func TestCreateGrantRequest_PrivilegedRolesRejected(t *testing.T) {
+	for _, role := range []model.Role{model.RoleDBA, model.RoleSuperAdmin} {
+		t.Run(string(role), func(t *testing.T) {
+			store := &captureRequests{}
+			h := &GrantRequestHandler{
+				Requests: store,
+				Datasrc: &applyableStub{items: []model.Datasource{{
+					ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+					ApplyEnabled: true, MaxApplyDays: 7,
+				}}},
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"datasource_id": 1, "days": 3, "reason": "看看数据",
+			})
+			w := doCreateWithRole(t, h, role, raw)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
+			}
+			if len(store.got) != 0 {
+				t.Fatalf("不应落库任何申请单，实际 %d 条", len(store.got))
+			}
+		})
+	}
+}
+
 // doCreate 直接对 Create handler 发请求（注入身份，绕开 JWT）。
 func doCreate(t *testing.T, h *GrantRequestHandler, body []byte) *httptest.ResponseRecorder {
 	t.Helper()

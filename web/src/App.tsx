@@ -78,7 +78,17 @@ export default function App() {
             </RequireDBA>
           }
         />
-        <Route path="review" element={<ReviewPage />} />
+        {/* 授权审批：与数据源管理、授权管理同在「安全管控」下，
+            守卫保持一致。页面内本来也会对非 DBA 显示提示，
+            但菜单已经只剩 DBA 可见，多一道守卫省掉一次无效请求。 */}
+        <Route
+          path="review"
+          element={
+            <RequireDBA>
+              <ReviewPage />
+            </RequireDBA>
+          }
+        />
         <Route
           path="grants"
           element={

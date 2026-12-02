@@ -40,6 +40,7 @@ const groupOfPath: Record<string, string> = {
   '/changes/review': 'group:changes',
   '/datasources': 'group:security',
   '/grants': 'group:security',
+  '/review': 'group:security',
   '/users': 'group:system',
   '/groups': 'group:system',
 }
@@ -59,7 +60,7 @@ export default function AppLayout() {
     // 菜单固定为「一级分类 + 二级页面」两层。分类按使用场景划分，不再按角色堆平铺项：
     //   日常查询    —— 所有角色都有（数据查询 / 申请授权）
     //   数据变更    —— 所有角色都能进（提工单），审批入口对 DBA 才显示
-    //   安全管控    —— 数据源 + 授权，仅 DBA / 超管
+    //   安全管控    —— 数据源 + 授权管理 + 授权审批，仅 DBA / 超管
     //   系统管理    —— 用户 + 组，仅超管（dba 拿不到，避免自我提权）
     //
     // 显式声明为 MenuProps['items']：让「带 children 的子菜单」与
@@ -112,10 +113,20 @@ export default function AppLayout() {
             icon: <DatabaseOutlined />,
             label: <Link to="/datasources">数据源管理</Link>,
           },
+          // 授权管理是「已生效授权」的查看与回收；授权申请的审批在
+          // 「安全管控 → 授权审批」（/review），两者不是同一个页面。
           {
             key: '/grants',
             icon: <SafetyCertificateOutlined />,
             label: <Link to="/grants">授权管理</Link>,
+          },
+          // 授权审批入口曾经漏在这里：/review 页面本身一直存在、后端接口
+          // 也一直可用，但侧边栏没有任何链接指向它——DBA 提交完申请后
+          // 在界面上找不到审批的地方，表现就是「看不到待审批的数据」。
+          {
+            key: '/review',
+            icon: <AuditOutlined />,
+            label: <Link to="/review">授权审批</Link>,
           },
         ],
       })

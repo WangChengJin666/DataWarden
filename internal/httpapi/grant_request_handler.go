@@ -128,7 +128,20 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 		return
 	}
 
-	uid, _, _ := currentUser(c)
+	uid, _, role := currentUser(c)
+
+	// 管理角色本来就免授权、全量可查（内置策略 ds:*:*:*），提交申请没有意义；
+	// 更麻烦的是这种单子**永远批不掉**：审批侧有自审拦截（见 Approve），
+	// 于是它会一直挂在待审批队列里，自己撤才是唯一出路；
+	// 同时它还会通过 AppliedDatasourceIDs 把该数据源标成「已申请」，
+	// 让这个数据源在申请页上对本人一直不可点。
+	// 在这里直接拒掉，比留一条死单更干净。
+	if model.Role(role).IsPrivileged() {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "当前角色已拥有全部数据源的查询权限，无需提交授权申请",
+		})
+		return
+	}
 
 	// 已持有待审批申请或生效授权就拒绝重复提交。
 	//
