@@ -32,6 +32,7 @@ import {
   deleteDatasource,
   getCurrentUser,
   getDatasource,
+  isPrivilegedRole,
   listDatasources,
   testDatasourceConnection,
   updateDatasource,
@@ -255,7 +256,7 @@ export default function DatasourcePage() {
   const showDatabaseField = currentType !== 'redis'
   const advancedFields = currentType ? advancedOptions[currentType] : []
 
-  const isDBA = ['dba', 'superadmin'].includes(getCurrentUser()?.role ?? '')
+  const isDBA = isPrivilegedRole(getCurrentUser()?.role)
 
   const load = async () => {
     setLoading(true)

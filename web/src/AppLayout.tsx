@@ -17,7 +17,7 @@ import {
   UsergroupAddOutlined,
 } from '@ant-design/icons'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { clearSession, getCurrentUser } from '@/api/client'
+import { clearSession, getCurrentUser, isPrivilegedRole } from '@/api/client'
 import PasswordChangeModal from '@/components/PasswordChangeModal'
 
 const { Header, Sider, Content } = Layout
@@ -49,7 +49,7 @@ export default function AppLayout() {
   const nav = useNavigate()
   const loc = useLocation()
   const user = getCurrentUser()
-  const isDBA = ['dba', 'superadmin'].includes(user?.role ?? '')
+  const isDBA = isPrivilegedRole(user?.role)
   // 账号管理单独一档权限：dba 不能管账号，否则能把自己提成 superadmin
   const isSuperAdmin = user?.role === 'superadmin'
   // 改密码弹窗的开关。放在顶栏而不是菜单里：这不是一个「页面」，

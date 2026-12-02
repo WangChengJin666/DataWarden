@@ -112,6 +112,25 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 		return
 	}
 
+	// 身份检查放在最前面，早于所有参数校验：管理角色传一个非法 days
+	// 不该先收到 400，那会让人以为「改改天数就能提交」。
+	//
+	// 状态码用 409 而不是 403，理由是前端全局拦截器：
+	// web/src/api/client.ts 对**任何 403** 都 clearSession() + 跳登录页，
+	// 因为那个分支的本意是「你的角色在别处被改了，本地缓存的身份过期了」。
+	// 而这里的语义恰恰相反——不是「你没有权限」，而是「你的身份不需要这个操作」。
+	// 用 403 的后果是：token 陈旧（例如管理员刚被降级，JWT 里还是 dba）
+	// 的用户点提交 → 被踢下线 → 重新登录拿到新身份 → 再点还是 403 → 再被踢，
+	// 在「登录死循环」里出不来，而他真实的问题（已经不是管理员了）完全看不出来。
+	// 409 与工单侧的「业务拒绝」同口径：请求本身合法，只是当前状态不允许。
+	uid, _, role := currentUser(c)
+	if model.Role(role).IsPrivileged() {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "当前角色已拥有全部数据源的查询权限，无需提交授权申请",
+		})
+		return
+	}
+
 	ds, err := h.Datasrc.Get(c.Request.Context(), req.DatasourceID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
@@ -124,21 +143,6 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 	if req.Days <= 0 || req.Days > ds.MaxApplyDays {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "days must be between 1 and " + itoaInt(ds.MaxApplyDays),
-		})
-		return
-	}
-
-	uid, _, role := currentUser(c)
-
-	// 管理角色本来就免授权、全量可查（内置策略 ds:*:*:*），提交申请没有意义；
-	// 更麻烦的是这种单子**永远批不掉**：审批侧有自审拦截（见 Approve），
-	// 于是它会一直挂在待审批队列里，自己撤才是唯一出路；
-	// 同时它还会通过 AppliedDatasourceIDs 把该数据源标成「已申请」，
-	// 让这个数据源在申请页上对本人一直不可点。
-	// 在这里直接拒掉，比留一条死单更干净。
-	if model.Role(role).IsPrivileged() {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": "当前角色已拥有全部数据源的查询权限，无需提交授权申请",
 		})
 		return
 	}
@@ -194,7 +198,7 @@ func (h *GrantRequestHandler) ListMine(c *gin.Context) {
 // ListPending 供 DBA 查看待审批列表。支持 status 查询参数。
 func (h *GrantRequestHandler) ListPending(c *gin.Context) {
 	_, _, role := currentUser(c)
-	if role != string(model.RoleDBA) && role != string(model.RoleSuperAdmin) {
+	if !model.Role(role).IsPrivileged() {
 		c.JSON(http.StatusForbidden, gin.H{"error": "only dba can review grant requests"})
 		return
 	}
@@ -218,7 +222,7 @@ type reviewReq struct {
 // Approve 审批通过。不能审批自己的申请。
 func (h *GrantRequestHandler) Approve(c *gin.Context) {
 	uid, username, role := currentUser(c)
-	if role != string(model.RoleDBA) && role != string(model.RoleSuperAdmin) {
+	if !model.Role(role).IsPrivileged() {
 		c.JSON(http.StatusForbidden, gin.H{"error": "only dba can review grant requests"})
 		return
 	}
@@ -269,7 +273,7 @@ func (h *GrantRequestHandler) Approve(c *gin.Context) {
 // Reject 驳回申请。
 func (h *GrantRequestHandler) Reject(c *gin.Context) {
 	uid, username, role := currentUser(c)
-	if role != string(model.RoleDBA) && role != string(model.RoleSuperAdmin) {
+	if !model.Role(role).IsPrivileged() {
 		c.JSON(http.StatusForbidden, gin.H{"error": "only dba can review grant requests"})
 		return
 	}

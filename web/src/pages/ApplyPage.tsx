@@ -21,6 +21,7 @@ import {
   cancelRequest,
   createGrantRequest,
   getCurrentUser,
+  isPrivilegedRole,
   listApplyable,
   listMyRequests,
 } from '@/api/client'
@@ -52,7 +53,7 @@ export default function ApplyPage() {
   // App.tsx 的 RequireDeveloper 与菜单已经在前面挡过，这里兜底是为了
   // 「改浏览器 localStorage 里的角色」或将来有人复用这个组件时不至于
   // 打出一串注定失败的请求。
-  const isPrivileged = ['dba', 'superadmin'].includes(getCurrentUser()?.role ?? '')
+  const isPrivileged = isPrivilegedRole(getCurrentUser()?.role)
 
   const load = async () => {
     setLoading(true)

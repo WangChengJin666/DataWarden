@@ -51,6 +51,30 @@ export function getCurrentUser(): { username: string; role: string } | null {
   }
 }
 
+/**
+ * role 是否属于管理角色（dba / superadmin），对应后端 model.Role.IsPrivileged()。
+ *
+ * 抽出来是因为原来这个判断散落在 9 处（App.tsx、AppLayout、ApplyPage、
+ * QueryPage、ReviewPage、GrantsPage、DatasourcePage、changes/useTickets），
+ * 每处都手写 `['dba', 'superadmin'].includes(...)`。
+ * 加新角色（比如审计员）时漏改任意一处，表现就是「菜单看得见 / 路由进不去 /
+ * 页面又显示可用」这种三角矛盾，排查成本很高。后端早就用一个 IsPrivileged()
+ * 收敛了，前端一直散着——本次改动正好新增了两处，一并收掉。
+ *
+ * 清单不单独导出：目前所有调用方都只关心「是不是管理角色」，
+ * 直接比较数组的写法往往意味着「我只要 dba、不要 superadmin」，
+ * 那种需求应当显式写出来，而不是借这个常量走捷径。
+ *
+ * 空串与未知角色一律返回 false（与后端一致）：调用方必须把 false 走成
+ * 「低权限」分支，不要反着用成「非管理角色就拒绝」——那会让角色缺失的
+ * 用户被锁在任何页面之外（RequireDeveloper 的返工就是这么来的）。
+ */
+const PRIVILEGED_ROLES = ['dba', 'superadmin'] as const
+
+export function isPrivilegedRole(role: string | null | undefined): boolean {
+  return PRIVILEGED_ROLES.some((r) => r === role)
+}
+
 const http = axios.create({
   baseURL: '/api/v1',
   timeout: 60000,

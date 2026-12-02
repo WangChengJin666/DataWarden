@@ -5,6 +5,7 @@ import {
   cancelChangeTicket,
   executeChangeTicket,
   getCurrentUser,
+  isPrivilegedRole,
   listChangeTickets,
   listMyChangeTickets,
   recoverChangeItem,
@@ -28,7 +29,7 @@ import { isNoResponse, noResponseWarning, recoveredMessage, showRunResult } from
 export function useTickets(opts: { withAll?: boolean } = {}) {
   const { withAll = false } = opts
   const me = getCurrentUser()
-  const isDBA = ['dba', 'superadmin'].includes(me?.role ?? '')
+  const isDBA = isPrivilegedRole(me?.role)
 
   const [mine, setMine] = useState<ChangeTicket[]>([])
   const [all, setAll] = useState<ChangeTicket[]>([])

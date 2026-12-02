@@ -46,7 +46,7 @@ func AuthMiddleware(issuer *auth.TokenIssuer) gin.HandlerFunc {
 func requireDBAMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		_, _, role := currentUser(c)
-		if role != string(model.RoleDBA) && role != string(model.RoleSuperAdmin) {
+		if !model.Role(role).IsPrivileged() {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 				"error": "forbidden: only dba can manage datasources",
 			})

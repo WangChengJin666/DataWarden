@@ -15,6 +15,7 @@ import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
 import {
   getCurrentUser,
+  isPrivilegedRole,
   listActiveGrants,
   revokeGrant,
   setGrantExport,
@@ -41,7 +42,7 @@ export default function GrantsPage() {
   // 正在切换导出开关的授权 id，用于禁用单个开关，避免连点产生竞态
   const [toggling, setToggling] = useState<number | null>(null)
 
-  const isDBA = ['dba', 'superadmin'].includes(getCurrentUser()?.role ?? '')
+  const isDBA = isPrivilegedRole(getCurrentUser()?.role)
 
   const load = async () => {
     setLoading(true)

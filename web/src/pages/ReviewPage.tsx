@@ -16,6 +16,7 @@ import dayjs from 'dayjs'
 import {
   approveRequest,
   getCurrentUser,
+  isPrivilegedRole,
   listRequests,
   rejectRequest,
 } from '@/api/client'
@@ -40,7 +41,7 @@ export default function ReviewPage() {
   const [submitting, setSubmitting] = useState(false)
 
   const me = getCurrentUser()
-  const isDBA = ['dba', 'superadmin'].includes(me?.role ?? '')
+  const isDBA = isPrivilegedRole(me?.role)
 
   const load = async () => {
     setLoading(true)

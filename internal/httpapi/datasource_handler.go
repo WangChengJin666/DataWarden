@@ -157,7 +157,7 @@ func validateDatasource(ds *model.Datasource) string {
 // requireDBA 校验当前用户是否为 DBA 及以上。返回 false 时已写入响应。
 func requireDBA(c *gin.Context) (int64, string, bool) {
 	uid, username, role := currentUser(c)
-	if role != string(model.RoleDBA) && role != string(model.RoleSuperAdmin) {
+	if !model.Role(role).IsPrivileged() {
 		c.JSON(http.StatusForbidden, gin.H{"error": "only dba can manage datasources"})
 		return 0, "", false
 	}

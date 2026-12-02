@@ -80,16 +80,19 @@ docs/superpowers/         # plans / specs，内部设计资料
 | 一级菜单 | 二级页面 | 路由 |
 |---|---|---|
 | 日常查询 | 数据查询 / 申请授权（仅开发者） | `/query`、`/apply` |
-| 数据变更 | 提交工单 / 我的工单 / 工单审批（仅 DBA） | `/changes/new`、`/changes/mine`、`/changes/review` |
-| 安全管控（仅 DBA） | 数据源管理 / 授权审批 / 授权管理 | `/datasources`、`/review`、`/grants` |
+| 数据变更 | 工单审批（仅 DBA，置顶）/ 提交工单 / 我的工单 | `/changes/review`、`/changes/new`、`/changes/mine` |
+| 安全管控（仅 DBA） | 授权审批 / 授权管理 / 数据源管理 | `/review`、`/grants`、`/datasources` |
 | 系统管理（仅超管） | 用户管理 / 组管理 | `/users`、`/groups` |
 
 - `AppLayout.tsx` 的 `groupOfPath` 决定「进入某页面时自动展开哪个一级分类」，加页面必须补一条。
 - 一级节点的 key 带 `group:` 前缀，与页面路径区分开。
 - 旧地址 `/changes` 重定向到 `/changes/mine`，不要复用作别的页面。
-- **`/apply`（申请授权）只对开发者开放**：dba / superadmin 对本就免授权，
+- **`/apply`（申请授权）只对开发者开放**：dba / superadmin 本就免授权，
   菜单不渲染该入口，路由用 `RequireDeveloper` 把直接输地址的管理角色送回 `/query`，
-  后端 `GrantRequestHandler.Create` 也会对 `Role.IsPrivileged()` 返回 403。
+  后端 `GrantRequestHandler.Create` 也会对 `Role.IsPrivileged()` 返回 **409**。
+  **这里必须是 409 而不是 403**：`web/src/api/client.ts` 对任何 403 都
+  `clearSession()` + 跳登录页，用 403 会把 token 陈旧的管理员踢进
+  「登录 → 403 → 再登录」的循环。业务性拒绝统一用 409，与工单侧同口径。
 - 工单相关的三个页面共用 `changes/useTickets.ts` 与 `changes/ActionModals.tsx`，
   新增工单类页面时优先复用，不要复制列表 / 弹窗逻辑。
 

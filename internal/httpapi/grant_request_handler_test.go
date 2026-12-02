@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -356,9 +357,20 @@ func doCreateWithRole(t *testing.T, h *GrantRequestHandler, role model.Role, bod
 
 // 管理角色不能提交授权申请。
 //
-// 他们本来就免授权（内置策略 ds:*:*:*），提交出来的单子又因为自审拦截
-// 永远批不掉：会一直占着待审批队列，并让该数据源在申请页上对他们
-// 一直显示「已申请」。这条用例锁住「提交时直接拒绝」，而不是把死单留在库里。
+// 他们本来就免授权（内置策略 ds:*:*:*），提交出来的单子又批不掉
+// （审批侧的自审拦截，见 TestGrantRequest_SelfApproveStillRejected）：
+// 会一直占着待审批队列，并让该数据源在申请页上对他们一直显示「已申请」。
+//
+// 断言三件事，缺一不可：
+//   - 状态码是 409 而**不是 403**：前端 web/src/api/client.ts 对任何 403
+//     都 clearSession() + 跳登录，用 403 会把 token 陈旧的管理员踢进
+//     「登录 → 403 → 再登录」的循环。这条断言就是锁住那个取舍。
+//   - 错误文案点名「无需提交授权申请」，排除「因数据源未开放」等其它拒绝分支。
+//   - 没有落库。
+//
+// 用例的 days=3 / ApplyEnabled=true 都合法，因此 409 只可能来自身份检查；
+// 配合下面「数据源不存在 + dba 仍回 409」的子用例，把「身份检查在参数校验之前」
+// 这个顺序也锁住。
 func TestCreateGrantRequest_PrivilegedRolesRejected(t *testing.T) {
 	for _, role := range []model.Role{model.RoleDBA, model.RoleSuperAdmin} {
 		t.Run(string(role), func(t *testing.T) {
@@ -374,14 +386,36 @@ func TestCreateGrantRequest_PrivilegedRolesRejected(t *testing.T) {
 				"datasource_id": 1, "days": 3, "reason": "看看数据",
 			})
 			w := doCreateWithRole(t, h, role, raw)
-			if w.Code != http.StatusForbidden {
-				t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
+			if w.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409（403 会被前端拦截器当成会话失效把人踢下线），body=%s",
+					w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "无需提交授权申请") {
+				t.Fatalf("响应应说明原因，实际 body=%s", w.Body.String())
 			}
 			if len(store.got) != 0 {
 				t.Fatalf("不应落库任何申请单，实际 %d 条", len(store.got))
 			}
 		})
 	}
+
+	// 身份检查必须早于「数据源是否存在」：否则一个已被删除的数据源
+	// 会让管理角色收到 404，那种响应会把排查方向引向数据源本身。
+	t.Run("身份检查早于数据源校验", func(t *testing.T) {
+		h := &GrantRequestHandler{
+			Requests: &captureRequests{},
+			// 空列表 ⇒ stubsGet 返回 not found
+			Datasrc: &applyableStub{},
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"datasource_id": 999, "days": 3, "reason": "x",
+		})
+		w := doCreateWithRole(t, h, model.RoleDBA, raw)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409（身份检查应早于数据源校验），body=%s",
+				w.Code, w.Body.String())
+		}
+	})
 }
 
 // doCreate 直接对 Create handler 发请求（注入身份，绕开 JWT）。

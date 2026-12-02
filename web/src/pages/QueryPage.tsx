@@ -38,6 +38,7 @@ import {
   exportQuery,
   getCurrentUser,
   getSchema,
+  isPrivilegedRole,
   listDatabases,
   listDatabasesWithMeta,
   listMyDatasources,
@@ -402,11 +403,8 @@ function renderRedisValue(kv: RedisKeyValue, onOpen: (kv: RedisKeyValue) => void
   return <Text style={{ fontSize: 13 }}>{kv.value ?? ''}</Text>
 }
 
-/** 管理角色不需要授权即可查询全部数据源（与后端 model.Role.IsPrivileged 对应）。 */
-const PRIVILEGED_ROLES = ['dba', 'superadmin']
-
-const isPrivileged = () =>
-  PRIVILEGED_ROLES.includes(getCurrentUser()?.role ?? '')
+/** 管理角色不需要授权即可查询全部数据源（判据见 api/client 的 isPrivilegedRole）。 */
+const isPrivileged = () => isPrivilegedRole(getCurrentUser()?.role)
 
 /**
  * 写入剪贴板。navigator.clipboard 只在安全上下文（https / localhost）可用，

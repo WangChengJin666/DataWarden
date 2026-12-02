@@ -11,10 +11,16 @@ import ReviewPage from './pages/ReviewPage'
 import GrantsPage from './pages/GrantsPage'
 import GroupsPage from './pages/GroupsPage'
 import UsersPage from './pages/UsersPage'
-import { getCurrentUser, getToken } from './api/client'
+import { getCurrentUser, getToken, isPrivilegedRole } from './api/client'
 
+// RequireAuth 同时要求 token 与本地身份都在。
+//
+// 只判 token 是不够的：所有守卫与菜单都靠 `getCurrentUser()` 的 role 决定
+// 显示什么，而它来自 localStorage。若 dw_user 丢了（换设备、手工清缓存、
+// 隐私模式策略差异）而 token 还在，role 会坍缩成空串——菜单只剩「日常查询」，
+// 所有管理入口消失，看起来像「权限被收回了」。这对齐登录页比放行更诚实。
 function RequireAuth({ children }: { children: React.ReactNode }) {
-  if (!getToken()) {
+  if (!getToken() || !getCurrentUser()) {
     return <Navigate to="/login" replace />
   }
   return <>{children}</>
@@ -23,10 +29,21 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 // RequireDBA 拦住开发者直接输入 /datasources 这类地址。
 // 菜单里已经隐藏了入口，这里是第二道：后端接口同样只对 DBA 开放，
 // 前端拦不拦都不影响安全，但能让用户看到一句明确的话而不是一片报错。
-function RequireDBA({ children }: { children: React.ReactNode }) {
+//
+// redirectTo 默认 '/apply'（历史行为：开发者撞上数据源管理页时，
+// 把他引导去「申请授权」是合理的下一步）。但审批类页面不适用——
+// 用户想看的是待审批列表，把他送到「给自己申请」的页面纯属误导，
+// 那里显式传 '/query'。
+function RequireDBA({
+  children,
+  redirectTo = '/apply',
+}: {
+  children: React.ReactNode
+  redirectTo?: string
+}) {
   const role = getCurrentUser()?.role ?? ''
-  if (!['dba', 'superadmin'].includes(role)) {
-    return <Navigate to="/apply" replace />
+  if (!isPrivilegedRole(role)) {
+    return <Navigate to={redirectTo} replace />
   }
   return <>{children}</>
 }
@@ -34,12 +51,17 @@ function RequireDBA({ children }: { children: React.ReactNode }) {
 // RequireDeveloper 拦住 dba / superadmin 进入 /apply。
 //
 // 管理角色对所有数据源本来就免授权（后端内置策略 ds:*:*:*），申请授权
-// 对他们没有任何意义：可申请列表点进去也提交不了（Create 会 403）。
+// 对他们没有任何意义：可申请列表点进去也提交不了（Create 会 409）。
 // 菜单里已经把这一项隐藏，这里是第二道——直接输地址或点老书签
 // 会被送回数据查询，而不是看到一个自己没法用的页面。
+//
+// 写成**白名单**（只认 'developer'）而不是「排除 dba/superadmin」的黑名单：
+// 黑名单在 role 为空串或未知值时会放行，而这正是 RequireAuth 之外
+// 最可能出现的脏状态。RequireDBA / RequireSuperAdmin 都是白名单，
+// 这里保持一致，四个守卫的失败方向才一致（一律拦，不一律放）。
 function RequireDeveloper({ children }: { children: React.ReactNode }) {
   const role = getCurrentUser()?.role ?? ''
-  if (['dba', 'superadmin'].includes(role)) {
+  if (role !== 'developer') {
     return <Navigate to="/query" replace />
   }
   return <>{children}</>
@@ -84,10 +106,13 @@ export default function App() {
         <Route path="changes" element={<Navigate to="/changes/mine" replace />} />
         <Route path="changes/new" element={<ChangesNewPage />} />
         <Route path="changes/mine" element={<ChangesPage />} />
+        {/* 两个审批页都用 redirectTo="/query"：非 DBA 想看的是待办列表，
+            送到「给自己申请授权」的页面是误导（/apply 入口也不再对 DBA 外的
+            任何人意味着「审批」）。数据源 / 授权管理保持默认的 /apply。 */}
         <Route
           path="changes/review"
           element={
-            <RequireDBA>
+            <RequireDBA redirectTo="/query">
               <ChangeReviewPage />
             </RequireDBA>
           }
@@ -106,7 +131,7 @@ export default function App() {
         <Route
           path="review"
           element={
-            <RequireDBA>
+            <RequireDBA redirectTo="/query">
               <ReviewPage />
             </RequireDBA>
           }
