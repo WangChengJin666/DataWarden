@@ -62,6 +62,11 @@ const (
 	MongoDeleteMany MongoWriteOp = "deleteMany"
 	MongoDrop       MongoWriteOp = "drop"
 	MongoDropColl   MongoWriteOp = "dropCollection"
+	// MongoCreateColl 是 `db.createCollection("名称")`，只出现在**平台生成的回滚语句**里
+	// （drop 的回滚第一步就是重建被删的集合）。与 replaceOne 同理：生成侧产出什么，
+	// 解析白名单里就必须有什么，否则「drop 能提交、点回滚一定失败」——
+	// 而且失败在第 1 条上，后面逐条 insertOne 也不会执行（整体失败，数据不会删一半）。
+	MongoCreateColl MongoWriteOp = "createCollection"
 )
 
 // MongoChange 是一条解析后的变更操作。
@@ -95,6 +100,7 @@ var mongoChangeOps = map[string]MongoWriteOp{
 	"deletemany":     MongoDeleteMany,
 	"drop":           MongoDrop,
 	"dropcollection": MongoDropColl,
+	"createcollection": MongoCreateColl,
 }
 
 // ParseMongoChange 解析并校验一条 MongoDB 变更命令。
@@ -120,6 +126,13 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 			ErrMongoUnsupported, len(stmts))
 	}
 
+	// createCollection 是**库级**命令（db 后面直接跟方法名），不是 db.<集合>.<操作>，
+	// 正则匹配不到它。它只在 drop 的回滚清单里出现，必须先于下面的正则分支处理，
+	// 否则回滚脚本第 1 条就报「期望 db.<集合>.<操作>(...)」，drop 的工单永远回滚不了。
+	if ch, ok, err := parseCreateCollection(input); ok || err != nil {
+		return ch, err
+	}
+
 	m := mongoShellRe.FindStringSubmatch(input)
 	if m == nil {
 		return nil, fmt.Errorf("%w: 期望 db.<集合>.<操作>(...)，例如 db.users.updateOne({\"_id\": ObjectId(\"...\")}, {\"$set\":{\"a\":1}})", ErrMongoUnsupported)
@@ -132,6 +145,11 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 	op, ok := mongoChangeOps[opName]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s（只支持 insertOne / insertMany / updateOne / updateMany / replaceOne / deleteOne / deleteMany / drop）", ErrMongoUnsupported, m[3])
+	}
+	if op == MongoCreateColl {
+		// createCollection 是库级命令，只有 db.createCollection("x") 一种写法；
+		// db.<集合>.createCollection(...) 的语义是「在哪建什么」说不清，直接拒绝。
+		return nil, fmt.Errorf("%w: createCollection 请写成 db.createCollection(\"集合名\")", ErrMongoUnsupported)
 	}
 
 	// 集合名的拆分：只有**不带引号**的 db.shop.users 形态才把前缀当库。
@@ -217,6 +235,69 @@ func ParseMongoChange(raw string) (*MongoChange, error) {
 		}
 	}
 	return ch, nil
+}
+
+// parseCreateCollection 解析 `db.createCollection("名称")`。
+//
+// 这是**库级**命令：db 后面直接是方法名，没有 `.<集合>.`，mongoShellRe 匹配不到。
+// 它由平台在 drop 的回滚清单里生成（第一步重建集合），用户也可以手写。
+// 返回 ok=false 表示「不是这个形态」，交回给常规解析路径报错。
+//
+// 只认「单个字符串参数」：带 options 的 createCollection(名称, {capped:true, size:…})
+// 需要重建的集合参数（分片、collation、校验规则）平台不采，猜错不如拒绝——
+// 回滚清单里平台只会生成裸名称形态。
+func parseCreateCollection(input string) (ch *MongoChange, ok bool, err error) {
+	const head = "createCollection"
+	rest := input
+	dbName := ""
+
+	// 允许 db.createCollection(...)：库由工单目标库决定（回滚与变更在同一个库执行）
+	if !strings.HasPrefix(rest, head) {
+		const withDB = "db."
+		if !strings.HasPrefix(rest, withDB) {
+			return nil, false, nil
+		}
+		rest = rest[len(withDB):]
+		if !strings.HasPrefix(rest, head) {
+			return nil, false, nil
+		}
+	}
+	rest = rest[len(head):]
+	// 与其它命令同一个边界判断：createCollectionX( 不是它
+	if rest != "" && (isJSIdentChar(rest[0])) {
+		return nil, false, nil
+	}
+	rest = strings.TrimLeft(rest, " \t\r\n")
+	if !strings.HasPrefix(rest, "(") {
+		return nil, false, nil
+	}
+	close := matchBracketParen(rest[1:])
+	if close < 0 {
+		return nil, true, fmt.Errorf("%s( 的括号未闭合", head)
+	}
+	inner := strings.TrimSpace(rest[1 : close+1])
+	// 带 options 的写法要重建 capped / validator / collation 等参数，平台不采，
+	// 与其猜一个默认值不如拒绝——回滚清单里只生成裸名称。
+	if strings.ContainsAny(inner, "{}") || len(splitTopLevelArgs(inner)) > 1 {
+		return nil, true, fmt.Errorf("createCollection 只支持单个集合名参数，带 options 的写法不支持")
+	}
+	name := strings.TrimSpace(inner)
+	// 必须带引号：裸名（createCollection(orders)）在 mongosh 里是「引用变量 orders」，
+	// 那个变量是什么值平台无从得知，照着字面拼出集合名就是猜。
+	quoted := len(name) >= 2 && (name[0] == '"' || name[0] == '\'') && name[len(name)-1] == name[0]
+	if !quoted {
+		return nil, true, fmt.Errorf("createCollection 的参数必须是集合名字符串，例如 db.createCollection(\"orders\")")
+	}
+	name = name[1 : len(name)-1]
+	if name == "" || strings.ContainsAny(name, "\"'") {
+		return nil, true, fmt.Errorf("createCollection 的参数必须是集合名字符串，例如 db.createCollection(\"orders\")")
+	}
+	collName := name
+	// 集合名里可以带库前缀（db.createCollection("shop.orders")），按点拆一次
+	if dbName, collName, err = SplitDBCollection(name, ""); err != nil {
+		return nil, true, err
+	}
+	return &MongoChange{Database: dbName, Collection: collName, Op: MongoCreateColl, Raw: input}, true, nil
 }
 
 // callArgs 取括号内的参数原文，按顶层逗号切成几段。
@@ -674,6 +755,14 @@ func ExecMongoChangeOn(ctx context.Context, target *ChangeTarget, ch *MongoChang
 			return 0, fmt.Errorf("mongo drop: %w", err)
 		}
 		// drop 不返文档数，按 0 记（与 SQL 的 DDL 一致）
+		return 0, nil
+	case MongoCreateColl:
+		// drop 的回滚第一步。集合已存在时 createCollection 会报 NamespaceExists，
+		// 但那种情况下回滚整体就是错的状态（目标是「恢复成被删前」），
+		// 直接报错比静默忽略更安全：忽略会让后面的 insertOne 往一个「另一个集合」里塞数据。
+		if err := target.Client.Database(target.Database).CreateCollection(ctx, target.Collection); err != nil {
+			return 0, fmt.Errorf("mongo createCollection: %w", err)
+		}
 		return 0, nil
 	}
 	return 0, fmt.Errorf("%w: %s", ErrMongoUnsupported, ch.Op)

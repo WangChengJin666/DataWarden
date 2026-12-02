@@ -121,6 +121,101 @@ func TestMongoRollbackRoundTrip(t *testing.T) {
 	}
 }
 
+// drop 的回滚清单第 1 条是 db.createCollection("集合")，它是**库级**命令
+// （db 后面直接跟方法名），mongoShellRe 匹配不到。白名单里没有它时，
+// 回滚在**第 1 条**就报「期望 db.<集合>.<操作>(...)」，后面 insertOne / createIndex 都不会执行。
+//
+// 用户报的形态：7 条回滚全部无法执行（drop 一个含 6 个文档的集合）。
+// 与 replaceOne 那次是同一类错：生成侧产出什么，解析白名单就必须认什么。
+func TestMongoDropRollbackRoundTrip(t *testing.T) {
+	docs := []MongoDocSnapshot{
+		{ID: `{"$oid":"66f0c1aa2b1e4c0012a3b4c6"}`, Doc: `{"_id":{"$oid":"66f0c1aa2b1e4c0012a3b4c6"},"order_no":"SO-1","status":"pending"}`},
+		{ID: `{"$oid":"66f0c1aa2b1e4c0012a3b4c7"}`, Doc: `{"_id":{"$oid":"66f0c1aa2b1e4c0012a3b4c7"},"order_no":"SO-2","note":"111"}`},
+		{ID: `9007199254740993`, Doc: `{"_id":9007199254740993,"order_no":"SO-big"}`},
+		{ID: `{"tenant":1,"no":2}`, Doc: `{"_id":{"tenant":1,"no":2},"order_no":"SO-comp"}`},
+		{ID: `{"$oid":"66f0c1aa2b1e4c0012a3b4c5"}`, Doc: `{"_id":{"$oid":"66f0c1aa2b1e4c0012a3b4c5"},"amount":{"$numberDecimal":"99.50"},"created_at":{"$date":"2026-12-02T07:30:00Z"}}`},
+	}
+	drop, err := ParseMongoChange(`db.orders.drop()`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	snap := &MongoChangeSnapshot{
+		Collection: "orders",
+		Existed:    true,
+		Docs:       docs,
+		Indexes:    []string{`{"key":{"status":1},"name":"status_1"}`},
+	}
+	cmds, warn := BuildMongoRollback(drop, snap, nil)
+	if warn != "" {
+		t.Fatalf("warn = %q", warn)
+	}
+	if len(cmds) != len(docs)+2 {
+		t.Fatalf("回滚条数 = %d，want %d：%v", len(cmds), len(docs)+2, cmds)
+	}
+	// 整段脚本必须能被逐条拆开并逐条解析——执行回滚就是这个路径
+	stmts := SplitMongoStatements(strings.Join(cmds, ";\n"))
+	if len(stmts) != len(cmds) {
+		t.Fatalf("拆分后 %d 条，want %d", len(stmts), len(cmds))
+	}
+	first, err := ParseMongoChange(stmts[0])
+	if err != nil {
+		t.Fatalf("第 1 条（createCollection）无法解析：%v\n语句：%s", err, stmts[0])
+	}
+	if first.Op != MongoCreateColl || first.Collection != "orders" {
+		t.Fatalf("第 1 条 = %s.%s，want orders.createCollection", first.Collection, first.Op)
+	}
+	for i := 1; i < len(stmts)-1; i++ {
+		ch, err := ParseMongoChange(stmts[i])
+		if err != nil {
+			t.Fatalf("第 %d 条无法解析：%v\n语句：%s", i+1, err, stmts[i])
+		}
+		if ch.Op != MongoInsertOne || ch.Collection != "orders" {
+			t.Fatalf("第 %d 条 = %s.%s，want orders.insertOne", i+1, ch.Collection, ch.Op)
+		}
+	}
+}
+
+// createCollection 的解析边界：只认 db.createCollection("名称")，
+// 带 options 的写法拒绝（平台不采 capped / validator 等参数，猜错比拒绝危险）。
+func TestParseMongoChangeCreateCollection(t *testing.T) {
+	ok := []struct{ in, coll string }{
+		{`db.createCollection("orders")`, "orders"},
+		{`db.createCollection('orders')`, "orders"},
+		{`db.createCollection( "orders" )`, "orders"},
+		{`db.createCollection("orders");`, "orders"},
+		{`db.createCollection("sys.log")`, "log"},
+	}
+	for _, c := range ok {
+		ch, err := ParseMongoChange(c.in)
+		if err != nil {
+			t.Fatalf("%s: %v", c.in, err)
+		}
+		if ch.Op != MongoCreateColl {
+			t.Fatalf("%s: op = %s", c.in, ch.Op)
+		}
+		if ch.Collection != c.coll {
+			t.Fatalf("%s: collection = %q，want %q", c.in, ch.Collection, c.coll)
+		}
+	}
+
+	bad := []string{
+		`db.createCollection("orders", {"capped": true, "size": 1024})`,
+		`db.createCollection()`,
+		`db.createCollection(orders)`,
+		`db.createCollection("a\")`,
+	}
+	for _, in := range bad {
+		if _, err := ParseMongoChange(in); err == nil {
+			t.Fatalf("%s 必须被拒绝", in)
+		}
+	}
+
+	// 形近但不是它：db.users.createCollection( 应报「不受支持」而不是被当集合名
+	if _, err := ParseMongoChange(`db.users.createCollection("x")`); err == nil {
+		t.Fatal("db.<集合>.createCollection 不是合法形态，必须拒绝")
+	}
+}
+
 
 func TestBuildMongoRollback(t *testing.T) {
 	snap := &MongoChangeSnapshot{
