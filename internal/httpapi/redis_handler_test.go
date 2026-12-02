@@ -21,12 +21,24 @@ type stubRedisQueryer struct {
 	err    error
 	called bool
 	got    redisq.QueryRequest
+	// 供 /redis/key/preview 的测试用
+	previewCalled bool
+	gotPreviewKey string
 }
 
 func (s *stubRedisQueryer) Query(ctx context.Context, req redisq.QueryRequest) (*redisq.QueryResponse, error) {
 	s.called = true
 	s.got = req
 	return s.res, s.err
+}
+
+func (s *stubRedisQueryer) FetchKey(ctx context.Context, key string) (*redisq.KeyValue, int64, int64, error) {
+	s.previewCalled = true
+	s.gotPreviewKey = key
+	if s.err != nil {
+		return nil, 0, 0, s.err
+	}
+	return &redisq.KeyValue{Key: key, Type: "string", Value: "v"}, -1, 0, nil
 }
 
 // stubRedisFactory 返回固定的 target，并原样回传请求里的 db 号。

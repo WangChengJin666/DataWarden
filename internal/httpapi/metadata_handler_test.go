@@ -557,6 +557,10 @@ func (s *stubDBLister) Query(context.Context, redisq.QueryRequest) (*redisq.Quer
 	return nil, errors.New("not used")
 }
 
+func (s *stubDBLister) FetchKey(context.Context, string) (*redisq.KeyValue, int64, int64, error) {
+	return &redisq.KeyValue{Type: "none"}, -2, 0, nil
+}
+
 func (s *stubDBLister) ListDBs(context.Context) (*redisq.DBInfo, error) {
 	s.called++
 	return s.info, s.err

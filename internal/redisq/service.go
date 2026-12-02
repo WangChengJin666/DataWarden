@@ -59,6 +59,14 @@ type QueryResponse struct {
 // Queryer 是 Redis 查询的最小接口，便于在 HTTP 层注入替身。
 type Queryer interface {
 	Query(ctx context.Context, req QueryRequest) (*QueryResponse, error)
+	// FetchKey 取单个 key 的值、剩余过期时间（毫秒）与元素总数，供工单「取值」用。
+	//
+	// 与 Query 分开而不是让调用方断言到 *Client：HTTP 层只依赖这个接口，
+	// 多一个方法比多一处类型断言安全（断言失败会变成运行期 500）。
+	//
+	// ttlMs 语义与 PTTL 一致：-1 永不过期、-2 key 不存在、>0 剩余毫秒。
+	// 不复用 KeyValue.TTL——它来自 TTL（秒），0 无法区分「马上过期」与「永不过期」。
+	FetchKey(ctx context.Context, key string) (kv *KeyValue, ttlMs int64, elementCount int64, err error)
 }
 
 // QueryService 编排 Redis 查询：模式校验 → 执行 → 限制数量。
@@ -155,4 +163,68 @@ func (s *QueryService) Query(ctx context.Context, req QueryRequest) (*QueryRespo
 		Truncated: truncated,
 		ElapsedMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// FetchKey 取单个 key 的完整状态，供数据更新工单的「界面编辑值」使用。
+//
+// 元素总数单独查：Fetch 的集合列表被 maxItemsPerCollection（1000）截断，
+// 而界面要告诉用户「共 N 个，只展示前 1000 个」，否则用户会以为改完就全了。
+//
+// 只读：这里绝不出现任何写命令。
+func (s *QueryService) FetchKey(ctx context.Context, key string) (*KeyValue, int64, int64, error) {
+	if s == nil || s.Client == nil {
+		return nil, 0, 0, errors.New("redis client not configured")
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, 0, 0, fmt.Errorf("key is required")
+	}
+	if !IsExactKey(key) {
+		return nil, 0, 0, fmt.Errorf("工单只能针对单个精确 key，%q 里带了通配符", key)
+	}
+
+	kv, err := s.Client.Fetch(ctx, key)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if kv.Type == "none" {
+		return kv, -2, 0, nil
+	}
+
+	ttlMs := int64(-1)
+	// PTTL 而不是 TTL：秒级返回 0 时无法区分「马上过期」与参数问题。
+	if v, err := s.Client.Read(ctx, "PTTL", key); err == nil {
+		if n, ok := v.(int64); ok {
+			ttlMs = n // -1 / -2 / 毫秒，原样透出
+		}
+	}
+
+	var count int64
+	switch kv.Type {
+	case "list":
+		count = s.readInt(ctx, "LLEN", key)
+	case "set":
+		count = s.readInt(ctx, "SCARD", key)
+	case "zset":
+		count = s.readInt(ctx, "ZCARD", key)
+	case "hash":
+		// hash 没有进白名单的 O(1) 计数命令（HLEN 未放行）。
+		// Fetch 已返回全量字段，直接取长度：超限时也只截到 1000，
+		// 界面本来就按「≥1000」展示，够用。
+		count = int64(len(kv.Fields))
+	}
+	return kv, ttlMs, count, nil
+}
+
+// readInt 读一个返回整数的只读命令，失败按 0。
+// 计数失败不该让整个「取值」失败：界面拿不到总数只影响一句提示文案。
+func (s *QueryService) readInt(ctx context.Context, name string, args ...string) int64 {
+	v, err := s.Client.Read(ctx, name, args...)
+	if err != nil {
+		return 0
+	}
+	if n, ok := v.(int64); ok {
+		return n
+	}
+	return 0
 }

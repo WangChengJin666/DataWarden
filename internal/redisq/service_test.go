@@ -180,3 +180,78 @@ func TestQueryService_ExactMissingKey(t *testing.T) {
 		t.Errorf("expected single item with type none, got %+v", res.Items)
 	}
 }
+
+func TestQueryService_FetchKey_ReturnsCounts(t *testing.T) {
+	svc := setupService(t, 200)
+	c := svc.Client
+	ctx := context.Background()
+	key := testutil.TestKeyPrefix + "fetchkey:" + t.Name()
+	defer c.rdb.Del(ctx, key)
+
+	if err := c.rdb.HSet(ctx, key, "a", "1", "b", "2").Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	kv, ttlMs, count, err := svc.FetchKey(ctx, key)
+	if err != nil {
+		t.Fatalf("FetchKey: %v", err)
+	}
+	if kv.Type != "hash" || len(kv.Fields) != 2 {
+		t.Fatalf("kv = %+v", kv)
+	}
+	// 永不过期必须是 -1，不能是 0：0 会被界面误判成「马上过期」
+	if ttlMs != -1 {
+		t.Errorf("ttlMs = %d, want -1 (no expiry)", ttlMs)
+	}
+	if count != 2 {
+		t.Errorf("count = %d, want 2", count)
+	}
+}
+
+func TestQueryService_FetchKey_MissingKey(t *testing.T) {
+	svc := setupService(t, 200)
+
+	kv, ttlMs, count, err := svc.FetchKey(context.Background(), testutil.TestKeyPrefix+"definitely-missing:"+t.Name())
+	if err != nil {
+		t.Fatalf("FetchKey: %v", err)
+	}
+	if kv.Type != "none" {
+		t.Errorf("type = %q, want none", kv.Type)
+	}
+	// 不存在用 -2，与 Redis PTTL 语义一致
+	if ttlMs != -2 {
+		t.Errorf("ttlMs = %d, want -2", ttlMs)
+	}
+	if count != 0 {
+		t.Errorf("count = %d, want 0", count)
+	}
+}
+
+// 集合类型的元素总数必须来自 LLEN/SCARD/ZCARD，而不是被截断的 Items 长度。
+func TestQueryService_FetchKey_ListCount(t *testing.T) {
+	svc := setupService(t, 200)
+	c := svc.Client
+	ctx := context.Background()
+	key := testutil.TestKeyPrefix + "fetchkey:list:" + t.Name()
+	defer c.rdb.Del(ctx, key)
+	for _, v := range []string{"a", "b", "c"} {
+		if err := c.rdb.RPush(ctx, key, v).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, count, err := svc.FetchKey(ctx, key)
+	if err != nil {
+		t.Fatalf("FetchKey: %v", err)
+	}
+	if count != 3 {
+		t.Errorf("count = %d, want 3", count)
+	}
+}
+
+// 带通配符的 key 必须拒绝：工单只能针对一个确定的 key。
+func TestQueryService_FetchKey_RejectsWildcard(t *testing.T) {
+	svc := setupService(t, 200)
+	if _, _, _, err := svc.FetchKey(context.Background(), "user:*"); err == nil {
+		t.Fatal("wildcard key must be rejected")
+	}
+}
