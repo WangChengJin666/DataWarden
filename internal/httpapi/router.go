@@ -65,6 +65,10 @@ func NewRouter(d Deps) *gin.Engine {
 		authed.POST("/query/mongo", d.Query.ExecuteMongo)
 		if d.Redis != nil {
 			authed.POST("/query/redis", d.Redis.Query)
+			// 工单「界面编辑值」的取值：只读、精确 key、走同一套 key 级鉴权。
+			// 放在 /query 之下而不是 /change-tickets 之下：它不做任何工单操作，
+			// 任何能查这个 key 的人都能调，与工单的角色限制无关。
+			authed.POST("/redis/key/preview", d.Redis.Preview)
 		}
 		// 导出：单独的权限闸门（授权记录上的 can_export），
 		// 不是「能查就能导」——导出是数据外带，必须由审批单独批过。

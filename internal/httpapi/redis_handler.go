@@ -151,6 +151,121 @@ func (h *RedisHandler) Query(c *gin.Context) {
 	c.JSON(http.StatusOK, res)
 }
 
+// redisPreviewReq 是工单「界面编辑值」的取值请求。
+type redisPreviewReq struct {
+	DatasourceID int64  `json:"datasource_id" binding:"required"`
+	DB           int    `json:"db"`
+	Key          string `json:"key" binding:"required"`
+}
+
+// redisPreviewResp 是取值结果。字段与查询页的 RedisKeyValue 对齐，
+// 只多出 exists / ttl_ms / element_count 三个界面需要的判定值。
+type redisPreviewResp struct {
+	DB         int               `json:"db"`
+	Key        string            `json:"key"`
+	Exists     bool              `json:"exists"`
+	Type       string            `json:"type"`
+	Value      string            `json:"value,omitempty"`
+	Fields     map[string]string `json:"fields,omitempty"`
+	Items      []string          `json:"items,omitempty"`
+	Encoding   string            `json:"encoding,omitempty"`
+	Hex        string            `json:"hex,omitempty"`
+	Size       int               `json:"size,omitempty"`
+	TTLMs      int64             `json:"ttl_ms"`
+	ElementCnt int64             `json:"element_count"`
+}
+
+// Preview 供数据更新工单的「界面编辑值」使用：按 key 取当前值、剩余过期时间与元素总数。
+//
+// 为什么单独开一个端点而不是复用 /query/redis：
+//   - 它不接受 pattern，只接受精确 key——工单只能改一个确定的 key；
+//   - 它需要 ttl_ms（毫秒三态）与 element_count，查询接口没有也不该有
+//     （KeyValue.TTL 是秒，0 无法区分「马上过期」与「永不过期」）。
+//
+// 鉴权与查询完全同构：同一个 EnforceKey（内部走 KeyCandidates），
+// 先鉴权后建连接，不存在「没权限也能读」的旁路。
+// 只读：不写任何平台库，只在最后写一条审计。
+func (h *RedisHandler) Preview(c *gin.Context) {
+	if h.Factory == nil || h.Enforcer == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "redis query not configured"})
+		return
+	}
+
+	var req redisPreviewReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBindError(c, err)
+		return
+	}
+	req.Key = strings.TrimSpace(req.Key)
+	// 通配符 key 在这里就拒：下到目标库也只会是一句模糊查询，
+	// 而工单语义要求「就是这一个 key」。
+	if !redisq.IsExactKey(req.Key) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "只能对单个精确 key 取值，不能带通配符（* ? [）"})
+		return
+	}
+	if req.DB < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "redis db 号不能为负数"})
+		return
+	}
+
+	uid, username, _ := currentUser(c)
+	user := SubjectOf(uid)
+	if !h.EnforceKey(user, req.DatasourceID, req.DB, req.Key) {
+		auditEvent(c, uid, username, "redis.change_preview_denied", req.DatasourceID, map[string]any{
+			"db":  req.DB,
+			"key": req.Key,
+		})
+		c.JSON(http.StatusForbidden, gin.H{"error": "你对这个 key 没有读授权，无法在界面上编辑它"})
+		return
+	}
+
+	target, err := h.Factory(c.Request.Context(), req.DatasourceID, req.DB)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	// 鉴权按 req.DB 判，连上的必须也是它（与 Query 同一条理由）
+	if target.Database != req.DB {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis target db mismatch"})
+		return
+	}
+
+	kv, ttlMs, count, err := target.Query.FetchKey(c.Request.Context(), req.Key)
+	if err != nil {
+		auditEvent(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
+			"db":    target.Database,
+			"key":   req.Key,
+			"error": err.Error(),
+		})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if kv == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis preview returned no result"})
+		return
+	}
+
+	auditEvent(c, uid, username, "redis.change_preview", req.DatasourceID, map[string]any{
+		"db":   target.Database,
+		"key":  req.Key,
+		"type": kv.Type,
+	})
+	c.JSON(http.StatusOK, redisPreviewResp{
+		DB:         target.Database,
+		Key:        kv.Key,
+		Exists:     kv.Type != "none",
+		Type:       kv.Type,
+		Value:      kv.Value,
+		Fields:     kv.Fields,
+		Items:      kv.Items,
+		Encoding:   string(kv.Encoding),
+		Hex:        kv.Hex,
+		Size:       kv.Size,
+		TTLMs:      ttlMs,
+		ElementCnt: count,
+	})
+}
+
 // SubjectOf 把用户 ID 转成 Casbin 的 subject 形式。
 func SubjectOf(uid int64) string {
 	return "u:" + strconv.FormatInt(uid, 10)

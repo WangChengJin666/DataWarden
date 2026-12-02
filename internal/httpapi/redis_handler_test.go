@@ -52,6 +52,11 @@ func stubRedisFactory(q redisq.Queryer) RedisTargetFactory {
 }
 
 func redisRouter(t *testing.T, enforcerAllow bool, q redisq.Queryer) *gin.Engine {
+	return redisRouterWithEnforcer(t, &recordingEnforcer{allowed: enforcerAllow}, q)
+}
+
+// redisRouterWithEnforcer 只把 enforcer 抽成参数，Deps 其余字段与 redisRouter 一致。
+func redisRouterWithEnforcer(t *testing.T, enf ExportDenier, q redisq.Queryer) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
@@ -61,7 +66,7 @@ func redisRouter(t *testing.T, enforcerAllow bool, q redisq.Queryer) *gin.Engine
 		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
 		Query:       &QueryHandler{},
 		Redis: &RedisHandler{
-			Enforcer: &recordingEnforcer{allowed: enforcerAllow},
+			Enforcer: enf,
 			Factory:  stubRedisFactory(q),
 		},
 	})
@@ -473,5 +478,105 @@ func TestRedisQuery_NilResultIsServerError(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "no result") {
 		t.Errorf("应返回明确的「没有结果」错误，实际 %s", w.Body.String())
+	}
+}
+
+// preview 的请求体与 query 不同（没有 pattern / row_limit），单开一个辅助。
+func postRedisPreview(t *testing.T, r http.Handler, token string, body map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/redis/key/preview", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestRedisPreview_DeniedWithoutPermission(t *testing.T) {
+	q := &stubRedisQueryer{}
+	r := redisRouter(t, false, q)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 1, "db": 0, "key": "user:1:name"})
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
+	}
+	if q.previewCalled {
+		t.Error("取值必须在鉴权通过之后，无权限时不能连目标库")
+	}
+}
+
+func TestRedisPreview_RejectsWildcardKey(t *testing.T) {
+	q := &stubRedisQueryer{}
+	r := redisRouter(t, true, q)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 1, "db": 0, "key": "user:*"})
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body=%s", w.Code, w.Body.String())
+	}
+	if q.previewCalled {
+		t.Error("通配符 key 不该下到目标库")
+	}
+}
+
+func TestRedisPreview_RejectsNegativeDB(t *testing.T) {
+	q := &stubRedisQueryer{}
+	r := redisRouter(t, true, q)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 1, "db": -1, "key": "a"})
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestRedisPreview_SuccessCarriesTTLAndCount(t *testing.T) {
+	q := &stubRedisQueryer{}
+	r := redisRouter(t, true, q)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 1, "db": 3, "key": "user:1:name"})
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	if !q.previewCalled || q.gotPreviewKey != "user:1:name" {
+		t.Fatalf("previewCalled=%v key=%q", q.previewCalled, q.gotPreviewKey)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	// 回填的 db 必须是真正连上的那个，前端结果卡片据此标注
+	if got["db"] != float64(3) {
+		t.Errorf("db = %v, want 3", got["db"])
+	}
+	if got["exists"] != true {
+		t.Errorf("exists = %v, want true", got["exists"])
+	}
+	if got["ttl_ms"] != float64(-1) {
+		t.Errorf("ttl_ms = %v, want -1", got["ttl_ms"])
+	}
+}
+
+// 鉴权必须复用查询那套候选：只授权了 ds:1:0:user:* 时，
+// 详细 key user:1001:name 也要能取值，否则「查得到、改不了」。
+func TestRedisPreview_UsesPrefixCandidate(t *testing.T) {
+	enf := &prefixEnforcer{policy: "ds:1:0:user:*"}
+	q := &stubRedisQueryer{}
+	r := redisRouterWithEnforcer(t, enf, q)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 1, "db": 0, "key": "user:1001:name"})
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
 	}
 }
