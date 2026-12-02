@@ -198,14 +198,18 @@ func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error
 		if err != nil {
 			return s, fmt.Errorf("zrange %s: %w", key, err)
 		}
-		flat := toStringSlice(v)
-		for i := 0; i+1 < len(flat); i += 2 {
-			s.Items = append(s.Items, flat[i]+":"+flat[i+1])
+		// **必须走带分数的解析**：Do("ZRANGE", ..., "WITHSCORES") 返回的是
+		// `[][]interface{}{{"m", 1.5}, ...}`（每个元素是一对），不是扁平数组。
+		// 按扁平数组切会得到 "[m 1.5]" 这种 garbage，回滚生成时切不出 score，
+		// 轻则回滚语句残缺、重则整条判成不可回滚。
+		s.Items, err = zsetItems(v)
+		if err != nil {
+			return s, fmt.Errorf("zrange %s: %w", key, err)
 		}
 		if len(s.Items) == 0 {
 			return s, fmt.Errorf("zrange %s: 读不到元素（返回值为空或无法解析）", key)
 		}
-		s.Truncated = len(flat) >= MaxSnapshotElements*2
+		s.Truncated = len(s.Items) >= MaxSnapshotElements
 	default:
 		// stream / bitmap / HLL / geo 等：不做快照，标记为不可回滚。
 		s.Truncated = true
@@ -503,7 +507,31 @@ func toStringSlice(v any) []string {
 	return out
 }
 
+// toStringMap 把 HGETALL 的返回值转成字段表。
+//
+// **必须同时认两种形态**：go-redis 的 Do("HGETALL") 返回的是
+// `map[interface{}]interface{}`（不是 []any），而 RESP2 下若走的是
+// 扁平数组形态则是 []any。只认 []any 会让「值明明取到了」的 hash
+// 永远解析成空表——快照因此被判成「没读到原内容」，提交被拒。
+// （界面取值走的是 HGetAll().Result()，返回 map[string]string，
+// 所以查询页能正常显示，快照却读不到，这个差异正是 SHOW 的表象。）
 func toStringMap(v any) map[string]string {
+	switch t := v.(type) {
+	case map[interface{}]interface{}:
+		out := make(map[string]string, len(t))
+		for k, val := range t {
+			out[toStr(k)] = toStr(val)
+		}
+		return out
+	case map[string]interface{}:
+		out := make(map[string]string, len(t))
+		for k, val := range t {
+			out[k] = toStr(val)
+		}
+		return out
+	case map[string]string:
+		return t
+	}
 	arr, ok := v.([]any)
 	if !ok {
 		return nil
@@ -534,4 +562,53 @@ func toStr(v any) string {
 // 避免「快照说能展示、查询页却显示十六进制」这种两套口径。
 func isText(b []byte) bool {
 	return detectStringEncoding(b) == EncodingText
+}
+
+// zsetItems 解析 `ZRANGE key 0 N WITHSCORES` 的返回值，元素格式为 "member:score"。
+//
+// go-redis 的 Do 返回 `[][]interface{}{{"m", 1.5}, ...}`：每个元素是一对
+// [member, score]，score 可能被解析成 float64 或字符串（RESP3 / RESP2 不同）。
+// 同时兼容扁平数组 `[m, 1.5, n, 2]`——两种形态都要认，判错了回滚就会缺元素。
+//
+// score 用 'f', -1 格式化（与查询侧一致）：%v 对 0.1+0.2 这类浮点会露出长尾。
+func zsetItems(v any) ([]string, error) {
+	pair := func(member, score any) string {
+		var sc string
+		switch t := score.(type) {
+		case float64:
+			sc = strconv.FormatFloat(t, 'f', -1, 64)
+		case string:
+			sc = t
+		default:
+			sc = toStr(score)
+		}
+		return toStr(member) + ":" + sc
+	}
+	switch t := v.(type) {
+	case []any:
+		out := make([]string, 0, len(t))
+		// 先判是不是「每个元素都是一对」的形态
+		nested := len(t) > 0
+		for _, e := range t {
+			if _, ok := e.([]any); !ok {
+				nested = false
+				break
+			}
+		}
+		if nested {
+			for _, e := range t {
+				p := e.([]any)
+				if len(p) < 2 {
+					continue
+				}
+				out = append(out, pair(p[0], p[1]))
+			}
+			return out, nil
+		}
+		for i := 0; i+1 < len(t); i += 2 {
+			out = append(out, pair(t[i], t[i+1]))
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("zrange 返回值形态未知（%T）", v)
 }

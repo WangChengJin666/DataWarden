@@ -217,3 +217,63 @@ func TestBuildRollback_DedupesRepeatedCommands(t *testing.T) {
 		t.Errorf("应恢复原值，实际:\n%s", joined)
 	}
 }
+
+// HGETALL 的返回值必须两种形态都认。
+//
+// go-redis 的 Do("HGETALL") 给的是 `map[interface{}]interface{}`，而界面取值
+// 走 HGetAll().Result() 得到 map[string]string —— 所以「查询页显示 4 个字段、
+// 提交时说读不到原值」正是这个差异造成的：只认 []any 的解析把整张 hash 吞成空表。
+// 这里钉住真实返回形态，避免又改回单形态解析。
+func TestToStringMap_HandlesGoRedisHGetAllShape(t *testing.T) {
+	// 线上真实的返回形态
+	raw := map[interface{}]interface{}{"debug": "true", "retry": "3"}
+	got := toStringMap(raw)
+	if len(got) != 2 || got["debug"] != "true" || got["retry"] != "3" {
+		t.Fatalf("map[interface{}]interface{} 形态解析失败: %#v", got)
+	}
+	// 扁平数组形态（RESP2 的等价表示）仍要认
+	flat := []any{"debug", "true", "retry", "3"}
+	if got := toStringMap(flat); len(got) != 2 || got["retry"] != "3" {
+		t.Fatalf("扁平数组形态解析失败: %#v", got)
+	}
+	if got := toStringMap(nil); got != nil {
+		t.Fatalf("nil 应返回 nil，实际 %#v", got)
+	}
+}
+
+// hash 快照能真正还原字段（回滚清单里必须有 HSET，不能只有 DEL）
+func TestBuildRollback_HashKeepsAllFields(t *testing.T) {
+	plan := BuildRollback([]RedisSnapshot{{
+		Key:    "h",
+		Type:   "hash",
+		Fields: map[string]string{"b": "2", "a": "1"},
+	}})
+	want := []string{"DEL h", "HSET h a 1 b 2", "PERSIST h"}
+	if strings.Join(plan.Commands, "|") != strings.Join(want, "|") {
+		t.Fatalf("got %q, want %q", plan.Commands, want)
+	}
+}
+
+// ZRANGE ... WITHSCORES 的真实返回形态是「每个元素一对」，不是扁平数组。
+// 按扁平数组切会得到 "[m 1.5]" 这种 garbage，回滚生成时切不出 score。
+func TestZsetItems_HandlesBothShapes(t *testing.T) {
+	nested := []any{[]any{"m", 1.5}, []any{"a:b", 2.0}}
+	got, err := zsetItems(nested)
+	if err != nil {
+		t.Fatalf("nested: %v", err)
+	}
+	if len(got) != 2 || got[0] != "m:1.5" || got[1] != "a:b:2" {
+		t.Fatalf("nested 解析错误: %#v", got)
+	}
+	flat := []any{"m", 1.5, "n", "2"}
+	got, err = zsetItems(flat)
+	if err != nil {
+		t.Fatalf("flat: %v", err)
+	}
+	if len(got) != 2 || got[0] != "m:1.5" || got[1] != "n:2" {
+		t.Fatalf("flat 解析错误: %#v", got)
+	}
+	if _, err := zsetItems("oops"); err == nil {
+		t.Fatalf("未知形态应报错，不能静默生成空快照")
+	}
+}
