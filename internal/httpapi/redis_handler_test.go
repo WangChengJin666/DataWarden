@@ -56,6 +56,10 @@ func redisRouter(t *testing.T, enforcerAllow bool, q redisq.Queryer) *gin.Engine
 }
 
 // redisRouterWithEnforcer 只把 enforcer 抽成参数，Deps 其余字段与 redisRouter 一致。
+// redisRouterWithEnforcer 允许注入自定义 enforcer（用来验证 key 级候选而不是精确匹配）。
+// q 不能是 nil：stubRedisFactory 会把它塞进 RedisTarget.Query，handler 调
+// target.Query.FetchKey 时会对 nil 接口值解引用。要测「鉴权前就拒绝」的用例，
+// 传一个空的 &stubRedisQueryer{} 即可——断言放在 previewCalled 上。
 func redisRouterWithEnforcer(t *testing.T, enf ExportDenier, q redisq.Queryer) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -534,6 +538,10 @@ func TestRedisPreview_RejectsNegativeDB(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", w.Code)
+	}
+	// 负数 db 在鉴权与建连之前就拒：否则会拿一个非法 db 去判权限
+	if q.previewCalled {
+		t.Error("负数 db 不该下到目标库")
 	}
 }
 
