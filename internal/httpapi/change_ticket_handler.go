@@ -209,7 +209,7 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		s.RollbackSQL = ""
 		req.Statements[i] = s
 		// 逐条校验（放在取到数据源之后：`#` 是否算注释取决于方言）。第几条要报清楚：
-	// 审批人按条看，申请人也得知道改哪一条。
+		// 审批人按条看，申请人也得知道改哪一条。
 		prefix := ""
 		if n > 1 {
 			prefix = fmt.Sprintf("第 %d 条：", i+1)
@@ -346,12 +346,12 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	defer acancel()
 	// 每条语句都记下来：只记第 1 条的话，审计里看不出后面改了什么
 	auditEventCtx(actx, c, uid, username, "change.submit", req.DatasourceID, map[string]any{
-		"ticket_id":  id,
-		"database":   req.Database,
+		"ticket_id":   id,
+		"database":    req.Database,
 		"description": req.Description,
-		"statements": n,
-		"sql":        parent.Items[0].SQLText,
-		"sql_list":   sqlList,
+		"statements":  n,
+		"sql":         parent.Items[0].SQLText,
+		"sql_list":    sqlList,
 	})
 	c.JSON(http.StatusCreated, gin.H{"id": id})
 }
@@ -526,7 +526,7 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 	if h.Service == nil || h.Factory == nil {
 		c.JSON(http.StatusOK, gin.H{"ticket_id": id, "status": model.TicketApproved, "deferred": true,
 			"stopped": true,
-			"error": "已审批通过，但平台没有启用自动执行，本次没有执行任何语句；稍后由 DBA 在工单里手动执行，不需要重新审批"})
+			"error":   "已审批通过，但平台没有启用自动执行，本次没有执行任何语句；稍后由 DBA 在工单里手动执行，不需要重新审批"})
 		return
 	}
 

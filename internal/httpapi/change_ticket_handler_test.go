@@ -27,15 +27,15 @@ import (
 // 父单存在 items（含子单）；父单 id 与子单 id 共用一个自增序号（与真实库一样
 // 是两个序列，这里图省事）——按 id 找子单时只在子单里找，不会混淆。
 type memTickets struct {
-	mu    sync.Mutex
-	next  int64
-	items map[int64]*model.ChangeTicket // 父单，子单在 Items 里
-	execErr error // 非 nil 时模拟 FinishItemExecute 两次落库都失败
+	mu      sync.Mutex
+	next    int64
+	items   map[int64]*model.ChangeTicket // 父单，子单在 Items 里
+	execErr error                         // 非 nil 时模拟 FinishItemExecute 两次落库都失败
 	// rollbackErr 非 nil 时模拟「回滚语句跑完、两次落库都没记上」
 	rollbackErr error
 	// beginErr / getErr 非 nil 时模拟平台库在「占位」/「读取」这一步故障
 	beginErr, getErr error
-	runBusy map[int64]struct{} // LockTicket
+	runBusy          map[int64]struct{} // LockTicket
 	// failOnce 非 nil 时，落结果的第一次调用失败、第二次成功（模拟 store 的 persistRetry）。
 	failOnce    error
 	finishCalls int
@@ -779,8 +779,8 @@ func newChangeFixture(t *testing.T, role string, readOnly bool) *changeFixture {
 	}
 	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
 	f.handler = &ChangeTicketHandler{
-		Tickets:  f.tickets,
-		Datasrc:  f.datasrc,
+		Tickets: f.tickets,
+		Datasrc: f.datasrc,
 		Factory: func(int64) (adapter.Adapter, error) {
 			if f.factoryErr != nil {
 				return nil, f.factoryErr
