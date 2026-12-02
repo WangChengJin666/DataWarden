@@ -1,0 +1,23 @@
+[
+  "SET user:1001:name 张三",
+  "SET k \"a b\"",
+  "SET k \"say \\\"hi\\\"\"",
+  "SET k \"l1\\nl2\"",
+  "SET k \"\"",
+  "HSET k a 1 b 2",
+  "HSET \"my key\" f \"v with space\"",
+  "HDEL k a b c",
+  "RPUSH k e1 e2",
+  "LPUSH k e1",
+  "LSET k 0 v",
+  "LREM k 1 x",
+  "SADD k m1 m2",
+  "SREM k m1",
+  "ZADD k 1e3 m",
+  "ZADD k 1.5 m1 -2.5 m2",
+  "ZREM k m",
+  "EXPIRE k 600",
+  "PERSIST k",
+  "DEL k",
+  "DEL k1 k2"
+]
