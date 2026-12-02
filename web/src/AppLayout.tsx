@@ -58,7 +58,8 @@ export default function AppLayout() {
 
   const items = useMemo(() => {
     // 菜单固定为「一级分类 + 二级页面」两层。分类按使用场景划分，不再按角色堆平铺项：
-    //   日常查询    —— 所有角色都有（数据查询 / 申请授权）
+    //   日常查询    —— 所有角色都有；「申请授权」只对开发者显示，
+    //                 dba / 超管本来就免授权，用不到这一页
     //   数据变更    —— 所有角色都能进（提工单），审批入口对 DBA 才显示
     //   安全管控    —— 数据源 + 授权管理 + 授权审批，仅 DBA / 超管
     //   系统管理    —— 用户 + 组，仅超管（dba 拿不到，避免自我提权）
@@ -72,7 +73,18 @@ export default function AppLayout() {
         label: '日常查询',
         children: [
           { key: '/query', icon: <SearchOutlined />, label: <Link to="/query">数据查询</Link> },
-          { key: '/apply', icon: <FileProtectOutlined />, label: <Link to="/apply">申请授权</Link> },
+          // 「申请授权」只对开发者开放：dba / superadmin 对所有数据源本来就免授权
+          // （后端内置策略 ds:*:*:*），这一页对他们只有一串提交不了的数据源，
+          // 留着反而会让人怀疑「是不是还要走一遍申请」。后端 Create 同样会 403。
+          ...(isDBA
+            ? []
+            : [
+                {
+                  key: '/apply',
+                  icon: <FileProtectOutlined />,
+                  label: <Link to="/apply">申请授权</Link>,
+                },
+              ]),
         ],
       },
       {

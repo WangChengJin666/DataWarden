@@ -20,6 +20,7 @@ import dayjs from 'dayjs'
 import {
   cancelRequest,
   createGrantRequest,
+  getCurrentUser,
   listApplyable,
   listMyRequests,
 } from '@/api/client'
@@ -47,6 +48,12 @@ export default function ApplyPage() {
   const [selected, setSelected] = useState<Datasource | null>(null)
   const [form] = Form.useForm()
 
+  // 管理角色本页无意义（他们本就免授权，提交也会被后端 403）。
+  // App.tsx 的 RequireDeveloper 与菜单已经在前面挡过，这里兜底是为了
+  // 「改浏览器 localStorage 里的角色」或将来有人复用这个组件时不至于
+  // 打出一串注定失败的请求。
+  const isPrivileged = ['dba', 'superadmin'].includes(getCurrentUser()?.role ?? '')
+
   const load = async () => {
     setLoading(true)
     try {
@@ -61,8 +68,9 @@ export default function ApplyPage() {
   }
 
   useEffect(() => {
-    void load()
-  }, [])
+    if (!isPrivileged) void load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPrivileged])
 
   const openApply = (ds: Datasource) => {
     setSelected(ds)
@@ -206,6 +214,17 @@ export default function ApplyPage() {
         ),
     },
   ]
+
+  // 兜底提示：正常运行到不了这里（路由与菜单已挡），见 isPrivileged 处的注释。
+  if (isPrivileged) {
+    return (
+      <Card title="申请授权">
+        <Text type="secondary">
+          当前角色已拥有全部数据源的查询权限，无需申请授权。请直接前往「数据查询」。
+        </Text>
+      </Card>
+    )
+  }
 
   return (
     <Space direction="vertical" size="large" style={{ width: '100%' }}>
