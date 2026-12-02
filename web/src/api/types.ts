@@ -346,6 +346,35 @@ export interface RedisQueryResult {
   db?: number
 }
 
+/**
+ * 工单「界面编辑值」的取值结果（POST /redis/key/preview）。
+ *
+ * 与 RedisKeyValue 的区别：多出 exists / ttl_ms / element_count 三个判定值。
+ * ttl_ms 不复用 RedisKeyValue.ttl（秒）：秒级 0 无法区分「马上过期」与「永不过期」。
+ */
+export interface RedisKeyPreview {
+  /** 这次取值实际落在的 db 号（后端回填），界面据此标明数据来自哪个库 */
+  db: number
+  key: string
+  /** false 表示 key 不存在，界面切到「新建」模式 */
+  exists: boolean
+  type: string
+  value?: string
+  fields?: Record<string, string>
+  /** list / set 为元素；zset 为 `member:score`（按最后一个冒号切） */
+  items?: string[]
+  /** 仅 string 类型：text / binary / hyperloglog */
+  encoding?: string
+  /** 二进制内容的十六进制预览 */
+  hex?: string
+  /** 二进制内容的原始字节数 */
+  size?: number
+  /** -1 永不过期、-2 key 不存在、>0 剩余毫秒 */
+  ttl_ms: number
+  /** 元素总数。list/set/zset 走 LLEN/SCARD/ZCARD，不受 1000 截断影响 */
+  element_count: number
+}
+
 /** 测试连接的结果。「连不上」用 ok:false 表示，不是 HTTP 错误。 */
 export interface TestConnResult {
   ok: boolean

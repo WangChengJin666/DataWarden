@@ -13,6 +13,7 @@ import type {
   GrantView,
   LoginResponse,
   QueryResult,
+  RedisKeyPreview,
   RedisQueryResult,
   Role,
   TableColumns,
@@ -467,6 +468,22 @@ export async function executeRedis(payload: {
   row_limit?: number
 }): Promise<RedisQueryResult> {
   const { data } = await http.post<RedisQueryResult>('/query/redis', payload)
+  return data
+}
+
+/**
+ * 按 key 取值，供数据更新工单的「界面编辑值」使用。
+ *
+ * 与 executeRedis 的区别：只接受精确 key（不带通配符），返回 ttl_ms 与元素总数。
+ * 后端鉴权与查询同构（同一套 key 级候选），无权限时返回 403。
+ */
+export async function previewRedisKey(payload: {
+  datasource_id: number
+  /** 落在哪个 db，不传按 0（与查询接口同一个字段） */
+  db?: number
+  key: string
+}): Promise<RedisKeyPreview> {
+  const { data } = await http.post<RedisKeyPreview>('/redis/key/preview', payload)
   return data
 }
 
