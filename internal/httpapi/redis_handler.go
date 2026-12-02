@@ -173,6 +173,18 @@ type redisPreviewResp struct {
 	Size       int               `json:"size,omitempty"`
 	TTLMs      int64             `json:"ttl_ms"`
 	ElementCnt int64             `json:"element_count"`
+	// UnsupportedType 非空表示「这个 key 存在，但它的类型改不了」（stream / geo 等）。
+	// 这不是错误：界面据此显示「请切到命令模式」，而不是弹一个 500。
+	UnsupportedType string `json:"unsupported_type,omitempty"`
+}
+
+// kvTypeOrUnknown 取返回值里的类型名，取不到给 "unknown"。
+// 只在「类型不支持」的分支用：那里不保证 kv 非 nil。
+func kvTypeOrUnknown(kv *redisq.KeyValue) string {
+	if kv != nil && kv.Type != "" {
+		return kv.Type
+	}
+	return "unknown"
 }
 
 // Preview 供数据更新工单的「界面编辑值」使用：按 key 取当前值、剩余过期时间与元素总数。
@@ -231,6 +243,24 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 	}
 
 	kv, ttlMs, count, err := target.Query.FetchKey(c.Request.Context(), req.Key)
+	if errors.Is(err, redisq.ErrUnsupportedValueType) {
+		// 产品限制，不是故障：回 200 并把类型告出去，前端据 READONLY_HINT 给出原因。
+		// 回 500 的话前端只能弹一句 unsupported redis type，用户不知道该怎么办。
+		auditEvent(c, uid, username, "redis.change_preview", req.DatasourceID, map[string]any{
+			"db":     target.Database,
+			"key":    req.Key,
+			"reason": "unsupported_type",
+		})
+		c.JSON(http.StatusOK, redisPreviewResp{
+			DB:              target.Database,
+			Key:             req.Key,
+			Exists:          true,
+			Type:            kvTypeOrUnknown(kv),
+			TTLMs:           -1,
+			UnsupportedType: kvTypeOrUnknown(kv),
+		})
+		return
+	}
 	if err != nil {
 		auditEvent(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
 			"db":    target.Database,

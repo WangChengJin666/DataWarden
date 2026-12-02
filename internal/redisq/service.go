@@ -165,6 +165,10 @@ func (s *QueryService) Query(ctx context.Context, req QueryRequest) (*QueryRespo
 	}, nil
 }
 
+// ErrUnsupportedValueType 表示 key 的类型能被识别、但读不出可编辑的值
+// （stream / geo 等）。它是「这类 key 不支持界面编辑」，不是服务端故障。
+var ErrUnsupportedValueType = errors.New("redis value type is not editable in the UI")
+
 // FetchKey 取单个 key 的完整状态，供数据更新工单的「界面编辑值」使用。
 //
 // 元素总数单独查：Fetch 的 list/set/zset 列表被 maxItemsPerCollection（1000）截断，
@@ -186,6 +190,19 @@ func (s *QueryService) FetchKey(ctx context.Context, key string) (*KeyValue, int
 
 	kv, err := s.Client.Fetch(ctx, key)
 	if err != nil {
+		// stream / geo 这类 Fetch 读不出值的类型：不是服务端故障，是「界面改不了」。
+		// 换成哨兵错误，让 HTTP 层回 200 + 明确类型，前端才能显示「请切到命令模式」，
+		// 而不是弹一个 unsupported redis type 的 500。
+		if errors.Is(err, ErrUnsupportedValueType) {
+			// 类型名单独问一次：TYPE 是白名单里的只读命令，比从错误文本里抠更稳。
+			typ := "unknown"
+			if v, terr := s.Client.Read(ctx, "TYPE", key); terr == nil {
+				if t, ok := v.(string); ok && t != "" {
+					typ = t
+				}
+			}
+			return &KeyValue{Key: key, Type: typ}, -2, 0, ErrUnsupportedValueType
+		}
 		return nil, 0, 0, err
 	}
 	if kv.Type == "none" {

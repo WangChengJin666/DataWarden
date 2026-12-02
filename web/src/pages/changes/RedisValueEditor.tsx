@@ -269,10 +269,15 @@ export default function RedisValueEditor({
 
   const exists = !!preview?.exists
   const readonlyReason = preview
-    ? (preview.type === 'string' && preview.encoding && preview.encoding !== 'text'
+    ? // 后端明确告知「这个类型改不了」（stream / geo）：直接用类型给原因，
+      // 不要退化成弹一条 unsupported redis type 的错误
+      preview.unsupported_type
+      ? READONLY_HINT[preview.unsupported_type] ??
+        `${preview.unsupported_type} 类型的值无法按值快照还原，不能在这里直接编辑。请切到「高级：直接写命令」。`
+      : preview.type === 'string' && preview.encoding && preview.encoding !== 'text'
         ? READONLY_HINT[preview.encoding] ??
           `${preview.encoding} 是二进制内容，无法按值快照还原，不能在这里直接编辑。请切到「高级：直接写命令」。`
-        : READONLY_HINT[preview.type])
+        : READONLY_HINT[preview.type]
     : undefined
 
   // 原来的 TTL（秒），用于判断用户有没有动过 TTL
@@ -329,18 +334,21 @@ export default function RedisValueEditor({
     }
   }
 
-  // 外部带进来的 key：数据源与 db 就位后自动取一次
-  const presetLoaded = useRef<string>('')
+  // 外部带进来的 key（从查询页跳转）：数据源就位后自动取一次。
+  //
+  // 只消费一次，**不随 database 变化重取**：用户可能只是想把目标 db 从 3 改成 0，
+  // 此时拿同一个 key 去 db 0 取值，若 db 0 恰好有同名 key，用户会以为自己还在改
+  // db 3 的数据——界面上根本看不出差别。改 db 是显式动作，要取新值就自己点「取值」。
+  const presetConsumed = useRef(false)
   useEffect(() => {
+    if (presetConsumed.current) return
     if (!presetKey || !datasourceId) return
-    const sig = `${datasourceId}|${database ?? ''}|${presetKey}`
-    if (presetLoaded.current === sig) return
-    presetLoaded.current = sig
+    presetConsumed.current = true
     setKeyInput(presetKey)
     void load(presetKey)
-    // load 不是稳定引用，且这里只在签名变化时取一次，故不列入依赖
+    // load 不是稳定引用；这里刻意只在「首次具备条件」时跑一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [presetKey, datasourceId, database])
+  }, [presetKey, datasourceId])
 
   // 把编辑态翻译成 RedisChange
   const change = useMemo<RedisChange | null>(() => {

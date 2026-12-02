@@ -375,6 +375,8 @@ export interface RedisKeyPreview {
   ttl_ms: number
   /** 元素总数。list/set/zset 走 LLEN/SCARD/ZCARD，不受 1000 截断影响 */
   element_count: number
+  /** 非空表示这个 key 存在但类型改不了（stream / geo 等）。不是错误，界面据此引导用户切到命令模式 */
+  unsupported_type?: string
 }
 
 /** 测试连接的结果。「连不上」用 ok:false 表示，不是 HTTP 错误。 */

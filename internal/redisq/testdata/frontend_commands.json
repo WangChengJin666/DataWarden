@@ -19,5 +19,7 @@
   "EXPIRE k 600",
   "PERSIST k",
   "DEL k",
-  "DEL k1 k2"
+  "DEL k1 k2",
+  "SET k \"a \"",
+  "SET k \" b\""
 ]

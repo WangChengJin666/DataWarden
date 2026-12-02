@@ -163,7 +163,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       })
       message.success(
         stmts.length > 1
-          ? `工单已提交（${stmts.length} 条语句将按顺序执行），等待 DBA 审批，可在「我的工单」查看`
+          ? `工单已提交（${stmts.length} 条${dsType === 'redis' ? '命令' : '语句'}将按顺序执行），等待 DBA 审批，可在「我的工单」查看`
           : '工单已提交，等待 DBA 审批，可在「我的工单」查看',
       )
       form.resetFields()
@@ -310,7 +310,11 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
         showIcon
         style={{ marginBottom: 16, maxWidth: 960 }}
         message="回滚语句由平台自动生成"
-        description="提交时平台会读取这次变更将要改动的数据，按主键生成撤销语句，并与变更语句一起交给审批人。你不需要填写回滚语句。"
+        description={
+          dsType === 'redis'
+            ? '提交时平台会读取这次变更涉及的 key 的当前值，生成把它们恢复原样（含原过期时间）的命令，并与变更命令一起交给审批人。你不需要填写回滚命令。'
+            : '提交时平台会读取这次变更将要改动的数据，按主键生成撤销语句，并与变更语句一起交给审批人。你不需要填写回滚语句。'
+        }
       />
 
       {stmts.length > 1 && !tooMany && (
@@ -320,7 +324,8 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
           style={{ marginBottom: 8, maxWidth: 960 }}
           message={
             <span>
-              将按 <Tag color="blue">{stmts.length}</Tag> 条语句顺序执行：它们属于同一张工单，一次审批、一次回滚；
+              将按 <Tag color="blue">{stmts.length}</Tag> 条
+              {dsType === 'redis' ? '命令' : '语句'}顺序执行：它们属于同一张工单，一次审批、一次回滚；
               某一条失败则停止，后面的不会执行。
             </span>
           }
@@ -331,7 +336,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
           type="error"
           showIcon
           style={{ marginBottom: 8, maxWidth: 960 }}
-          message={`一张工单最多包含 ${MAX_STATEMENTS} 条语句，当前有 ${stmts.length} 条。请删掉一些或分两次提交。`}
+          message={`一张工单最多包含 ${MAX_STATEMENTS} 条${dsType === 'redis' ? '命令' : '语句'}，当前有 ${stmts.length} 条。请删掉一些或分两次提交。`}
         />
       )}
       {dsType === 'redis' && redisMode === 'form' && stmts.length > 0 && (

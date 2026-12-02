@@ -45,6 +45,20 @@ export type RedisChange =
 export const MAX_COMMANDS = 20
 
 /**
+ * 需要加引号的字符集。
+ *
+ * 除了后端的切分字符（空格 / 制表 / 回车 / 换行）与引号、反斜杠，还包含 JS 与 Go
+ * 都不一致的「Unicode 空白」：`\u000b` `\u000c` `\u0085` `\u00a0` `\u2028` `\u2029`。
+ *
+ * 为什么要包含它们：后端 `ParseRedisScript` 用 `strings.TrimSpace` 去行首尾空白，
+ * Go 的 TrimSpace 会把这些按 Unicode 空白处理；而 `SplitArgs` 只按 ` \t\r` 切分。
+ * 结果是「首尾带这类字符的值」被静默 Trim 掉——用户存进去的值和读回来的不一样，
+ * 而这种偏差在界面上看不出来。加引号后 `SplitArgs` 会原样保留引号内的内容，
+ * 值不再被裁。
+ */
+const NEEDS_QUOTE = /[ \t\r\n"'\\\u000b\u000c\u0085\u00a0\u2028\u2029]/
+
+/**
  * 参数引用：与后端 redisq.quoteArg 必须同构。
  *
  * 含空白、引号、反斜杠或为空串才加双引号；双引号内的 `"` `\` 换行 / 回车 / 制表
@@ -52,7 +66,7 @@ export const MAX_COMMANDS = 20
  */
 export function quoteRedisArg(s: string): string {
   if (s === '') return '""'
-  if (!/[ \t\r\n"'\\]/.test(s)) return s
+  if (!NEEDS_QUOTE.test(s)) return s
   let out = '"'
   for (const ch of s) {
     switch (ch) {

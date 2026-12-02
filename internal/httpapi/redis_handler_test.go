@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -586,5 +587,31 @@ func TestRedisPreview_UsesPrefixCandidate(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// stream / geo 这类类型 Fetch 读不出值。它属于「界面改不了」，不是服务端故障：
+// 必须回 200 + 类型名，前端才能给出「请切到命令模式」的引导。
+// 回 500 的话前端只会弹一句 unsupported redis type，用户不知道该怎么办。
+func TestRedisPreview_UnsupportedTypeIsNotAnError(t *testing.T) {
+	q := &stubRedisQueryer{err: fmt.Errorf("%w: type \"stream\" for key k", redisq.ErrUnsupportedValueType)}
+	r := redisRouter(t, true, q)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 1, "db": 0, "key": "k"})
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["unsupported_type"] == nil || got["unsupported_type"] == "" {
+		t.Errorf("unsupported_type = %v, want a type name", got["unsupported_type"])
+	}
+	// 没有可编辑的值：exists 为真但界面不能当普通值渲染
+	if got["type"] == "" || got["type"] == nil {
+		t.Errorf("type 应带上真实类型，got %v", got["type"])
 	}
 }

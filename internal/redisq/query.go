@@ -153,7 +153,9 @@ func (c *Client) Fetch(ctx context.Context, key string) (*KeyValue, error) {
 			kv.Items = append(kv.Items, fmt.Sprintf("%v:%s", z.Member, strconv.FormatFloat(z.Score, 'f', -1, 64)))
 		}
 	default:
-		return nil, fmt.Errorf("unsupported redis type %q for key %s", typ, key)
+		// 带上类型与哨兵错误：调用方（FetchKey）需要区分「类型不支持」与「读失败」——
+		// 前者是产品限制（界面改不了 stream），后者才是服务端 / 网络故障。
+		return nil, fmt.Errorf("%w: type %q for key %s", ErrUnsupportedValueType, typ, key)
 	}
 	return kv, nil
 }

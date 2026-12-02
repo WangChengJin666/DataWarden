@@ -35,6 +35,15 @@ describe('quoteRedisArg', () => {
   it('中文不加引号（按字符判断，不考虑 locale）', () => {
     expect(QUOTE('张三')).toBe('张三')
   })
+
+  it('Unicode 空白也加引号：否则后端 TrimSpace 会把值裁掉', () => {
+    // Go 的 strings.TrimSpace 把 \u00a0 / \u2028 等当空白，而 SplitArgs 不切它们。
+    // 不加引号的话首尾这类字符会被静默裁掉，值存进去和读回来不一致。
+    expect(QUOTE('a\u00a0')).toBe('"a\u00a0"')
+    expect(QUOTE('\u2028b')).toBe('"\u2028b"')
+    expect(QUOTE('x\u0085y')).toBe('"x\u0085y"')
+    expect(QUOTE('v\u000b')).toBe('"v\u000b"')
+  })
 })
 
 describe('renderCommands 新建', () => {
