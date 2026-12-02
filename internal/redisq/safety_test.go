@@ -82,3 +82,24 @@ func TestValidatePatternRejectsFlushPatterns(t *testing.T) {
 		}
 	}
 }
+
+// TestQueryCommandsHaveNoWriteCommands 是 queryCommands 白名单的污染检查。
+//
+// 为什么需要：Queryer 接口上的 Read(ctx, name, ...) 是个「半通用」入口——
+// 只要命令名进了 queryCommands 就能被发出去，而 TestNoKEYSInSource 的 AST 扫描
+// 看不见这种字符串形式的命令名，TestClientAPI_HasNoArbitraryCommand 也只是
+// 结构体断言（加一个方法它不会报错）。所以「白名单里只有只读命令」这条红线
+// 必须单独钉住：任何人往 queryCommands 里塞写命令或禁止命令，这里立刻失败。
+func TestQueryCommandsHaveNoWriteCommands(t *testing.T) {
+	for name := range queryCommands {
+		if redisWriteCommands[name] {
+			t.Errorf("%s 既是只读探测命令又是写命令，queryCommands 不能收", name)
+		}
+		if redisForbiddenCommands[name] {
+			t.Errorf("%s 是产品禁止的命令（清库 / 改配置），绝不能进 queryCommands", name)
+		}
+		if redisMultiKeyCommands[name] != "" {
+			t.Errorf("%s 已被判定为无法安全回滚的多 key 命令，不应进 queryCommands", name)
+		}
+	}
+}
