@@ -1,0 +1,560 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Alert, AutoComplete, Button, Input, InputNumber, Space, Table, Tag, Typography, message } from 'antd'
+import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
+import { previewRedisKey } from '@/api/client'
+import type { RedisKeyPreview } from '@/api/types'
+import {
+  ttlMsToSeconds,
+  type RedisChange,
+  type RedisEdit,
+  type RedisInitial,
+  type RedisKeyState,
+  type RedisType,
+} from './redisCommands'
+
+const { Text } = Typography
+
+/**
+ * 无法按值快照还原、提交时必然被后端拒绝的类型。
+ * 这里只读展示并说明原因——让用户看到「值在这儿，但不能在这改」，
+ * 比把编辑器藏起来更好：否则他会以为界面坏了。
+ */
+const READONLY_HINT: Record<string, string> = {
+  stream: 'stream 无法按值快照还原，不能在这里直接编辑。如确需修改，请切到「高级：直接写命令」，或联系 DBA。',
+  geo: 'geo 是 zset 的编码形态，快照还原不了，不能在这里直接编辑。请切到「高级：直接写命令」。',
+}
+
+const TYPE_OPTIONS = ['string', 'hash', 'list', 'set', 'zset'].map((v) => ({ value: v, label: v }))
+
+/** zset 的 items 是 `member:score`，member 自身可能含冒号，按最后一个冒号切。 */
+function splitZSetItem(item: string): { member: string; score: string } {
+  const i = item.lastIndexOf(':')
+  if (i < 0) return { member: item, score: '' }
+  return { member: item.slice(0, i), score: item.slice(i + 1) }
+}
+
+/** 表格里的一行：k 是 field / member / 元素，v 是 value / score。 */
+interface Row {
+  k: string
+  v: string
+}
+
+interface PairProps {
+  /** hash 是 field/value，zset 是 member/score */
+  mode: 'hash' | 'zset'
+  rows: Row[]
+  onChange: (rows: Row[]) => void
+}
+
+/** field/value 或 member/score 两列表格。 */
+function PairRows({ mode, rows, onChange }: PairProps) {
+  const isHash = mode === 'hash'
+  return (
+    <Space direction="vertical" size={8} style={{ width: '100%' }}>
+      <Table
+        size="small"
+        pagination={false}
+        rowKey={(_, i) => String(i)}
+        dataSource={rows}
+        locale={{ emptyText: '还没有内容' }}
+        columns={[
+          {
+            title: isHash ? 'field' : 'member',
+            dataIndex: 'k',
+            width: '40%',
+            render: (v: string, _r: Row, i: number) => (
+              <Input value={v} onChange={(e) => onChange(rows.map((x, j) => (j === i ? { ...x, k: e.target.value } : x)))} />
+            ),
+          },
+          {
+            title: isHash ? 'value' : 'score',
+            dataIndex: 'v',
+            render: (v: string, _r: Row, i: number) => (
+              <Input
+                value={v}
+                placeholder={isHash ? '' : '数字，如 1 或 2.5'}
+                onChange={(e) => onChange(rows.map((x, j) => (j === i ? { ...x, v: e.target.value } : x)))}
+              />
+            ),
+          },
+          {
+            title: '',
+            width: 48,
+            render: (_v: string, _r: Row, i: number) => (
+              <Button
+                type="text"
+                danger
+                icon={<DeleteOutlined />}
+                aria-label="删除这一行"
+                onClick={() => onChange(rows.filter((_, j) => j !== i))}
+              />
+            ),
+          },
+        ]}
+      />
+      <Button icon={<PlusOutlined />} onClick={() => onChange([...rows, { k: '', v: '' }])}>
+        增加一行
+      </Button>
+    </Space>
+  )
+}
+
+interface ValueRowsProps {
+  rows: Row[]
+  onChange: (rows: Row[]) => void
+  /** 新建 list/set 时至少要一个元素：Redis 没有「空列表」这个状态 */
+  creating?: boolean
+  /** 有重复元素时提示：删一个会删掉第一个匹配项，未必是点的那个 */
+  warnDuplicate?: boolean
+}
+
+/** list 元素表：带下标，可改、可删、可追加。 */
+function ListRows({ rows, onChange, creating, warnDuplicate }: ValueRowsProps) {
+  const duplicated = rows.length !== new Set(rows.map((r) => r.k)).size
+  return (
+    <Space direction="vertical" size={8} style={{ width: '100%' }}>
+      {duplicated && warnDuplicate ? (
+        <Alert
+          type="warning"
+          showIcon
+          message="有重复元素"
+          description="删除时按值删第一个匹配项（LREM count=1），未必是你点的那个位置。确认后再删。"
+        />
+      ) : null}
+      <Table
+        size="small"
+        pagination={false}
+        rowKey={(_, i) => String(i)}
+        dataSource={rows}
+        locale={{ emptyText: '还没有内容' }}
+        columns={[
+          {
+            title: '#',
+            width: 60,
+            render: (_v: string, _r: Row, i: number) => <Text type="secondary">{i}</Text>,
+          },
+          {
+            title: '元素',
+            dataIndex: 'k',
+            render: (v: string, _r: Row, i: number) => (
+              <Input value={v} onChange={(e) => onChange(rows.map((x, j) => (j === i ? { ...x, k: e.target.value } : x)))} />
+            ),
+          },
+          {
+            title: '',
+            width: 48,
+            render: (_v: string, _r: Row, i: number) => (
+              <Button
+                type="text"
+                danger
+                icon={<DeleteOutlined />}
+                aria-label="删除这个元素"
+                onClick={() => onChange(rows.filter((_, j) => j !== i))}
+              />
+            ),
+          },
+        ]}
+      />
+      <Space>
+        <Button icon={<PlusOutlined />} onClick={() => onChange([...rows, { k: '', v: '' }])}>
+          增加元素
+        </Button>
+        {creating ? <Text type="secondary">至少填一个元素：Redis 没有「空列表」这个状态</Text> : null}
+      </Space>
+    </Space>
+  )
+}
+
+/** set 成员表：可以加、可以删。 */
+function SetChipRows({ rows, onChange, creating }: ValueRowsProps) {
+  return (
+    <Space direction="vertical" size={8} style={{ width: '100%' }}>
+      <Space wrap size={4}>
+        {rows.map((r, i) => (
+          <Tag
+            key={i}
+            closable
+            onClose={() => onChange(rows.filter((_, j) => j !== i))}
+            style={{ fontSize: 13 }}
+          >
+            {r.k || '（空）'}
+          </Tag>
+        ))}
+        {rows.length === 0 ? <Text type="secondary">还没有成员</Text> : null}
+      </Space>
+      <Input.Search
+        placeholder="输入成员后回车添加"
+        enterButton="添加"
+        allowClear
+        onSearch={(v) => {
+          const m = v.trim()
+          if (!m) return
+          if (rows.some((r) => r.k === m)) {
+            // SADD 幂等，但预览里出现一条无意义的命令只会让人怀疑
+            message.info('这个成员已存在')
+            return
+          }
+          onChange([...rows, { k: m, v: '' }])
+        }}
+      />
+      {creating ? <Text type="secondary">至少加一个成员：Redis 没有「空集合」这个状态</Text> : null}
+    </Space>
+  )
+}
+
+/** string 值编辑器：短值用单行，长值或多行用 textarea。 */
+function StringEditor({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const multiline = value.includes('\n') || value.length > 80
+  return multiline ? (
+    <Input.TextArea rows={6} value={value} onChange={(e) => onChange(e.target.value)} placeholder="新值" />
+  ) : (
+    <Input value={value} onChange={(e) => onChange(e.target.value)} placeholder="新值" />
+  )
+}
+
+export interface RedisValueEditorProps {
+  datasourceId?: number
+  /** 目标 db 号的原始输入（AutoComplete 里可能是空串或非法值，由parseRedisDB 归一） */
+  database?: string
+  /** 从查询页跳转带进来的 key：变了就自动取一次值 */
+  presetKey?: string
+  /** 编辑态变化时回调；null 表示「没有可提交的改动」 */
+  onChange: (change: RedisChange | null) => void
+}
+
+/**
+ * Redis 工单的「值编辑」区：取值 → 按类型渲染编辑器 → 把编辑态交给父组件拼命令。
+ *
+ * 它不负责提交，也不负责拼命令（那在 redisCommands.ts，纯函数、可单测）。
+ * 这样这个文件只剩「拿到什么值、怎么渲染、怎么收集改动」。
+ *
+ * 二选一的另一侧（手写命令）由 SubmitTab 负责，切换时清空各自的状态。
+ */
+export default function RedisValueEditor({ datasourceId, database, presetKey, onChange }: RedisValueEditorProps) {
+  const [keyInput, setKeyInput] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [preview, setPreview] = useState<RedisKeyPreview | null>(null)
+  const [forbidden, setForbidden] = useState(false)
+
+  // 新建模式下的类型
+  const [createType, setCreateType] = useState<RedisType>('string')
+  // 编辑态
+  const [strValue, setStrValue] = useState('')
+  const [rows, setRows] = useState<Row[]>([])
+  const [ttlSeconds, setTtlSeconds] = useState(0)
+  const [deleteRequested, setDeleteRequested] = useState(false)
+  // list 的改动单独累积：集合可能超过 1000 项而被截断，按「前后行 diff」推删除
+  // 会误删没展示出来的元素，所以只记录用户显式做过的操作。
+  const [listEdits, setListEdits] = useState<RedisEdit[]>([])
+
+  // onChange 在父组件里通常是内联箭头函数（每次渲染都是新引用）。
+  // effect 里直接依赖它会让「值一变就重跑」变成「每渲染都重跑」，所以用 ref 取最新值。
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
+
+  const exists = !!preview?.exists
+  const readonlyReason = preview
+    ? (preview.type === 'string' && preview.encoding && preview.encoding !== 'text'
+        ? READONLY_HINT[preview.encoding] ??
+          `${preview.encoding} 是二进制内容，无法按值快照还原，不能在这里直接编辑。请切到「高级：直接写命令」。`
+        : READONLY_HINT[preview.type])
+    : undefined
+
+  // 原来的 TTL（秒），用于判断用户有没有动过 TTL
+  const originalTtlSeconds = preview && preview.ttl_ms > 0 ? ttlMsToSeconds(preview.ttl_ms) : 0
+
+  const load = async (rawKey: string) => {
+    const k = rawKey.trim()
+    if (!k) {
+      message.warning('请先填写要变更的 key')
+      return
+    }
+    if (!datasourceId) {
+      message.warning('请先选择数据源')
+      return
+    }
+    setLoading(true)
+    setForbidden(false)
+    setDeleteRequested(false)
+    setListEdits([])
+    try {
+      // db 号与提交时同一个口径：非纯十进制按 0（后端提交入口会再严格校验一次）
+      const db = /^\d+$/.test((database ?? '').trim()) ? Number((database ?? '').trim()) : 0
+      const res = await previewRedisKey({ datasource_id: datasourceId, db, key: k })
+      setPreview(res)
+      setStrValue(res.value ?? '')
+      setTtlSeconds(res.ttl_ms > 0 ? ttlMsToSeconds(res.ttl_ms) : 0)
+      if (res.fields) {
+        setRows(Object.entries(res.fields).map(([k2, v]) => ({ k: k2, v })))
+      } else if (res.type === 'zset') {
+        setRows(
+          (res.items ?? []).map((it) => {
+            const { member, score } = splitZSetItem(it)
+            return { k: member, v: score }
+          }),
+        )
+      } else {
+        setRows((res.items ?? []).map((it) => ({ k: it, v: '' })))
+      }
+    } catch (e) {
+      setPreview(null)
+      const msg = (e as Error).message
+      // 403 的文案已经说明了原因，这里只补一个「怎么办」
+      if (/没有读授权|no permission/.test(msg)) setForbidden(true)
+      else message.error(msg)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // 外部带进来的 key：数据源与 db 就位后自动取一次
+  const presetLoaded = useRef<string>('')
+  useEffect(() => {
+    if (!presetKey || !datasourceId) return
+    const sig = `${datasourceId}|${database ?? ''}|${presetKey}`
+    if (presetLoaded.current === sig) return
+    presetLoaded.current = sig
+    setKeyInput(presetKey)
+    void load(presetKey)
+    // load 不是稳定引用，且这里只在签名变化时取一次，故不列入依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetKey, datasourceId, database])
+
+  // 把编辑态翻译成 RedisChange
+  const change = useMemo<RedisChange | null>(() => {
+    if (!preview) return null
+    const key = (exists ? preview.key : keyInput).trim()
+    if (!key) return null
+
+    if (!exists) {
+      const initial: RedisInitial =
+        createType === 'string'
+          ? strValue
+          : createType === 'hash' || createType === 'zset'
+            ? rows.filter((r) => r.k.trim()).map((r) => [r.k, r.v] as [string, string])
+            : rows.filter((r) => r.k.trim()).map((r) => r.k)
+      return { mode: 'create', key, type: createType, initial, ttlSeconds }
+    }
+
+    if (readonlyReason) return null
+
+    const edits: RedisEdit[] = []
+    if (deleteRequested) edits.push({ kind: 'deleteKey' })
+
+    if (preview.type === 'string' && strValue !== (preview.value ?? '')) {
+      edits.push({ kind: 'setString', value: strValue })
+    }
+
+    const origFields = preview.fields ?? {}
+    if (preview.type === 'hash') {
+      for (const r of rows) {
+        if (!r.k.trim()) continue
+        if (origFields[r.k] !== r.v) edits.push({ kind: 'hashField', field: r.k, value: r.v })
+      }
+      const now = new Set(rows.map((r) => r.k))
+      for (const f of Object.keys(origFields)) {
+        if (!now.has(f)) edits.push({ kind: 'hashField', field: f, value: null })
+      }
+    }
+
+    const origItems = preview.items ?? []
+    if (preview.type === 'set') {
+      const orig = new Set(origItems)
+      const now = new Set(rows.map((r) => r.k))
+      for (const r of rows) {
+        if (r.k.trim() && !orig.has(r.k)) edits.push({ kind: 'setMember', member: r.k, add: true })
+      }
+      for (const it of orig) {
+        if (!now.has(it)) edits.push({ kind: 'setMember', member: it, add: false })
+      }
+    }
+
+    if (preview.type === 'zset') {
+      const orig = new Map(origItems.map((it) => {
+        const { member, score } = splitZSetItem(it)
+        return [member, score] as const
+      }))
+      const now = new Set(rows.map((r) => r.k))
+      for (const r of rows) {
+        if (!r.k.trim()) continue
+        if (orig.get(r.k) !== r.v) edits.push({ kind: 'zsetMember', member: r.k, score: r.v })
+      }
+      for (const m of orig.keys()) {
+        if (!now.has(m)) edits.push({ kind: 'zsetMember', member: m, score: null })
+      }
+    }
+
+    // list 只发「用户显式做过的操作」：集合超过 1000 项时 items 被截断，
+    // 按前后行 diff 推出来的「删除」会误删没展示出来的元素。
+    if (preview.type === 'list') {
+      for (const e of listEdits) edits.push(e)
+    }
+
+    if (ttlSeconds !== originalTtlSeconds) edits.push({ kind: 'ttl', seconds: ttlSeconds })
+
+    if (!edits.length) return null
+    const original: RedisKeyState = {
+      key: preview.key,
+      type: preview.type as RedisType,
+      value: preview.value,
+      fields: preview.fields,
+      items: preview.items,
+      ttlMs: preview.ttl_ms,
+      elementCount: preview.element_count,
+    }
+    return { mode: 'update', key, original, edits }
+  }, [
+    preview,
+    exists,
+    keyInput,
+    createType,
+    strValue,
+    rows,
+    ttlSeconds,
+    deleteRequested,
+    readonlyReason,
+    originalTtlSeconds,
+    listEdits,
+  ])
+
+  useEffect(() => {
+    onChangeRef.current(change)
+  }, [change])
+
+  const canEdit = !!preview && !readonlyReason
+  const type = (exists ? preview?.type : createType) as RedisType | undefined
+
+  return (
+    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+      <Space.Compact style={{ width: '100%', maxWidth: 640 }}>
+        <Input
+          placeholder="要变更的 key（精确 key，不带通配符）"
+          value={keyInput}
+          onChange={(e) => setKeyInput(e.target.value)}
+          onPressEnter={() => void load(keyInput)}
+          disabled={!datasourceId}
+        />
+        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load(keyInput)} disabled={!datasourceId}>
+          取值
+        </Button>
+      </Space.Compact>
+
+      {forbidden ? (
+        <Alert
+          type="warning"
+          showIcon
+          message="你对这个 key 没有读授权"
+          description="界面编辑需要先读到这个 key 的当前值。请先在「申请授权」里申请，或切到「高级：直接写命令」提交。"
+        />
+      ) : null}
+
+      {preview ? (
+        <Space wrap size={8}>
+          <Tag color={exists ? 'default' : 'green'}>{exists ? preview.type : '不存在（新建）'}</Tag>
+          <Tag color="purple">db {preview.db}</Tag>
+          {preview.exists ? (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              过期：{preview.ttl_ms > 0 ? `剩余约 ${originalTtlSeconds} 秒` : '永不过期'}
+            </Text>
+          ) : null}
+          {preview.element_count > (preview.items?.length ?? 0) ? (
+            <Tag color="warning">
+              共 {preview.element_count} 项，只展示前 {preview.items?.length ?? 0} 项
+            </Tag>
+          ) : null}
+        </Space>
+      ) : null}
+
+      {readonlyReason ? (
+        <Alert type="info" showIcon message="这个 key 不能直接编辑" description={readonlyReason} />
+      ) : null}
+
+      {/* 不存在的 key：先选类型 */}
+      {preview && !exists ? (
+        <Space wrap>
+          <Text>类型</Text>
+          <AutoComplete
+            style={{ width: 160 }}
+            options={TYPE_OPTIONS}
+            value={createType}
+            onChange={(v) => setCreateType(((v as RedisType) || 'string') as RedisType)}
+          />
+        </Space>
+      ) : null}
+
+      {canEdit && type === 'string' ? <StringEditor value={strValue} onChange={setStrValue} /> : null}
+      {canEdit && type === 'hash' ? <PairRows mode="hash" rows={rows} onChange={setRows} /> : null}
+      {canEdit && type === 'zset' ? <PairRows mode="zset" rows={rows} onChange={setRows} /> : null}
+      {canEdit && type === 'list' && !exists ? (
+        <ListRows rows={rows} onChange={setRows} creating />
+      ) : null}
+      {canEdit && type === 'set' && !exists ? <SetChipRows rows={rows} onChange={setRows} creating /> : null}
+      {canEdit && type === 'list' && exists ? (
+        <ListRows rows={rows} onChange={(next) => setListRowsWithEdits(next)} warnDuplicate />
+      ) : null}
+      {canEdit && type === 'set' && exists ? <SetChipRows rows={rows} onChange={setRows} /> : null}
+
+      {exists && canEdit ? (
+        <Space wrap>
+          <Text>过期</Text>
+          <InputNumber min={0} value={ttlSeconds} onChange={(v) => setTtlSeconds(typeof v === 'number' ? v : 0)} style={{ width: 160 }} />
+          <Text type="secondary">秒，0 表示永不过期</Text>
+        </Space>
+      ) : null}
+
+      {exists && canEdit ? (
+        <Space wrap>
+          <Button danger type={deleteRequested ? 'primary' : 'default'} onClick={() => setDeleteRequested((v) => !v)}>
+            {deleteRequested ? '已标记删除（点此取消）' : '删除这个 key'}
+          </Button>
+          {deleteRequested ? (
+            <Text type="danger">提交后整个 key 会被删除，回滚会把它恢复成当前值。</Text>
+          ) : null}
+        </Space>
+      ) : null}
+    </Space>
+  )
+
+  /**
+   * list 的行操作 → 显式命令。
+   *
+   * 不用「前后 diff」推命令：集合超过 1000 项时 rows 只是被截断的前缀，
+   * diff 出来的删除会命中根本不在界面上的元素。这里只翻译用户按下的那个动作。
+   *
+   * 三种动作按行数变化判断：
+   *   - 少一行 → 删元素（LREM，按值删第一个匹配项）
+   *   - 多一行 → 尾部追加（RPUSH）
+   *   - 同长度 → 改某一行的值（LSET 按下标）
+   */
+  function setListRowsWithEdits(next: Row[]) {
+    const prev = rows
+    const nextEdits = [...listEdits]
+
+    if (next.length < prev.length) {
+      // 逐位对齐找出「被移除的那一项」：先按位置比较，第一个位置对不上的旧行就是它。
+      // 只删一行，所以循环走一次就够；用位置比较而不是按值找，
+      // 是为了在值重复时也能定位到用户实际点的那一行之前的位置。
+      let removeAt = -1
+      for (let i = 0; i < next.length; i++) {
+        if (next[i].k !== prev[i].k) {
+          removeAt = i
+          break
+        }
+      }
+      if (removeAt < 0) removeAt = prev.length - 1 // 尾部被删
+      const target = prev[removeAt]
+      // 空元素不发命令：新建时占位行是空的，删掉它不改变 Redis 里的任何东西
+      if (target && target.k !== '') nextEdits.push({ kind: 'listRemove', value: target.k })
+    } else if (next.length === prev.length + 1) {
+      const added = next[next.length - 1]
+      if (added?.k.trim()) nextEdits.push({ kind: 'listAppend', value: added.k, side: 'R' })
+    } else {
+      next.forEach((n, i) => {
+        if (prev[i] && prev[i].k !== n.k) nextEdits.push({ kind: 'listSet', index: i, value: n.k })
+      })
+    }
+
+    setListEdits(nextEdits)
+    setRows(next)
+  }
+}
