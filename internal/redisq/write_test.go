@@ -66,7 +66,7 @@ func TestKeysTouched(t *testing.T) {
 // 回滚 = 把每个 key 恢复成快照里的样子；原本不存在的 key 删掉。
 func TestBuildRollback(t *testing.T) {
 	snaps := []RedisSnapshot{
-		{Key: "s", Type: "string", Value: "aGVsbG8=", TTLKind: TTLSeconds, TTLSeconds: 60},
+		{Key: "s", Type: "string", Value: "aGVsbG8=", TTLKind: TTLMs, TTLMs: 60000},
 		{Key: "h", Type: "hash", Fields: map[string]string{"b": "2", "a": "1"}},
 		{Key: "l", Type: "list", Items: []string{"x", "y"}},
 		{Key: "z", Type: "zset", Items: []string{"m1:1.5", "a:b:2"}},
@@ -85,7 +85,8 @@ func TestBuildRollback(t *testing.T) {
 		"DEL l",
 		"DEL z",
 		"SET s hello",
-		"EXPIRE s 60",
+		// 毫秒精度：快照记 60000ms，回滚用 PEXPIRE 而不是 EXPIRE
+		"PEXPIRE s 60000",
 		"HSET h a 1 b 2",
 		"PERSIST h",
 		"RPUSH l x y",

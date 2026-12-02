@@ -171,6 +171,8 @@ type redisPreviewResp struct {
 	Encoding   string            `json:"encoding,omitempty"`
 	Hex        string            `json:"hex,omitempty"`
 	Size       int               `json:"size,omitempty"`
+	// TTLMs 语义：>0 剩余毫秒、-1 永不过期、-2 key 不存在、-3 没读到（PTTL 失败）。
+	// -3 必须与 -1 分开：前者是读失败，界面不能显示成「永不过期」。
 	TTLMs      int64             `json:"ttl_ms"`
 	ElementCnt int64             `json:"element_count"`
 	// UnsupportedType 非空表示「这个 key 存在，但它的类型改不了」（stream / geo 等）。

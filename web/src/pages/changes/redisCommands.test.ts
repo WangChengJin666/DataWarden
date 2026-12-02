@@ -107,6 +107,18 @@ describe('renderCommands 改已存在的 key', () => {
     expect(renderCommands(c)).toEqual(['SET k v2 KEEPTTL'])
   })
 
+  it('原 TTL 未知（-3，PTTL 失败）时改值：也加 KEEPTTL，否则会清掉真实 TTL', () => {
+    // 不知道有没有 TTL 时，SET 不带 KEEPTTL 会无条件清掉过期时间；
+    // KEEPTTL 在「本来没有 TTL」时是 no-op，所以未知时它是唯一安全选择。
+    const c = update('k', { type: 'string', ttlMs: -3 }, [{ kind: 'setString', value: 'v2' }])
+    expect(renderCommands(c)).toEqual(['SET k v2 KEEPTTL'])
+  })
+
+  it('原 TTL 明确为 -1（永不过期）时改值：不加 KEEPTTL（没 TTL 可保）', () => {
+    const c = update('k', { type: 'string', ttlMs: -1 }, [{ kind: 'setString', value: 'v2' }])
+    expect(renderCommands(c)).toEqual(['SET k v2'])
+  })
+
   it('原 TTL 不足 1 秒时改值：仍然 KEEPTTL，绝不发 EXPIRE 0', () => {
     const c = update('k', { type: 'string', ttlMs: 400 }, [{ kind: 'setString', value: 'v2' }])
     const lines = renderCommands(c)

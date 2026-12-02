@@ -64,8 +64,13 @@ type Queryer interface {
 	// 与 Query 分开而不是让调用方断言到 *Client：HTTP 层只依赖这个接口，
 	// 多一个方法比多一处类型断言安全（断言失败会变成运行期 500）。
 	//
-	// ttlMs 语义与 PTTL 一致：-1 永不过期、-2 key 不存在、>0 剩余毫秒。
+	// ttlMs 语义与 PTTL 一致：-1 永不过期、-2 key 不存在、>0 剩余毫秒；
+	// 另有 -3 表示「PTTL 本身失败，没读到」——它与 -1 必须分开，
+	// 混同会让调用方把「不知道」当成「不会过期」，进而用不带 KEEPTTL 的 SET 清掉真实 TTL。
 	// 不复用 KeyValue.TTL——它来自 TTL（秒），0 无法区分「马上过期」与「永不过期」。
+	//
+	// elementCount 是集合元素总数（list/set/zset）。**-1 表示未知**（计数命令失败），
+	// 不能当成 0：0 是合法的「空集合」，两者混同会让界面把读失败显示成「共 0 项」。
 	FetchKey(ctx context.Context, key string) (kv *KeyValue, ttlMs int64, elementCount int64, err error)
 }
 
@@ -165,6 +170,13 @@ func (s *QueryService) Query(ctx context.Context, req QueryRequest) (*QueryRespo
 	}, nil
 }
 
+// TTLUnknown 表示「这次没读到过期时间」（PTTL 调用失败）。
+//
+// 它与 -1（永不过期）必须分开：前者是读失败，后者是明确没有过期时间。
+// 混在一起会让界面把「不知道」显示成「永不过期」，并让改值走 `SET k v`
+// （不带 KEEPTTL）把真实的过期时间清掉。
+const TTLUnknown int64 = -3
+
 // ErrUnsupportedValueType 表示 key 的类型能被识别、但读不出可编辑的值
 // （stream / geo 等）。它是「这类 key 不支持界面编辑」，不是服务端故障。
 var ErrUnsupportedValueType = errors.New("redis value type is not editable in the UI")
@@ -216,8 +228,14 @@ func (s *QueryService) FetchKey(ctx context.Context, key string) (*KeyValue, int
 		return kv, -2, 0, nil
 	}
 
-	ttlMs := int64(-1)
 	// PTTL 而不是 TTL：秒级返回 0 时无法区分「马上过期」与参数问题。
+	//
+	// 三态之外还有一个「未知」：PTTL 本身失败（网络、ACL 只给了部分命令）时
+	// 不能当成 -1（永不过期）——那样界面会显示「永不过期」，而且前端据此生成的
+	// `SET k v` 不带 KEEPTTL，会把 key 真实的过期时间清掉。
+	// 用 -3 明确表示「这个值没读到」，前端据此既不显示「永不过期」，
+	// 也在改值时保守地用 KEEPTTL。
+	ttlMs := int64(TTLUnknown)
 	if v, err := s.Client.Read(ctx, "PTTL", key); err == nil {
 		if n, ok := v.(int64); ok {
 			ttlMs = n // -1 / -2 / 毫秒，原样透出

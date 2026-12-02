@@ -32,8 +32,8 @@ type TTLKind int
 const (
 	// TTLNone：key 不过期，或原本不存在（新建的 key 回滚时应删除）。
 	TTLNone TTLKind = iota
-	// TTLSeconds：带过期时间，值为剩余秒数。
-	TTLSeconds
+	// TTLMs：带过期时间，值为剩余毫秒数。
+	TTLMs
 )
 
 // RedisSnapshot 是一个 key 的前置状态。
@@ -51,9 +51,13 @@ type RedisSnapshot struct {
 	Items []string `json:"items,omitempty"`
 	// Truncated 表示元素数超出上限，**这一条无法自动回滚**。
 	Truncated bool `json:"truncated,omitempty"`
-	// TTLKind / TTLSeconds 记录原过期时间。
-	TTLKind    TTLKind `json:"ttl_kind"`
-	TTLSeconds int64   `json:"ttl_seconds,omitempty"`
+	// TTLKind / TTLMs 记录原过期时间。
+	TTLKind TTLKind `json:"ttl_kind"`
+	// TTLMs 是剩余毫秒数（TTLMs 时有效）。
+	TTLMs int64 `json:"ttl_ms,omitempty"`
+	// TTLSeconds 是历史快照字段（毫秒精度上线前写入的），只在 TTLMs 为 0 时兜底读取。
+	// 保留它是因为库里已经存了按这个字段生成的快照，删掉字段会让老工单回滚不了。
+	TTLSeconds int64 `json:"ttl_seconds,omitempty"`
 }
 
 // Exists 表示 key 在执行前是存在的。
@@ -92,10 +96,15 @@ func (c *Client) Snapshot(ctx context.Context, key string) (RedisSnapshot, error
 		return s, nil
 	}
 
-	// 过期时间：-1 表示永不过期，-2 表示 key 不存在（刚被并发删掉）。
-	if v, err := c.Read(ctx, "TTL", key); err == nil {
+	// 过期时间用 PTTL（毫秒）而不是 TTL（秒）：
+	// TTL 对「剩 0.6 秒」返回 0，而下面的判据是 n > 0，于是被当成「没有过期时间」，
+	// 回滚就会发 PERSIST —— 把一个马上过期的 key 变成永不过期。
+	// 毫秒精度下 600 就是 600，不会退化成「无 TTL」。
+	//
+	// 仍然是 -1 表示永不过期、-2 表示 key 不存在（刚被并发删掉）。
+	if v, err := c.Read(ctx, "PTTL", key); err == nil {
 		if n, ok := v.(int64); ok && n > 0 {
-			s.TTLKind, s.TTLSeconds = TTLSeconds, n
+			s.TTLKind, s.TTLMs = TTLMs, n
 		}
 	}
 
@@ -272,11 +281,19 @@ func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
 				cmds = append(cmds, strings.Join(parts, " "))
 			}
 		}
-		// 恢复原 TTL：快照时是「剩余秒数」，回滚发生在几分钟后，误差在可接受范围。
-		// 用 PERSIST 处理「原来不过期、现在被 EXPIRE 设了过期」的情况。
-		if s.TTLKind == TTLSeconds {
+		// 恢复原 TTL。用 PEXPIRE（毫秒）而不是 EXPIRE（秒）：
+		//   1) 快照记的是剩余毫秒，秒级换算会丢精度；
+		//   2) 更重要的是「剩 600 毫秒」换算成 0 秒，而 EXPIRE key 0 等价于 DEL，
+		//      回滚会把 key 直接删掉。
+		// PERSIST 处理「原来不过期、现在被 EXPIRE 设了过期」的情况。
+		switch {
+		case s.TTLKind == TTLMs && s.TTLMs > 0:
+			cmds = append(cmds, fmt.Sprintf("PEXPIRE %s %d", quoteKey(s.Key), s.TTLMs))
+		case s.TTLKind == TTLNone && s.TTLSeconds > 0:
+			// 历史快照（毫秒精度上线前写的）：只有秒数，退回 EXPIRE。
+			// 这类快照的秒数一定 > 0（写入时判过 n > 0），不会出现 EXPIRE 0。
 			cmds = append(cmds, fmt.Sprintf("EXPIRE %s %d", quoteKey(s.Key), s.TTLSeconds))
-		} else if s.Exists() {
+		case s.Exists():
 			cmds = append(cmds, "PERSIST "+quoteKey(s.Key))
 		}
 	}

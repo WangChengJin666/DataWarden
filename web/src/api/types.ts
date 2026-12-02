@@ -371,9 +371,16 @@ export interface RedisKeyPreview {
   hex?: string
   /** 二进制内容的原始字节数 */
   size?: number
-  /** -1 永不过期、-2 key 不存在、>0 剩余毫秒 */
+  /**
+   * >0 剩余毫秒、-1 永不过期、-2 key 不存在、**-3 没读到（PTTL 失败）**。
+   * -3 与 -1 必须分开：前者是读失败，界面不能显示成「永不过期」，
+   * 改值时也要保守地用 KEEPTTL（否则会把真实的过期时间清掉）。
+   */
   ttl_ms: number
-  /** 元素总数。list/set/zset 走 LLEN/SCARD/ZCARD，不受 1000 截断影响 */
+  /**
+   * 元素总数。list/set/zset 走 LLEN/SCARD/ZCARD，不受 1000 截断影响。
+   * **-1 表示未知**（计数命令失败）——不是 0，界面要区分「空集合」与「读不到」。
+   */
   element_count: number
   /** 非空表示这个 key 存在但类型改不了（stream / geo 等）。不是错误，界面据此引导用户切到命令模式 */
   unsupported_type?: string

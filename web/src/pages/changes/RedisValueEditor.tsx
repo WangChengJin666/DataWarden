@@ -27,14 +27,20 @@ const READONLY_HINT: Record<string, string> = {
 
 const TYPE_OPTIONS = ['string', 'hash', 'list', 'set', 'zset'].map((v) => ({ value: v, label: v }))
 
-/** rows 里是否有重复的非空 key（field / member）。 */
+/**
+ * rows 里是否有重复的 key（field / member）。
+ *
+ * **按原值比较，不 trim**：提交时用的是 `r.k` 原值（见 change 里的 hashField /
+ * zsetMember 分支），所以 `'a'` 与 `' a '` 是两个不同的 field，不该被判为重复。
+ * 这里若 trim，就会把一个本来能正常提交的 key 误拦成「按钮灰了但不知道为什么」。
+ * 空 / 全空白的行跳过：它们不产生命令。
+ */
 function hasDuplicateRowKeys(rows: Row[]): boolean {
   const seen = new Set<string>()
   for (const r of rows) {
-    const k = r.k.trim()
-    if (!k) continue
-    if (seen.has(k)) return true
-    seen.add(k)
+    if (!r.k.trim()) continue
+    if (seen.has(r.k)) return true
+    seen.add(r.k)
   }
   return false
 }
@@ -64,6 +70,7 @@ function PairRows({ mode, rows, onChange }: PairProps) {
   const isHash = mode === 'hash'
   // 同名 field / member：hash 上会是「后者覆盖前者」，用户以为是改名其实冲掉了另一个；
   // zset 上同名就是同一个成员（score 被覆盖）。两种都得提示。
+  // 与 hasDuplicateRowKeys 同口径：按原值比较，空 / 全空白行不算
   const dupKeys = rows.map((r) => r.k).filter((k, i, arr) => k.trim() && arr.indexOf(k) !== i)
   return (
     <Space direction="vertical" size={8} style={{ width: '100%' }}>
@@ -336,6 +343,8 @@ export default function RedisValueEditor({
       const res = await previewRedisKey({ datasource_id: datasourceId, db, key: k })
       setPreview(res)
       setStrValue(res.value ?? '')
+      // 换了 key 就必须清掉上一个 key 的列表警告，否则会显示在无关的编辑区下面
+      setListWarning('')
       setTtlSeconds(res.ttl_ms > 0 ? ttlMsToSeconds(res.ttl_ms) : 0)
       if (res.fields) {
         setRows(Object.entries(res.fields).map(([k2, v]) => ({ k: k2, v })))
@@ -545,7 +554,9 @@ export default function RedisValueEditor({
           {preview.exists ? (
             <Text type="secondary" style={{ fontSize: 12 }}>
               过期：
-              {preview.ttl_ms > 0
+              {preview.ttl_ms === -3 ? (
+                <Text type="warning">未读到（PTTL 失败，改值时会保留原过期时间）</Text>
+              ) : preview.ttl_ms > 0
                 ? originalTtlSeconds > 0
                   ? `剩余约 ${originalTtlSeconds} 秒`
                   : // 不足 1 秒：显示「0 秒」会像永不过期或已失效，

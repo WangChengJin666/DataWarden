@@ -19,8 +19,12 @@ export interface RedisKeyState {
   fields?: Record<string, string>
   /** list / set 为元素；zset 为 `member:score`（按最后一个冒号切） */
   items?: string[]
-  /** -1 永不过期，>0 剩余毫秒 */
+  /**
+   * >0 剩余毫秒、-1 永不过期、-2 key 不存在、**-3 没读到（PTTL 失败）**。
+   * -3 时改值必须用 KEEPTTL：不知道有没有 TTL 就发裸 SET，会把真实过期时间清掉。
+   */
   ttlMs: number
+  /** 元素总数。**-1 表示未知**（计数失败），不能当 0 用 */
   elementCount: number
 }
 
@@ -180,12 +184,15 @@ export function renderCommands(c: RedisChange): string[] {
   }
 
   if (setString !== null) {
-    // 值改了但用户没动 TTL、且原 key 本来就会过期 → KEEPTTL 保住原过期时间。
-    // 三种情况刻意不加 KEEPTTL：
-    //   - 原 key 永不过期：没 TTL 可保，加了只是噪音；
-    //   - 用户改了 TTL：后面那条 EXPIRE / PERSIST 才是唯一权威，
-    //     KEEPTTL 保留旧值再被覆盖，虽然结果一样但命令读起来自相矛盾。
-    const keep = ttlSeconds === null && c.original.ttlMs > 0
+    // 值改了但用户没动 TTL 时用 KEEPTTL 保住原过期时间。要加的情况：
+    //   - 原 TTL > 0：确实有 TTL 要保；
+    //   - 原 TTL 未知（-3，PTTL 读失败）：**更要加**——不知道有没有 TTL 时，
+    //     `SET k v` 会无条件清掉过期时间，而 KEEPTTL 在「本来没有 TTL」时是 no-op，
+    //     在「有 TTL」时保住它。未知时加 KEEPTTL 是唯一安全的选择。
+    // 刻意不加的只有两种：
+    //   - 原 key 明确永不过期（-1）：没 TTL 可保，加了只是噪音；
+    //   - 用户改了 TTL：后面那条 EXPIRE / PERSIST 才是唯一权威。
+    const keep = ttlSeconds === null && (c.original.ttlMs > 0 || c.original.ttlMs === -3)
     out.unshift(keep ? joinCmd('SET', [key, setString, 'KEEPTTL']) : joinCmd('SET', [key, setString]))
   }
   if (hashDel.length) out.push(joinCmd('HDEL', [key, ...hashDel]))
