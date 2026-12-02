@@ -449,11 +449,16 @@ func toAnySlice(s []string) []any {
 	return out
 }
 
-// QueryCommands 是只读探测用的一小撮命令，供执行前采集前置状态使用。
+// queryCommands 是只读探测用的一小撮命令，供执行前采集前置状态使用。
 // 单独成表是为了让「读了什么」一眼可见，而不是到处散落 Do("TYPE", ...)。
+//
+// LLEN / SCARD / ZCARD 是工单取值接口算元素总数用的（Fetch 的元素列表被
+// maxItemsPerCollection 截断，界面要告诉用户「共 N 个，只展示前 1000 个」）。
+// 只加这三个：白名单每加一项就多一处要复核的面，HLEN / XLEN 之类没需求不加。
 var queryCommands = map[string]bool{
 	"TYPE": true, "GET": true, "HGETALL": true, "LRANGE": true,
 	"SMEMBERS": true, "ZRANGE": true, "TTL": true, "PTTL": true, "EXISTS": true,
+	"LLEN": true, "SCARD": true, "ZCARD": true,
 }
 
 // Read 执行一条只读探测命令（仅供执行前采集前置状态，不接受用户输入的命令名）。

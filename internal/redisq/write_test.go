@@ -183,3 +183,19 @@ func TestParseRedisScript_RejectsMultiKey(t *testing.T) {
 		t.Fatalf("SET per key must be accepted: %v", err)
 	}
 }
+
+// LLEN / SCARD / ZCARD 供工单取值接口算元素总数。它们是 O(1) 只读命令，
+// 必须留在「只读白名单」里——出了这个 map，Client.Read 一律拒绝。
+func TestQueryCommandsAllowCounters(t *testing.T) {
+	for _, name := range []string{"LLEN", "SCARD", "ZCARD"} {
+		if !queryCommands[name] {
+			t.Errorf("%s must be in queryCommands (needed by change preview)", name)
+		}
+	}
+	// 顺带钉住：写命令绝不能被误加进只读白名单
+	for _, name := range []string{"SET", "HSET", "DEL", "FLUSHALL"} {
+		if queryCommands[name] {
+			t.Errorf("%s must NOT be in queryCommands", name)
+		}
+	}
+}
