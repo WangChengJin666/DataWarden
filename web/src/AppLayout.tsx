@@ -60,8 +60,8 @@ export default function AppLayout() {
     // 菜单固定为「一级分类 + 二级页面」两层。分类按使用场景划分，不再按角色堆平铺项：
     //   日常查询    —— 所有角色都有；「申请授权」只对开发者显示，
     //                 dba / 超管本来就免授权，用不到这一页
-    //   数据变更    —— 所有角色都能进（提工单），审批入口对 DBA 才显示
-    //   安全管控    —— 数据源 + 授权管理 + 授权审批，仅 DBA / 超管
+    //   数据变更    —— 所有角色都能进（提工单）；「工单审批」置顶且仅 DBA 可见
+    //   安全管控    —— 授权审批 / 授权管理 / 数据源管理，仅 DBA / 超管
     //   系统管理    —— 用户 + 组，仅超管（dba 拿不到，避免自我提权）
     //
     // 显式声明为 MenuProps['items']：让「带 children 的子菜单」与
@@ -92,14 +92,9 @@ export default function AppLayout() {
         icon: <FormOutlined />,
         label: '数据变更',
         children: [
-          // 提交工单与我的工单拆成两个二级菜单：提交是一次性动作，
-          // 我的工单是常看的列表，混在一个页面的 tab 里每次都要多切一次。
-          { key: '/changes/new', icon: <FormOutlined />, label: <Link to="/changes/new">提交工单</Link> },
-          {
-            key: '/changes/mine',
-            icon: <FileDoneOutlined />,
-            label: <Link to="/changes/mine">我的工单</Link>,
-          },
+          // 顺序是「先看审批，再看自己提过什么，最后才是提交」：
+          // DBA 进这个分类绝大多数是来审批的，把它沉在最后每次都要多扫两眼。
+          // 非 DBA 时这一段整体消失，开发者看到的仍是「提交工单 / 我的工单」。
           ...(isDBA
             ? [
                 {
@@ -109,6 +104,14 @@ export default function AppLayout() {
                 },
               ]
             : []),
+          // 提交工单与我的工单拆成两个二级菜单：提交是一次性动作，
+          // 我的工单是常看的列表，混在一个页面的 tab 里每次都要多切一次。
+          { key: '/changes/new', icon: <FormOutlined />, label: <Link to="/changes/new">提交工单</Link> },
+          {
+            key: '/changes/mine',
+            icon: <FileDoneOutlined />,
+            label: <Link to="/changes/mine">我的工单</Link>,
+          },
         ],
       },
     ]
@@ -118,20 +121,10 @@ export default function AppLayout() {
         icon: <SafetyCertificateOutlined />,
         label: '安全管控',
         children: [
-          // 数据源管理里是主机、端口、库名、连接账号与密码配置，
-          // 开发者用不到也不该看到，因此整个分类只对 DBA / 超管展示。
-          {
-            key: '/datasources',
-            icon: <DatabaseOutlined />,
-            label: <Link to="/datasources">数据源管理</Link>,
-          },
-          // 授权管理是「已生效授权」的查看与回收；授权申请的审批在
-          // 「安全管控 → 授权审批」（/review），两者不是同一个页面。
-          {
-            key: '/grants',
-            icon: <SafetyCertificateOutlined />,
-            label: <Link to="/grants">授权管理</Link>,
-          },
+          // 顺序：授权审批 → 授权管理 → 数据源管理。
+          // 前两项是日常入口（待办审批 → 已生效授权），数据源是低频的配置页，
+          // 放在最后。
+          //
           // 授权审批入口曾经漏在这里：/review 页面本身一直存在、后端接口
           // 也一直可用，但侧边栏没有任何链接指向它——DBA 提交完申请后
           // 在界面上找不到审批的地方，表现就是「看不到待审批的数据」。
@@ -139,6 +132,20 @@ export default function AppLayout() {
             key: '/review',
             icon: <AuditOutlined />,
             label: <Link to="/review">授权审批</Link>,
+          },
+          // 授权管理是「已生效授权」的查看与回收；授权申请的审批在上一条
+          // （/review），两者不是同一个页面，别当成重复项删掉。
+          {
+            key: '/grants',
+            icon: <SafetyCertificateOutlined />,
+            label: <Link to="/grants">授权管理</Link>,
+          },
+          // 数据源管理里是主机、端口、库名、连接账号与密码配置，
+          // 开发者用不到也不该看到，因此整个分类只对 DBA / 超管展示。
+          {
+            key: '/datasources',
+            icon: <DatabaseOutlined />,
+            label: <Link to="/datasources">数据源管理</Link>,
           },
         ],
       })
