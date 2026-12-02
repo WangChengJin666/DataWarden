@@ -57,7 +57,7 @@ func NewChangeTicketStore(pool *pgxpool.Pool) *ChangeTicketStore {
 // ---------- 查询列 ----------
 
 const changeTicketSelect = `
-	SELECT t.id, t.user_id, u.username, t.datasource_id, d.name, t.database,
+	SELECT t.id, t.user_id, u.username, t.datasource_id, d.name, d.type, t.database,
 	       t.description, t.sql_text, t.status,
 	       t.reviewer_id, t.review_comment, t.reviewed_at,
 	       t.rollback_at, t.rollback_by, COALESCE(t.rollback_affected_rows, 0), t.rollback_error,
@@ -78,7 +78,7 @@ const changeTicketItemSelect = `
 func scanChangeTicket(row interface{ Scan(dest ...any) error }) (*model.ChangeTicket, error) {
 	var t model.ChangeTicket
 	err := row.Scan(
-		&t.ID, &t.UserID, &t.Username, &t.DatasourceID, &t.DatasourceName, &t.Database,
+		&t.ID, &t.UserID, &t.Username, &t.DatasourceID, &t.DatasourceName, &t.DatasourceType, &t.Database,
 		&t.Description, &t.SQLText, &t.Status,
 		&t.ReviewerID, &t.ReviewComment, &t.ReviewedAt,
 		&t.RollbackAt, &t.RollbackBy, &t.RollbackAffectedRows, &t.RollbackError,

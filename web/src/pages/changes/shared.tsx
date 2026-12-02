@@ -177,7 +177,39 @@ export const preStyle: React.CSSProperties = {
 
 const cellPre: React.CSSProperties = { ...preStyle, margin: 0, padding: 6, maxHeight: 120 }
 
-export function SqlBlock({ title, value }: { title: string; value: string }) {
+export function SqlBlock({
+  title,
+  value,
+  datasourceType,
+}: {
+  title: string
+  value: string
+  /** Redis 工单按行渲染并高亮首词（命令名），让审批人一眼看清算的是什么 key */
+  datasourceType?: DatasourceType
+}) {
+  if (datasourceType === 'redis') {
+    return (
+      <div style={{ marginBottom: 12 }}>
+        <Text strong>{title}</Text>
+        <pre style={preStyle}>
+          {value.split('\n').map((line, i) => {
+            // 只高亮「第一个空白前的词」：不做语法解析，够看清命令名即可
+            const m = /^(\s*)(\S+)([\s\S]*)$/.exec(line)
+            if (!m) return <div key={i}>{line || '\u00a0'}</div>
+            return (
+              <div key={i}>
+                {m[1]}
+                <Text code style={{ fontWeight: 600 }}>
+                  {m[2]}
+                </Text>
+                {m[3]}
+              </div>
+            )
+          })}
+        </pre>
+      </div>
+    )
+  }
   return (
     <div style={{ marginBottom: 12 }}>
       <Text strong>{title}</Text>

@@ -39,7 +39,11 @@ export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
             <Text type="secondary">变更说明：</Text>
             {ticket.description}
           </p>
-          <SqlBlock title="变更语句（整段原文）" value={ticket.sql_text} />
+          <SqlBlock
+            title="变更语句（整段原文）"
+            value={ticket.sql_text}
+            datasourceType={ticket.datasource_type}
+          />
           {ticket.review_comment ? <p>审批意见：{ticket.review_comment}</p> : null}
 
           {ops.isDBA && ticket.status === 'executing' ? (
@@ -166,7 +170,11 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
               <Text type="secondary">变更说明：</Text>
               {review.ticket.description}
             </p>
-            <SqlBlock title="变更语句（整段原文）" value={review.ticket.sql_text} />
+            <SqlBlock
+              title="变更语句（整段原文）"
+              value={review.ticket.sql_text}
+              datasourceType={review.ticket.datasource_type}
+            />
             {review.action === 'approve' &&
               review.ticket.items.map((it) => (
                 <div key={it.id} style={{ marginBottom: 12 }}>
@@ -209,8 +217,16 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
               style={{ marginBottom: 12 }}
               message="这条语句的执行结果未定。只有在到目标库核实过、确认变更没有生效时才标记：它会记为「已回滚」，但不会执行回滚语句。"
             />
-            <SqlBlock title="变更语句（可能没有生效）" value={skipTarget.item.sql_text} />
-            <SqlBlock title="回滚语句（不会执行）" value={rollbackText(skipTarget.item)} />
+            <SqlBlock
+              title="变更语句（可能没有生效）"
+              value={skipTarget.item.sql_text}
+              datasourceType={skipTarget.ticket.datasource_type}
+            />
+            <SqlBlock
+              title="回滚语句（不会执行）"
+              value={rollbackText(skipTarget.item)}
+              datasourceType={skipTarget.ticket.datasource_type}
+            />
             {skipTarget.item.rollback_error ? (
               <Alert
                 type="error"

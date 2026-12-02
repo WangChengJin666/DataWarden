@@ -222,6 +222,8 @@ export interface ChangeTicket {
   username?: string
   datasource_id: number
   datasource_name?: string
+  /** 数据源类型：详情 / 审批页据此决定按 Redis 命令渲染还是原样展示 */
+  datasource_type?: DatasourceType
   /** 目标库。MySQL 是库名；PostgreSQL 是 schema；MongoDB 是库名；Redis 是 db 号。 */
   database: string
   /** 申请人填写的变更说明（为什么改、改什么、影响范围）。早先拆成标题 + 原因两栏。 */

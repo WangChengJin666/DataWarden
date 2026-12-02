@@ -414,6 +414,9 @@ type ChangeTicket struct {
 	Username       string `json:"username,omitempty"` // 列表展示用，非表字段
 	DatasourceID   int64  `json:"datasource_id"`
 	DatasourceName string `json:"datasource_name,omitempty"`
+	// DatasourceType 决定详情 / 审批页怎么渲染变更语句（Redis 的命令按行高亮命令名）。
+	// 不是 change_ticket 的列：来自 select 里 JOIN 出来的 datasource.type。
+	DatasourceType DatasourceType `json:"datasource_type,omitempty"`
 	// Database 是目标库。MySQL 用它在专用连接上 USE；PostgreSQL 的这个值
 	// 是 schema，只用于鉴权，SQL 里的表名需要自己带 schema 前缀。
 	Database string `json:"database"`

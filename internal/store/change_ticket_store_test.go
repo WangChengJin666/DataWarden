@@ -1391,3 +1391,37 @@ func TestChangeTicketStore_RecoverStuckParent(t *testing.T) {
 	ok, err = s.BeginTicketExecute(ctx, id)
 	mustBegin(t, ok, err, "BeginTicketExecute after RecoverStuck")
 }
+
+// Get 要带回数据源类型：详情 / 审批页据它决定怎么渲染变更语句
+// （Redis 的命令按行高亮命令名）。工单表本身没有类型列，靠 select 里 JOIN datasource 多取一列。
+func TestGet_CarriesDatasourceType(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	id := seedTicket(t, pool, s, 3) // seedTicket 建的是 mysql 数据源
+
+	got := mustGet(t, s, id)
+	if got.DatasourceType != model.TypeMySQL {
+		t.Errorf("DatasourceType = %q, want %q", got.DatasourceType, model.TypeMySQL)
+	}
+}
+
+// 列表接口也要带（列表里点开详情时不会重新取一次父单）。
+func TestListByUser_CarriesDatasourceType(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	id := seedTicket(t, pool, s, 4)
+
+	got := mustGet(t, s, id)
+	list, err := s.ListByUser(context.Background(), got.UserID)
+	if err != nil {
+		t.Fatalf("ListByUser: %v", err)
+	}
+	if len(list) == 0 {
+		t.Fatal("expected at least one ticket")
+	}
+	for _, tk := range list {
+		if tk.DatasourceType == "" {
+			t.Errorf("ticket %d 的 DatasourceType 为空", tk.ID)
+		}
+	}
+}
