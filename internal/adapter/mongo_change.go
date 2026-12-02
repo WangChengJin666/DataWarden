@@ -288,6 +288,115 @@ type MongoExecResult struct {
 	Affected int64
 }
 
+// MaxMongoScriptStatements 是一条工单回滚脚本允许的最大命令数。
+//
+// 与 MaxMongoInsertDocs 同源：insertMany 最多 1000 个文档，回滚就是 1000 条 deleteOne。
+// 再往上（例如 drop 的回滚要逐条 insertOne）本来就会被快照上限挡住。
+const MaxMongoScriptStatements = 2000
+
+// ExecMongoScript 依次执行一段 mongosh 脚本（多条命令用分号或换行分隔）。
+//
+// 专门给**回滚**用：回滚语句是「一条命令对应一次改动」的清单（insertMany 的回滚是
+// 每个 _id 一条 deleteOne），必须逐条都执行。曾经把整段脚本当成单条命令交给
+// ExecMongoChange 解析，ParseMongoChange 只认第一条、后面的全被丢掉——
+// 表现就是「insertMany 插了 2 条，回滚只删掉 1 条」，而且执行侧还报成功。
+//
+// 与 SQL 侧 execSQL 同一个取舍：中途失败就停下并报告「已执行到第几条」，
+// 已跑过的命令不会自动撤回（它们是撤回本身，撤回它们等于再做一次前向变更）。
+// 不开启事务：单机 MongoDB 不支持多文档事务，开事务会让这条路径在某些部署上直接不可用。
+func ExecMongoScript(ctx context.Context, ad Adapter, database, script string) (int64, error) {
+	stmts := SplitMongoStatements(script)
+	if len(stmts) == 0 {
+		return 0, nil
+	}
+	if len(stmts) > MaxMongoScriptStatements {
+		return 0, fmt.Errorf("回滚脚本有 %d 条命令，超过上限 %d，请分批手工回滚", len(stmts), MaxMongoScriptStatements)
+	}
+	var done int64
+	for i, stmt := range stmts {
+		ch, err := ParseMongoChange(stmt)
+		if err != nil {
+			return done, fmt.Errorf("回滚脚本第 %d/%d 条无法解析（已执行 %d 条）：%w", i+1, len(stmts), done, err)
+		}
+		// 每条命令都按工单的目标库回落：回滚语句里没写库前缀时用父单的 database，
+		// 与变更语句同一口径（见 BuildMongoRollback 的 mongoCollectionName）。
+		if ch.Database == "" {
+			ch.Database = database
+		}
+		if _, err := ExecMongoChange(ctx, ad, ch); err != nil {
+			return done, fmt.Errorf("回滚脚本第 %d/%d 条执行失败（前 %d 条已执行，不再继续）：%w", i+1, len(stmts), done, err)
+		}
+		done++
+	}
+	return done, nil
+}
+
+// SplitMongoStatements 把回滚脚本切成单条命令。
+//
+// 分隔符是分号与换行，但都要在括号 / 字符串之外才算——命令里的文档是 JSON，
+// 字符串值里可能有分号（{"note": "a;b"}），文档跨行书写也是常态。
+// 只含空白与注释（// 行注释、/* 块注释 */）的片段丢弃：
+// BuildMongoRollback 生成的清单里不会有注释，但人手工改过的脚本可能有。
+func SplitMongoStatements(script string) []string {
+	var out []string
+	var cur strings.Builder
+	depth := 0
+	var quote byte
+
+	flush := func() {
+		s := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		switch {
+		case quote != 0:
+			cur.WriteByte(c)
+			if c == '\\' && i+1 < len(script) {
+				cur.WriteByte(script[i+1])
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+			cur.WriteByte(c)
+		case c == '(' || c == '[' || c == '{':
+			depth++
+			cur.WriteByte(c)
+		case c == ')' || c == ']' || c == '}':
+			depth--
+			cur.WriteByte(c)
+		case c == ';' && depth == 0:
+			flush()
+		case c == '\n' && depth == 0:
+			flush()
+		case c == '/' && i+1 < len(script) && script[i+1] == '/':
+			// 行注释：跳到行尾（不回写内容）
+			for i < len(script) && script[i] != '\n' {
+				i++
+			}
+			flush()
+		case c == '/' && i+1 < len(script) && script[i+1] == '*':
+			end := strings.Index(script[i+2:], "*/")
+			if end < 0 {
+				return out
+			}
+			i += 2 + end + 1
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return out
+}
+
 // ChangeTarget 是一次变更要用的连接与集合定位信息。
 //
 // client 与询查链路不是同一个：数据源可能配了 readPreference=secondary（只读查询

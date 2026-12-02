@@ -417,14 +417,15 @@ func (s *Service) executeRaw(ctx context.Context, t Target, b *Backend, sqlText 
 		return finishOutcome(start, n, err, execCtx)
 
 	case model.TypeMongoDB:
-		ch, err := adapter.ParseMongoChange(sqlText)
-		if err != nil {
-			return Outcome{Err: err}
-		}
 		if b.SQL == nil {
 			return Outcome{Err: fmt.Errorf("%w: 数据源连接未配置", adapter.ErrTargetDatabase)}
 		}
-		n, err := adapter.ExecMongoChange(execCtx, b.SQL, ch)
+		// 这里必须**逐条**执行：回滚语句是「一条命令对应一次改动」的清单
+		// （insertMany 的回滚是每个 _id 一条 deleteOne）。以前把整段交给
+		// ExecMongoChange，而 ParseMongoChange 只认第一条命令、后面的被静默丢弃，
+		// 于是「插了 2 条、回滚只删 1 条」，而且执行侧还报成功。
+		// 前向路径（ExecuteChange）也走这里，语句本身只有一条，逐条无副作用。
+		n, err := adapter.ExecMongoScript(execCtx, b.SQL, t.Database, sqlText)
 		return finishOutcome(start, n, err, execCtx)
 
 	default:
