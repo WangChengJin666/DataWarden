@@ -27,6 +27,18 @@ const READONLY_HINT: Record<string, string> = {
 
 const TYPE_OPTIONS = ['string', 'hash', 'list', 'set', 'zset'].map((v) => ({ value: v, label: v }))
 
+/** rows 里是否有重复的非空 key（field / member）。 */
+function hasDuplicateRowKeys(rows: Row[]): boolean {
+  const seen = new Set<string>()
+  for (const r of rows) {
+    const k = r.k.trim()
+    if (!k) continue
+    if (seen.has(k)) return true
+    seen.add(k)
+  }
+  return false
+}
+
 /** zset 的 items 是 `member:score`，member 自身可能含冒号，按最后一个冒号切。 */
 function splitZSetItem(item: string): { member: string; score: string } {
   const i = item.lastIndexOf(':')
@@ -50,8 +62,23 @@ interface PairProps {
 /** field/value 或 member/score 两列表格。 */
 function PairRows({ mode, rows, onChange }: PairProps) {
   const isHash = mode === 'hash'
+  // 同名 field / member：hash 上会是「后者覆盖前者」，用户以为是改名其实冲掉了另一个；
+  // zset 上同名就是同一个成员（score 被覆盖）。两种都得提示。
+  const dupKeys = rows.map((r) => r.k).filter((k, i, arr) => k.trim() && arr.indexOf(k) !== i)
   return (
     <Space direction="vertical" size={8} style={{ width: '100%' }}>
+      {dupKeys.length > 0 ? (
+        <Alert
+          type="error"
+          showIcon
+          message={`${isHash ? 'field' : 'member'} 名重复：${[...new Set(dupKeys)].join('、')}`}
+          description={
+            isHash
+              ? '同一个 field 写两次只会保留一个值，另一个的值会被覆盖。请改成不同的名字。'
+              : '同一个 member 只能有一个 score，重复的行只有最后一行生效。'
+          }
+        />
+      ) : null}
       <Table
         size="small"
         pagination={false}
@@ -118,8 +145,8 @@ function ListRows({ rows, onChange, creating, warnDuplicate }: ValueRowsProps) {
         <Alert
           type="warning"
           showIcon
-          message="有重复元素"
-          description="删除时按值删第一个匹配项（LREM count=1），未必是你点的那个位置。确认后再删。"
+          message="列表里有重复元素，暂不支持在这里删除"
+          description="Redis 删元素按值删（LREM 删第一个匹配项），无法精确指定第几个，强行删会删错位置。请把重复的元素先去重，或切到「高级：直接写命令」手写。"
         />
       ) : null}
       <Table
@@ -150,6 +177,10 @@ function ListRows({ rows, onChange, creating, warnDuplicate }: ValueRowsProps) {
                 danger
                 icon={<DeleteOutlined />}
                 aria-label="删除这个元素"
+                // 有重复值时禁用：LREM 按值删第一个匹配项，删不到用户点的这个，
+                // 放行会「点了删除、结果删错位置」，比不让删更糟
+                disabled={duplicated && warnDuplicate}
+                title={duplicated && warnDuplicate ? '列表有重复元素，无法精确删除' : undefined}
                 onClick={() => onChange(rows.filter((_, j) => j !== i))}
               />
             ),
@@ -261,6 +292,8 @@ export default function RedisValueEditor({
   // list 的改动单独累积：集合可能超过 1000 项而被截断，按「前后行 diff」推删除
   // 会误删没展示出来的元素，所以只记录用户显式做过的操作。
   const [listEdits, setListEdits] = useState<RedisEdit[]>([])
+  // 列表改动被跳过时的原因（重复值），空串表示没有
+  const [listWarning, setListWarning] = useState('')
 
   // onChange 在父组件里通常是内联箭头函数（每次渲染都是新引用）。
   // effect 里直接依赖它会让「值一变就重跑」变成「每渲染都重跑」，所以用 ref 取最新值。
@@ -324,6 +357,7 @@ export default function RedisValueEditor({
         // 无权限时没有可编辑的对象，清掉旧的预览
         setPreview(null)
         setListEdits([])
+      setListWarning('')
       } else {
         // 其他失败（连不上、超时）：**保留**当前编辑态。
         // 用户可能已经改了几处，一次失败的取值不该把这些改动全丢掉。
@@ -367,6 +401,14 @@ export default function RedisValueEditor({
     }
 
     if (readonlyReason) return null
+
+    // hash / zset 的 field 或 member 重名时不能提交：
+    // 同一个 field 在一条 HSET 里出现两次，Redis 会用后一个覆盖前一个，
+    // 「提交成功」但用户以为改了两个不同的东西。这不是能靠提示兜住的错误，
+    // 返回 null 让 commands 为空、提交按钮直接禁用。
+    if ((preview.type === 'hash' || preview.type === 'zset') && hasDuplicateRowKeys(rows)) {
+      return null
+    }
 
     const edits: RedisEdit[] = []
     if (deleteRequested) edits.push({ kind: 'deleteKey' })
@@ -502,10 +544,21 @@ export default function RedisValueEditor({
           <Tag color="purple">db {preview.db}</Tag>
           {preview.exists ? (
             <Text type="secondary" style={{ fontSize: 12 }}>
-              过期：{preview.ttl_ms > 0 ? `剩余约 ${originalTtlSeconds} 秒` : '永不过期'}
+              过期：
+              {preview.ttl_ms > 0
+                ? originalTtlSeconds > 0
+                  ? `剩余约 ${originalTtlSeconds} 秒`
+                  : // 不足 1 秒：显示「0 秒」会像永不过期或已失效，
+                    // 而它其实马上就到。原样给毫秒更准确
+                    `即将过期（剩 ${preview.ttl_ms} 毫秒）`
+                : '永不过期'}
             </Text>
           ) : null}
-          {preview.element_count > (preview.items?.length ?? 0) ? (
+          {/* element_count < 0 表示「总数未知」（后端计数命令失败），
+              不能当成 0 显示——0 会让用户以为集合是空的 */}
+          {preview.element_count < 0 ? (
+            <Tag color="warning">总数未知（计数失败）</Tag>
+          ) : preview.element_count > (preview.items?.length ?? 0) ? (
             <Tag color="warning">
               共 {preview.element_count} 项，只展示前 {preview.items?.length ?? 0} 项
             </Tag>
@@ -538,7 +591,12 @@ export default function RedisValueEditor({
       ) : null}
       {canEdit && type === 'set' && !exists ? <SetChipRows rows={rows} onChange={setRows} creating /> : null}
       {canEdit && type === 'list' && exists ? (
-        <ListRows rows={rows} onChange={(next) => setListRowsWithEdits(next)} warnDuplicate />
+        <>
+          <ListRows rows={rows} onChange={(next) => setListRowsWithEdits(next)} warnDuplicate />
+          {listWarning ? (
+            <Alert type="error" showIcon message="有一次删除没有生效" description={listWarning} />
+          ) : null}
+        </>
       ) : null}
       {canEdit && type === 'set' && exists ? <SetChipRows rows={rows} onChange={setRows} /> : null}
 
@@ -584,8 +642,16 @@ export default function RedisValueEditor({
    */
   function setListRowsWithEdits(next: Row[]) {
     const orig = preview?.items ?? []
-    const truncated = (preview?.element_count ?? 0) > orig.length
-    setListEdits(renderListOps(orig, next.map((r) => r.k), truncated))
+    // 总数未知（-1，计数命令失败）时必须按「可能被截断」保守处理：
+    // 屏幕上的 items 只是前 1000 项，若真列表更长，按下标的 LSET 会落到看不见的元素上。
+    // 之前写成 `element_count > orig.length`，-1 > 1000 为 false，把「未知」判成了「完整」。
+    const count = preview?.element_count ?? 0
+    const truncated = count < 0 || count > orig.length
+    const res = renderListOps(orig, next.map((r) => r.k), truncated)
+    setListEdits(res.edits)
+    // 有操作被跳过（重复值下的删除）时要把原因留在界面上，
+    // 否则「界面删了、命令里没有」会被当成 bug 却查不到原因
+    setListWarning(res.warning ?? '')
     setRows(next)
   }
 }

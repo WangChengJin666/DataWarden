@@ -48,7 +48,7 @@ type RedisCommand struct {
 // 解析错一位回滚就会漏掉一个 key——漏掉的表现是「回滚成功但那些 key 还是新值」，
 // 比直接拒绝危险得多。
 var redisWriteCommands = map[string]bool{
-	"SET":       true, // SET key value [EX/PX/SET]：恢复成原值 + 原 TTL
+	"SET":       true, // SET key value [EX/PX/KEEPTTL]：恢复成原值 + 原 TTL；界面改值时用 KEEPTTL 保住毫秒级原 TTL
 	"SETEX":     true,
 	"PSETEX":    true,
 	"SETNX":     true, // 真正写入时才需要回滚（没写进去的话原状态没变）
@@ -187,8 +187,13 @@ func checkRedisArity(name string, args []string) error {
 		return need(2, "SET key value")
 	case "SETEX", "PSETEX":
 		return need(3, "SETEX key seconds value")
-	case "SETNX", "GETSET", "APPEND", "HSETNX", "LSET":
+	case "SETNX", "GETSET", "APPEND", "HSETNX":
 		return need(2, name+" key ...")
+	case "LSET":
+		// 不是 2 个：LSET 必须 key index value 三个。之前和 SETNX 并在一组，
+		// `LSET k 0` 能过 arity 校验，要等执行到 Redis 才报参数个数错误——
+		// 那时前面的命令可能已经生效，回滚要多撤一条。
+		return need(3, "LSET key index value")
 	case "GETDEL", "INCR", "DECR", "PERSIST":
 		return need(1, name+" key")
 	case "INCRBY", "DECRBY", "HINCRBY", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT":

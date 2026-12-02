@@ -195,11 +195,18 @@ func (s *QueryService) FetchKey(ctx context.Context, key string) (*KeyValue, int
 		// 而不是弹一个 unsupported redis type 的 500。
 		if errors.Is(err, ErrUnsupportedValueType) {
 			// 类型名单独问一次：TYPE 是白名单里的只读命令，比从错误文本里抠更稳。
-			typ := "unknown"
-			if v, terr := s.Client.Read(ctx, "TYPE", key); terr == nil {
-				if t, ok := v.(string); ok && t != "" {
-					typ = t
-				}
+			//
+			// TYPE 也失败（网络断 / ACL 拒）时必须回原始错误，不能回落成 "unknown"
+			// 去伪装成「类型不支持」——那会把一次真实故障报成 200 + unsupported_type，
+			// 用户看到「unknown 类型改不了」，永远查不到真正的原因。
+			v, terr := s.Client.Read(ctx, "TYPE", key)
+			if terr != nil {
+				return nil, 0, 0, terr
+			}
+			typ, _ := v.(string)
+			if typ == "" || typ == "none" {
+				// 探测期间 key 被删了：按「不存在」处理，不是类型不支持
+				return &KeyValue{Key: key, Type: "none"}, -2, 0, nil
 			}
 			return &KeyValue{Key: key, Type: typ}, -2, 0, ErrUnsupportedValueType
 		}
@@ -234,15 +241,19 @@ func (s *QueryService) FetchKey(ctx context.Context, key string) (*KeyValue, int
 	return kv, ttlMs, count, nil
 }
 
-// readInt 读一个返回整数的只读命令，失败按 0。
-// 计数失败不该让整个「取值」失败：界面拿不到总数只影响一句提示文案。
+// readInt 读一个返回整数的只读命令，失败返回 -1（**未知**，不是 0）。
+//
+// 为什么不用 0 兜错：0 是合法的元素总数（空集合）。用 0 兜失败会让界面把
+// 「读不到总数」显示成「共 0 项」，而屏幕上明明列着 1000 个元素——
+// 两个数字一个真一个假，用户无从判断哪个可信。
+// 计数失败不该让整个「取值」失败（界面还能编辑），但也得让前端知道「总数未知」。
 func (s *QueryService) readInt(ctx context.Context, name string, args ...string) int64 {
 	v, err := s.Client.Read(ctx, name, args...)
 	if err != nil {
-		return 0
+		return -1
 	}
 	if n, ok := v.(int64); ok {
 		return n
 	}
-	return 0
+	return -1
 }

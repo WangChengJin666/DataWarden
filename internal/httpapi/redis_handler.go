@@ -251,13 +251,17 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 			"key":    req.Key,
 			"reason": "unsupported_type",
 		})
+		typ := kvTypeOrUnknown(kv)
 		c.JSON(http.StatusOK, redisPreviewResp{
-			DB:              target.Database,
-			Key:             req.Key,
-			Exists:          true,
-			Type:            kvTypeOrUnknown(kv),
-			TTLMs:           -1,
-			UnsupportedType: kvTypeOrUnknown(kv),
+			DB:     target.Database,
+			Key:    req.Key,
+			// 不硬编码 true：类型不支持的前提是 key 存在，但类型名仍要真实
+			Exists: typ != "none" && typ != "unknown",
+			Type:   typ,
+			// 不支持类型时不查 TTL（Fetch 都没读成功），-2 与「未读到」同义，
+			// 前端只在 ttl_ms > 0 时才用它，不会误导
+			TTLMs:           -2,
+			UnsupportedType: typ,
 		})
 		return
 	}
@@ -280,10 +284,14 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 		"key":  req.Key,
 		"type": kv.Type,
 	})
+	// exists 与 ttl_ms 必须自洽：Fetch 的 TYPE 与 PTTL 是两条命令，中间 key 可能被删。
+	// PTTL 返回 -2 就是「取的时候已经不在了」，这时不能一边说 exists 一边给 -2——
+	// 前端会拿 exists 去决定「编辑已有值」还是「新建」，两个信号矛盾时它选哪个都不对。
+	exists := kv.Type != "none" && ttlMs != -2
 	c.JSON(http.StatusOK, redisPreviewResp{
 		DB:         target.Database,
 		Key:        kv.Key,
-		Exists:     kv.Type != "none",
+		Exists:     exists,
 		Type:       kv.Type,
 		Value:      kv.Value,
 		Fields:     kv.Fields,

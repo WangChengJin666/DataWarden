@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // 自动回滚：执行前采集命令涉及 key 的**前置状态**，执行成功后据此生成撤销命令。
@@ -290,6 +291,35 @@ func BuildRollback(snaps []RedisSnapshot) RollbackPlan {
 // quoteKey 给 key 加引号（只在必要时）。
 func quoteKey(k string) string { return quoteArg(k) }
 
+// needsQuote 判断参数是否必须加引号：不加引号会被下游「改坏」的字符。
+//
+// 三类：
+//
+//  1. `SplitArgs` 的切分字符（空格 / 制表 / 回车 / 换行）、引号、反斜杠——
+//     不加引号会被拆成多个参数。
+//  2. `#` —— `stripInlineComment` 会把「前面是空白的 #」当行注释截断。
+//     原值 `#x` 生成的 `SET k #x` 会被截成 `SET k`，回滚直接失败。
+//  3. Unicode 空白 —— `ParseRedisScript` 先对整行 `strings.TrimSpace`（Go 按
+//     unicode.IsSpace 判），原值 `x\u3000` 生成的 `SET k x\u3000` 行尾全角空格
+//     会被 TrimSpace 裁掉，回滚「成功」但值静默变了。
+//
+// 前端的 quoteRedisArg（web/src/pages/changes/redisCommands.ts）必须与这里同构：
+// 两处都是「把值拼成命令文本」的唯一入口，不一致的表现是「界面上看着对、
+// 回滚/执行时值变了」，而这类错误没有任何报错，只能靠对拍测试发现。
+func needsQuote(s string) bool {
+	for _, r := range s {
+		switch r {
+		case ' ', '\t', '\r', '\n', '"', '\'', '#', '\\':
+			return true
+		}
+		// 与 strings.TrimSpace 的判定保持一致（unicode.IsSpace）
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // quoteArg 在参数含空白、引号或为空时用双引号包裹并转义。
 //
 // 不加引号的简单参数保持原样：回滚清单是给人看的，
@@ -298,7 +328,7 @@ func quoteArg(s string) string {
 	if s == "" {
 		return `""`
 	}
-	if !strings.ContainsAny(s, " \t\r\n\"'\\") {
+	if !needsQuote(s) {
 		return s
 	}
 	var b strings.Builder

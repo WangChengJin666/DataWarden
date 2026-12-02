@@ -21,5 +21,8 @@
   "DEL k",
   "DEL k1 k2",
   "SET k \"a \"",
-  "SET k \" b\""
+  "SET k \" b\"",
+  "SET k \"#x\"",
+  "SET k \"x　\"",
+  "SET k v KEEPTTL"
 ]

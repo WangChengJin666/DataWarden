@@ -57,6 +57,10 @@ func TestFrontendCommands_PreserveArgumentBoundaries(t *testing.T) {
 		{`SET k ""`, []string{"k", ""}},
 		{`HSET "my key" f "v with space"`, []string{"my key", "f", "v with space"}},
 		{`ZADD k 1.5 m1 -2.5 m2`, []string{"k", "1.5", "m1", "-2.5", "m2"}},
+		// 界面改值时用 KEEPTTL 保住毫秒级原 TTL，不能被拆进值里
+		{`SET k v KEEPTTL`, []string{"k", "v", "KEEPTTL"}},
+		// 值以 # 开头：前端会加引号，后端不能把它当行注释截掉
+		{`SET k "#x"`, []string{"k", "#x"}},
 	}
 
 	for _, c := range cases {

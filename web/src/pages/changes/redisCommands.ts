@@ -47,16 +47,22 @@ export const MAX_COMMANDS = 20
 /**
  * 需要加引号的字符集。
  *
- * 除了后端的切分字符（空格 / 制表 / 回车 / 换行）与引号、反斜杠，还包含 JS 与 Go
- * 都不一致的「Unicode 空白」：`\u000b` `\u000c` `\u0085` `\u00a0` `\u2028` `\u2029`。
+ * 三类字符必须加引号：
  *
- * 为什么要包含它们：后端 `ParseRedisScript` 用 `strings.TrimSpace` 去行首尾空白，
- * Go 的 TrimSpace 会把这些按 Unicode 空白处理；而 `SplitArgs` 只按 ` \t\r` 切分。
- * 结果是「首尾带这类字符的值」被静默 Trim 掉——用户存进去的值和读回来的不一样，
- * 而这种偏差在界面上看不出来。加引号后 `SplitArgs` 会原样保留引号内的内容，
- * 值不再被裁。
+ * 1. 后端的切分字符（空格 / 制表 / 回车 / 换行）与引号、反斜杠——不加引号会被拆成多个参数。
+ * 2. **`#`**：后端 `stripInlineComment` 把「前面是空白的 `#`」当行注释截断。
+ *    `SET k #x` 会被截成 `SET k`，然后 arity 校验报「参数不足」，用户提交一个合法值
+ *    却被 400 拒绝。加引号后引号内的 `#` 不被当注释。
+ * 3. **Go `strings.TrimSpace` 认作空白的全部字符**：`\u000b` `\u000c` `\u0085`
+ *    `\u00a0` `\u1680` `\u2000-\u200a` `\u2028` `\u2029` `\u202f` `\u205f` `\u3000`。
+ *    其中 `\u3000`（中文全角空格）在中文输入法下极常见。
+ *
+ * 第 3 类的原因：`ParseRedisScript` 先对整行 `TrimSpace`，Go 把这些都当空白；
+ * 而 `SplitArgs` 只按 ` \t\r` 切分。结果是「首尾带这类字符的值」被静默裁掉——
+ * 用户存进去的值和读回来的不一样，界面上还看不出来。加引号后 `SplitArgs`
+ * 原样保留引号内的内容，值不再被裁。
  */
-const NEEDS_QUOTE = /[ \t\r\n"'\\\u000b\u000c\u0085\u00a0\u2028\u2029]/
+const NEEDS_QUOTE = /[ \t\r\n"'#\\\u000b\u000c\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/
 
 /**
  * 参数引用：与后端 redisq.quoteArg 必须同构。
@@ -96,6 +102,19 @@ export function quoteRedisArg(s: string): string {
 export function ttlMsToSeconds(ttlMs: number): number {
   if (ttlMs <= 0) return 0 // -1 永不过期 / -2 不存在，都按 0 展示
   return Math.floor(ttlMs / 1000)
+}
+
+/**
+ * 按第一个元素排序的比较器，**必须满足严格弱序**（相等返回 0）。
+ *
+ * 写成 `a < b ? -1 : 1` 时相等元素恒返回 1，Array.prototype.sort 对不一致的比较器
+ * 行为未定义——重复 field 时输出的顺序不确定，同一份输入两次可能给出不同命令。
+ * 排序本身不影响正确性（HSET/ZADD 无序），但它承担「输出可复现」的职责。
+ */
+function cmpByKey(a: [string, string], b: [string, string]): number {
+  if (a[0] < b[0]) return -1
+  if (a[0] > b[0]) return 1
+  return 0
 }
 
 // 把同一命令的多个参数合并成一行：白名单里 HDEL / SADD / SREM / ZREM / DEL
@@ -160,7 +179,15 @@ export function renderCommands(c: RedisChange): string[] {
     return [`DEL ${quoteRedisArg(key)}`]
   }
 
-  if (setString !== null) out.unshift(joinCmd('SET', [key, setString]))
+  if (setString !== null) {
+    // 值改了但用户没动 TTL、且原 key 本来就会过期 → KEEPTTL 保住原过期时间。
+    // 三种情况刻意不加 KEEPTTL：
+    //   - 原 key 永不过期：没 TTL 可保，加了只是噪音；
+    //   - 用户改了 TTL：后面那条 EXPIRE / PERSIST 才是唯一权威，
+    //     KEEPTTL 保留旧值再被覆盖，虽然结果一样但命令读起来自相矛盾。
+    const keep = ttlSeconds === null && c.original.ttlMs > 0
+    out.unshift(keep ? joinCmd('SET', [key, setString, 'KEEPTTL']) : joinCmd('SET', [key, setString]))
+  }
   if (hashDel.length) out.push(joinCmd('HDEL', [key, ...hashDel]))
   if (hashSet.length) out.push(joinCmd('HSET', [key, ...hashSet]))
   if (setAdd.length) out.push(joinCmd('SADD', [key, ...setAdd]))
@@ -168,13 +195,18 @@ export function renderCommands(c: RedisChange): string[] {
   if (zAdd.length) out.push(joinCmd('ZADD', [key, ...zAdd]))
   if (zRem.length) out.push(joinCmd('ZREM', [key, ...zRem]))
 
-  // TTL 必须在 SET 之后：SET 不带 KEEPTTL 会清掉过期时间。
+  // TTL 的处理分两种，不要用「SET 之后补 EXPIRE」还原原 TTL：
+  //
+  //   1) 用户改了值、没动 TTL → `SET k v KEEPTTL`。一条命令保住原过期时间，
+  //      **没有毫秒→秒的精度损失**。
+  //   2) 用户改了 TTL（或只改 TTL）→ 发 `EXPIRE` / `PERSIST`。
+  //
+  // 为什么不能「SET 不带 KEEPTTL，再补 EXPIRE 原值」：原 TTL 是毫秒（PTTL），
+  // 换算成秒要向下取整。原 TTL 剩 400 毫秒时取整成 0，`EXPIRE k 0` 在 Redis 里
+  // **等价于 DEL** —— 用户只想改个值，key 没了。剩 900 毫秒时取整成 0 也一样。
+  // 这条路径上任何取整都是错的，KEEPTTL 让它根本不需要取整。
   if (ttlSeconds !== null) {
     out.push(ttlSeconds === 0 ? `PERSIST ${quoteRedisArg(key)}` : `EXPIRE ${quoteRedisArg(key)} ${ttlSeconds}`)
-  } else if (setString !== null && c.original.ttlMs > 0) {
-    // 用户只改了值、没动 TTL：补一条 EXPIRE 还原原 TTL，
-    // 否则这个 key 会从「10 分钟后过期」变成「永不过期」。
-    out.push(`EXPIRE ${quoteRedisArg(key)} ${ttlMsToSeconds(c.original.ttlMs)}`)
   }
   return out
 }
@@ -187,7 +219,7 @@ function renderCreate(c: Extract<RedisChange, { mode: 'create' }>): string[] {
       out.push(joinCmd('SET', [key, String(initial ?? '')]))
       break
     case 'hash': {
-      const pairs = (initial as [string, string][]).slice().sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      const pairs = (initial as [string, string][]).slice().sort(cmpByKey)
       if (pairs.length) out.push(joinCmd('HSET', [key, ...pairs.flatMap(([f, v]) => [f, v])]))
       break
     }
@@ -198,7 +230,7 @@ function renderCreate(c: Extract<RedisChange, { mode: 'create' }>): string[] {
       break
     }
     case 'zset': {
-      const pairs = (initial as [string, string][]).slice().sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      const pairs = (initial as [string, string][]).slice().sort(cmpByKey)
       if (pairs.length) out.push(joinCmd('ZADD', [key, ...pairs.flatMap(([m, s]) => [s, m])]))
       break
     }
@@ -225,8 +257,22 @@ export function tooManyCommands(lines: string[]): boolean {
  * truncated 为真（原始列表超过 1000 项被截断）时，尾部还有看不见的元素：
  * 这时不允许按下标改值（会改到看不见的元素），只允许删除看得见的元素与追加。
  */
-export function renderListOps(original: string[], current: string[], truncated: boolean): RedisEdit[] {
+export interface ListOpsResult {
+  edits: RedisEdit[]
+  /**
+   * 非空表示「用户想做但没发命令」的原因。
+   *
+   * 为什么要有这个字段：重复值 / 截断时我们会跳过删除，但界面上那一行确实消失了。
+   * 静默跳过会造成「界面说删了、命令里没有」的不一致——用户在「将提交的命令」卡片里
+   * 看到少了一条，却不知道是为什么。把原因显式传出去，由编辑器渲染成提示。
+   */
+  warning?: string
+}
+
+export function renderListOps(original: string[], current: string[], truncated: boolean): ListOpsResult {
   const edits: RedisEdit[] = []
+  // 有重复值时 LREM 无法定位到用户点的那一个，删除一律跳过并告知
+  const duplicated = new Set(original.filter((v, i) => original.indexOf(v) !== i)).size > 0
 
   if (truncated) {
     // 只认追加与删除：按值删，不按下标
@@ -234,18 +280,30 @@ export function renderListOps(original: string[], current: string[], truncated: 
       if (v.trim()) edits.push({ kind: 'listAppend', value: v, side: 'R' })
     }
     const visible = current.slice(0, original.length)
-    for (const v of original) {
-      if (v !== '' && !visible.includes(v)) edits.push({ kind: 'listRemove', value: v })
+    let dropped = false
+    if (!duplicated) {
+      for (const v of original) {
+        if (v !== '' && !visible.includes(v)) edits.push({ kind: 'listRemove', value: v })
+      }
+    } else {
+      dropped = original.some((v) => v !== '' && !visible.includes(v))
     }
-    return edits
+    if (dropped) {
+      return {
+        edits,
+        warning: '列表里有重复元素，删除无法精确定位到第几个，这条改动不会下发。请去重后再试，或切到「高级：直接写命令」。',
+      }
+    }
+    return { edits }
   }
 
   if (original.length === current.length) {
-    // 长度不变：逐位比较，改了哪几行就 LSET 哪几行
+    // 长度不变：逐位比较，改了哪几行就 LSET 哪几行。
+    // 这一步与重复值无关：LSET 按下标，不需要按值定位。
     current.forEach((v, i) => {
       if (v !== original[i]) edits.push({ kind: 'listSet', index: i, value: v })
     })
-    return edits
+    return { edits }
   }
 
   // 长度变了：对齐公共前缀 / 后缀，中间那段就是「删掉的 + 新增的」。
@@ -268,8 +326,19 @@ export function renderListOps(original: string[], current: string[], truncated: 
   const added = current.slice(head, current.length - tail)
 
   // 先删（尾部往前，不扰动前面的下标）
+  //
+  // 重复值必须跳过：LREM 是按**值**删的，`LREM k 1 v` 删的永远是第一个 v，
+  // 而用户点的是界面上第 N 个。['a','b','a','c'] 里删下标 2 的 a，期望
+  // ['a','b','c']，实际会得到 ['b','a','c'] —— 静默删错位置。
+  // 这种情况不发命令，让调用方（编辑器）拦下并提示改用命令模式。
+  let dropped = false
   for (let i = removed.length - 1; i >= 0; i--) {
-    if (removed[i] !== '') edits.push({ kind: 'listRemove', value: removed[i] })
+    if (removed[i] === '') continue
+    if (duplicated) {
+      dropped = true
+      continue
+    }
+    edits.push({ kind: 'listRemove', value: removed[i] })
   }
   // 中段的新值一律追加。
   //
@@ -282,5 +351,11 @@ export function renderListOps(original: string[], current: string[], truncated: 
   for (const v of added) {
     if (v.trim()) edits.push({ kind: 'listAppend', value: v, side: 'R' })
   }
-  return edits
+  if (dropped) {
+    return {
+      edits,
+      warning: '列表里有重复元素，删除无法精确定位到第几个，这条改动不会下发。请去重后再试，或切到「高级：直接写命令」。',
+    }
+  }
+  return { edits }
 }

@@ -199,3 +199,15 @@ func TestQueryCommandsAllowCounters(t *testing.T) {
 		}
 	}
 }
+
+// LSET 需要 3 个参数（key index value）。和 SETNX 并在一组只校验 2 个时，
+// `LSET k 0` 能过提交校验，要等执行到 Redis 才报「参数个数错误」——
+// 那时同一张工单里前面的命令可能已经生效，回滚要多撤一条。
+func TestParseRedisScript_LSetArity(t *testing.T) {
+	if _, err := ParseRedisScript("LSET k 0"); err == nil {
+		t.Error("LSET 缺 value 时必须拒绝")
+	}
+	if _, err := ParseRedisScript("LSET k 0 v"); err != nil {
+		t.Errorf("合法的 LSET 不应被拒: %v", err)
+	}
+}
