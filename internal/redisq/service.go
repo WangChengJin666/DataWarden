@@ -167,8 +167,9 @@ func (s *QueryService) Query(ctx context.Context, req QueryRequest) (*QueryRespo
 
 // FetchKey 取单个 key 的完整状态，供数据更新工单的「界面编辑值」使用。
 //
-// 元素总数单独查：Fetch 的集合列表被 maxItemsPerCollection（1000）截断，
+// 元素总数单独查：Fetch 的 list/set/zset 列表被 maxItemsPerCollection（1000）截断，
 // 而界面要告诉用户「共 N 个，只展示前 1000 个」，否则用户会以为改完就全了。
+// 被截断的是列表，不是计数——LLEN/SCARD/ZCARD 拿到的是真实总数。
 //
 // 只读：这里绝不出现任何写命令。
 func (s *QueryService) FetchKey(ctx context.Context, key string) (*KeyValue, int64, int64, error) {
@@ -208,9 +209,9 @@ func (s *QueryService) FetchKey(ctx context.Context, key string) (*KeyValue, int
 	case "zset":
 		count = s.readInt(ctx, "ZCARD", key)
 	case "hash":
-		// hash 没有进白名单的 O(1) 计数命令（HLEN 未放行）。
-		// Fetch 已返回全量字段，直接取长度：超限时也只截到 1000，
-		// 界面本来就按「≥1000」展示，够用。
+		// HLEN 没进只读白名单，但 Fetch 的 hash 分支是全量 HGETALL（不像
+		// list/set/zset 那样按 maxItemsPerCollection 截断），所以 len 就是精确总数。
+		// 代价是大 hash 本来就会整份读出来——那是 Fetch 既有的行为，不是这里引入的。
 		count = int64(len(kv.Fields))
 	}
 	return kv, ttlMs, count, nil
