@@ -148,6 +148,8 @@ describe('tablePositionAt', () => {
     ['insert into t (a, ', 20],
     // UPDATE 的逗号是列赋值分隔，不是表列表
     ['update t set a = 1, ', 20],
+    // FOR UPDATE 是行锁子句，不是「UPDATE 表名」
+    ['SELECT x FROM t WHERE a = 1 FOR UPDATE, ', 40],
   ])('非表位置的逗号不提示：%s', (doc: string, pos: number) => {
     expect(at(doc, pos)).toBeNull()
   })

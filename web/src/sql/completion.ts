@@ -219,7 +219,12 @@ function hasOpenTableList(beforeComma: string): boolean {
   const kwRe = new RegExp(String.raw`(?:^|[\s,(])(${TABLE_KEYWORDS.join('|')})\b`, 'gi')
   let last: RegExpExecArray | null = null
   let m: RegExpExecArray | null
-  while ((m = kwRe.exec(beforeComma)) !== null) last = m
+  while ((m = kwRe.exec(beforeComma)) !== null) {
+    // `update` 只有出现在**语句开头**时才是「UPDATE 表名」；`FOR UPDATE` 是
+    // 行锁子句，`SELECT ... FROM t WHERE x = 1 FOR UPDATE, ` 里的逗号不属于表列表。
+    if (m[1].toLowerCase() === 'update' && m.index > 0) continue
+    last = m
+  }
   if (!last) return false
 
   const after = beforeComma.slice(last.index + last[0].length)
