@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   Button,
   Card,
@@ -58,6 +59,49 @@ export default function ReviewPage() {
     if (isDBA) void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status])
+
+  // 钉钉通知里的 /review?request=12 进来要能直接看到那张单子。
+  //
+  // 用「全部」状态去匹配，而不是当前筛选的 pending：通知发出后单子可能已经被
+  // 别人批掉，从待审批里找不到它，让人以为链接坏了。找到就打开审批弹窗
+  // （弹窗里对非 pending 的状态会如实说明，按钮的可用性交给后端裁决）。
+  // 匹配不到就退回「全部」列表并提示一句——至少让人看到它现在是什么状态。
+  const [params, setParams] = useSearchParams()
+  const requestParam = params.get('request')
+  useEffect(() => {
+    if (!requestParam || !isDBA) return
+    const id = Number(requestParam)
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        next.delete('request')
+        return next
+      },
+      { replace: true },
+    )
+    if (!Number.isInteger(id) || id <= 0) return
+    let alive = true
+    void (async () => {
+      try {
+        const all = await listRequests('')
+        if (!alive) return
+        const hit = all.find((r) => r.id === id)
+        if (hit) {
+          setTarget({ req: hit, action: 'approve' })
+          setComment('')
+          return
+        }
+        setStatus('')
+        message.info(`没有找到申请单 #${id}，已切换到「全部」列表`)
+      } catch (e) {
+        if (alive) message.error((e as Error).message)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestParam, isDBA])
 
   const submit = async () => {
     if (!target) return

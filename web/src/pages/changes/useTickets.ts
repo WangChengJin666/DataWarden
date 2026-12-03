@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { message } from 'antd'
 import {
   approveChangeTicket,
   cancelChangeTicket,
   executeChangeTicket,
+  getChangeTicket,
   getCurrentUser,
   isPrivilegedRole,
   listChangeTickets,
@@ -75,6 +77,47 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
   useEffect(() => {
     void load()
   }, [load])
+
+  // 通知链接直达：/changes/review?ticket=12 一进来就把 12 的详情打开。
+  //
+  // 通知里只能放一个链接，不能要求人「先找到那张单子再点查看」——群里点进来
+  // 多半是为了立刻审批，多两步就变成「晚点再看」。
+  //
+  // 这里**不走列表匹配**：列表按状态筛选，待审批的单子可能不在当前筛选里
+  // （且 mine / all 都只返回有限条数）。直接查详情接口，权限由后端保证
+  // （不是自己的单子或不存在时 404，这里只提示一句）。
+  //
+  // 参数用过就从地址栏去掉：详情关闭后刷新页面又弹出来会很奇怪，
+  // 而人可能正想复制当前地址发给别人。
+  const [params, setParams] = useSearchParams()
+  const ticketParam = params.get('ticket')
+  useEffect(() => {
+    if (!ticketParam) return
+    const id = Number(ticketParam)
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        next.delete('ticket')
+        return next
+      },
+      { replace: true },
+    )
+    if (!Number.isInteger(id) || id <= 0) return
+    let alive = true
+    void (async () => {
+      try {
+        const t = await getChangeTicket(id)
+        if (alive) setDetail(t)
+      } catch (e) {
+        if (alive) message.error((e as Error).message)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+    // setParams 每次渲染都是同一个引用，不放进依赖避免无谓重跑
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ticketParam])
 
   /** 执行类请求的公共收尾：成功弹结果表，失败区分「没响应」与「被拒绝」。 */
   const runAction = async (
