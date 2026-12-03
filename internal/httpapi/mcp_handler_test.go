@@ -136,3 +136,53 @@ func TestMCP_ToolsList(t *testing.T) {
 		}
 	}
 }
+
+// TestMCP_ToolsCall 走一次完整的 tools/call，断言：
+//   - 工具真的被执行（下游函数被调用）；
+//   - 身份从 context 传到工具（不是空的）；
+//   - 返回体里有结构化结果与一行文本摘要。
+//
+// 用替身 Deps 而不是真库：这一层要验的是「协议桥接是否正确」，
+// 不是 SQL 执行——后者在 querysvc 的测试里。
+func TestMCP_ToolsCall(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	users := &memUsers{passwords: map[string]string{"alice": "correct"}}
+	lookup := &fakeTokenLookup{valid: true, user: 42}
+
+	gotUID := int64(0)
+	server := appmcp.New(appmcp.Deps{
+		ListDatabases: func(_ context.Context, id appmcp.Identity, ds int64) (appmcp.DatabasesResult, error) {
+			gotUID = id.UserID
+			return appmcp.DatabasesResult{Items: []string{"shop"}}, nil
+		},
+	}, 0)
+
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: users, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Token:       &TokenHandler{Store: newMemTokens(), Users: users},
+		TokenAuth:   &auth.TokenAuthenticator{Lookup: lookup},
+		MCP:         &MCPHandler{Server: server},
+	})
+
+	init := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
+	if w := mcpRequest(t, r, init, true); w.Code != http.StatusOK {
+		t.Fatalf("initialize status = %d, body=%s", w.Code, w.Body.String())
+	}
+	call := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_databases","arguments":{"datasource_id":7}}}`
+	w := mcpRequest(t, r, call, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("tools/call status = %d, body=%s", w.Code, w.Body.String())
+	}
+	out := w.Body.String()
+	if !strings.Contains(out, "shop") {
+		t.Errorf("tools/call result missing payload: %s", out)
+	}
+	// 身份必须是从令牌鉴权结果里带进来的那个 userID，而不是工具参数里编的
+	if gotUID != 42 {
+		t.Errorf("tool saw userID = %d, want 42 (identity must come from the token)", gotUID)
+	}
+}
