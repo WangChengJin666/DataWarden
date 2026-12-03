@@ -3,12 +3,14 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/auth"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // memUsers 是内存用户存储，供 HTTP 层测试使用。
@@ -130,4 +132,77 @@ type recordingEnforcer struct {
 func (r *recordingEnforcer) Enforce(subject, object, action string) bool {
 	r.lastObj = object
 	return r.allowed
+}
+
+// memTokens 是内存令牌存储，供 HTTP 层测试使用。
+//
+// 语义必须与 store.AccessTokenStore 对齐（否则测试绿了、线上红）：
+//   - Create 在未撤销数量达上限时返回 store.ErrTokenLimitReached；
+//   - Revoke 对「已撤销」幂等成功，对「别人的」返回 store.ErrTokenNotFound；
+//   - ListByUser 含已撤销项。
+type memTokens struct {
+	mu   sync.Mutex
+	next int64
+	rows map[int64]*model.AccessToken
+	hash map[int64]string
+}
+
+func newMemTokens() *memTokens {
+	return &memTokens{rows: map[int64]*model.AccessToken{}, hash: map[int64]string{}}
+}
+
+func (m *memTokens) Create(_ context.Context, t *model.AccessToken, hash string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, r := range m.rows {
+		if r.UserID == t.UserID && r.RevokedAt == nil {
+			n++
+		}
+	}
+	if n >= 10 {
+		return 0, store.ErrTokenLimitReached
+	}
+	m.next++
+	cp := *t
+	cp.ID = m.next
+	m.rows[cp.ID] = &cp
+	m.hash[cp.ID] = hash
+	return cp.ID, nil
+}
+
+func (m *memTokens) ListByUser(_ context.Context, userID int64) ([]model.AccessToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []model.AccessToken{}
+	for _, r := range m.rows {
+		if r.UserID == userID {
+			out = append(out, *r)
+		}
+	}
+	return out, nil
+}
+
+func (m *memTokens) ListAll(_ context.Context, _ int) ([]model.AccessToken, map[int64]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []model.AccessToken{}
+	for _, r := range m.rows {
+		out = append(out, *r)
+	}
+	return out, map[int64]string{}, nil
+}
+
+func (m *memTokens) Revoke(_ context.Context, id, userID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.rows[id]
+	if !ok || (userID > 0 && r.UserID != userID) {
+		return store.ErrTokenNotFound
+	}
+	if r.RevokedAt == nil {
+		now := time.Now()
+		r.RevokedAt = &now
+	}
+	return nil
 }

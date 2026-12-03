@@ -191,6 +191,8 @@ var summaryUnits = map[string]map[string]string{
 	"mongo.execute": {"row_count": " 条"},
 	"export.mongo":  {"row_count": " 条"},
 	"redis.execute": {"row_count": " 个"},
+	// MCP 的一次工具调用耗时是毫秒级，不写单位会让人以为是秒
+	"mcp.call": {"elapsed_ms": " ms"},
 }
 
 // summaryTemplates 与 web/src/pages/AuditLogPage.tsx 的 actionMeta.summary 对齐。
@@ -247,6 +249,12 @@ var summaryTemplates = map[string]string{
 	"group.delete":         "「{name}」",
 	"notify.config":        "{enabled} · {has_webhook}",
 	"notify.send":          "事件 {event} · {ok}",
+	// 个人访问令牌与 AI 客户端（MCP）调用。
+	// mcp.call 的摘要不含 SQL：SQL body 由 querysvc 自己在 query.execute 里记，
+	// 这里只回答「哪个令牌调了哪个工具、成没成、多快」。
+	"token.create": "「{name}」· {prefix} · {ttl_days}",
+	"token.revoke": "令牌 {token_id}",
+	"mcp.call":     "{tool} · {ok} · 耗时 {elapsed_ms}",
 }
 
 // partLabels 是单占位符段落的前缀（如 {days} → 「有效期 7 天」）。

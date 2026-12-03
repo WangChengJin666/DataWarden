@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"errors"
+	"log"
 	"net/http"
 	"strings"
 
@@ -19,12 +21,11 @@ const (
 // AuthMiddleware 校验 Bearer Token 并把身份放进 context。
 func AuthMiddleware(issuer *auth.TokenIssuer) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		h := c.GetHeader("Authorization")
-		if !strings.HasPrefix(h, "Bearer ") {
+		raw := bearerToken(c)
+		if raw == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
 			return
 		}
-		raw := strings.TrimPrefix(h, "Bearer ")
 		claims, err := issuer.Parse(raw)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
@@ -33,6 +34,55 @@ func AuthMiddleware(issuer *auth.TokenIssuer) gin.HandlerFunc {
 		c.Set(ctxUserID, claims.UserID)
 		c.Set(ctxUsername, claims.Username)
 		c.Set(ctxRole, claims.Role)
+		c.Next()
+	}
+}
+
+// bearerToken 从 Authorization 头里取出 Bearer 令牌，没有则返回空串。
+// 两种鉴权方式（JWT 与个人访问令牌）共用这一段取头逻辑。
+func bearerToken(c *gin.Context) string {
+	h := c.GetHeader("Authorization")
+	if !strings.HasPrefix(h, "Bearer ") {
+		return ""
+	}
+	return strings.TrimPrefix(h, "Bearer ")
+}
+
+// TokenAuthMiddleware 用「个人访问令牌」解析身份，供 MCP 端点使用。
+//
+// 与 AuthMiddleware 的差别**只有「怎么解析出身份」**：解析完之后写入的是
+// 同一组 context key（ctxUserID / ctxUsername / ctxRole）。这一点是刻意的——
+// 任何 handler 的 currentUser(c) 天然支持两种凭证，不存在「只对网页生效的
+// 权限判定」。如果这里另起一套 identity 传递方式，MCP 侧就得有一份并行的
+// 角色判定代码，那正是两套鉴权的开始。
+//
+// 失败一律 401：MCP 客户端对 401 的标准处理是提示用户检查配置，
+// 不会像浏览器那样跳页面，所以这里不用考虑 client.ts 的 403 拦截器问题。
+func TokenAuthMiddleware(a *auth.TokenAuthenticator) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tok := bearerToken(c)
+		if tok == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized,
+				gin.H{"error": "missing access token"})
+			return
+		}
+		uid, username, role, err := a.Authenticate(c.Request.Context(), tok)
+		if err != nil {
+			if errors.Is(err, auth.ErrInvalidAccessToken) {
+				c.AbortWithStatusJSON(http.StatusUnauthorized,
+					gin.H{"error": "invalid or expired access token"})
+				return
+			}
+			// 存储故障不能伪装成「令牌无效」：用户会去反复检查配置，
+			// 而实际问题是元数据库。日志里留真实原因，响应里只说服务不可用。
+			log.Printf("access token auth failed: %v", err)
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable,
+				gin.H{"error": "token verification unavailable"})
+			return
+		}
+		c.Set(ctxUserID, uid)
+		c.Set(ctxUsername, username)
+		c.Set(ctxRole, role)
 		c.Next()
 	}
 }

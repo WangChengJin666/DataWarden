@@ -26,6 +26,10 @@ type Deps struct {
 	User  *UserHandler
 	// SelfPassword 是「修改自己的密码」，所有已登录角色都可用，不挂角色中间件
 	SelfPassword *SelfPasswordHandler
+	// Token 是个人访问令牌管理；TokenAuth 是 MCP 端点的令牌鉴权。
+	// 两者分开传：handler 只做管理，中间件只做鉴权，职责不混。
+	Token     *TokenHandler
+	TokenAuth *auth.TokenAuthenticator
 	// Auditor 用于记录数据源管理与审批动作，可为 nil
 	Auditor EventRecorder
 	// Notifier 是消息通知渠道（授权申请 / 工单的关键事件），可为 nil。
@@ -195,6 +199,15 @@ func NewRouter(d Deps) *gin.Engine {
 		// 修改自己的密码：任何已登录角色都能用，**不要**挂角色中间件。
 		// 路径放在 /me 下而不是 /users/:id/password，是为了让「只能改自己」
 		// 在 URL 上就成立——带 id 的路径总有人会试着传别人的 id。
+		if d.Token != nil {
+			authed.GET("/tokens/mine", d.Token.ListMine)
+			authed.POST("/tokens", d.Token.Create)
+			authed.POST("/tokens/:id/revoke", d.Token.Revoke)
+			// 全平台令牌只读列表：排查「谁签了几个令牌」用。
+			// 不给 DBA 的理由与审计日志一致：能看到别人的长期凭证存在，
+			// 就等于知道谁在用自动化访问生产库。
+			authed.GET("/admin/tokens", requireSuperAdminMiddleware(), d.Token.ListAll)
+		}
 		if d.SelfPassword != nil {
 			authed.POST("/me/password", d.SelfPassword.ChangeOwnPassword)
 		}
