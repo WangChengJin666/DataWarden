@@ -6,10 +6,25 @@
 #
 # 取舍：
 #   * 月度而不是每周——个人维护的项目，每周的 PR 只会堆积成噪音。
-#   * 每组最多 3 个同时打开的 PR——超出的会排队，避免一次刷屏。
-#   * 统一加 `dependencies` 标签，方便在 Issue/PR 列表里筛掉不看。
 #   * minor/patch 聚合成一个 PR，major 单独——大版本升级有破坏性，
 #     必须一个个来，不能和补丁混在一起。
+#   * 统一加 `dependencies` 标签，方便在 Issue/PR 列表里筛掉不看。
+#
+# ⚠️ 这条规则的真坑（真实踩过）：
+#   **`update-types` 不写等于「所有类型」，包括 major。**
+#   只想收 minor/patch 的组必须显式写 update-types，否则
+#   React 19 这种破坏性升级也会被自动开成 PR。
+#
+#   想彻底不接 major，正确做法是下面这样：
+#   **把 minor/patch 单独立组，并显式写 update-types。**
+#   major 不进任何组，就会各自单独成 PR 且受
+#   open-pull-requests-limit 约束——想彻底静音就把 limit 调小，
+#   而不是靠 exclude-patterns（那是「排除文件路径」，不是排除版本类型）。
+#
+# 这个文件只控制**版本更新 PR**。安全漏洞告警（Dependabot alerts）与
+# 自动安全修复（security updates）是仓库 Settings 里的独立开关，
+# 不受这里影响。**不要为了少几个 PR 把它们关掉**——
+# 本平台接触生产库并承载审计职责，依赖漏洞的代价比普通项目高得多。
 # ============================================================
 
 version: 2
@@ -32,6 +47,7 @@ updates:
       go-minor-patch:
         patterns:
           - "*"
+        # 必须显式限定：不写就是「所有」类型，major 也会进这个组。
         update-types:
           - "minor"
           - "patch"
@@ -44,20 +60,49 @@ updates:
       day: "monday"
       time: "09:00"
       timezone: "Asia/Shanghai"
+    # 3 个额度全部留给 minor/patch 与 actions 级的噪音控制。
+    # major 更新不进任何 group，一旦出现会单独占一个额度，
+    # 想不被打扰就把这个数字再调小（或临时设为 0 暂停版本更新）。
     open-pull-requests-limit: 3
     commit-message:
       prefix: "chore"
       include: "scope"
     labels:
       - "dependencies"
+    # 被忽略的包：大版本升级需要改代码 + 跑构建验证，不该被动收 PR。
+    # 用 ignore 而不是靠 group 兜：ignore 是「不检查」，
+    # 语义明确，也不会因为 group 顺序写错而失效（顺序问题真的踩过）。
+    #
+    # 想主动升级时执行：
+    #   cd web && npx npm-check-updates -u && npm install && npm run build
+    # 然后从下面删掉对应条目、手动改 package.json，走一次 PR。
+    ignore:
+      # React 19 是破坏性升级：react-dom 的 createRoot 签名、ref 处理、
+      # 以及 Ant Design 5 对 React 19 的兼容性都需要验证。
+      - dependency-name: "react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react-dom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react-dom"
+        update-types: ["version-update:semver-major"]
+      # 图标库跨 5→6 有 API 改动（图标名与按需引入方式），
+      # 而且它跟着 antd 的主版本走，应该和 antd 一起升。
+      - dependency-name: "@ant-design/icons"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "antd"
+        update-types: ["version-update:semver-major"]
+      # 构建链大版本（Vite 5→6、TypeScript 5→6 等）需要动配置文件，
+      # 与业务代码升级分开做。
+      - dependency-name: "vite"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     groups:
-      # React / Ant Design / Vite 的大版本升级彼此牵连，分开提才看得清
-      react-ecosystem:
-        patterns:
-          - "react"
-          - "react-dom"
-          - "@types/react"
-          - "@types/react-dom"
+      # minor / patch 聚合成一个 PR：这类升级的风险主要是 CI 能不能过，
+      # 过得了就合，不必逐个审。**必须显式写 update-types**，
+      # 否则它会连 major 一起收进来（这就是之前 React 19 被自动开 PR 的原因）。
       frontend-minor-patch:
         patterns:
           - "*"
@@ -66,7 +111,8 @@ updates:
           - "patch"
 
   # ---------- GitHub Actions ----------
-  # actions 的 tag 会被上游改写，跟进官方版本是安全实践的一部分
+  # actions 的 tag 会被上游改写，跟进官方版本是安全实践的一部分。
+  # actions 没有语义化版本，tag 里的数字就是版本，直接跟 latest 即可。
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
