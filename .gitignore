@@ -126,5 +126,8 @@ web/.vite/
 web/*.tsbuildinfo
 web/vite.config.js
 web/vite.config.d.ts
+# Vite 在重新加载配置时会在配置旁写一个 vite.config.js.timestamp-*.mjs，
+# 进程被强杀（比如 CI 超时、Windows 上文件被占用）时来不及删，会留在工作区。
+web/vite.config.js.timestamp-*.mjs
 .playwright-cli/
 *.png.tmp
