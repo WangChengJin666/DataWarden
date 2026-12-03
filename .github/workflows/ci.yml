@@ -162,6 +162,24 @@ jobs:
     # 不在 job 级做 paths 过滤：那样「Docker 相关文件没变」时整个 job 不出现，
     # 分支保护里如果勾了这个 check 会一直 pending。
     # 改成 job 总是存在、内部步骤按需跳过——这样 check 永远有结论（skipped 也算通过）。
+    #
+    # 变量放在 job 级而不是各个 step 里，是因为 **compose 的每个子命令都会
+    # 先解析整个文件** 并校验 ${VAR:?} 必填项——包括 `docker compose build`。
+    # 最初只在「起容器」「冒烟验证」两步给了 env，结果 build 那步直接报
+    # «required variable POSTGRES_PASSWORD is missing a value» 并以退出码 1 结束。
+    # （run #7 就是这样失败的，已修。）
+    env:
+      # 一次性弱值，容器随 job 销毁；不涉及任何真实数据
+      POSTGRES_PASSWORD: ci_smoke_only_not_real
+      JWT_SECRET: ci_smoke_only_jwt_secret_do_not_reuse_0123456789
+      # 与 compose 默认值一致。显式写出，供冒烟里的 psql 引用，
+      # 也避免以后改 compose 默认值时这里悄悄不同步。
+      POSTGRES_USER: datawarden
+      POSTGRES_DB: datawarden
+      # 非默认端口：避开 runner 上可能已占用的 8080/8081/5432
+      FRONTEND_PORT: "18081"
+      BACKEND_PORT: "18080"
+      POSTGRES_PORT: "15432"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -224,18 +242,6 @@ jobs:
       #   3. 经 nginx 能打到后端接口   → proxy_pass 语义对不对
       - name: 起容器
         if: steps.changed.outputs.run == 'true'
-        env:
-          # compose 里这两个用了 :? 强制必填，不给就启动失败。
-          # CI 用一次性弱值即可——容器随 job 结束销毁，不涉及真实数据。
-          POSTGRES_PASSWORD: ci_smoke_only_not_real
-          JWT_SECRET: ci_smoke_only_jwt_secret_do_not_reuse_0123456789
-          # 与 compose 默认值一致；显式写出是为了让下面冒烟的 psql 有可引用的值
-          POSTGRES_USER: datawarden
-          POSTGRES_DB: datawarden
-          # 显式指定端口，避开 runner 上可能已占用的默认端口
-          FRONTEND_PORT: "18081"
-          BACKEND_PORT: "18080"
-          POSTGRES_PORT: "15432"
         run: |
           set -eu
           # 不用 --wait：seed 是一次性服务（restart: "no"），它跑完就 exit，
@@ -264,15 +270,6 @@ jobs:
 
       - name: 冒烟验证
         if: steps.changed.outputs.run == 'true'
-        env:
-          POSTGRES_PASSWORD: ci_smoke_only_not_real
-          JWT_SECRET: ci_smoke_only_jwt_secret_do_not_reuse_0123456789
-          # 显式声明，供 psql 命令引用；与 compose 的默认值一致
-          POSTGRES_USER: datawarden
-          POSTGRES_DB: datawarden
-          FRONTEND_PORT: "18081"
-          BACKEND_PORT: "18080"
-          POSTGRES_PORT: "15432"
         run: |
           set -eu
           fail() { echo "::error::$1"; docker compose logs --tail=100; exit 1; }
