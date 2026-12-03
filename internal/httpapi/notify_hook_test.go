@@ -294,3 +294,65 @@ func TestNotify_GrantReject(t *testing.T) {
 		}
 	}
 }
+
+// panicNotifier 模拟「渠道实现有 bug」：Notify 直接 panic。
+//
+// 这不是假想：通知链路在审批请求路径上，任何一次 nil 解引用 / 类型断言失败
+// 都会让 gin.Recovery 把已经生效的审批回成 500——用户看到「报错了」，
+// 大概率会再点一次通过。所以这里要锁住「通知 panic 不影响业务响应」。
+type panicNotifier struct{}
+
+func (panicNotifier) Name() string { return "panic" }
+func (panicNotifier) Notify(context.Context, notify.Event) error {
+	panic("boom: notifier bug")
+}
+
+// 渠道 panic 时审批仍然 200，且工单真的被执行了。
+func TestNotify_PanicDoesNotBreakApprove(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	// 注意是经 Safe 包过的：NewRouter 装配时会这么做
+	installNotifier(t, Safe(panicNotifier{}), "https://dw.example.com")
+	id := seed(f, t, "UPDATE a SET x = 1")
+	bob := bobToken(f, t)
+
+	code, resp := f.do(t, bob, http.MethodPost, "/api/v1/change-tickets/"+itoaInt64(id)+"/approve", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("通知 panic 不应影响审批，得到 %d %v", code, resp)
+	}
+	if st := f.tickets.items[id].Status; st != model.TicketExecuted {
+		t.Fatalf("工单应已执行，实际 %s", st)
+	}
+}
+
+// 审计实现 panic 同样不能影响响应：审批、执行、回滚都是「已经生效之后才写审计」。
+func TestAudit_PanicDoesNotBreakApprove(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	SetAuditor(panicAuditor{})
+	t.Cleanup(func() { SetAuditor(nil) })
+	id := seed(f, t, "UPDATE a SET x = 1")
+	bob := bobToken(f, t)
+
+	code, resp := f.do(t, bob, http.MethodPost, "/api/v1/change-tickets/"+itoaInt64(id)+"/approve", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("审计 panic 不应影响审批，得到 %d %v", code, resp)
+	}
+}
+
+type panicAuditor struct{}
+
+func (panicAuditor) Record(context.Context, querysvc.AuditEvent) error {
+	panic("boom: auditor bug")
+}
+
+// notifyChange 拿到 nil 工单时静默返回，不 panic。
+func TestNotifyChange_NilTicketIsNoop(t *testing.T) {
+	h := &ChangeTicketHandler{Datasrc: &memDatasources{}}
+	h.notifyChange("change.executed", nil, []string{"工单：#1"})
+}
+
+// Safe(nil) 必须原样返回 nil：装配时「没配通知」这条路径不能被改变。
+func TestSafe_NilStaysNil(t *testing.T) {
+	if Safe(nil) != nil {
+		t.Fatal("Safe(nil) 应返回 nil")
+	}
+}

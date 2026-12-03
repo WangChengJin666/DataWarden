@@ -45,9 +45,10 @@ func NewRouter(d Deps) *gin.Engine {
 	}
 	// 包级变量只在装配时赋值、运行期只读，与 auditDeps 同一形态：
 	// 通知是横切关注点，放进 Deps 会让每个 handler 多一个字段、每处调用多一次判空。
-	// 注意这里**不接受** Deps.Notifier 为 nil 以外的特判——nil 就是不通知，
-	// SetNotifier 内部也是这么处理的。
-	SetNotifier(d.Notifier, d.NotifyBaseURL)
+	// 一律经 Safe 包一层：通知落在审批请求路径上，任何从渠道里冒出来的 panic
+	// 都只能变成日志，绝不能变成 500（审批已经生效，500 会诱发重复操作）。
+	// nil 仍然表示不通知，Safe 会原样透传 nil。
+	SetNotifier(Safe(d.Notifier), d.NotifyBaseURL)
 
 	r := gin.New()
 	r.Use(gin.Recovery())

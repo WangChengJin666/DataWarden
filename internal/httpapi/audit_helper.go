@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -46,6 +47,14 @@ func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName
 	if detail == nil {
 		detail = map[string]any{}
 	}
+	// 审计实现 panic 不能冒泡：这条函数被审批 / 执行 / 回滚路径大量调用，
+	// 而它们无一例外是「已经生效」之后才写审计的。回 500 会让操作人重试，
+	// 重试才是真正的风险（对回滚尤其如此，语句会再跑一遍）。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("audit %s: recovered panic (ignored): %v", action, r)
+		}
+	}()
 	object := "system"
 	if datasourceID > 0 {
 		object = "datasource:" + itoaInt64(datasourceID)
@@ -120,6 +129,14 @@ func auditAccountEvent(c *gin.Context, actorID int64, actorName, action, object 
 	if detail == nil {
 		detail = map[string]any{}
 	}
+	// 审计失败不能冒泡到响应：这条路径上的动作（审批、撤销授权、改配置）
+	// 都**已经生效**了，回一个 500 只会让人以为没成功、再操作一次。
+	// 审计实现本身出错只记日志，这也是包级变量的既有约定（详见 auditEventCtx）。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("audit %s: recovered panic (ignored): %v", action, r)
+		}
+	}()
 	_ = auditDeps.Record(c.Request.Context(), querysvc.AuditEvent{
 		ActorID:   actorID,
 		ActorName: actorName,

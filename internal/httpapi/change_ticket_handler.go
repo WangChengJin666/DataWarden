@@ -554,6 +554,13 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 // 拿到的是 Get 的父单），所以这里按 Datasrc 再查一次；查不到就发空值——
 // notify 侧会过滤掉空行，消息仍然可读（还有单号）。
 func (h *ChangeTicketHandler) notifyChange(typ string, t *model.ChangeTicket, lines []string) {
+	// t 为 nil 说明调用点的工单对象没取到：什么都不发比 panic 好。
+	// 这条分支曾经真的能走到——通知在审批路径上补发，写错一处就会让整个
+	// 请求变成 500，而审批其实已经生效了（用户只会看到「报错了」，然后
+	// 重复点通过）。所有通知入口都不允许把错误带进业务响应。
+	if t == nil {
+		return
+	}
 	dsName := t.DatasourceName
 	if dsName == "" && h.Datasrc != nil {
 		if ds, err := h.Datasrc.Get(context.Background(), t.DatasourceID); err == nil {

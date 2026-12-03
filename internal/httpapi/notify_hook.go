@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strconv"
 	"time"
@@ -25,6 +26,35 @@ func SetNotifier(n notify.Notifier, baseURL string) {
 	notifyDeps.baseURL = baseURL
 }
 
+// Safe 把通知器包成「永不 panic、永不阻塞调用方」的实现。
+//
+// 为什么需要这层：通知是在**审批请求路径**上投递的，而审批已经落库、
+// 语句可能已经开始执行了。这时如果通知链路 panic，gin.Recovery 会把请求
+// 收成 500 —— 审批人看到「失败」会再点一次通过（第二次会 409 或触发重跑），
+// 而实际上第一次已经生效。用户看到的那个 500 栈就是这类问题的样子。
+//
+// 因此这里不是「防御性编程」，而是**必须的边界**：任何一条从通知里冒出来的
+// panic 都只能变成一条日志，不能变成对审批结果的影响。
+func Safe(n notify.Notifier) notify.Notifier {
+	if n == nil {
+		return nil
+	}
+	return safeNotifier{inner: n}
+}
+
+type safeNotifier struct{ inner notify.Notifier }
+
+func (s safeNotifier) Name() string { return s.inner.Name() }
+
+func (s safeNotifier) Notify(ctx context.Context, e notify.Event) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("通知渠道 panic（已拦截，不影响业务）: %v", r)
+		}
+	}()
+	return s.inner.Notify(ctx, e)
+}
+
 // notifyEvent 投递一条通知并写审计。
 //
 // 三条硬规矩（改这里之前先读 AGENTS.md「阶段三」）：
@@ -44,6 +74,13 @@ func notifyEvent(c *gin.Context, source, typ string, lines []string, path string
 	if n == nil {
 		return
 	}
+	// 最后一层保险：连链接拼装 / 审计细节都包进来。宁可少一条通知与一条审计，
+	// 也不能让审批请求因为「通知写错了」而 500（见 Safe 的注释）。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("notify %s: recovered panic (ignored): %v", typ, r)
+		}
+	}()
 	ev := notify.Event{
 		Source: source,
 		Type:   typ,
