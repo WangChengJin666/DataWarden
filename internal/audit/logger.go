@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
@@ -11,12 +14,41 @@ import (
 
 // Logger 把审计事件写入 audit_log 表。
 // 表上有 BEFORE UPDATE OR DELETE 触发器，写入后不可篡改。
+//
+// 写入时除了原始的 action / object / detail，还会补三样东西（迁移 0021 加的列）：
+//
+//	object_type + object_id —— 把 "datasource:14" 拆成可精确筛选的两列
+//	subject                 —— 主体名快照（数据源名 / 用户名 / 工单号）
+//	summary                 —— 一句人话描述，列表直接显示
+//
+// **为什么在写库时算，而不是在页面上算**：
+// 主体名（数据源叫什么、用户叫什么）在记录发生的当时是确定的，
+// 之后可能改名甚至删除。审计的价值恰恰在于「当时是什么样」，
+// 所以必须快照。放在页面上现查会有两个后果：改名后历史记录跟着变，
+// 删除后直接查不到（这也是旧页面「做了什么」列经常空白的成因之一）。
 type Logger struct {
 	pool *pgxpool.Pool
+	// Names 用于把 id 翻译成主体名。可为 nil：拿不到名字就只记 id。
+	// 依赖一个窄接口而不是整个 store，是为了让 logger 的测试不必连库。
+	Names NameResolver
+}
+
+// NameResolver 提供主体名查询。
+type NameResolver interface {
+	// DatasourceName 返回数据源名称；不存在时返回空串。
+	DatasourceName(ctx context.Context, id int64) string
+	// Username 返回用户名；不存在时返回空串。
+	Username(ctx context.Context, id int64) string
 }
 
 func NewLogger(pool *pgxpool.Pool) *Logger {
 	return &Logger{pool: pool}
+}
+
+// WithNames 注入名称解析器，返回自身便于链式装配。
+func (l *Logger) WithNames(r NameResolver) *Logger {
+	l.Names = r
+	return l
 }
 
 // Record 实现 querysvc.Auditor 接口。
@@ -29,13 +61,405 @@ func (l *Logger) Record(ctx context.Context, e querysvc.AuditEvent) error {
 		detail = []byte("{}")
 	}
 
+	objectType, objectID := splitObject(e)
+	subject := l.resolveSubject(ctx, objectType, objectID, e)
+	summary := BuildSummary(e.Action, e.Detail)
+
+	// object_id 用 NULL 而不是 0 表示「没有编号」：
+	// 0 会让 idx_audit_object 上出现大量无意义的 (kind, 0)，
+	// 也让「查这个对象」时多一个要排除的特例。
+	var objectIDArg any
+	if objectID > 0 {
+		objectIDArg = objectID
+	}
+
 	_, err = l.pool.Exec(ctx,
-		`INSERT INTO audit_log (actor_id, actor_name, action, object, detail, ip, user_agent, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, now())`,
-		e.ActorID, e.ActorName, e.Action, e.Object, detail, e.IP, e.UserAgent,
+		`INSERT INTO audit_log (actor_id, actor_name, actor_role, action, object,
+		                        object_type, object_id, subject, summary,
+		                        detail, ip, user_agent, created_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())`,
+		e.ActorID, e.ActorName, e.ActorRole, e.Action, e.Object,
+		objectType, objectIDArg, subject, summary,
+		detail, e.IP, e.UserAgent,
 	)
 	if err != nil {
 		return fmt.Errorf("insert audit log: %w", err)
 	}
 	return nil
+}
+
+// resolveSubject 解析主体名快照。
+//
+// 优先用调用方已经填好的 Subject（handler 手里有现成的名字时直接传，
+// 省一次查询）；没有才从 detail 里取，最后才反查库。
+func (l *Logger) resolveSubject(ctx context.Context, objectType string, objectID int64, e querysvc.AuditEvent) string {
+	if e.Subject != "" {
+		return e.Subject
+	}
+	// detail 里常带着主体名（datasource 系列有 name，user 系列有 username），
+	// 直接用，不必再查库。
+	for _, k := range []string{"name", "username"} {
+		if v, ok := e.Detail[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	if objectID <= 0 || l.Names == nil {
+		return ""
+	}
+	switch objectType {
+	case "datasource":
+		return l.Names.DatasourceName(ctx, objectID)
+	case "user":
+		return l.Names.Username(ctx, objectID)
+	}
+	return ""
+}
+
+// splitObject 把构造好的 Object 拆成类型与编号。
+//
+// 显式给了 ObjectType 时以它为准：工单类审计的 Object 是 "datasource:<id>"
+// （实际动的是那个库），但业务主体是工单，handler 会显式给出 ticket_id，
+// 这里据此改判。判不出来就留空，由展示层回退到原始 object 字符串。
+func splitObject(e querysvc.AuditEvent) (string, int64) {
+	if e.ObjectType != "" {
+		return e.ObjectType, e.ObjectID
+	}
+	kind, raw, ok := strings.Cut(e.Object, ":")
+	if !ok {
+		if e.Object == "" || e.Object == "system" {
+			return "system", 0
+		}
+		return "", 0
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return kind, 0
+	}
+	return kind, id
+}
+
+// BuildSummary 生成一句话描述。
+//
+// **为什么会有一份 Go 实现**：迁移 0021 起 summary 落库，
+// 目的是让「看审计」不依赖前端版本——直接查库的人（DBA 排障、导出报表）
+// 也应该看到人话，而不是 JSON。前端仍保留一份模板，用于**迁移前的历史记录**
+// （那些行 summary 为空，只能按 detail 现算）。
+//
+// 两边必须同步：这里只覆盖高频动作，认不出来返回空串（前端会回退到
+// 「取前两个字段」）。**不要**为了覆盖全部动作在这里堆一次性分支——
+// 那种代码没人维护，而一旦和前端漂移，现象是「同一行两处显示不一致」。
+func BuildSummary(action string, d map[string]any) string {
+	tpl, ok := summaryTemplates[action]
+	if !ok || len(d) == 0 {
+		return ""
+	}
+	units := summaryUnits[action]
+	// 用正则切而不是 strings.Split(tpl, " · ")：
+	// 分隔符里的「·」是多字节字符，依赖字面量完全一致极容易在编辑时
+	// 悄悄坏掉（少一个空格就整条模板变成一段，摘要直接空掉）。
+	// 正则允许两侧任意空白，容错更高。
+	parts := summarySep.Split(tpl, -1)
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if text, ok := fillPart(part, d, units); ok {
+			out = append(out, text)
+		}
+	}
+	// 一段都没渲染出来时返回空串而不是 ""：
+	// 调用方据此判断「有没有可用摘要」，空串会让前端以为拿到了摘要却显示空白。
+	if len(out) == 0 {
+		return ""
+	}
+	return strings.Join(out, " · ")
+}
+
+// summarySep 切分模板的分隔符。两侧空白可有可无。
+var summarySep = regexp.MustCompile(`\s*·\s*`)
+
+// summaryUnits 按动作覆盖字段单位。
+//
+// row_count 在不同数据源上根本不是一回事：SQL 是「行」、Mongo 是「条」、
+// Redis 是「个 key」。统一写「行」会直接误导人（1 个 key 不是 1 行）。
+var summaryUnits = map[string]map[string]string{
+	"query.execute": {"row_count": " 行"},
+	"export.sql":    {"row_count": " 行"},
+	"mongo.execute": {"row_count": " 条"},
+	"export.mongo":  {"row_count": " 条"},
+	"redis.execute": {"row_count": " 个"},
+}
+
+// summaryTemplates 与 web/src/pages/AuditLogPage.tsx 的 actionMeta.summary 对齐。
+// 改这里请同步改前端（前端那份还负责历史记录）。占位符写作 {key}。
+var summaryTemplates = map[string]string{
+	"query.execute":               "库 {database} · 返回 {row_count} · 耗时 {elapsed_ms}",
+	"query.failed":                "库 {database}",
+	"query.denied":                "库 {database} · 无权限",
+	"mongo.execute":               "{op} {collection} · 返回 {row_count} · 耗时 {elapsed_ms}",
+	"mongo.failed":                "{op} {collection}",
+	"mongo.denied":                "{collection} · 无权限",
+	"redis.execute":               "db {db} · {key} · 返回 {row_count}",
+	"redis.failed":                "db {db} · {key}",
+	"redis.denied":                "db {db} · {key} · 无权限",
+	"redis.change_preview":        "db {db} · {key}",
+	"redis.change_preview_denied": "db {db} · {key}",
+	"export.sql":                  "库 {database} · 导出 {row_count} · {bytes}",
+	"export.mongo":                "{collection} · 导出 {row_count} · {bytes}",
+	"export.redis":                "db {db} · {keys} · {bytes}",
+	"grant.approve":               "申请单 #{request_id} · 批给 {user_id} · {days} · {can_export}",
+	"grant.reject":                "申请单 #{request_id}",
+	"grant.cancel":                "申请单 #{request_id}",
+	"grant.revoke":                "授权 #{grant_id} · 对象 {target_user} · {scope}",
+	"grant.set_export":            "授权 #{grant_id} · 对象 {target_user} · {can_export}",
+	"change.submit":               "工单 #{ticket_id} · 库 {database} · {statements}",
+	"change.approve":              "工单 #{ticket_id} · 库 {database} · {statements}",
+	"change.approve_deferred":     "工单 #{ticket_id}",
+	"change.reject":               "工单 #{ticket_id}",
+	"change.cancel":               "工单 #{ticket_id}",
+	"change.execute":              "工单 #{ticket_id} · 库 {database} · 第 {seq} 条 · 影响 {affected_rows} · 耗时 {elapsed_ms}",
+	"change.executed":             "工单 #{ticket_id} · 第 {seq} 条 · 影响 {affected_rows}",
+	"change.failed":               "工单 #{ticket_id} · 库 {database} · 第 {seq} 条",
+	"change.partial_failed":       "工单 #{ticket_id}",
+	"change.rollback":             "工单 #{ticket_id} · 库 {database} · 第 {seq} 条 · 影响 {affected_rows}",
+	"change.rolled_back":          "工单 #{ticket_id} · 第 {seq} 条 · 影响 {affected_rows}",
+	"change.rollback_failed":      "工单 #{ticket_id} · 第 {seq} 条",
+	"change.recover":              "工单 #{ticket_id} · 第 {seq} 条",
+	"change.skip_rollback":        "工单 #{ticket_id} · 第 {seq} 条",
+	"datasource.create":           "「{name}」· {type} · {host}",
+	// password_reset=false 时那一段会消失，此时摘要只剩名字——
+	// 这是合理的（「改了什么」只能靠详情看），但不能变成空串，
+	// 否则列表里这一行会显示成「—」，看起来像记录坏了。
+	"datasource.update":    "「{name}」· {password_reset}",
+	"datasource.test":      "主机 {host} · {ok}",
+	"datasource.databases": "共 {count}",
+	"datasource.delete":    "",
+	"user.create":          "用户 {username} · {role}",
+	"user.update":          "{user_id}",
+	"user.status":          "{user_id} · {status}",
+	"user.delete":          "{user_id}",
+	"user.reset_password":  "{user_id}",
+	"group.create":         "「{name}」",
+	"group.update":         "「{name}」",
+	"group.delete":         "「{name}」",
+	"notify.config":        "{enabled} · {has_webhook}",
+	"notify.send":          "事件 {event} · {ok}",
+}
+
+// partLabels 是单占位符段落的前缀（如 {days} → 「有效期 7 天」）。
+//
+// 只列**值本身不带语义**的字段。像 ok / can_export 这类值已经是
+// 「发送成功」「允许导出」，再套标签就会读成「是否成功 发送成功」。
+var partLabels = map[string]string{
+	"days":       "有效期 ",
+	"request_id": "申请单 #",
+	"ticket_id":  "工单 #",
+	"grant_id":   "授权 #",
+}
+
+// fillPart 渲染一段模板。任一占位符取不到值就整段丢弃——
+// 残缺的 detail（失败记录没有 row_count）不能让摘要里留下「· ·」。
+func fillPart(part string, d map[string]any, units map[string]string) (string, bool) {
+	// 整段就是一个占位符，且值本身不带语义：补个说法。
+	if key, ok := singlePlaceholder(part); ok {
+		v, ok := valueText(key, d[key], units)
+		if !ok {
+			return "", false
+		}
+		return partLabels[key] + v, true
+	}
+	out := part
+	for {
+		start := strings.IndexByte(out, '{')
+		if start < 0 {
+			break
+		}
+		rel := strings.IndexByte(out[start:], '}')
+		if rel < 0 {
+			break
+		}
+		end := start + rel
+		key := out[start+1 : end]
+		v, ok := valueText(key, d[key], units)
+		if !ok {
+			return "", false
+		}
+		out = out[:start] + v + out[end+1:]
+	}
+	return out, true
+}
+
+// singlePlaceholder 判断「整段就是一个 {字段}」。
+//
+// 必须校验**除首尾大括号外不含第二个大括号**：早先只判了首尾，
+// 于是「「{name}」」这种带引号的段被误判成纯占位符，key 取成「「{name}」，
+// 当然取不到值，整段（连同后面能渲染的段）一起被丢弃——
+// 表现出来就是「修改数据源」这类记录摘要全空。
+func singlePlaceholder(part string) (string, bool) {
+	if len(part) < 3 || part[0] != '{' || part[len(part)-1] != '}' {
+		return "", false
+	}
+	inner := part[1 : len(part)-1]
+	if strings.ContainsAny(inner, "{} ") {
+		return "", false
+	}
+	return inner, true
+}
+
+// valueText 把 detail 里的值转成摘要文本。认不出来返回 ok=false。
+func valueText(key string, raw any, units map[string]string) (string, bool) {
+	switch v := raw.(type) {
+	case nil:
+		return "", false
+	case bool:
+		switch key {
+		case "ok":
+			if v {
+				return "发送成功", true
+			}
+			return "发送失败", true
+		case "can_export":
+			if v {
+				return "允许导出", true
+			}
+			return "不可导出", true
+		case "password_reset":
+			if v {
+				return "同时重置了登录密码", true
+			}
+			return "", false
+		case "has_webhook", "has_secret":
+			if v {
+				return "已配置", true
+			}
+			return "未配置", true
+		case "enabled":
+			if v {
+				return "已启用", true
+			}
+			return "未启用", true
+		}
+		if v {
+			return "是", true
+		}
+		return "否", true
+	case int:
+		if key == "bytes" {
+			return fileSize(v), true
+		}
+		if key == "user_id" || key == "target_user" {
+			return "用户 #" + strconv.Itoa(v), true
+		}
+		return strconv.Itoa(v) + pickUnit(key, units), true
+	case int32:
+		if key == "user_id" || key == "target_user" {
+			return "用户 #" + strconv.FormatInt(int64(v), 10), true
+		}
+		return strconv.FormatInt(int64(v), 10) + pickUnit(key, units), true
+	case int64:
+		if key == "bytes" {
+			return fileSize(v), true
+		}
+		if key == "user_id" || key == "target_user" {
+			return "用户 #" + strconv.FormatInt(v, 10), true
+		}
+		return strconv.FormatInt(v, 10) + pickUnit(key, units), true
+	case float64:
+		// bytes 必须单独处理：直接格式化会得到 2334100 这种裸字节数，
+		// 读者无法判断「2.2 MB」还是「2 KB」
+		if key == "bytes" {
+			return fileSize(v), true
+		}
+		if key == "user_id" || key == "target_user" {
+			return "用户 #" + strconv.FormatFloat(v, 'f', -1, 64), true
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64) + pickUnit(key, units), true
+	case string:
+		if v == "" {
+			return "", false
+		}
+		switch key {
+		case "ok":
+			if v == "true" {
+				return "发送成功", true
+			}
+			return "发送失败", true
+		case "can_export":
+			if v == "true" {
+				return "允许导出", true
+			}
+			return "不可导出", true
+		case "enabled":
+			if v == "true" {
+				return "已启用", true
+			}
+			return "未启用", true
+		case "status":
+			switch v {
+			case "disabled":
+				return "停用", true
+			case "active":
+				return "启用", true
+			}
+		case "bytes":
+			return fileSize(raw), true
+		}
+		return v, true
+	default:
+		return "", false
+	}
+}
+
+// unitOf 是给**模板里没写单位**的字段补单位。
+// 模板里已经写了「行」「条」的，这里必须给出空串，否则会拼成「12000 行 行」。
+// 当前约定：只有 affected_rows / elapsed_ms / statements / days / count / keys
+// 在模板里不写单位，其余都在模板里明说。
+// pickUnit 先看 action 级覆盖，再回落到通用表。
+func pickUnit(key string, units map[string]string) string {
+	if u, ok := units[key]; ok {
+		return u
+	}
+	return unitOf(key)
+}
+
+func unitOf(key string) string {
+	switch key {
+	case "row_count":
+		// SQL / Mongo 是「行 / 条」，Redis 是「个 key」——语义随数据源变，
+		// 所以不在这里定，由调用方按 action 传入（见 BuildSummary 的 units）。
+		return ""
+	case "affected_rows":
+		return " 行"
+	case "elapsed_ms":
+		return " ms"
+	case "statements":
+		return " 条"
+	case "days":
+		return " 天"
+	case "count":
+		return " 个"
+	case "keys":
+		return " 个"
+	}
+	return ""
+}
+
+// fileSize 把字节数换成 KB / MB。detail 里存的是字节，人读不了。
+func fileSize(raw any) string {
+	var n float64
+	switch v := raw.(type) {
+	case float64:
+		n = v
+	case int64:
+		n = float64(v)
+	case int:
+		n = float64(v)
+	default:
+		return ""
+	}
+	if n <= 0 {
+		return ""
+	}
+	if n >= 1024*1024 {
+		return fmt.Sprintf("%.1f MB", n/1024/1024)
+	}
+	return fmt.Sprintf("%.0f KB", n/1024)
 }

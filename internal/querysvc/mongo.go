@@ -18,6 +18,7 @@ import (
 type MongoRequest struct {
 	Subject      string
 	ActorID      int64
+	ActorRole    string // 见 SQLRequest.ActorRole
 	ActorName    string
 	DatasourceID int64
 	Database     string
@@ -144,14 +145,17 @@ func (s *Service) auditMongo(ctx context.Context, req MongoRequest, action strin
 	detail["args"] = req.Args
 
 	err := s.Auditor.Record(ctx, AuditEvent{
-		ActorID:   req.ActorID,
-		ActorName: req.ActorName,
-		Action:    action,
-		Object:    fmt.Sprintf("datasource:%d", req.DatasourceID),
-		Detail:    detail,
-		IP:        req.IP,
-		UserAgent: req.UserAgent,
-		At:        time.Now(),
+		ActorID:    req.ActorID,
+		ActorName:  req.ActorName,
+		ActorRole:  req.ActorRole,
+		Action:     action,
+		Object:     fmt.Sprintf("datasource:%d", req.DatasourceID),
+		ObjectType: "datasource",
+		ObjectID:   req.DatasourceID,
+		Detail:     detail,
+		IP:         req.IP,
+		UserAgent:  req.UserAgent,
+		At:         time.Now(),
 	})
 	if err != nil {
 		log.Printf("audit write failed (action=%s ds=%d): %v", action, req.DatasourceID, err)

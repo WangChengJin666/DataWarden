@@ -58,7 +58,9 @@ func main() {
 	grantStore := store.NewGrantStore(pool)
 	grantReqStore := store.NewGrantRequestStore(pool)
 	groupStore := store.NewGroupStore(pool)
-	auditLogger := audit.NewLogger(pool)
+	// 审计写入时要用数据源名 / 用户名做「主体名快照」，
+	// 这样对象改名、删除之后历史记录仍然读得懂（见 internal/audit.Logger）。
+	auditLogger := audit.NewLogger(pool).WithNames(store.NewAuditNamer(pool))
 	issuer := auth.NewTokenIssuer(cfg.JWTSecret, 12*time.Hour)
 
 	// 上次进程若在执行工单途中崩溃，工单会停在 executing。此刻不可能还有

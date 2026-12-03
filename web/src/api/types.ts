@@ -474,10 +474,23 @@ export interface AuditLogEntry {
   id: number
   actor_id: number
   actor_name: string
+  /** 操作当时的角色。空串表示历史记录（迁移 0021 之前写入）。 */
+  actor_role: Role | ''
   /** 动作名，形如 change.execute / query.execute / user.update */
   action: string
   /** 对象标识，形如 datasource:3 / user:7 / notify:1 / system */
   object: string
+  /** 对象类型（datasource / user / group / ticket / notify / system），历史记录为空 */
+  object_type: string
+  /** 对象编号，0 表示无编号或历史记录 */
+  object_id: number
+  /** 主体名快照（数据源名 / 用户名），对象改名或删除后仍然保留 */
+  subject: string
+  /**
+   * 写入时生成的一句话描述（如「工单 #42 · 库 shop · 影响 3 行」）。
+   * 空串表示是迁移前的历史记录，需要前端按 action + detail 现算。
+   */
+  summary: string
   detail: Record<string, unknown> | null
   ip: string
   user_agent: string

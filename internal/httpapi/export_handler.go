@@ -113,15 +113,15 @@ const (
 // （脱敏是硬规则）。复用一个带可选字段的大结构会让「导出能不能关掉
 // 脱敏」变成一个问题，而答案永远是"不能"。
 type exportRequest struct {
-	DatasourceID int64  `json:"datasource_id" binding:"required"`
+	DatasourceID int64 `json:"datasource_id" binding:"required"`
 	// Type 决定按哪种查询执行：sql / mongo / redis。
-	Type       string   `json:"type" binding:"required"`
-	Database   string   `json:"database"`
-	Collection string   `json:"collection"`
-	Op         string   `json:"op"`
-	SQL        string   `json:"sql"`
-	Filter     string   `json:"filter"`
-	Command    string   `json:"command"`
+	Type       string `json:"type" binding:"required"`
+	Database   string `json:"database"`
+	Collection string `json:"collection"`
+	Op         string `json:"op"`
+	SQL        string `json:"sql"`
+	Filter     string `json:"filter"`
+	Command    string `json:"command"`
 	// Key / Pattern 仅 Redis 使用，与 /query/redis 同义：精确 key 或 SCAN 模式，二选一。
 	Key     string `json:"key"`
 	Pattern string `json:"pattern"`
@@ -258,6 +258,7 @@ func (h *ExportHandler) Export(c *gin.Context) {
 		res, err = h.Service.ExecuteSQL(c.Request.Context(), querysvc.SQLRequest{
 			Subject:      SubjectOf(uid),
 			ActorID:      uid,
+			ActorRole:    roleOf(c),
 			ActorName:    username,
 			DatasourceID: req.DatasourceID,
 			Database:     req.Database,
@@ -271,6 +272,7 @@ func (h *ExportHandler) Export(c *gin.Context) {
 		res, err = h.Service.ExecuteMongo(c.Request.Context(), querysvc.MongoRequest{
 			Subject:      SubjectOf(uid),
 			ActorID:      uid,
+			ActorRole:    roleOf(c),
 			ActorName:    username,
 			DatasourceID: req.DatasourceID,
 			Database:     req.Database,
@@ -676,7 +678,7 @@ func exportFilename(raw string) string {
 // contentDisposition 生成兼容中文文件名的头。
 //
 // 只给 filename 会让非 ASCII 名被浏览器丢弃（RFC 6266 要求用
-// RFC 5987 的 filename*=UTF-8''...）。两个都给：老客户端读 filename，
+// RFC 5987 的 filename*=UTF-8”...）。两个都给：老客户端读 filename，
 // 新客户端读 filename*，后者优先。
 func contentDisposition(name string) string {
 	ascii := make([]rune, 0, len(name))

@@ -140,3 +140,124 @@ func TestLogger_AuditLogIsImmutable(t *testing.T) {
 		t.Errorf("action should be unchanged, got %q", action)
 	}
 }
+
+// TestBuildSummary 覆盖摘要生成的三个关键约定：
+//
+//  1. 认不出 action 时返回空串（前端会回退到「取前两个字段」），
+//     **不能**返回半截文本——半截摘要比没有更误导；
+//  2. 缺字段的段落必须整段消失，不能留下「· 」或「库 」这种残渣，
+//     失败记录天然缺 row_count / elapsed_ms，这是常态不是异常；
+//  3. 写在这些测试里的期望文案必须与 web/src/pages/AuditLogPage.tsx
+//     的 actionMeta.summary 一致，两边漂移会表现为「同一行两处显示不一样」。
+func TestBuildSummary(t *testing.T) {
+	cases := []struct {
+		action string
+		detail map[string]any
+		want   string
+	}{
+		{
+			// 工单执行的完整形态：序号写成「第 N 条」，影响行数带单位
+			"change.execute",
+			map[string]any{"ticket_id": int64(42), "seq": int64(1), "database": "shop", "affected_rows": int64(3), "elapsed_ms": int64(41)},
+			"工单 #42 · 库 shop · 第 1 条 · 影响 3 行 · 耗时 41 ms",
+		},
+		{
+			// 失败的执行没有 affected_rows / elapsed_ms：中间两段必须消失，
+			// 不能拼出「影响  行 · 耗时  ms」
+			"change.failed",
+			map[string]any{"ticket_id": int64(42), "seq": int64(2), "database": "crm", "error": "duplicate key"},
+			"工单 #42 · 库 crm · 第 2 条",
+		},
+		{
+			// 布尔字段按语义化，不能是「是 / 否」
+			"grant.approve",
+			map[string]any{"request_id": int64(7), "user_id": int64(5), "days": int64(7), "can_export": true},
+			"申请单 #7 · 批给 用户 #5 · 有效期 7 天 · 允许导出",
+		},
+		{
+			"grant.approve",
+			map[string]any{"request_id": int64(8), "user_id": int64(11), "days": int64(30), "can_export": false},
+			"申请单 #8 · 批给 用户 #11 · 有效期 30 天 · 不可导出",
+		},
+		{
+			// bytes 必须换成 KB/MB：detail 里是字节数，直接显示没人看得懂
+			"export.sql",
+			map[string]any{"database": "shop", "row_count": int64(12000), "bytes": int64(2334100)},
+			"库 shop · 导出 12000 行 · 2.2 MB",
+		},
+		{
+			// Redis 的 row_count 是「key 个数」，模板里明说，不能再补「行」
+			"redis.execute",
+			map[string]any{"db": int64(2), "key": "user:1", "row_count": int64(1)},
+			"db 2 · user:1 · 返回 1 个",
+		},
+		{
+			// password_reset 为 false 表示「这次没动密码」，是噪音不是信息
+			"datasource.update",
+			map[string]any{"name": "订单库", "password_reset": false},
+			"「订单库」",
+		},
+		{
+			"datasource.update",
+			map[string]any{"name": "订单库", "password_reset": true},
+			"「订单库」 · 同时重置了登录密码",
+		},
+		{
+			// 账号类 detail 里只有 user_id（没有 username），要靠别名渲染
+			"user.status",
+			map[string]any{"user_id": int64(1), "status": "disabled"},
+			"用户 #1 · 停用",
+		},
+		{
+			"notify.send",
+			map[string]any{"event": "change.rolled_back", "ok": true},
+			"事件 change.rolled_back · 发送成功",
+		},
+		{
+			// 未登记的 action：返回空串，交给前端回退。
+			// 若这里改成返回 detail 的 JSON，前端会显示一坨原始结构。
+			"some.future.action",
+			map[string]any{"x": 1},
+			"",
+		},
+		{
+			// detail 为空也不能 panic（早期有 handler 传 nil）
+			"change.submit",
+			nil,
+			"",
+		},
+	}
+	for _, c := range cases {
+		if got := BuildSummary(c.action, c.detail); got != c.want {
+			t.Errorf("%s: want %q, got %q", c.action, c.want, got)
+		}
+	}
+}
+
+// TestSplitObject 守住 Object 的拆解规则。
+//
+// 拆错了会影响「按对象精确筛选」：把 datasource:14 拆成类型空、编号 0，
+// 页面上点「这个数据源」就什么也查不到。
+func TestSplitObject(t *testing.T) {
+	cases := []struct {
+		in       querysvc.AuditEvent
+		wantKind string
+		wantID   int64
+	}{
+		{querysvc.AuditEvent{Object: "datasource:14"}, "datasource", 14},
+		{querysvc.AuditEvent{Object: "user:7"}, "user", 7},
+		{querysvc.AuditEvent{Object: "system"}, "system", 0},
+		{querysvc.AuditEvent{Object: ""}, "system", 0},
+		// 畸形值不 panic，且不臆造编号
+		{querysvc.AuditEvent{Object: "datasource"}, "", 0},
+		{querysvc.AuditEvent{Object: "datasource:abc"}, "datasource", 0},
+		// 显式给出的 ObjectType 优先：工单类审计的 object 仍是数据源
+		{querysvc.AuditEvent{Object: "datasource:13", ObjectType: "ticket", ObjectID: 42}, "ticket", 42},
+	}
+	for _, c := range cases {
+		kind, id := splitObject(c.in)
+		if kind != c.wantKind || id != c.wantID {
+			t.Errorf("%q: want (%s,%d), got (%s,%d)", c.in.Object, c.wantKind, c.wantID, kind, id)
+		}
+	}
+}

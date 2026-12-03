@@ -56,18 +56,73 @@ func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName
 		}
 	}()
 	object := "system"
+	objectType := "system"
+	var objectID int64
 	if datasourceID > 0 {
 		object = "datasource:" + itoaInt64(datasourceID)
+		objectType, objectID = "datasource", datasourceID
+	}
+	// 工单类动作：object 仍然是数据源（动的确实是那个库），
+	// 但业务主体是工单本身。把 ticket_id 提成 object_type/object_id，
+	// 这样「按对象查」才能精确找到某张工单的全部记录。
+	if tid := detailInt64(detail, "ticket_id"); tid > 0 {
+		objectType, objectID = "ticket", tid
 	}
 	_ = auditDeps.Record(ctx, querysvc.AuditEvent{
-		ActorID:   actorID,
-		ActorName: actorName,
-		Action:    action,
-		Object:    object,
-		Detail:    detail,
-		IP:        c.ClientIP(),
-		UserAgent: c.Request.UserAgent(),
+		ActorID:    actorID,
+		ActorName:  actorName,
+		ActorRole:  roleOf(c),
+		Action:     action,
+		Object:     object,
+		ObjectType: objectType,
+		ObjectID:   objectID,
+		Detail:     detail,
+		IP:         c.ClientIP(),
+		UserAgent:  c.Request.UserAgent(),
 	})
+}
+
+// roleOf 取当前请求的操作人角色。
+//
+// **必须在请求里取并落库**：app_user.role 会变（开发者被提成 DBA），
+// 若审计页按当前角色显示，历史记录会跟着"改口"——
+// 一条三个月前由开发者提交的申请，会在提权后显示成"DBA 提交的"。
+// 审计要回答的是"当时以什么身份做的"。
+func roleOf(c *gin.Context) string {
+	if v, ok := c.Get(ctxRole); ok {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+// splitAuditObject 把 "datasource:14" / "user:7" / "notify:1" 拆成类型与编号。
+// 拆不出来返回空类型，由 audit.Logger 再兜一次底。
+func splitAuditObject(object string) (string, int64) {
+	kind, raw, ok := strings.Cut(object, ":")
+	if !ok {
+		return "", 0
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return kind, 0
+	}
+	return kind, id
+}
+
+// detailInt64 从 detail 里取一个整数。JSON 反序列化成的数字是 float64，
+// 但 handler 直接构造的是 int64 / int，两种都认。
+func detailInt64(detail map[string]any, key string) int64 {
+	switch v := detail[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	}
+	return 0
 }
 
 func itoaInt64(v int64) string {
@@ -137,14 +192,18 @@ func auditAccountEvent(c *gin.Context, actorID int64, actorName, action, object 
 			log.Printf("audit %s: recovered panic (ignored): %v", action, r)
 		}
 	}()
+	objectType, objectID := splitAuditObject(object)
 	_ = auditDeps.Record(c.Request.Context(), querysvc.AuditEvent{
-		ActorID:   actorID,
-		ActorName: actorName,
-		Action:    action,
-		Object:    object,
-		Detail:    detail,
-		IP:        c.ClientIP(),
-		UserAgent: c.Request.UserAgent(),
+		ActorID:    actorID,
+		ActorName:  actorName,
+		ActorRole:  roleOf(c),
+		Action:     action,
+		Object:     object,
+		ObjectType: objectType,
+		ObjectID:   objectID,
+		Detail:     detail,
+		IP:         c.ClientIP(),
+		UserAgent:  c.Request.UserAgent(),
 	})
 }
 
@@ -282,8 +341,8 @@ func publicFieldName(structField string) (string, bool) {
 //     → 写中文常量，直接回显。本函数 switch 里的分支属于这一类。
 //  2. 驱动 / 数据库的原始错误（SQL 语法错、Mongo 管道不合法、连接失败）
 //     → **保留原文**，因为那正是用户排错所需；但要经
-//       conn_test_handler.go 里 friendlyConnError 那种「分类后附加可读说明」
-//       的处理，而不是原样透传。注意那套样板是「消费英文」，不是「保留原文」。
+//     conn_test_handler.go 里 friendlyConnError 那种「分类后附加可读说明」
+//     的处理，而不是原样透传。注意那套样板是「消费英文」，不是「保留原文」。
 //  3. 我们自己代码层的故障（panic 恢复、内部 invariant 失败）
 //     → 必须有中文同类（"internal error"），不能把 Go 的 panic 文本回给前端。
 //  4. 认证类失败（登录、令牌）

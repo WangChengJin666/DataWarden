@@ -160,3 +160,69 @@ func TestAuditStore_ActionsDistinct(t *testing.T) {
 		t.Fatalf("action %q missing from %v", uniq, actions)
 	}
 }
+
+// TestAuditStore_ObjectExactMatch 守住「按对象精确筛选」。
+//
+// 只做前缀匹配时输入 "datasource:1" 会把 datasource:14 一起捞出来，
+// 而用户输入完整标识时他要的显然只有那一个。精确匹配走
+// object_type/object_id 两列（迁移 0021），并保留 object = 原串 的兜底
+// 让迁移前的历史记录也能被搜到。
+func TestAuditStore_ObjectExactMatch(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewAuditStore(pool)
+
+	uniq := "test.obj_" + time.Now().Format("150405.000000000")
+	actor := "audit-obj-" + time.Now().Format("150405.000")
+
+	// 三条记录：同一数据源 1 与 14，外加一条只有原始 object 的历史形态
+	ins := `INSERT INTO audit_log (actor_id, actor_name, action, object, object_type, object_id, detail, ip, user_agent)
+	        VALUES (996, $1, $2, $3, $4, $5, '{}'::jsonb, '', '')`
+	for _, row := range []struct {
+		object  string
+		oType   string
+		oID     any
+	}{
+		{"datasource:1", "datasource", 1},
+		{"datasource:14", "datasource", 14},
+		// 模拟迁移前的旧记录：新列为空
+		{"datasource:1", "", nil},
+	} {
+		if _, err := pool.Exec(ctx, ins, actor, uniq, row.object, row.oType, row.oID); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+
+	// 精确 "datasource:1" 应命中 2 条（新形态 1 条 + 旧形态 1 条），
+	// 且**不能**把 14 算进来。
+	got, total, err := s.List(ctx, AuditFilter{Action: uniq, Actor: actor, Object: "datasource:1"})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if total != 2 || len(got) != 2 {
+		t.Fatalf("want 2 rows for datasource:1, got total=%d len=%d (%+v)", total, len(got), got)
+	}
+	for _, r := range got {
+		if r.Object == "datasource:14" {
+			t.Fatalf("prefix leaked into exact match: %+v", r)
+		}
+	}
+
+	// 精确 "datasource:14" 只应有 1 条
+	_, total14, err := s.List(ctx, AuditFilter{Action: uniq, Actor: actor, Object: "datasource:14"})
+	if err != nil {
+		t.Fatalf("list 14: %v", err)
+	}
+	if total14 != 1 {
+		t.Fatalf("want 1 row for datasource:14, got %d", total14)
+	}
+
+	// 只给类型（"datasource:"）时仍是前缀匹配，三条全中
+	_, totalAll, err := s.List(ctx, AuditFilter{Action: uniq, Actor: actor, Object: "datasource:"})
+	if err != nil {
+		t.Fatalf("list prefix: %v", err)
+	}
+	if totalAll != 3 {
+		t.Fatalf("want 3 rows for datasource: prefix, got %d", totalAll)
+	}
+}

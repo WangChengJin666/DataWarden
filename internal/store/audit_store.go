@@ -37,8 +37,13 @@ type AuditFilter struct {
 	// Actor 按操作人匹配，空则不限。数字走 actor_id 精确匹配，
 	// 其它按 actor_name 精确匹配——用名字模糊匹配会让 "li" 命中一堆人。
 	Actor string
-	// Object 按审计对象前缀匹配：object 形如 datasource:3 / user:7 / notify:1，
-	// 用前缀而不是等值，是为了让 "datasource:" 能一次捞出所有数据源相关的动作。
+	// Object 按审计对象匹配，两种写法都支持：
+	//   "datasource:"  前缀匹配——一次捞出所有数据源相关的动作（旧口径）
+	//   "datasource:14" 精确匹配——只查这一个对象
+	//
+	// 精确匹配走 object_type/object_id 两列（迁移 0021），而不是 LIKE 原串：
+	// "datasource:1%" 会同时命中 1 和 14，而用户输入 "datasource:14" 时
+	// 他要的显然只有 14。
 	Object string
 	// Keyword 在 detail（JSONB 文本）与 object 里做不区分大小写的包含匹配。
 	// 用 ILIKE 而不是全文检索：审计量在生产上不大，而 ILIKE 能直接命中
@@ -95,8 +100,17 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 		}
 	}
 	if o := strings.TrimSpace(f.Object); o != "" {
-		args = append(args, escapeLike(o)+"%")
-		where = append(where, fmt.Sprintf("object LIKE $%d ESCAPE '\\'", len(args)))
+		if kind, raw, hasID := strings.Cut(o, ":"); hasID && isDigits(raw) {
+			// 精确到编号：优先用新列（历史记录这两列为空，所以补一个
+			// object = 原串 的兜底，否则迁移前的记录一条都搜不到）
+			args = append(args, kind, raw, o)
+			where = append(where, fmt.Sprintf(
+				"((object_type = $%d AND object_id = $%d::bigint) OR object = $%d)",
+				len(args)-2, len(args)-1, len(args)))
+		} else {
+			args = append(args, escapeLike(o)+"%")
+			where = append(where, fmt.Sprintf("object LIKE $%d ESCAPE '\\'", len(args)))
+		}
 	}
 	if k := strings.TrimSpace(f.Keyword); k != "" {
 		pat := "%" + escapeLike(k) + "%"
@@ -125,7 +139,8 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 	// LIMIT / OFFSET 拼成位置参数而不是格式化整数：两者已在上面归一为
 	// 非负整数，但仍走绑定，保持「SQL 文本里不出现任何变量」这条纪律。
 	pageArgs := append(append([]any{}, args...), f.Limit, f.Offset)
-	q := "SELECT id, actor_id, actor_name, action, object, detail, ip, user_agent, created_at " +
+	q := "SELECT id, actor_id, actor_name, actor_role, action, object, " +
+		"object_type, coalesce(object_id, 0), subject, summary, detail, ip, user_agent, created_at " +
 		"FROM audit_log" + cond +
 		fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
 
@@ -138,7 +153,8 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 	out := []model.AuditLog{}
 	for rows.Next() {
 		var a model.AuditLog
-		if err := rows.Scan(&a.ID, &a.ActorID, &a.ActorName, &a.Action, &a.Object,
+		if err := rows.Scan(&a.ID, &a.ActorID, &a.ActorName, &a.ActorRole, &a.Action, &a.Object,
+			&a.ObjectType, &a.ObjectID, &a.Subject, &a.Summary,
 			&a.Detail, &a.IP, &a.UserAgent, &a.CreatedAt); err != nil {
 			return nil, 0, fmt.Errorf("scan audit log: %w", err)
 		}
@@ -221,3 +237,52 @@ func isDigits(s string) bool {
 	}
 	return true
 }
+
+// AuditNamer 为审计写入提供主体名快照（实现 audit.NameResolver）。
+//
+// 单独一个类型而不是把方法挂到 AuditStore 上：读写是两件事，
+// 而且写侧只需要这两个查询——把它们和「列表 / 计数 / 动作清单」
+// 混在同一个类型上，会让人误以为审计读取的权限口径也适用于写入。
+//
+// 失败的语义是「返回空串」而不是返回 error：名称只影响记录的可读性，
+// 查不到（对象已被删除）恰恰是正常情况，不能因此让整条审计写不进去。
+type AuditNamer struct {
+	pool *pgxpool.Pool
+}
+
+func NewAuditNamer(pool *pgxpool.Pool) *AuditNamer {
+	return &AuditNamer{pool: pool}
+}
+
+// DatasourceName 返回数据源名称，不存在时返回空串。
+func (n *AuditNamer) DatasourceName(ctx context.Context, id int64) string {
+	ctx, cancel := context.WithTimeout(ctx, auditNameTimeout)
+	defer cancel()
+	var name string
+	err := n.pool.QueryRow(ctx, `SELECT name FROM datasource WHERE id = $1`, id).Scan(&name)
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
+// Username 返回用户名，不存在时返回空串。
+//
+// **不排除已删除账号**：删除是逻辑删除（status='deleted'、用户名改成
+// "原名#deleted#id"），而审计要回答的是「当时是谁」。这里返回库里当前的名字，
+// 已删除的用户会带上 #deleted# 后缀——那正是它现在的真实身份，
+// 比显示成空、让记录看起来「系统做的」要准确。
+func (n *AuditNamer) Username(ctx context.Context, id int64) string {
+	ctx, cancel := context.WithTimeout(ctx, auditNameTimeout)
+	defer cancel()
+	var name string
+	err := n.pool.QueryRow(ctx, `SELECT username FROM app_user WHERE id = $1`, id).Scan(&name)
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
+// auditNameTimeout 是单次名称查询的上限。审计写入发生在业务已生效之后，
+// 任何额外等待都直接变成用户等待，所以给一个很短的预算。
+const auditNameTimeout = 2 * time.Second

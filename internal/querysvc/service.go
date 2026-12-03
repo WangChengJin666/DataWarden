@@ -32,11 +32,33 @@ type Enforcer interface {
 }
 
 // AuditEvent 是一次审计记录。
+//
+// 新增的几个字段（ActorRole / ObjectType / ObjectID / Subject）是为了让审计
+// **按字段可查、可显示**，而不是把一切都塞进 Detail 再由页面去猜：
+//
+//   - Object 仍是人可读的完整标识（"datasource:14"），保持向后兼容，
+//     也方便直接看日志文件；
+//   - ObjectType + ObjectID 是它的结构化拆分，供「按对象精确筛选」用。
+//     只按 Object 做前缀匹配无法精确查某个 id（"datasource:1" 会命中 14）；
+//   - ActorRole 是**操作当时**的角色，不是查库时的当前角色——
+//     开发者后来被提成超管，历史记录不能因此变成「超管做的」；
+//   - Subject 是主体名快照（数据源名 / 用户名 / 工单号），
+//     对象改名或删除后历史记录仍然可读。
+//
+// 都允许为空：Logger 会按 Action + Object + Detail 尽力推导，
+// 推导不出来就留空，由展示层回退。
 type AuditEvent struct {
 	ActorID   int64
 	ActorName string
+	// ActorRole 是操作当时的角色。httpapi 从 JWT 里取，querysvc 从 Subject 推。
+	ActorRole string
 	Action    string
 	Object    string
+	// ObjectType / ObjectID 是 Object 的结构化拆分，可不填。
+	ObjectType string
+	ObjectID   int64
+	// Subject 是这条记录的主体名快照，可不填。
+	Subject   string
 	Detail    map[string]any
 	IP        string
 	UserAgent string
@@ -50,18 +72,21 @@ type Auditor interface {
 
 // SQLRequest 是一次受控查询请求。
 type SQLRequest struct {
-	Subject      string // "u:42"
-	ActorID      int64
+	Subject string // "u:42"
+	ActorID int64
+	// ActorRole 是操作人**当时**的角色，写进审计后不再随账号变动。
+	// 空值合法（内部调用、测试），审计侧按空串落库。
+	ActorRole    string
 	ActorName    string
 	DatasourceID int64
 	Database     string
 	// Tables 是本次查询涉及的表，**不参与鉴权**，只写进审计便于事后追溯。
 	// 传空合法：授权粒度是库，用户不需要为了执行一条 SQL 先去勾表。
-	Tables       []string
-	SQL          string
-	RowLimit     int
-	IP           string
-	UserAgent    string
+	Tables    []string
+	SQL       string
+	RowLimit  int
+	IP        string
+	UserAgent string
 }
 
 // Service 编排查询流程：鉴权 → 只读校验 → 限行 → 执行 → 脱敏 → 审计。
@@ -201,14 +226,17 @@ func (s *Service) audit(ctx context.Context, req SQLRequest, action string, deta
 	detail["tables"] = req.Tables
 
 	err := s.Auditor.Record(ctx, AuditEvent{
-		ActorID:   req.ActorID,
-		ActorName: req.ActorName,
-		Action:    action,
-		Object:    fmt.Sprintf("datasource:%d", req.DatasourceID),
-		Detail:    detail,
-		IP:        req.IP,
-		UserAgent: req.UserAgent,
-		At:        time.Now(),
+		ActorID:    req.ActorID,
+		ActorName:  req.ActorName,
+		ActorRole:  req.ActorRole,
+		Action:     action,
+		Object:     fmt.Sprintf("datasource:%d", req.DatasourceID),
+		ObjectType: "datasource",
+		ObjectID:   req.DatasourceID,
+		Detail:     detail,
+		IP:         req.IP,
+		UserAgent:  req.UserAgent,
+		At:         time.Now(),
 	})
 	if err != nil {
 		log.Printf("audit write failed (action=%s ds=%d): %v", action, req.DatasourceID, err)

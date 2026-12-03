@@ -88,6 +88,7 @@ func (h *QueryHandler) ExecuteMongo(c *gin.Context) {
 	res, err := h.Service.ExecuteMongo(c.Request.Context(), querysvc.MongoRequest{
 		Subject:      subject,
 		ActorID:      uid,
+		ActorRole:    roleOf(c),
 		ActorName:    username,
 		DatasourceID: req.DatasourceID,
 		Database:     req.Database,

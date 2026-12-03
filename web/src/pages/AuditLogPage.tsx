@@ -25,6 +25,13 @@ const { RangePicker } = DatePicker
 
 const PAGE_SIZE = 50
 
+/** 角色中文名。与 AppLayout 的 roleLabels 同口径。 */
+const roleLabels: Record<string, string> = {
+  developer: '开发者',
+  dba: 'DBA',
+  superadmin: '超管',
+}
+
 /**
  * 审计动作 → 中文说明 + 标签色 + 一句话摘要模板。
  *
@@ -279,8 +286,49 @@ function prettyIP(ip: string): { text: string; local: boolean } {
   return { text: v, local: false }
 }
 
-/** 对象标识 → 人能看懂的名称。datasource:14 → 「数据源 #14（订单库）」。 */
-function prettyObject(object: string, names: Record<number, string>): string {
+/**
+ * 一行记录的「对象」文本。
+ *
+ * 优先用库里的结构化字段（迁移 0021 的 object_type / object_id / subject）：
+ *   - subject 是**写入时**的名字快照，对象之后改名或删除都不影响历史记录；
+ *   - 历史记录这三列为空，回退到解析 object 字符串并查当前名称。
+ *
+ * 工单类记录的 object_type 是 ticket（业务主体是工单），而 object 原文仍是
+ * datasource:13（实际动的是那个库）——这正是拆列的意义：两个维度都要能看。
+ */
+function objectText(r: AuditLogEntry, names: Record<number, string>): string {
+  const kind = r.object_type || ''
+  if (kind === 'ticket' && r.object_id) {
+    return `工单 #${r.object_id}`
+  }
+  if (kind === 'system' || (!kind && (!r.object || r.object === 'system'))) {
+    return '系统'
+  }
+  if (kind && r.object_id > 0) {
+    const label = kindLabel(kind)
+    return r.subject ? `${label} #${r.object_id}（${r.subject}）` : `${label} #${r.object_id}`
+  }
+  // 历史记录：只能解析原始 object 字符串
+  return legacyObjectText(r.object, names)
+}
+
+function kindLabel(kind: string): string {
+  switch (kind) {
+    case 'datasource':
+      return '数据源'
+    case 'user':
+      return '用户'
+    case 'group':
+      return '用户组'
+    case 'notify':
+      return '通知配置'
+    default:
+      return kind
+  }
+}
+
+/** 解析 "datasource:14" 这类原始标识（历史记录用）。 */
+function legacyObjectText(object: string, names: Record<number, string>): string {
   const v = (object || '').trim()
   if (!v || v === 'system') return '系统'
   const [kind, raw] = v.split(':')
@@ -512,6 +560,28 @@ function detailRows(detail: Record<string, unknown>): DetailRow[] {
 }
 
 /**
+ * 一行的「做了什么事」文本。
+ *
+ * 三层回退见列定义处的注释。抽成函数是因为展开行也要用同一份，
+ * 两处各写一遍必然漂移。
+ */
+function rowSummary(r: AuditLogEntry): string {
+  if (r.summary) return r.summary
+  const detail = r.detail ?? {}
+  const m = actionMeta[r.action]
+  if (m?.summary) {
+    const s = renderSummary(m.summary, detail, REVERSED_UNITS[r.action])
+    if (s) return s
+  }
+  const rows = detailRows(detail)
+  if (rows.length === 0) return ''
+  return rows
+    .slice(0, 2)
+    .map((x) => `${x.label} ${x.text}`)
+    .join(' · ')
+}
+
+/**
  * 审计日志（/audit-logs，仅超级管理员）。
  *
  * 这一页的目标只有一个：**让人看得懂**。原始记录是
@@ -603,7 +673,7 @@ export default function AuditLogPage() {
       {
         title: '时间',
         dataIndex: 'created_at',
-        width: 110,
+        width: 96,
         fixed: 'left',
         // 当天只显示时分秒、跨天才带日期：审计页多是「看最近发生的事」，
         // 日期挤在每一行只是噪音。完整时间在 tooltip 与展开行里。
@@ -619,12 +689,22 @@ export default function AuditLogPage() {
       {
         title: '操作人',
         dataIndex: 'actor_name',
-        width: 120,
+        width: 130,
         render: (v: string, r) => {
           if (!v) return <Text type="secondary">系统</Text>
+          // 角色显示的是**操作当时**的身份（入库快照），
+          // 不查当前账号——否则提权/降权后历史记录会跟着改口。
+          const roleText = r.actor_role ? roleLabels[r.actor_role] ?? r.actor_role : ''
           return (
-            <Tooltip title={`用户 ID ${r.actor_id}`}>
-              <Text>{v}</Text>
+            <Tooltip title={`用户 ID ${r.actor_id}${roleText ? ` · 当时角色：${roleText}` : ''}`}>
+              <Space size={4}>
+                <Text>{v}</Text>
+                {roleText && (
+                  <Tag color={r.actor_role === 'superadmin' ? 'red' : r.actor_role === 'dba' ? 'blue' : 'default'}>
+                    {roleText}
+                  </Tag>
+                )}
+              </Space>
             </Tooltip>
           )
         },
@@ -632,7 +712,7 @@ export default function AuditLogPage() {
       {
         title: '动作',
         dataIndex: 'action',
-        width: 150,
+        width: 140,
         render: (v: string) => {
           const m = actionMeta[v]
           // 未登记的动作原样显示动作名（而不是「未知」）：
@@ -647,41 +727,45 @@ export default function AuditLogPage() {
       {
         title: '对象',
         dataIndex: 'object',
-        width: 180,
-        render: (v: string) => {
-          const text = prettyObject(v, names)
-          return text === '系统' ? <Text type="secondary">系统</Text> : <Text>{text}</Text>
+        width: 190,
+        render: (_v: string, r) => {
+          const text = objectText(r, names)
+          if (text === '系统') return <Text type="secondary">系统</Text>
+          // 工单类记录的原始 object 是数据源，把两个维度都摊在 tooltip 里
+          const tip = r.object && r.object !== 'system' ? `原始对象：${r.object}` : undefined
+          return (
+            <Tooltip title={tip}>
+              <Text>{text}</Text>
+            </Tooltip>
+          )
         },
       },
       {
-        title: '做了什么',
-        dataIndex: 'detail',
-        // 摘要优先，扫一眼就明白；要原文展开行。没有模板的动作退回
-        // 「前两个字段」，仍比一坨 JSON 好读。
-        render: (v: Record<string, unknown> | null, r) => {
-          const m = actionMeta[r.action]
-          const summary = m?.summary
-            ? renderSummary(m.summary, v ?? {}, REVERSED_UNITS[r.action])
-            : ''
-          if (summary) return <Text>{summary}</Text>
-          const rows = detailRows(v ?? {})
-          if (rows.length === 0) return <Text type="secondary">—</Text>
+        title: '做了什么事',
+        dataIndex: 'summary',
+        // 三层回退，顺序不能反：
+        //  1. 入库的 summary（迁移 0021 起写入时就算好，最准也最快）
+        //  2. 前端按 action 模板现算（迁移前的历史记录没有 summary）
+        //  3. 取 detail 的前两个字段（连模板都没有的新动作）
+        //
+        // 之前只做了第 2、3 层，而且这一列没给宽度：5 个定宽列把宽度吃光后
+        // 它被压成零宽，表现出来就是「这一列全是空的」。
+        render: (_v: string, r) => {
+          const text = rowSummary(r)
+          if (!text) return <Text type="secondary">—</Text>
           return (
-            <Paragraph style={{ margin: 0 }} ellipsis={{ rows: 1 }}>
-              <Text>
-                {rows
-                  .slice(0, 2)
-                  .map((x) => `${x.label} ${x.text}`)
-                  .join(' · ')}
-              </Text>
-            </Paragraph>
+            <Tooltip title={text}>
+              <Paragraph style={{ margin: 0 }} ellipsis={{ rows: 1 }}>
+                <Text>{text}</Text>
+              </Paragraph>
+            </Tooltip>
           )
         },
       },
       {
         title: '来源 IP',
         dataIndex: 'ip',
-        width: 150,
+        width: 140,
         render: (v: string) => {
           const p = prettyIP(v)
           if (!p.text) return <Text type="secondary">—</Text>
@@ -809,11 +893,17 @@ export default function AuditLogPage() {
                 )}
                 <Descriptions size="small" column={2} bordered>
                   <Descriptions.Item label="记录编号">#{r.id}</Descriptions.Item>
+                  <Descriptions.Item label="当时角色">
+                    {r.actor_role ? roleLabels[r.actor_role] ?? r.actor_role : '未记录（历史记录）'}
+                  </Descriptions.Item>
                   <Descriptions.Item label="完整时间">
                     {dayjs(r.created_at).format('YYYY-MM-DD HH:mm:ss')}
                   </Descriptions.Item>
                   <Descriptions.Item label="来源 IP">
                     {prettyIP(r.ip).text || '—'}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="对象">
+                    {objectText(r, names)}
                   </Descriptions.Item>
                   <Descriptions.Item label="原始对象标识">
                     <Text code>{r.object || 'system'}</Text>

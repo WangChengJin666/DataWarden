@@ -224,11 +224,11 @@ func (d Datasource) WithPlainPassword() Datasource {
 // 申请审批通过后落这种）以及历史的 "<库>:*"（改口径前审批产生的）。
 // 两者都能被 NormalizeScope 归一，鉴权侧不需要感知差异。
 type Grant struct {
-	ID           int64      `json:"id"`
-	UserID       int64      `json:"user_id"`
-	DatasourceID int64      `json:"datasource_id"`
-	Scope        string     `json:"scope"`
-	Action       string     `json:"action"` // 目前只支持 read
+	ID           int64  `json:"id"`
+	UserID       int64  `json:"user_id"`
+	DatasourceID int64  `json:"datasource_id"`
+	Scope        string `json:"scope"`
+	Action       string `json:"action"` // 目前只支持 read
 	// CanExport 表示这条授权是否允许把查询结果导出成 Excel。
 	//
 	// 它跟着「单条授权」走，而不是跟着用户或组走：同一个人完全可能
@@ -247,13 +247,13 @@ type Grant struct {
 // 所以单独建一个视图结构，而不是给 Grant 加可选字段——
 // Grant 是落库模型，不该为了前端展示塞入联表结果。
 type GrantView struct {
-	ID             int64     `json:"id"`
-	UserID         int64     `json:"user_id"`
-	Username       string    `json:"username"`
-	DatasourceID   int64     `json:"datasource_id"`
-	DatasourceName string    `json:"datasource_name"`
-	Scope          string    `json:"scope"`
-	Action         string    `json:"action"`
+	ID             int64  `json:"id"`
+	UserID         int64  `json:"user_id"`
+	Username       string `json:"username"`
+	DatasourceID   int64  `json:"datasource_id"`
+	DatasourceName string `json:"datasource_name"`
+	Scope          string `json:"scope"`
+	Action         string `json:"action"`
 	// CanExport 见 Grant.CanExport：该用户在这个数据源上能否导出查询结果。
 	CanExport bool      `json:"can_export"`
 	ExpiresAt time.Time `json:"expires_at"`
@@ -314,12 +314,29 @@ type DatasourceBrief struct {
 	CanExport bool `json:"can_export"`
 }
 
+// AuditLog 是一条审计记录。
+//
+// 字段分两代：Action / Object / Detail 是最初的形态（Detail 是自由结构，
+// Object 是 "datasource:14" 这种字符串）；迁移 0021 起新增
+// ActorRole / ObjectType / ObjectID / Subject / Summary——
+// 让记录能按「对象」精确筛选、并且写库时就带上一句人话，
+// 不必依赖前端从 Detail 里现捞。两代字段并存，历史记录的新列为空。
 type AuditLog struct {
-	ID        int64     `json:"id"`
-	ActorID   int64     `json:"actor_id"`
-	ActorName string    `json:"actor_name"`
-	Action    string    `json:"action"`
-	Object    string    `json:"object"`
+	ID        int64  `json:"id"`
+	ActorID   int64  `json:"actor_id"`
+	ActorName string `json:"actor_name"`
+	// ActorRole 是操作**当时**的角色，不随账号后续改角色而变。
+	ActorRole string `json:"actor_role"`
+	Action    string `json:"action"`
+	Object    string `json:"object"`
+	// ObjectType / ObjectID 是 Object 的结构化拆分（datasource / user / ticket…）。
+	// 历史记录为空，前端据此回退到解析 Object 字符串。
+	ObjectType string `json:"object_type"`
+	ObjectID   int64  `json:"object_id"`
+	// Subject 是主体名快照（数据源名 / 用户名 / 工单号）。
+	Subject string `json:"subject"`
+	// Summary 是写入时生成的一句话描述。为空表示是迁移前的历史记录。
+	Summary   string    `json:"summary"`
 	Detail    []byte    `json:"detail"` // JSON
 	IP        string    `json:"ip"`
 	UserAgent string    `json:"user_agent"`
@@ -342,26 +359,26 @@ const (
 // Scope 不再由申请人填写：申请粒度就是数据源本身，
 // 落库固定为 authz.ScopeAllDatabases（整个数据源的库与表）。
 type GrantRequest struct {
-	ID             int64              `json:"id"`
-	UserID         int64              `json:"user_id"`
-	Username       string             `json:"username,omitempty"` // 列表展示用，非表字段
-	DatasourceID   int64              `json:"datasource_id"`
-	DatasourceName string             `json:"datasource_name,omitempty"`
-	Scope          string             `json:"scope"`
-	Days           int                `json:"days"`
-	Reason         string             `json:"reason"`
+	ID             int64  `json:"id"`
+	UserID         int64  `json:"user_id"`
+	Username       string `json:"username,omitempty"` // 列表展示用，非表字段
+	DatasourceID   int64  `json:"datasource_id"`
+	DatasourceName string `json:"datasource_name,omitempty"`
+	Scope          string `json:"scope"`
+	Days           int    `json:"days"`
+	Reason         string `json:"reason"`
 	// CanExport 是申请人的诉求：是否要求把查询结果导出成 Excel。
 	//
 	// 只是留痕，实际权限由审批通过时复制到 grant_record.can_export 的那份决定。
 	// 不直接生效是刻意的：否则申请人在审批前改一下勾选就等于自己给自己
 	// 加了导出，审批人所看到的与最终生效的就不是同一件事。
-	CanExport      bool               `json:"can_export"`
-	Status         GrantRequestStatus `json:"status"`
-	ReviewerID     *int64             `json:"reviewer_id,omitempty"`
-	ReviewComment  string             `json:"review_comment"`
-	ReviewedAt     *time.Time         `json:"reviewed_at,omitempty"`
-	GrantID        *int64             `json:"grant_id,omitempty"`
-	CreatedAt      time.Time          `json:"created_at"`
+	CanExport     bool               `json:"can_export"`
+	Status        GrantRequestStatus `json:"status"`
+	ReviewerID    *int64             `json:"reviewer_id,omitempty"`
+	ReviewComment string             `json:"review_comment"`
+	ReviewedAt    *time.Time         `json:"reviewed_at,omitempty"`
+	GrantID       *int64             `json:"grant_id,omitempty"`
+	CreatedAt     time.Time          `json:"created_at"`
 }
 
 // ChangeTicketStatus 是数据更新工单（父单）与子单共用的状态集。
@@ -440,11 +457,11 @@ type ChangeTicket struct {
 
 // ChangeTicketItem 是工单的一条语句（子单）：执行 / 快照 / 回滚的粒度都是它。
 type ChangeTicketItem struct {
-	ID             int64              `json:"id"`
-	TicketID       int64              `json:"ticket_id"`
-	Seq            int                `json:"seq"`
-	SQLText        string             `json:"sql_text"`
-	RollbackSQL    string             `json:"rollback_sql"`
+	ID          int64  `json:"id"`
+	TicketID    int64  `json:"ticket_id"`
+	Seq         int    `json:"seq"`
+	SQLText     string `json:"sql_text"`
+	RollbackSQL string `json:"rollback_sql"`
 	// RollbackSource 说明回滚语句从哪来：auto（平台自动生成）/ none（暂无，
 	// 例如 INSERT 要等执行后才知道主键）/ manual（历史数据）。
 	RollbackSource string `json:"rollback_source"`
@@ -453,8 +470,8 @@ type ChangeTicketItem struct {
 	RollbackWarning string `json:"rollback_warning,omitempty"`
 	// Snapshot 是执行前采集的前置状态（JSONB）。不序列化给前端：
 	// 它是回滚推导的中间产物，条目可能上千行，展示既无意义也拖慢列表。
-	Snapshot      json.RawMessage    `json:"-"`
-	Status        ChangeTicketStatus `json:"status"`
+	Snapshot json.RawMessage    `json:"-"`
+	Status   ChangeTicketStatus `json:"status"`
 	// 执行结果
 	ExecutedAt    *time.Time `json:"executed_at,omitempty"`
 	ExecElapsedMs int64      `json:"exec_elapsed_ms"`

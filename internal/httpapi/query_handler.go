@@ -57,6 +57,7 @@ func (h *QueryHandler) ExecuteSQL(c *gin.Context) {
 	res, err := h.Service.ExecuteSQL(c.Request.Context(), querysvc.SQLRequest{
 		Subject:      SubjectOf(uid),
 		ActorID:      uid,
+		ActorRole:    roleOf(c),
 		ActorName:    username,
 		DatasourceID: req.DatasourceID,
 		Database:     req.Database,
