@@ -39,6 +39,7 @@ func setupPool(t *testing.T) *pgxpool.Pool {
 	// 这里改为失败即 fatalf：清理失败必须立刻暴露，
 	// 否则后续每个断言都会给出一个错误的失败原因。
 	for _, stmt := range []string{
+		"DELETE FROM access_token",
 		"DELETE FROM change_ticket_item",
 		"DELETE FROM change_ticket",
 		"DELETE FROM grant_request",
