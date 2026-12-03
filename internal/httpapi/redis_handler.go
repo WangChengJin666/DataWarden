@@ -69,10 +69,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 		return
 	}
 
-	subject := req.Key
-	if subject == "" {
-		subject = req.Pattern
-	}
+	subject := querysvc.RedisSubject(req.Key, req.Pattern)
 	if subject == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "either key or pattern is required"})
 		return

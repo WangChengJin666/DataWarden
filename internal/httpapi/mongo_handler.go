@@ -4,10 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
 )
 
@@ -121,35 +119,14 @@ func (h *QueryHandler) ExecuteMongo(c *gin.Context) {
 
 // resolveMongoInput 把两种输入形式归一成 collection/op/args。
 // 出错时已写入响应，返回 false。
+//
+// 归一逻辑本身在 querysvc.NormalizeMongoInput：MCP 侧走的是同一条函数，
+// 两处各写一份就会出现「网页能查、MCP 报参数错误」这种只在一边出现的 bug。
 func resolveMongoInput(c *gin.Context, req mongoQueryRequest) (collection, op, args string, ok bool) {
-	cmd := strings.TrimSpace(req.Command)
-
-	// 形式二优先：写了命令行就按命令行解析，避免与集合字段混用产生歧义
-	if cmd != "" {
-		q, err := adapter.ParseMongoQuery(cmd)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return "", "", "", false
-		}
-		return q.Collection, q.Op, q.Args, true
-	}
-
-	// 形式一：集合 + 过滤条件
-	collection = strings.TrimSpace(req.Collection)
-	if collection == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "collection field is required"})
+	col, o, a, err := querysvc.NormalizeMongoInput(req.Collection, req.Filter, req.Command)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return "", "", "", false
 	}
-
-	filter := strings.TrimSpace(req.Filter)
-	if filter == "" {
-		filter = "{}"
-	}
-	// 只允许对象字面量，不接受把任意语句塞进 filter
-	if !strings.HasPrefix(filter, "{") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "filter must be a JSON object"})
-		return "", "", "", false
-	}
-
-	return collection, "find", "(" + filter + ")", true
+	return col, o, a, true
 }
