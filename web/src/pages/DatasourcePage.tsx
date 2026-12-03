@@ -592,14 +592,33 @@ export default function DatasourcePage() {
           type="warning"
           showIcon
           style={{ marginBottom: 16 }}
-          message="密码以明文保存"
+          message="连接账号必须按用途授予权限：查询要只读，工单要可写"
           description={
             <span>
-              各数据源的连接密码以明文存入平台元数据库，接口只回显掩码（如{' '}
-              <Text code>s3cr******</Text>），不返回明文，但任何能读取
-              <Text code>datasource</Text> 表的人（含 DBA、数据库备份文件、误发的 dump）
-              都能直接看到。请为每个数据源使用<Text strong>只读账号</Text>，
-              并对平台元数据库做好访问控制与备份加密。
+              <div>
+                平台用一个连接账号做两件事：执行<Text strong>只读查询</Text>与执行
+                <Text strong>数据更新工单</Text>。账号权限不足时，工单审批通过后执行会失败。
+              </div>
+              <ul style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                <li>
+                  只用查询功能的数据源：
+                  <Text strong>给只读账号</Text>，绝不用业务主账号，缩小密码泄露后的攻击面。
+                </li>
+                <li>
+                  需要提交数据更新工单的数据源：必须
+                  <Text strong>为该数据源提供可写权限</Text>
+                  （INSERT / UPDATE / DELETE，以及工单可能涉及的建表、加列、加索引等结构变更权限），
+                  否则变更语句无法执行——只会停在审批通过后的执行阶段报错，白白占用一次审批。
+                  按最小权限授予：只开放实际会改动的库表，不要直接给业务主账号。
+                </li>
+              </ul>
+              <div style={{ marginTop: 8 }}>
+                另外，连接密码以明文存入平台元数据库，接口只回显掩码（如{' '}
+                <Text code>s3cr******</Text>
+                ），不返回明文，但任何能读取 <Text code>datasource</Text>{' '}
+                表的人（含 DBA、数据库备份文件、误发的 dump）都能直接看到。
+                请对平台元数据库做好访问控制与备份加密。
+              </div>
             </span>
           }
         />
@@ -783,7 +802,7 @@ export default function DatasourcePage() {
               // 与密码字段的 extra 保持同高，否则同一行两个字段底部不齐
               extra={
                 policy.required
-                  ? '建议使用只读账号'
+                  ? '查询用只读账号；要提工单的数据源须有写权限'
                   : 'Redis 通常不需要填账号'
               }
               style={{ flex: 1 }}
@@ -801,7 +820,7 @@ export default function DatasourcePage() {
               extra={
                 editing && editing.has_password
                   ? '已回显当前密码，可直接修改；清空则保留原密码'
-                  : '密码以明文存入平台库，请使用只读账号'
+                  : '密码明文存入平台库；需提工单的数据源请配可写账号'
               }
               style={{ flex: 1 }}
             >
