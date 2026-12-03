@@ -138,6 +138,13 @@ docs/superpowers/         # plans / specs，内部设计资料
 - **路由注册顺序**：`/datasources/test` 必须写在 `/datasources/:id` 之前，否则 `test` 会被当成 id。
 - **开发者与 DBA 的数据源接口是两套**：`GET /datasources` 仅 DBA（返回 host/port/username），
   开发者用 `GET /grants/mine` 拿自己可查的数据源。
+- **`GET /datasources/:id/schema`（编辑器字段补全）不再「整库无权限就 403」**：
+  申请人还没拿到授权时也要能打字（提交工单页有补全），整库回 403 会让前端拦截器
+  清会话跳登录，把「没授权」误报成「权限已变更」。现在的口径是
+  整库 / 整源授权 → `ListSchema` 全量；**只授了部分表** → 不连库、按 scope 里的表名
+  逐表 `ListTableSchema`（`listGrantedSchema`），不把无权表名读进进程；一张都没授到才 403。
+  前端调用它时带 `skipAuthRedirect: true`（见 `client.ts` 的模块声明），
+  否则拦截器照样清会话。**别再把这里的 403 当成身份问题处理。**
 - **数据源密码以明文存 `datasource` 表**，没有应用层加密（`DATAWARDEN_MASTER_KEY` 已废弃）。
   平台元数据库权限与备份加密必须按此约束设计。
 - **查询鉴权粒度是「数据源 + 库」**：Casbin object 形如 `ds:<id>:<库>:*`，对该库有 read 权限即可查库下所有表。

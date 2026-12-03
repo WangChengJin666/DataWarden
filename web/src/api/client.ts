@@ -81,6 +81,23 @@ const http = axios.create({
   timeout: 60000,
 })
 
+/**
+ * 请求级「403 不跳登录」开关。
+ *
+ * 统一拦截器把 403 一律当成「权限已变更 → 清会话跳登录」，这对大多数
+ * 业务接口是对的。但元数据类接口的 403 有另一种含义：**这个人本来就没有
+ * 这个库的授权**（例如申请人还没批下来的数据源）。那种情况下清会话是误伤，
+ * 用户会看到「权限已变更，请重新登录」，重登之后依旧如此。
+ *
+ * 这类调用方在 config 上标 `skipAuthRedirect: true`（见 getSchema），
+ * 拦截器就直接把后端的中文错误抛回去，会话保持不动。
+ */
+declare module 'axios' {
+  export interface AxiosRequestConfig {
+    skipAuthRedirect?: boolean
+  }
+}
+
 // 自动附加令牌
 http.interceptors.request.use((config) => {
   const token = getToken()
@@ -104,7 +121,11 @@ http.interceptors.response.use(
     // 缓存的 dw_user 还是旧值」——菜单照旧显示，点进去一片 403，
     // 用户会以为系统坏了。清掉会话让 ta 重新登录取最新身份，
     // 并说明原因，而不是让 ta 反复重试。
-    if (err.response?.status === 403) {
+    //
+    // 例外：标注了 skipAuthRedirect 的请求（元数据补全）里，403 表示
+    // 「本来就没有这个库的授权」而不是「身份过期」，清会话会把没授权的人
+    // 反复踢出登录。这类请求只把后端文案抛给调用方。
+    if (err.response?.status === 403 && !err.config?.skipAuthRedirect) {
       clearSession()
       if (!location.pathname.startsWith('/login')) {
         message.error('你的权限已变更，请重新登录')
@@ -321,14 +342,21 @@ export async function listColumns(
  *
  * 后端只返回当前用户有读权限的表；数据源类型不支持批量读取（Mongo / Redis）
  * 时返回空数组，不报错——补全拿不到不影响查询。
+ *
+ * `skipAuthRedirect` 必须为 true 的场合：提交工单页用它取字段补全的数据，
+ * 而申请人很可能**还没有**该库的授权（正向 DBA 申请中）。后端此时回 403
+ * 「no permission on this database」，走统一拦截器就会清会话跳登录——
+ * 于是「没授权」被误报成「权限已变更，请重新登录」。这里显式跳过跳转，
+ * 由调用方把 403 当普通的「没有字段提示」处理。会话本身没问题，不该被清。
  */
 export async function getSchema(
   datasourceId: number,
   db: string,
+  opts: { skipAuthRedirect?: boolean } = {},
 ): Promise<TableColumns[]> {
   const { data } = await http.get<{ items: TableColumns[] }>(
     `/datasources/${datasourceId}/schema`,
-    { params: { db } },
+    { params: { db }, ...(opts.skipAuthRedirect ? { skipAuthRedirect: true } : {}) },
   )
   return data.items ?? []
 }

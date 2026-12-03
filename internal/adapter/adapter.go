@@ -79,6 +79,14 @@ type SchemaReader interface {
 	// db 的语义与 Adapter.ListDatabases 的返回值一致：
 	// PostgreSQL 是 schema 名，MySQL 是库名。
 	ListSchema(ctx context.Context, db string) ([]TableColumns, error)
+	// ListTableSchema 只返回**一张**表的字段名，用于「只授了部分表」的用户。
+	//
+	// 为什么不能拿 ListSchema 全量再在 handler 里筛：那等于把用户无权看到的
+	// 表名从目标库读进进程——即便最后没返回给前端，也违背「不连库列无权表」。
+	//
+	// 表不存在时返回空切片 + nil error（而不是报错）：调用方是补全，
+	// 一张已删除的表不该让整包结构读失败。
+	ListTableSchema(ctx context.Context, db, table string) ([]string, error)
 }
 
 // scanSchemaRows 把 (table_name, column_name) 两列结果按表分组。

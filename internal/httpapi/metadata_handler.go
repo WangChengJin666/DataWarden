@@ -265,9 +265,17 @@ func (h *MetadataHandler) Columns(c *gin.Context) {
 // 所以把整个库的字段一次取回本地，由前端解析别名后查表。
 // 逐表调 /columns 也行，但一次输入会打出十几个请求，且每敲一个字母都要等。
 //
-// 与 /columns 一样按表过滤：只返回用户读过权限的表的字段。
-// 不这么做的话，这个接口就成了「一次拿到整库表结构」的旁路——
-// /tables 会按授权裁剪，这里却把裁剪掉的那些表的列名又吐回来。
+// 与 /columns 一样按表过滤，但**不能**像一开始那样「整库无权限就 403」：
+//
+//   - 提交工单页（/changes/new）也要字段提示，而申请人往往还没拿到该库授权。
+//     前端 client.ts 对任何 403 都 clearSession() 跳登录，于是申请人一选数据源
+//     就被踢出登录——这是把「没授权」当成「登录失效」的误报。
+//   - 授权粒度是「数据源 + 库」（ds:<id>:<库>:*）且通常由授权申请整源授予，
+//     所以「有 read 权限的人」本来就等于「能查这个库下所有表」，边界并没有放宽。
+//
+// 所以现在的口径是：整库（或整数据源）已授权 → 连库拉全量结构；
+// 只有部分表授权 → 不连库，只按授权 scope 里的表名逐表取字段；
+// 一张都没授到 → 仍然 403（不连库，也不泄露任何表名）。
 func (h *MetadataHandler) Schema(c *gin.Context) {
 	if h.Factory == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "metadata not configured"})
@@ -290,15 +298,23 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 	}
 
 	uid, _, _ := currentUser(c)
-	// 整库无权限直接 403，不去连库：连库本身也有成本，
-	// 而且能列出表名这件事本身就是信息泄露。
-	if !h.allowed(uid, ds.ID, db, "*") {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), catalogTimeout)
+	defer cancel()
+
+	// wholeDB：整库（含整数据源）授权。为 false 只可能是「只授了部分表」，
+	// 此时不连库、不列全库表名——那等于泄露用户无权看到的表存在性。
+	wholeDB := h.allowed(uid, ds.ID, db, "*")
+	granted, err := h.grantedTables(ctx, uid, ds.ID, db, wholeDB)
+	if err != nil {
+		// 装配缺陷（Store 没实现 GrantScopes）：回 502 而不是静默给空结构，
+		// 空结构会让补全「看起来好好的、就是不提示」，无从排查。
+		c.JSON(http.StatusBadGateway, gin.H{"error": "无法确认表授权：" + err.Error()})
+		return
+	}
+	if !wholeDB && len(granted) == 0 {
 		c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this database"})
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), catalogTimeout)
-	defer cancel()
 
 	ad, err := h.Factory(ds.ID)
 	if err != nil {
@@ -315,7 +331,12 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		return
 	}
 
-	tables, err := sr.ListSchema(ctx, db)
+	var tables []adapter.TableColumns
+	if wholeDB {
+		tables, err = sr.ListSchema(ctx, db)
+	} else {
+		tables, err = listGrantedSchema(ctx, sr, db, granted)
+	}
 	if err != nil {
 		// 与库 / 表列表同理：这是故障（连不上、账号被回收），不是「没有表」，
 		// 吞成空清单会让补全静默失效且无从排查。
@@ -323,8 +344,9 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		return
 	}
 
-	// 库级通配权限已通过，理论上表级也通过；这里仍逐表再判一次，
-	// 是因为授权粒度将来若细化到表，裁剪逻辑必须已经就位。
+	// 逐表再判一次：整库通配权限已通过时理论上表级也通过，但授权粒度将来若
+	// 细化到表，裁剪逻辑必须已经就位。部分表授权分支也要过这一道——
+	// scope 里写的表名与实际表名可能只差大小写或引号，判定以 Casbin 为准。
 	out := make([]adapter.TableColumns, 0, len(tables))
 	for _, t := range tables {
 		if h.allowed(uid, ds.ID, db, t.Table) {
@@ -332,6 +354,61 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"items": out})
+}
+
+// grantedTables 返回用户在指定库上被明确授予的表名（按名字排序）。
+//
+// wholeDB 为 true 时不需要逐个列出（调用方会直接连库取全量），
+// 此时不查 grant_record，省掉一次往返。
+func (h *MetadataHandler) grantedTables(ctx context.Context, uid, dsID int64, db string, wholeDB bool) ([]string, error) {
+	if wholeDB {
+		return nil, nil
+	}
+	// 断言失败必须报错而不是返回空列表：Store 没实现 scopeLister
+	// 说明装配漏了，是部署缺陷（与 tablesFor 同一口径）。
+	lister, ok := h.Store.(scopeLister)
+	if !ok {
+		return nil, fmt.Errorf("metadata store 未实现 GrantScopes，无法按部分表授权取表结构")
+	}
+	scopes, err := lister.GrantScopes(ctx, uid, dsID)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, sc := range scopes {
+		sdb, tables := splitScope(sc)
+		if sdb != db {
+			continue
+		}
+		for _, t := range tables {
+			if !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// listGrantedSchema 只为授权清单里的表取字段，不调用 ListSchema（那会连库列出全库表）。
+//
+// 单表查询失败时跳过而不是整包失败：授权记录是历史快照，表被改名 / 删除 /
+// 换了权限都是常态，一条过期授权不该让整个补全打挂。
+//
+// 调用方已把 ctx 设了 catalogTimeout，这里不再设超时；表名可能来自手工改库的
+// 脏数据，逐个查也不会拼进 SQL——全部走占位符参数。
+func listGrantedSchema(ctx context.Context, sr adapter.SchemaReader, db string, tables []string) ([]adapter.TableColumns, error) {
+	out := make([]adapter.TableColumns, 0, len(tables))
+	for _, name := range tables {
+		cols, err := sr.ListTableSchema(ctx, db, name)
+		if err != nil || len(cols) == 0 {
+			continue
+		}
+		out = append(out, adapter.TableColumns{Table: name, Columns: cols})
+	}
+	return out, nil
 }
 
 // --- 内部实现 ---

@@ -455,10 +455,24 @@ type schemaAdapter struct {
 	*okAdapter
 	tables []adapter.TableColumns
 	err    error
+	// oneByOne 记录 ListTableSchema 被请求过的表名，用于验证
+	// 「部分表授权」分支不去列全库表
+	oneByOne []string
 }
 
 func (s *schemaAdapter) ListSchema(ctx context.Context, db string) ([]adapter.TableColumns, error) {
 	return s.tables, s.err
+}
+
+func (s *schemaAdapter) ListTableSchema(ctx context.Context, db, table string) ([]string, error) {
+	s.oneByOne = append(s.oneByOne, table)
+	for _, t := range s.tables {
+		if t.Table == table {
+			return t.Columns, nil
+		}
+	}
+	// 与真实实现一致：表不存在给空切片 + nil，不报错
+	return []string{}, nil
 }
 
 // Schema 是把 `别名.` 补全所需的数据一次性交给前端的接口，
@@ -514,7 +528,7 @@ func TestMetadata_Schema_UnsupportedAdapterIsEmpty(t *testing.T) {
 // 没有该库权限时直接 403，不连库：能列出表结构本身就是信息泄露。
 func TestMetadata_Schema_ForbiddenWithoutGrant(t *testing.T) {
 	h := &MetadataHandler{
-		Store: seedDS(),
+		Store: &grantStorer{memDatasources: seedDS()},
 		Factory: func(id int64) (adapter.Adapter, error) {
 			return &schemaAdapter{okAdapter: &okAdapter{}}, nil
 		},
@@ -527,6 +541,127 @@ func TestMetadata_Schema_ForbiddenWithoutGrant(t *testing.T) {
 
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// 只授了部分表（有表级 read 但无库级通配）时，必须 200 且只返回受权表的字段，
+// 并且**不能**调 ListSchema（那会把整个库的表名从目标库读进进程）。
+//
+// 这条对应「申请人要能拿到字段提示」：提交工单页对部分授权的号也要能补全，
+// 而不是整库无通配就 403——前端对 403 一律跳登录，会把没授权误报成登录失效。
+func TestMetadata_Schema_PartialTablesOnlyReturnsGranted(t *testing.T) {
+	store := &grantStorer{
+		memDatasources: seedDS(),
+		scopes:         []string{"shop:orders", "other:payments"},
+	}
+	listedWholeDB := false
+	ad := &schemaAdapter{
+		okAdapter: &okAdapter{},
+		tables: []adapter.TableColumns{
+			{Table: "orders", Columns: []string{"id", "amount"}},
+			{Table: "secrets", Columns: []string{"token"}},
+		},
+	}
+	h := &MetadataHandler{
+		Store: store,
+		Factory: func(id int64) (adapter.Adapter, error) {
+			return &schemaCountingAdapter{schemaAdapter: ad, onListSchema: func() { listedWholeDB = true }}, nil
+		},
+		// 只放行 orders 这张表
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:orders"},
+	}
+	r := newMetadataRouter(t, h)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	if listedWholeDB {
+		t.Error("部分表授权时不应调用 ListSchema：会把整个库的表名读进进程")
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "orders") || !strings.Contains(body, `"amount"`) {
+		t.Errorf("应返回受权表的字段，body=%s", body)
+	}
+	if strings.Contains(body, "secrets") || strings.Contains(body, "token") {
+		t.Errorf("不应包含未受权表的字段，body=%s", body)
+	}
+	// 只问了受权的表：other 库的表不该被问，secrets 也不该被问
+	for _, asked := range ad.oneByOne {
+		if asked != "orders" {
+			t.Errorf("只该向目标库问受权的表，却问了 %q", asked)
+		}
+	}
+}
+
+// 整数据源授权（scope = "*"）的用户也要能拿到字段提示：这是开发者申请
+// 授权后的常态，走 ListSchema 全量路径（与查询页一致）。
+func TestMetadata_Schema_AllDatabasesScopeListsWholeDB(t *testing.T) {
+	enforcer, err := authz.NewEnforcer()
+	if err != nil {
+		t.Fatalf("new enforcer: %v", err)
+	}
+	if err := enforcer.SyncGrants([]authz.GrantPolicy{
+		{UserID: 1, DatasourceID: 1, Scope: authz.ScopeAllDatabases, Action: "read"},
+	}); err != nil {
+		t.Fatalf("sync grants: %v", err)
+	}
+	ad := &schemaAdapter{
+		okAdapter: &okAdapter{},
+		tables: []adapter.TableColumns{
+			{Table: "orders", Columns: []string{"id", "amount"}},
+			{Table: "users", Columns: []string{"id", "name"}},
+		},
+	}
+	h := &MetadataHandler{
+		Store:    &grantStorer{memDatasources: seedDS(), scopes: []string{authz.ScopeAllDatabases}},
+		Factory:  func(id int64) (adapter.Adapter, error) { return ad, nil },
+		Enforcer: enforcer,
+	}
+	r := newMetadataRouter(t, h)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "orders") || !strings.Contains(body, "users") {
+		t.Errorf("整源授权应返回整库结构，body=%s", body)
+	}
+}
+
+// schemaCountingAdapter 记录是否走了 ListSchema 全量路径。
+type schemaCountingAdapter struct {
+	*schemaAdapter
+	onListSchema func()
+}
+
+func (s *schemaCountingAdapter) ListSchema(ctx context.Context, db string) ([]adapter.TableColumns, error) {
+	if s.onListSchema != nil {
+		s.onListSchema()
+	}
+	return s.schemaAdapter.ListSchema(ctx, db)
+}
+
+// Store 没实现 GrantScopes 且又需要按部分表裁剪时，必须报错（502），
+// 不能静默返回空结构——那会让补全「看着正常就是不提示」。
+func TestMetadata_Schema_MissingScopeListerIs502(t *testing.T) {
+	h := &MetadataHandler{
+		Store:    &plainStorer{memDatasources: seedDS()},
+		Factory:  func(id int64) (adapter.Adapter, error) { return &schemaAdapter{okAdapter: &okAdapter{}}, nil },
+		Enforcer: denyAll{},
+	}
+	r := newMetadataRouter(t, h)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 	}
 }
 

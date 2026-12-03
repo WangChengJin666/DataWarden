@@ -4,7 +4,7 @@ import { Compartment } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { MySQL, PostgreSQL, sql, type SQLDialect as CmSQLDialect } from '@codemirror/lang-sql'
 import CodeMirror from '@uiw/react-codemirror'
-import { createChangeTicket, getCurrentUser, getSchema, isPrivilegedRole, listDatabasesWithMeta, listMyDatasources } from '@/api/client'
+import { createChangeTicket, getSchema, listDatabasesWithMeta, listMyDatasources } from '@/api/client'
 import type { DatasourceBrief, DatasourceType } from '@/api/types'
 import { splitStatements } from '@/sql/parse'
 import type { SqlDialect } from '@/sql/parse'
@@ -24,6 +24,22 @@ import RedisValueEditor from './RedisValueEditor'
 import { renderCommands, tooManyCommands, type RedisChange } from './redisCommands'
 
 const { Text } = Typography
+
+/** 表结构提示的文案：把加载状态翻译成「能不能提示、为什么不能」。 */
+function schemaHint(state: 'idle' | 'ready' | 'empty' | 'denied') {
+  switch (state) {
+    case 'ready':
+      return '字段结构随所选数据源与目标库自动加载。'
+    case 'denied':
+      // 申请人是常态：还没有这个库的授权。要明确「不影响提交」，
+      // 否则用户会以为没授权就交不了工单，转头去申请一份其实不需要的权限。
+      return '你还没有该数据源 / 库的查询授权，暂无字段提示（不影响提交工单；需要时可先申请授权）。'
+    case 'empty':
+      return '这个库没有取到表信息，暂不提示字段（不影响提交）。'
+    default:
+      return '选好数据源与目标库后会自动加载字段。'
+  }
+}
 
 interface SubmitProps {
   onSubmitted: () => void
@@ -64,6 +80,12 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   // 编辑器里的字段提示（`别名.` → 该表字段、悬停看字段清单）。
   // 与查询页共用 sql/completion.ts：两边各写一套的话，规则会慢慢分叉。
   const [schemaMap, setSchemaMap] = useState<SchemaMap>({})
+  // 表结构的加载状态，只用来决定输入框下方那句提示该说什么：
+  //   idle   还没选数据源 / 不是 SQL
+  //   ready  已加载到字段，可以提示
+  //   empty  接口通了但这个库没返回表（空库 / 类型不支持批量读）
+  //   denied 没有这个库的读权限（后端 403），需要正向说明，否则用户以为坏了
+  const [schemaState, setSchemaState] = useState<'idle' | 'ready' | 'empty' | 'denied'>('idle')
   // 编辑器实例与可热替换的语言 compartment。补全来源每次按键都读 ref，
   // 所以只有「换方言」需要 reconfigure，不重建编辑器（重建会丢光标与滚动位置）。
   const editorView = useRef<EditorView | null>(null)
@@ -213,38 +235,37 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
    * 拉整库表结构，供编辑器提示字段。
    *
    * 失败静默：没有提示不影响提交，弹窗反而打断输入（与查询页同口径）。
+   * 403（还没有这个库的授权）也只是「没有提示」，所以请求带 skipAuthRedirect，
+   * 否则拦截器会清会话跳登录——申请人申请中就会反复被踢出去。
    */
   const loadSchema = async (id: number, db: string) => {
     const seq = ++schemaReqSeq.current
     try {
-      const items = await getSchema(id, db)
+      const items = await getSchema(id, db, { skipAuthRedirect: true })
       if (seq !== schemaReqSeq.current) return
       setSchemaMap(buildSchemaMap(items, db))
+      setSchemaState(items.length > 0 ? 'ready' : 'empty')
     } catch {
       if (seq !== schemaReqSeq.current) return
       setSchemaMap({})
+      setSchemaState('denied')
     }
   }
-
-  // 后端 /datasources/:id/schema 对「没有该库读取权限」直接回 403，
-  // 而 client.ts 对任何 403 都会 clearSession() 并跳登录页——申请人往往
-  // 还没拿到这个库的授权，一选数据源就会被踢出登录。另外字段名本身也是
-  // 信息泄露（有读权限的人才知道）。因此与查询页一致，只对管理角色取表结构。
-  const canLoadSchema = isPrivilegedRole(getCurrentUser()?.role)
 
   // 数据源或目标库变化就重拉表结构：留着上一个库的 schema 会让编辑器
   // 提示一堆根本不在当前库里的表，比没有提示更误导。
   useEffect(() => {
-    if (!canLoadSchema || !isSQL || !datasourceId || !database?.trim()) {
+    if (!isSQL || !datasourceId || !database?.trim()) {
       // 序号自增让在途请求的结果被丢弃（否则切回来时会被旧响应覆盖）
       schemaReqSeq.current += 1
       setSchemaMap({})
+      setSchemaState('idle')
       return
     }
     void loadSchema(datasourceId, database.trim())
     // loadSchema 是每次渲染重建的普通函数，依赖里只放真正决定请求的参数
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canLoadSchema, isSQL, datasourceId, database])
+  }, [isSQL, datasourceId, database])
 
   // 方言变化（改选 MySQL / PostgreSQL 数据源）时热替换语言支持。
   // 放在这里而不是扩展数组里：扩展只构造一次，直接写进数组就永远停在首帧的方言上。
@@ -435,15 +456,14 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       )}
 
       {/* 字段提示的说明：与查询页同一套补全，但只有 SQL 有；不写清楚
-          「要先打 表名.」的话，用户看不出这里到底会不会提示。 */}
+          「要先打 表名.」的话，用户看不出这里到底会不会提示。
+          没有授权时也要说清楚原因——沉默的空提示会被当成功能坏了。 */}
       {isSQL ? (
         <div style={{ marginTop: -12, marginBottom: 12, maxWidth: 960 }}>
           <Text type="secondary" style={{ fontSize: 12 }}>
             <Text code>别名.</Text> 或 <Text code>表名.</Text> 自动提示该表的字段（仅限这句语句里
             FROM / JOIN 过的表，鼠标悬停在表名上可看字段清单）；
-            {canLoadSchema
-              ? '字段结构随所选数据源与目标库自动加载。'
-              : '当前账号没有该库的读取权限，字段提示不可用（不影响提交）。'}
+            {schemaHint(schemaState)}
           </Text>
         </div>
       ) : null}

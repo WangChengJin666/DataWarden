@@ -167,6 +167,32 @@ func (a *pgAdapter) ListSchema(ctx context.Context, db string) ([]TableColumns, 
 	return scanSchemaRows(rows)
 }
 
+// ListTableSchema 只取**一张**表的字段名（部分表授权时用，见 adapter.SchemaReader）。
+//
+// 必须按 table_schema 过滤：两个 schema 下都有 orders 时，只按表名查会把
+// 两套列名合并返回，既出现重复项，也泄露了另一个 schema 的列名。
+// 表不存在返回空切片而非错误（授权记录是历史快照，表可能已被删改）。
+func (a *pgAdapter) ListTableSchema(ctx context.Context, db, table string) ([]string, error) {
+	rows, err := a.db.QueryContext(ctx,
+		`SELECT column_name FROM information_schema.columns
+		 WHERE table_schema = $1 AND table_name = $2
+		 ORDER BY ordinal_position`, db, table)
+	if err != nil {
+		return nil, fmt.Errorf("list table schema: %w", err)
+	}
+	defer rows.Close()
+
+	out := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
 func (a *pgAdapter) Query(ctx context.Context, sqlText string, rowLimit int) (*QueryResult, error) {
 	return a.query(ctx, sqlText, nil, rowLimit)
 }

@@ -119,6 +119,31 @@ func (a *mysqlAdapter) ListSchema(ctx context.Context, db string) ([]TableColumn
 	return scanSchemaRows(rows)
 }
 
+// ListTableSchema 只取**一张**表的字段名（部分表授权时用，见 adapter.SchemaReader）。
+//
+// 表不存在返回空切片而非错误：授权记录是历史快照，表被改名 / 删除是常态，
+// 不该让一条过期授权把整个补全打挂。
+func (a *mysqlAdapter) ListTableSchema(ctx context.Context, db, table string) ([]string, error) {
+	rows, err := a.db.QueryContext(ctx,
+		`SELECT column_name FROM information_schema.columns
+		 WHERE table_schema = ? AND table_name = ?
+		 ORDER BY ordinal_position`, db, table)
+	if err != nil {
+		return nil, fmt.Errorf("list table schema: %w", err)
+	}
+	defer rows.Close()
+
+	out := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
 func (a *mysqlAdapter) Query(ctx context.Context, sqlText string, rowLimit int) (*QueryResult, error) {
 	return a.query(ctx, sqlText, nil, rowLimit)
 }
