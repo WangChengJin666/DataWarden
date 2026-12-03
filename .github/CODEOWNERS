@@ -1,0 +1,41 @@
+# ============================================================
+# CODEOWNERS
+# ============================================================
+# 作用有两层：
+#   1. 现在：PR 页面自动把这个目录的负责人挂成 reviewer（提示性质）
+#   2. 未来：等出现第二个维护者、并在分支保护里打开
+#      「Require review from Code Owners」后，这些路径的改动必须由对应人批准
+#
+# 目前只启用第 1 层——库里只有一名维护者，打开「必须批准」会让
+# 自己提的 PR 无法自己批准，把自己堵死。
+#
+# 语法：<路径 glob>  <@用户或 @组织/团队>
+# 越靠下的规则优先级越高。
+# ============================================================
+
+# 全局兜底
+*                           @WangChengJin666
+
+# --- 安全红线模块（改动即需安全评审） ---
+/internal/authz/            @WangChengJin666
+/internal/changesvc/        @WangChengJin666
+/internal/adapter/          @WangChengJin666
+/internal/querysvc/         @WangChengJin666
+/internal/redisq/           @WangChengJin666
+
+# --- 凭据与配置的处理逻辑 ---
+/internal/config/           @WangChengJin666
+/internal/notify/           @WangChengJin666
+
+# --- 数据库迁移：编号递增、只增不改、必须幂等 ---
+/internal/db/migrations/    @WangChengJin666
+
+# --- 对外契约：接口定义、路由注册、前端 API 封装 ---
+/internal/httpapi/router.go @WangChengJin666
+/web/src/api/               @WangChengJin666
+
+# --- 仓库设置类文件 ---
+/.github/                   @WangChengJin666
+/LICENSE                    @WangChengJin666
+/SECURITY.md                @WangChengJin666
+/CONTRIBUTING.md            @WangChengJin666

@@ -1,0 +1,82 @@
+# ============================================================
+# Dependabot 配置
+# ============================================================
+# 目的：把「依赖过期」变成定期出现的、可逐条审阅的小 PR，
+#       而不是半年后一次性升级几十个包、没人敢合。
+#
+# 取舍：
+#   * 月度而不是每周——个人维护的项目，每周的 PR 只会堆积成噪音。
+#   * 每组最多 3 个同时打开的 PR——超出的会排队，避免一次刷屏。
+#   * 统一加 `dependencies` 标签，方便在 Issue/PR 列表里筛掉不看。
+#   * minor/patch 聚合成一个 PR，major 单独——大版本升级有破坏性，
+#     必须一个个来，不能和补丁混在一起。
+# ============================================================
+
+version: 2
+updates:
+  # ---------- Go 模块 ----------
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "dependencies"
+    groups:
+      go-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # ---------- 前端依赖 ----------
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "dependencies"
+    groups:
+      # React / Ant Design / Vite 的大版本升级彼此牵连，分开提才看得清
+      react-ecosystem:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+      frontend-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # ---------- GitHub Actions ----------
+  # actions 的 tag 会被上游改写，跟进官方版本是安全实践的一部分
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "chore"
+    labels:
+      - "dependencies"
+      - "ci"

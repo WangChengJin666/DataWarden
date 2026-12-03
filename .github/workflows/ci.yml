@@ -1,0 +1,134 @@
+# ============================================================
+# DataWarden CI
+# ============================================================
+# 两个互相独立的 job：
+#   backend  —— go build / vet / 全量测试（含 PostgreSQL / Redis 集成测试）
+#   frontend —— tsc 类型检查 + 单测 + vite 构建
+#
+# 刻意不做的事：
+#   * 不跑 gofmt 检查。仓库工作树的 .go 文件实际是 CRLF，gofmt -l 会把几乎所有
+#     文件都报出来，加进 CI 就永远是红的。要查格式只能用
+#     `tr -d '\r' < f | gofmt -l` 这种形式，别直接挂 gofmt。
+#   * 不跑 MySQL 集成测试。它靠 TEST_MYSQL_URL 开关（未配置时 t.Skip），
+#     为它多起一个 service 容器的成本高于收益；需要时本地配一个空库单独验证
+#     （见 internal/changesvc/execute_mysql_integration_test.go 的注释）。
+#   * 不自动 push、不自动发版。tag 与 Release 由人决定。
+# ============================================================
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一分支的新推送作废上一次还在跑的构建，省额度也省等待
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (build + vet + test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: datawarden
+          POSTGRES_PASSWORD: datawarden_ci
+          POSTGRES_DB: datawarden
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U datawarden -d datawarden"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # 测试会建表删表，所以 TEST_DATABASE_URL 指向独立库 datawarden_test，
+      # 绝不能与 DATABASE_URL 相同。集成测试未配置它会 t.Skip。
+      TEST_DATABASE_URL: postgres://datawarden:datawarden_ci@127.0.0.1:5432/datawarden_test?sslmode=disable
+      # 格式是 host:port/db，务必用独立 db（这里 15），避免误伤别的数据。
+      TEST_REDIS_ADDR: 127.0.0.1:6379/15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # 用 go.mod 里声明的版本，避免两处改不同步
+          go-version-file: go.mod
+          cache: true
+
+      - name: 创建测试库
+        env:
+          PGPASSWORD: datawarden_ci
+        run: psql -h 127.0.0.1 -U datawarden -d datawarden -c 'CREATE DATABASE datawarden_test;'
+
+      - name: 下载依赖
+        run: go mod download
+
+      - name: 校验依赖完整性
+        run: go mod verify
+
+      - name: 编译
+        run: go build ./...
+
+      - name: 静态检查
+        run: go vet ./...
+
+      - name: 测试
+        # -p 1 不能省：store 与 audit 共用同一个 TEST_DATABASE_URL，
+        # 并行跑会互相删表，表现为随机失败。
+        run: go test -p 1 -count=1 ./...
+
+  frontend:
+    name: Frontend (lint + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查
+        # 注意：web 的 npm run lint 实际是 tsc --noEmit，不是 ESLint。
+        # 别在这里再叠一层 ESLint，仓库没有它的配置。
+        run: npm run lint
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 构建
+        run: npm run build

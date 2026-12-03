@@ -1,0 +1,21 @@
+# ============================================================
+# Issue 入口配置
+# ============================================================
+# blank_issues_enabled: false —— 关掉「Open a blank issue」。
+# 空白 Issue 大多只有一句话，来回问背景的成本比模板高。
+# ============================================================
+
+blank_issues_enabled: false
+
+contact_links:
+  - name: 🔒 报告安全漏洞（不要开 Issue）
+    url: https://github.com/WangChengJin666/DataWarden/security/advisories/new
+    about: 能绕过鉴权、读到别人数据、注入 SQL 这类问题请走私密渠道，不要公开讨论。
+
+  - name: 💬 使用问题与配置求助
+    url: https://github.com/WangChengJin666/DataWarden/discussions
+    about: 「怎么部署」「连不上数据库」「怎么配钉钉」这类问题请到 Discussions 提问，不要开 Issue。
+
+  - name: 📖 部署与安全须知
+    url: https://github.com/WangChengJin666/DataWarden/blob/main/SECURITY.md
+    about: 部署前必读。包含凭据存放方式与部署检查清单。

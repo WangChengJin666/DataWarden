@@ -1,0 +1,133 @@
+name: Bug 报告
+description: 报告一个可复现的缺陷
+title: "fix: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 提交前请先确认
+
+        1. **不要在这里贴真实的生产连接信息。** 主机名、账号、密码、内网 IP 一律用
+           `<host>` `<user>` 之类占位符替代。凭据一旦进入公开 Issue，必须视为已泄露。
+        2. 如果是**安全漏洞**（能绕过鉴权、能读到别人数据、能注入 SQL 等），
+           **不要开 Issue**，请走 [SECURITY.md](../../blob/main/SECURITY.md) 里的私密报告渠道。
+        3. 请先搜索已有 Issue，避免重复。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响模块
+      description: 缺陷落在哪一块？不确定就选「不确定」。
+      options:
+        - 只读查询（SQL / 结果展示 / 导出）
+        - Redis 查询通道
+        - MongoDB 查询通道
+        - 授权申请与审批
+        - 数据更新工单（提交 / 审批 / 执行 / 回滚）
+        - 数据源管理
+        - 账号与组管理
+        - 消息通知（钉钉）
+        - 前端界面与交互
+        - 部署与配置
+        - 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: datasource
+    attributes:
+      label: 涉及的数据源类型
+      description: 该缺陷在哪些数据源上复现？可多选场景写在下文。
+      options:
+        - MySQL
+        - PostgreSQL
+        - Redis
+        - MongoDB
+        - 与数据源无关（前端 / 账号 / 配置等）
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 实际发生了什么
+      description: 包括报错原文、界面提示、日志片段（注意脱敏）。
+      placeholder: |
+        例如：提交工单时提示「回滚语句生成失败」，但语句是一条普通的 UPDATE。
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 你期望的结果
+      placeholder: 例如：应当正常提交，并由平台按快照生成回滚语句。
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 从零开始，越具体越好。如果是 SQL 相关问题，请贴出**脱敏后**的完整语句。
+      placeholder: |
+        1. 用开发者账号登录
+        2. 进入「数据查询」，选择数据源 <ds-name>，库 <db>
+        3. 执行：
+           ```sql
+           UPDATE orders SET status = 'x' WHERE id = 1;
+           ```
+        4. 页面出现 …
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 使用的版本或提交
+      description: tag 名（如 v0.1.0）或 commit SHA。用 `git rev-parse --short HEAD` 取。
+      placeholder: v0.1.0 / a1b2c3d
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deploy
+    attributes:
+      label: 部署方式
+      options:
+        - 源码运行（go run ./cmd/server）
+        - 本地编译产物
+        - Docker / 容器
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      description: 操作系统、Go 版本、Node 版本、数据库版本。
+      placeholder: Ubuntu 22.04 / Go 1.27 / Node 22 / PostgreSQL 16
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（已脱敏）
+      description: |
+        请贴出服务端日志或浏览器控制台报错。**贴之前再检查一遍有没有密码、内网地址。**
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 我已确认上述内容不含真实凭据、内网地址或生产数据
+          required: true
+        - label: 我已搜索过现有 Issue，没有找到相同问题
+          required: true

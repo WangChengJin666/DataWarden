@@ -60,6 +60,53 @@ git check-ignore -v .env.local
 - `main` 保持可运行
 - 功能开发用 `feat/<简述>`，修复用 `fix/<简述>`
 
+### 外部贡献者的流程（fork + PR）
+
+**你没有仓库写权限也可以贡献，而且不需要申请。** 标准流程：
+
+```bash
+# 1. fork 后在你自己账号下克隆
+git clone https://github.com/<你的用户名>/DataWarden.git
+cd DataWarden
+
+# 2. 加一个上游远端，方便同步
+git remote add upstream https://github.com/WangChengJin666/DataWarden.git
+
+# 3. 从 main 开分支（不要在你的 main 上直接改）
+git fetch upstream
+git checkout -b feat/your-change upstream/main
+
+# 4. 改代码、跑测试、提交（规范见上）
+go build ./... && go vet ./... && go test -p 1 ./...
+
+# 5. 推到你的 fork
+git push -u origin feat/your-change
+```
+
+然后在 GitHub 上向 `main` 发起 Pull Request，PR 描述会带出模板，逐项填完自查清单。
+
+**关于 `main` 分支保护**：`main` 禁止直接推送、禁止强推、禁止删除，
+所有改动必须经过 PR 且 CI 通过才能合并。这条对**所有人**生效，
+包括长期维护者——写权限只意味着「能合并 PR」，不意味着「能往 main 推」。
+
+**关于 review**：维护者会看你的 PR。可能要求改几轮，也可能因为不符合项目定位
+（例如放宽了某个安全闸门）而拒绝。拒绝时会给理由。
+
+**关于合并方式**：默认 squash merge 到 `main`，你的 commit 记录会保留在 PR 里。
+合并后请删掉自己的分支。
+
+### 新增依赖的许可证要求
+
+本项目以 Apache-2.0 发布。引入第三方依赖时：
+
+1. **必须与 Apache-2.0 兼容**。GPL / AGPL / SSPL 属不兼容，会被拒。
+   MIT / BSD / Apache-2.0 / ISC / MPL-2.0 通常可以。
+2. **若依赖自带 `NOTICE` 文件**，必须在仓库对应的 NOTICE 里保留其归属声明
+   （Apache-2.0 第 4(d) 条要求）。目前仓库没有 NOTICE，出现第一个时再建。
+3. **不要为了「少写几行代码」引入重依赖**。这个项目连的是生产数据库，
+   每个依赖都是供应链风险面——能被用上的依赖越少越好。
+4. `go.mod` / `package.json` 的改动要和 `go.sum` / `package-lock.json` 一起提交。
+
 ### 提交信息
 
 采用 Conventional Commits 格式：
@@ -113,3 +160,10 @@ docs: clarify row snapshot encryption strategy
 ## 报告问题
 
 提交 Issue 时请勿包含真实数据库连接信息。用 `<host>` `<user>` 之类占位符替代。
+
+- **Bug** → 用「Bug 报告」模板，填清版本与复现步骤
+- **功能建议** → 用「功能建议」模板。提之前请先看 README 里的「有意不做」清单
+- **安全漏洞** → **不要开 Issue**，走 [SECURITY.md](SECURITY.md) 的私密报告渠道
+- **使用与配置问题** → 到 [Discussions](https://github.com/WangChengJin666/DataWarden/discussions) 提问
+
+行为准则见 [.github/CODE_OF_CONDUCT.md](.github/CODE_OF_CONDUCT.md)。
