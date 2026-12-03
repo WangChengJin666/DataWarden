@@ -86,6 +86,12 @@ services:
   #   那时表还不存在，脚本必然报错，而且报错后数据库会停在半初始化状态。
   #   这里等 backend 健康（= 迁移已跑完）之后再插一次，然后退出。
   #   restart: "no" 是刻意的：这是一次性任务，插完就该停，不能被 unless-stopped 反复重启。
+  #
+  # 为什么要加 bash 重试循环：
+  #   backend 的「健康」只表示进程在跑，不严格保证迁移已提交完成（中间有极短的窗口）。
+  #   一旦 seed 撞上 «relation "app_user" does not exist»，加上 restart: "no"，
+  #   它就会永久失败且不会自动补跑——用户看到的是「服务起来了但登录不了」。
+  #   循环重试 30 次（约 60 秒）覆盖这个窗口，彻底失败时仍以非零码退出，方便排查。
   seed:
     image: postgres:16-alpine
     container_name: datawarden-seed
@@ -95,11 +101,27 @@ services:
       # compose 会把整个文件里的 ${...} 一起做插值校验，
       # 放在这里能让「忘填密码」在任何服务启动前就报错，而不是 seed 静默失败。
       PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 必须在 .env.docker 里设置}
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-datawarden}
+      PGDATABASE: ${POSTGRES_DB:-datawarden}
     volumes:
       - ./docker/seed-users.sql:/seed.sql:ro
-    command: >
-      psql -h postgres -U ${POSTGRES_USER:-datawarden} -d ${POSTGRES_DB:-datawarden}
-      -v ON_ERROR_STOP=1 -f /seed.sql
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        i=0
+        while [ $$i -lt 30 ]; do
+          if psql -v ON_ERROR_STOP=1 -f /seed.sql; then
+            echo "[seed] 演示账号已就绪"
+            exit 0
+          fi
+          i=$$((i+1))
+          echo "[seed] 第 $$i 次失败（可能迁移尚未完成），2 秒后重试"
+          sleep 2
+        done
+        echo "[seed] 重试 30 次仍失败，请检查 docker compose logs backend"
+        exit 1
     depends_on:
       backend:
         condition: service_healthy

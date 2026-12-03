@@ -23,6 +23,20 @@ README 中标注「规划」的内容请以此为准，不要当成已有能力�
 > （不走审批，仅一次）。**回滚语句没有任何人填写**——生成不了回滚的语句在提交时就会被拒绝。
 > 快照取的是**提交那一刻**的原值：审批期间这些行若被别人改过，回滚会把它们还原成提交时的样子（而不是执行前一瞬间的样子）。
 
+## 有意不做的事
+
+这个平台连接的是生产数据库，所以有些能力是**刻意不提供**的，不是还没做。
+提需求或被建议时请先对照这张表——除非有非常有说服力的安全论证，否则不会接受：
+
+| 不做的事 | 原因 |
+|---|---|
+| 绕过工单审批直接执行写语句 | 审批是写操作的唯一闸门。任何「快速通道」都会让审计失去意义 |
+| 为 MCP / 自动化提供「能提即执行」 | 能提单即等于能改库，等于拆掉审批。MCP 的写能力只到「提工单」 |
+| 数据源密码做应用层加密 | 已评估并放弃，理由见 [SECURITY.md 第 7 节](SECURITY.md)。改进方向是收紧库权限与备份加密，不是再加一层可丢失的密钥 |
+| 用 Redis `KEYS` 替代 `SCAN` | `KEYS` 是 O(N) 且阻塞单线程主循环，生产环境一次调用可能让整个实例不可用 |
+| 按请求体里的表名鉴权 | SQL 实际访问哪些表由数据库决定，按请求体鉴权等于允许用户少报一张表绕过。鉴权粒度是「数据源 + 库」 |
+| 在生产部署中内置默认管理员 | 内置弱口令在开源项目里等于公开的后门。首个管理员由部署者自行创建（见「快速开始 → 方式二」）。**例外**：Docker 试用环境会 seed 三个公开演示账号，那是本地演示用的，不属于「内置到产品里」 |
+
 ## 已实现能力
 
 | 能力 | 状态 | 说明 |
@@ -602,6 +616,9 @@ docker compose --env-file .env.docker ps
 
 > ⚠️ **这三个是公开的演示账号，仅用于本地试用。** 生产部署请按
 > [SECURITY.md](SECURITY.md) 的清单改掉密码、启用 TLS，并只给数据源配最小权限账号。
+>
+> 改过密码后不用担心被冲掉：种子脚本用的是 `ON CONFLICT DO NOTHING`，
+> 已有账号不会被覆盖。想在演示环境重来一遍，用 `docker compose down -v` 清库。
 
 常用命令：
 
@@ -611,12 +628,20 @@ docker compose --env-file .env.docker down              # 停止（保留数据�
 docker compose --env-file .env.docker down -v           # 停止并删库（清空重来）
 ```
 
-关于 compose 的结构，有两处不是「标准模板」写法，原因写在文件注释里：
+关于 compose 的结构，有三处不是「标准模板」写法，原因写在文件注释里：
 
 - **`seed` 是一次性服务**，不是 `postgres` 的 `initdb` 脚本。因为 `app_user` 表由
-  **应用启动时的迁移**创建，数据库初始化阶段表还不存在。所以它等 `backend` 健康后才插账号，插完退出。
-- **`backend` 的健康检查不是打 HTTP 接口**。项目目前没有 `/health` 端点，
-  用 `/proc/1` 判断进程存活——打任何现有接口都会因为需要鉴权或方法不对而误判。
+  **应用启动时的迁移**创建，数据库初始化阶段表还不存在。所以它等 `backend` 健康后才插账号，
+  插完退出；并带约 60 秒的重试窗口，避免撞上迁移尚未提交完成的瞬间。
+- **`backend` 的健康检查探测端口可连，而不是打业务接口**。项目目前没有 `/health` 端点，
+  打任何现有接口都会因为需要鉴权（401）或方法不对（404）而误判。
+  实现上给运行镜像装了 `curl` 探测根路径：**只看能否连上、不看状态码**
+  （gin 对 `/` 返回 404，加 `-f` 会让探针永远失败）。选 curl 是因为
+  `/dev/tcp` 在 alpine 的 busybox sh 里不支持、`/proc/1` 恒存在等于没检查、
+  `nc -z` 各版本兼容性不一。
+- **nginx 用变量形式的 `proxy_pass` + Docker 内置 `resolver`**，不是 `upstream` 块。
+  `upstream` 会在 nginx 启动时解析一次 DNS，backend 未就绪时 nginx 会直接退出，
+  且容器重建换 IP 后不会更新。
 
 默认端口：前端 `8081`、后端 `8080`、PostgreSQL `5432`。本机已被占用时改 `.env.docker` 里的
 `FRONTEND_PORT` / `BACKEND_PORT` / `POSTGRES_PORT`。
@@ -680,20 +705,33 @@ npm run dev
 
 访问 http://localhost:5173 。Vite 已配置 `/api` 代理到 `localhost:8080`，无需处理跨域。
 
-首次访问需要先有一个账号登录。系统不内置默认账号，推荐用现成的初始化脚本：
+首次访问需要先有一个账号登录。**应用本身不创建任何账号**（见「有意不做的事」），
+两个办法任选其一：
+
+**A. 用迁移 + 手工插账号**（推荐，表结构以迁移为唯一来源）
+
+```bash
+# 1. 建库（迁移不建库）
+createdb -h <host> -U <user> datawarden
+
+# 2. 启动服务，自动执行 internal/db/migrations 下的全部迁移建表
+DATABASE_URL='postgres://...' JWT_SECRET='...' go run ./cmd/server
+
+# 3. 另开终端插入首个 superadmin（bcrypt 哈希自行生成）
+psql -h <host> -U <user> -d datawarden -c "
+INSERT INTO app_user (username, email, password_hash, role, status)
+VALUES ('admin', 'admin@example.com', '<bcrypt-hash>', 'superadmin', 'active');"
+```
+
+**B. 用 `scripts/init.sql`**（需要**超级用户**权限）
 
 ```bash
 psql -h <host> -p 5432 -U <superuser> -f scripts/init.sql
 ```
 
-该脚本会创建库、表结构与一个初始 `superadmin` 账号，整体幂等可重复执行
-（重跑会重置初始账号密码）。也可手工插入：
-
-```sql
--- 用 bcrypt 生成密码哈希后插入
-INSERT INTO app_user (username, email, password_hash, role)
-VALUES ('admin', 'admin@example.com', '<bcrypt-hash>', 'superadmin');
-```
+该脚本会一次性建库、建表，并插入 3 个初始账号（`admin`/`admin123` 等，
+与 Docker 演示账号相同），整体幂等可重复执行——**注意重跑会重置这些账号的密码**。
+它适合「从零准备一台实例」，不适合在已有数据的库上跑。
 
 拿到 superadmin 后，后续账号都可以在「用户管理」页面创建，不需要再碰 SQL。
 

@@ -6,9 +6,12 @@
 #   frontend —— tsc 类型检查 + 单测 + vite 构建
 #
 # 刻意不做的事：
-#   * 不跑 gofmt 检查。仓库工作树的 .go 文件实际是 CRLF，gofmt -l 会把几乎所有
-#     文件都报出来，加进 CI 就永远是红的。要查格式只能用
-#     `tr -d '\r' < f | gofmt -l` 这种形式，别直接挂 gofmt。
+#   * 不跑 gofmt 检查。**已实测**：仓库里 155 个 .go 文件全部以 CRLF 存进 git
+#     （不是只有工作树，提交进索引的内容本身带 \r），所以任何人 clone 出来都是
+#     CRLF，CI 里 gofmt -l 会把 155 个文件全报出来，加进 CI 就永远是红的。
+#     要查格式只能用 `tr -d '\r' < f | gofmt -l` 这种形式，别直接挂 gofmt。
+#     根本解法是统一转成 LF（另开一个只做换行的提交），但那会用掉一次全量
+#     diff 且需要所有人重新对齐工作区，属于独立决策，不混在配置类提交里做。
 #   * 不跑 MySQL 集成测试。它靠 TEST_MYSQL_URL 开关（未配置时 t.Skip），
 #     为它多起一个 service 容器的成本高于收益；需要时本地配一个空库单独验证
 #     （见 internal/changesvc/execute_mysql_integration_test.go 的注释）。

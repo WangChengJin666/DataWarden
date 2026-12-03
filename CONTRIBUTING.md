@@ -99,8 +99,15 @@ git push -u origin feat/your-change
 
 本项目以 Apache-2.0 发布。引入第三方依赖时：
 
-1. **必须与 Apache-2.0 兼容**。GPL / AGPL / SSPL 属不兼容，会被拒。
-   MIT / BSD / Apache-2.0 / ISC / MPL-2.0 通常可以。
+1. **必须与 Apache-2.0 兼容**。判断方向取决于「谁并入谁」：
+   - Apache-2.0 代码**并入 GPLv3 / AGPLv3 / LGPLv3** 项目：允许（Apache-2.0 与 v3 系兼容）。
+   - Apache-2.0 项目**引入** GPL / AGPL 代码：**不允许**。这是实际约束所在——
+     一旦引入，本项目就不能再以 Apache-2.0 分发。
+   - 与 **GPLv2**（不含 "or later"）不兼容，这是 Apache-2.0 的专利条款与 GPLv2 冲突所致。
+   - **SSPL** 不是 OSI 认可的开源许可证，无论版本一律拒绝。
+   - MIT / BSD-2/3-Clause / ISC / MPL-2.0 通常可以（MPL-2.0 是文件级 copyleft，
+     允许与 Apache-2.0 共存，但被 MPL 覆盖的文件本身要保留 MPL）。
+   拿不准时，宁可选一个 MIT 的替代库，也不要引入 GPL 系依赖。
 2. **若依赖自带 `NOTICE` 文件**，必须在仓库对应的 NOTICE 里保留其归属声明
    （Apache-2.0 第 4(d) 条要求）。目前仓库没有 NOTICE，出现第一个时再建。
 3. **不要为了「少写几行代码」引入重依赖**。这个项目连的是生产数据库，

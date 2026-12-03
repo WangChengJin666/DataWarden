@@ -2,16 +2,21 @@
 # 敏感文件与凭据 —— 绝对不要提交
 # ============================================================
 # 环境变量（含数据库密码、JWT 密钥）
-# 用「白名单模板 + 通配黑名单」两条规则：任何 .env* 都不提交，
-# 但**.example 模板要留下**（.env.example / .env.docker.example）。
+# 用「通配黑名单 + 模板白名单」：任何 .env* 都不提交，但 .example 模板要留下
+# （.env.example / .env.docker.example）。
+#
 # 早先是一条条列具体文件名（.env.local / .env.production …），
 # 结果每加一种部署方式就漏一次——.env.docker 就是这么漏掉的，
 # 里面写的正是 POSTGRES_PASSWORD 与 JWT_SECRET。
+#
+# .envrc 单独列：它是 direnv 的配置文件，语法上不匹配 .env.*（没有点），
+# 但同样常被用来放 export DATABASE_URL=... 这类真实凭据。
 .env
 .env.*
 !.env.example
 !.env.docker.example
 *.env
+.envrc
 
 # 密钥、证书、私钥
 *.pem
