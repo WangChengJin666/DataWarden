@@ -59,6 +59,9 @@ export function buildSchemaMap(items: { table: string; columns: string[] }[], db
 /** 候选里最多列多少字段：几千条的下拉反而没法用。 */
 const MAX_COLUMN_OPTIONS = 300
 
+/** 候选里最多列多少张表：整库几千张表时下拉会卡，先到先得。 */
+const MAX_TABLE_OPTIONS = 500
+
 /** 一段 SQL 语句的范围。别名解析必须限制在当前语句内。 */
 function statementRange(doc: string, pos: number): { from: number; to: number } {
   let from = 0
@@ -83,6 +86,45 @@ export function tableRefsAt(doc: string, pos: number): TableRef[] {
   return parseTableRefs(maskLiterals(stmt)).map((r) => ({ ...r, from: r.from + from }))
 }
 
+/**
+ * 游标是否正处在「该写表名」的位置。
+ *
+ * 只认这几个上下文（都是语法的硬性位置，写错就是语法错误）：
+ *   FROM t / JOIN t / UPDATE t / INSERT INTO t / DELETE FROM t / TRUNCATE t
+ * 紧跟在关键字（或 `,`）之后即可，允许已输入一部分表名。
+ *
+ * 不做「整库任意位置都提示表名」：那会在 WHERE 里、字段名后面到处弹表名，
+ * 候选几十上百条且大多无关，反而盖掉真正想要的字段。这和「输入表名自动补
+ * 全」的直觉不同，但 Navicat / DataGrip 同样是按上下文收窄的。
+ *
+ * 返回替换起点（当前输入片段的起点）；不在表位置上返回 null。
+ */
+export function tablePositionAt(doc: string, pos: number): number | null {
+  const { from } = statementRange(doc, pos)
+  const before = maskLiterals(doc.slice(from, pos))
+  // 表名允许 库.表（PG 的 schema.table），所以片段里可以有一个点
+  const m = /(?:^|[\s,(])(?:[A-Za-z_][\w$]*\.)?([A-Za-z_][\w$]*)?$/.exec(before)
+  if (!m) return null
+  const partial = m[1] ?? ''
+  // partial 之前那截（已扣掉当前输入）必须正好以「表位置关键字」结尾
+  const head = before.slice(0, before.length - partial.length)
+  if (!/(?:^|[\s,(])(?:from|join|update|into|truncate)(?:\s+[A-Za-z_][\w$]*\.)?\s*$/i.test(head)) return null
+  return pos - partial.length
+}
+
+/** 表名候选：detail 里给字段数，方便一眼判断是不是要找的那张表。 */
+function tableOptions(schema: SchemaMap): Completion[] {
+  const names = Object.keys(schema)
+    // 只列裸表名：`库.表` 那份键是给「限定前缀」用的，重复出现只会让候选翻倍
+    .filter((k) => !k.includes('.'))
+    .slice(0, MAX_TABLE_OPTIONS)
+  return names.map((name) => ({
+    label: name,
+    type: 'class',
+    detail: `${schema[name].length} 字段`,
+  }))
+}
+
 /** 生成字段候选。detail 里带表名，从下拉里一眼能看出字段属于哪张表。 */
 function columnOptions(schema: SchemaMap, ref: TableRef): Completion[] {
   const cols = schema[ref.table] ?? []
@@ -99,18 +141,20 @@ function columnOptions(schema: SchemaMap, ref: TableRef): Completion[] {
 }
 
 /**
- * schema 补全来源：**只有带点号的限定前缀才给候选**，即 `t.` / `app_user.` /
- * `public.app_user.` → 该表的字段。
+ * schema 补全来源，两种情形：
  *
- * 为什么删掉了「SELECT 之后提示字段」「FROM 之后提示表名」这两条：
- *   - 字段候选是整库的并集（没有 FROM 时只能把库里每张表的列都列出来），
- *     候选上千条，既选不准，也把真正想要的表名挤到看不见的地方；
- *   - 表名候选同理，库表本来就由右侧的下拉负责展示与复制，
- *     编辑器再重复一份只会互相打断。
- * 只有 `前缀.` 这种「用户已经指明了是哪张表」的场景值得自动弹，
- * 目标唯一、候选有限，这是它和上面两种情况的本质区别。
+ *   1. 「表位置」（FROM / JOIN / UPDATE / INSERT INTO / DELETE FROM / TRUNCATE
+ *      之后）→ 提示本库的表名。这是用户最需要的地方：表名拼错一个字母，
+ *      后果是「表不存在」或「没有权限」，从报错里看不出区别。
+ *   2. 「带点号的限定前缀」（`t.` / `app_user.` / `public.app_user.`）→ 该表字段，
+ *      别名从当前语句的 FROM / JOIN 里实时解析。
  *
- * 其余位置一律返回 null（连 Ctrl+Space 也不给），让给关键字补全。
+ * 为什么**不**在「SELECT 之后」「WHERE 里」提示字段：字段候选是整库的并集，
+ * 没有 FROM 时只能把每张表的列都列出来，上千条既选不准，也会把真正想要的
+ * 表名挤到看不见。只有「用户已经指明了是哪张表」（前缀带点号）或
+ * 「语法要求写表名」（表位置）这两种目标唯一的场景才弹。
+ *
+ * 其余位置返回 null，让给关键字补全。
  */
 export function makeSchemaCompletion(getSchema: () => SchemaMap): CompletionSource {
   return (context: CompletionContext): CompletionResult | null => {
@@ -118,6 +162,15 @@ export function makeSchemaCompletion(getSchema: () => SchemaMap): CompletionSour
     const doc = context.state.doc.toString()
     // 没有 schema 时完全让给关键字补全，不做任何臆测
     if (Object.keys(schema).length === 0) return null
+
+    // 表位置优先：`FROM app_us|` 里 `app_us` 也可能被当成限定前缀的一部分，
+    // 先判表位置才能给出表名而不是空。
+    const tableFrom = tablePositionAt(doc, context.pos)
+    if (tableFrom !== null) {
+      const options = tableOptions(schema)
+      if (options.length > 0) return { from: tableFrom, options, validFor: /^[\w$]*$/ }
+      return null
+    }
 
     const { parents, from } = resolveQueryContext(doc, context.pos)
     if (parents.length === 0) return null
@@ -206,6 +259,9 @@ export function makeHoverTooltip(getSchema: () => SchemaMap) {
  * override 两个来源：schema 补全在前（更具体），关键字补全在后。
  * 关键字补全用大写，与 `upperCaseKeywords: true` 的惯例一致，
  * 避免同一份 SQL 里 `select` 和 `SELECT` 混着出现。
+ *
+ * `activateOnTyping: true` 让候选在打字时自动弹出；表位置与 `t.` 之外的
+ * 位置仍然只给关键字（见 makeSchemaCompletion 的注释）。
  */
 export function buildSqlExtensions(opts: {
   getSchema: () => SchemaMap

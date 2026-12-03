@@ -461,7 +461,9 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       {isSQL ? (
         <div style={{ marginTop: -12, marginBottom: 12, maxWidth: 960 }}>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            <Text code>别名.</Text> 或 <Text code>表名.</Text> 自动提示该表的字段（仅限这句语句里
+            <Text code>FROM</Text> / <Text code>JOIN</Text> / <Text code>UPDATE</Text> /
+            <Text code>INSERT INTO</Text> 之后补全表名；
+            <Text code>别名.</Text> 或 <Text code>表名.</Text> 提示该表的字段（仅限这句语句里
             FROM / JOIN 过的表，鼠标悬停在表名上可看字段清单）；
             {schemaHint(schemaState)}
           </Text>

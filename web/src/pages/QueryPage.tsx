@@ -1709,6 +1709,7 @@ export default function QueryPage() {
             />
             <Space size={4} wrap>
               <Text type="secondary" style={{ fontSize: 12 }}>
+                <Text code>FROM</Text> / <Text code>JOIN</Text> 之后自动补全表名；
                 <Text code>别名.</Text> 或 <Text code>表名.</Text> 自动提示该表的字段
                 （仅限这句语句里 FROM / JOIN 过的表，鼠标悬停在表名上可看字段清单）；
                 <Text code>Ctrl+Enter</Text> 执行光标所在语句，
