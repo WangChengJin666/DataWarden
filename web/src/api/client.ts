@@ -1,12 +1,14 @@
 import axios, { AxiosError } from 'axios'
 import { message } from 'antd'
 import type {
+  AccessToken,
   ApplyableDatasource,
   AuditLogFilter,
   AuditLogPage,
   ChangeTicket,
   ChangeTicketStatus,
   ChangeTicketResult,
+  CreatedAccessToken,
   Datasource,
   DatasourceBrief,
   DatasourceInput,
@@ -865,5 +867,38 @@ export async function listAuditLogs(filter: AuditLogFilter = {}): Promise<AuditL
  */
 export async function listAuditActions(): Promise<string[]> {
   const { data } = await http.get<{ items: string[] }>('/audit-logs/actions')
+  return data.items ?? []
+}
+
+// ---------- 个人访问令牌 ----------
+
+export async function listMyTokens(): Promise<AccessToken[]> {
+  const { data } = await http.get<{ items: AccessToken[] }>('/tokens/mine')
+  return data.items ?? []
+}
+
+/**
+ * 创建令牌。必须带当前密码：令牌是长期凭证（默认 90 天），
+ * 仅凭会话就能签发等于「谁短暂拿到过会话，谁就能留一个长期后门」。
+ *
+ * 密码错误时后端返回 400（不是 401）——401 会被拦截器清会话踢回登录页，
+ * 而用户只是输错了密码。
+ */
+export async function createToken(input: {
+  name: string
+  ttl_days?: number
+  password: string
+}): Promise<CreatedAccessToken> {
+  const { data } = await http.post<CreatedAccessToken>('/tokens', input)
+  return data
+}
+
+export async function revokeToken(id: number): Promise<void> {
+  await http.post(`/tokens/${id}/revoke`)
+}
+
+/** 全平台令牌（仅超管），用于排查。 */
+export async function listAllTokens(): Promise<AccessToken[]> {
+  const { data } = await http.get<{ items: AccessToken[] }>('/admin/tokens')
   return data.items ?? []
 }

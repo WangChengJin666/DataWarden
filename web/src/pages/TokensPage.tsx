@@ -1,0 +1,290 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  Alert,
+  Button,
+  Card,
+  Descriptions,
+  Form,
+  Input,
+  InputNumber,
+  message,
+  Modal,
+  Popconfirm,
+  Space,
+  Table,
+  Tag,
+  Typography,
+} from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import { KeyOutlined } from '@ant-design/icons'
+import {
+  createToken,
+  getCurrentUser,
+  listAllTokens,
+  listMyTokens,
+  revokeToken,
+} from '@/api/client'
+import type { AccessToken, CreatedAccessToken } from '@/api/types'
+
+const { Title, Paragraph, Text } = Typography
+
+/** 令牌状态的展示口径：撤销优先于过期（撤销是人主动做的动作，更该被看到）。 */
+function statusOf(t: AccessToken): { text: string; color: string } {
+  if (t.revoked_at) return { text: '已撤销', color: 'default' }
+  if (new Date(t.expires_at).getTime() <= Date.now()) return { text: '已过期', color: 'orange' }
+  return { text: '有效', color: 'green' }
+}
+
+function fmtTime(v: string | null): string {
+  if (!v) return '—'
+  return new Date(v).toLocaleString()
+}
+
+/**
+ * 访问令牌（/tokens，所有角色可见）。
+ *
+ * 三条约束，改动前先看：
+ *
+ * 1. **明文只显示一次**。创建成功用 Modal 展示，关闭即不可再取，
+ *    也不提供「再看一眼」——库里只有哈希。
+ * 2. **创建要输当前密码**。令牌是 90 天的长期凭证，只凭会话就能签发
+ *    等于「谁短暂拿到过会话，谁就能留一个长期后门」。
+ * 3. **撤销即时生效**。所以按钮是 Popconfirm 而不是「勾选后批量删除」，
+ *    让人看清自己撤销的是哪一条（设备丢失时这是应急动作）。
+ */
+export default function TokensPage() {
+  const user = getCurrentUser()
+  const isSuperAdmin = user?.role === 'superadmin'
+  const [items, setItems] = useState<AccessToken[]>([])
+  const [loading, setLoading] = useState(false)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [created, setCreated] = useState<CreatedAccessToken | null>(null)
+  const [form] = Form.useForm<{ name: string; ttl_days: number; password: string }>()
+  // 超管额外看到的全平台列表。与「我的令牌」分两张卡片：
+  // 混在一张表里会让人分不清「这条是我自己的还是别人的」。
+  const [all, setAll] = useState<AccessToken[]>([])
+
+  const reload = useCallback(async () => {
+    setLoading(true)
+    try {
+      setItems(await listMyTokens())
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void reload()
+  }, [reload])
+
+  useEffect(() => {
+    if (!isSuperAdmin) return
+    void listAllTokens()
+      .then(setAll)
+      .catch(() => {
+        // 排查用途，失败不打扰
+      })
+  }, [isSuperAdmin])
+
+  const submitCreate = async () => {
+    const values = await form.validateFields()
+    try {
+      const res = await createToken(values)
+      setCreateOpen(false)
+      form.resetFields()
+      setCreated(res)
+      void reload()
+    } catch (e) {
+      message.error((e as Error).message)
+    }
+  }
+
+  const doRevoke = async (id: number) => {
+    try {
+      await revokeToken(id)
+      message.success('已撤销')
+      void reload()
+    } catch (e) {
+      message.error((e as Error).message)
+    }
+  }
+
+  const columns: ColumnsType<AccessToken> = [
+    { title: '名称', dataIndex: 'name', ellipsis: true },
+    {
+      title: '前缀',
+      dataIndex: 'prefix',
+      width: 150,
+      render: (p: string) => <Text code>dw_{p}_…</Text>,
+    },
+    {
+      title: '状态',
+      width: 90,
+      render: (_, t) => {
+        const s = statusOf(t)
+        return <Tag color={s.color}>{s.text}</Tag>
+      },
+    },
+    { title: '创建时间', dataIndex: 'created_at', width: 170, render: fmtTime },
+    { title: '最近使用', dataIndex: 'last_used_at', width: 170, render: fmtTime },
+    { title: '过期时间', dataIndex: 'expires_at', width: 170, render: fmtTime },
+    {
+      title: '操作',
+      width: 100,
+      render: (_, t) =>
+        t.revoked_at ? (
+          <Text type="secondary">—</Text>
+        ) : (
+          <Popconfirm
+            title="撤销这个令牌？"
+            description="使用它的客户端会立刻失去访问权限，且无法恢复。"
+            okText="撤销"
+            cancelText="取消"
+            onConfirm={() => doRevoke(t.id)}
+          >
+            <Button size="small" danger>
+              撤销
+            </Button>
+          </Popconfirm>
+        ),
+    },
+  ]
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Card>
+        <Space style={{ width: '100%', justifyContent: 'space-between' }} align="start">
+          <div>
+            <Title level={4} style={{ margin: 0 }}>
+              <KeyOutlined /> 访问令牌
+            </Title>
+            <Paragraph type="secondary" style={{ margin: '4px 0 0', maxWidth: 760 }}>
+              给 AI 客户端（Claude Desktop、IDE 助手）和脚本用的长期凭证。
+              令牌<Text strong>只代表你本人</Text>，能做什么完全取决于你的数据授权；
+              每次调用都会记录到审计日志。丢了或怀疑泄露就立刻撤销，撤销即时生效。
+            </Paragraph>
+          </div>
+          <Button type="primary" onClick={() => setCreateOpen(true)}>
+            新建令牌
+          </Button>
+        </Space>
+      </Card>
+
+      <Card title="我的令牌">
+        <Table
+          rowKey="id"
+          loading={loading}
+          columns={columns}
+          dataSource={items}
+          pagination={false}
+          size="small"
+          locale={{
+            emptyText: '还没有令牌。新建一个之后，把它填进 MCP 客户端的 Authorization 头。',
+          }}
+        />
+      </Card>
+
+      {isSuperAdmin && (
+        <Card
+          title="全平台令牌（只读）"
+          extra={<Text type="secondary">排查用；这里不能撤销别人的令牌</Text>}
+        >
+          <Table
+            rowKey="id"
+            columns={[
+              { title: 'ID', dataIndex: 'id', width: 70 },
+              { title: '归属用户', dataIndex: 'user_id', width: 100 },
+              { title: '名称', dataIndex: 'name', ellipsis: true },
+              {
+                title: '前缀',
+                dataIndex: 'prefix',
+                width: 150,
+                render: (p: string) => <Text code>dw_{p}_…</Text>,
+              },
+              {
+                title: '状态',
+                width: 90,
+                render: (_, t: AccessToken) => {
+                  const s = statusOf(t)
+                  return <Tag color={s.color}>{s.text}</Tag>
+                },
+              },
+              { title: '最近使用', dataIndex: 'last_used_at', width: 170, render: fmtTime },
+            ]}
+            dataSource={all}
+            pagination={{ pageSize: 20 }}
+            size="small"
+          />
+        </Card>
+      )}
+
+      <Modal
+        title="新建访问令牌"
+        open={createOpen}
+        onCancel={() => setCreateOpen(false)}
+        onOk={submitCreate}
+        okText="创建"
+        destroyOnClose
+      >
+        <Form form={form} layout="vertical" initialValues={{ ttl_days: 90 }}>
+          <Form.Item
+            name="name"
+            label="名称"
+            rules={[{ required: true, message: '给这个令牌起个名字，方便以后辨认' }]}
+            extra="例如「Claude Desktop @ 我的笔记本」。列表里只显示名称与前缀。"
+          >
+            <Input maxLength={64} placeholder="Claude Desktop @ 笔记本" />
+          </Form.Item>
+          <Form.Item
+            name="ttl_days"
+            label="有效期（天）"
+            rules={[{ required: true, message: '请填写有效期' }]}
+            extra="到期后令牌自动失效。上限 365 天；用不上的令牌请及时撤销。"
+          >
+            <InputNumber min={1} max={365} style={{ width: 160 }} />
+          </Form.Item>
+          <Form.Item
+            name="password"
+            label="当前密码"
+            rules={[{ required: true, message: '请输入当前密码' }]}
+            extra="令牌是长期凭证，所以需要二次确认身份。"
+          >
+            <Input.Password placeholder="当前登录密码" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title="令牌已创建"
+        open={created !== null}
+        onCancel={() => setCreated(null)}
+        footer={
+          <Button type="primary" onClick={() => setCreated(null)}>
+            我已保存
+          </Button>
+        }
+        closable={false}
+        maskClosable={false}
+      >
+        <Alert
+          type="warning"
+          showIcon
+          message="这段令牌只显示这一次"
+          description="关闭之后无法再次查看，也不支持找回。请现在复制并保存到客户端的配置里；丢了就撤销重建。"
+          style={{ marginBottom: 16 }}
+        />
+        <Descriptions column={1} size="small" bordered>
+          <Descriptions.Item label="名称">{created?.name}</Descriptions.Item>
+          <Descriptions.Item label="令牌">
+            <Text code copyable style={{ wordBreak: 'break-all' }}>
+              {created?.token}
+            </Text>
+          </Descriptions.Item>
+          <Descriptions.Item label="过期时间">{fmtTime(created?.expires_at ?? null)}</Descriptions.Item>
+        </Descriptions>
+      </Modal>
+    </Space>
+  )
+}

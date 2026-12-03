@@ -526,3 +526,27 @@ export interface AuditLogFilter {
   limit?: number
   offset?: number
 }
+
+// ---------- 个人访问令牌（AI 客户端 / 脚本用） ----------
+
+/** 令牌的元数据。**不含明文与哈希**：明文只在创建响应里出现一次。 */
+export interface AccessToken {
+  id: number
+  user_id: number
+  name: string
+  /** 明文前 8 位，仅用于辨认 */
+  prefix: string
+  created_at: string
+  last_used_at: string | null
+  expires_at: string
+  revoked_at: string | null
+}
+
+/** 创建令牌的响应。token 字段此后永远拿不到，必须当场提示用户保存。 */
+export interface CreatedAccessToken {
+  id: number
+  name: string
+  prefix: string
+  token: string
+  expires_at: string
+}

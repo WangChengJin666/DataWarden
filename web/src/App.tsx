@@ -13,6 +13,7 @@ import GroupsPage from './pages/GroupsPage'
 import UsersPage from './pages/UsersPage'
 import NotifySettingsPage from './pages/NotifySettingsPage'
 import AuditLogPage from './pages/AuditLogPage'
+import TokensPage from './pages/TokensPage'
 import { getCurrentUser, getToken, isPrivilegedRole } from './api/client'
 
 // RequireAuth 同时要求 token 与本地身份都在。
@@ -183,6 +184,9 @@ export default function App() {
             </RequireSuperAdmin>
           }
         />
+        {/* 访问令牌：所有人管理自己的（AI 客户端 / 脚本用）。
+            不挂 RequireSuperAdmin——令牌是个人凭证，不是平台配置。 */}
+        <Route path="tokens" element={<TokensPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

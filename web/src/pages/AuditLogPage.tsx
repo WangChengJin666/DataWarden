@@ -120,6 +120,12 @@ const actionMeta: Record<string, ActionMeta> = {
   // 通知记录：把 event 翻成人话（grant.submit → 提交授权申请），
   // 然后附上这次通知有没有发出去。
   'notify.send': { label: '发送通知', color: 'default', summary: '{event} · {ok}' },
+
+  // ---- AI 客户端（MCP）与访问令牌 ----
+  'token.create': { label: '创建访问令牌', color: 'geekblue', summary: '{name} · {prefix} · {ttl_days}' },
+  'token.revoke': { label: '撤销访问令牌', color: 'red', summary: '令牌 {token_id}' },
+  // mcp.call 的 tool 字段是英文工具名，直接显示原值（翻译成中文反而认不出是哪个工具）
+  'mcp.call': { label: 'AI 客户端调用', color: 'purple', summary: '{tool} · {ok} · {elapsed_ms}' },
 }
 
 /**

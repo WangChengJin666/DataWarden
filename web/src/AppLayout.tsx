@@ -47,6 +47,7 @@ const groupOfPath: Record<string, string> = {
   '/groups': 'group:system',
   '/settings/notify': 'group:system',
   '/audit-logs': 'group:system',
+  '/tokens': 'group:system',
 }
 
 export default function AppLayout() {
@@ -154,32 +155,44 @@ export default function AppLayout() {
         ],
       })
     }
-    // 账号管理只给超级管理员：组与用户是整个平台的权限底座，
-    // dba 拿不到，避免「dba 给自己提权」这条路径。
-    if (isSuperAdmin) {
-      base.push({
-        key: 'group:system',
-        icon: <SettingOutlined />,
-        label: '系统管理',
-        children: [
-          { key: '/users', icon: <UsergroupAddOutlined />, label: <Link to="/users">用户管理</Link> },
-          { key: '/groups', icon: <TeamOutlined />, label: <Link to="/groups">组管理</Link> },
-          {
-            key: '/settings/notify',
-            icon: <NotificationOutlined />,
-            label: <Link to="/settings/notify">消息通知</Link>,
-          },
-          // 审计日志放在最后：它是排查 / 追责用的低频页，不是日常入口。
-          // 只给超管——日志里含「谁审批了谁」「谁改了通知配置」，
-          // 读取者必须比被审计对象高一档，dba 看到它等于知道谁在查自己。
-          {
-            key: '/audit-logs',
-            icon: <FileSearchOutlined />,
-            label: <Link to="/audit-logs">审计日志</Link>,
-          },
-        ],
-      })
-    }
+    // 系统管理：**对所有角色都可见**，因为「访问令牌」是每个人都要管的东西，
+    // 而 AI 客户端 / 脚本是所有人都会用的。组内其余四项（用户 / 组 / 通知 / 审计）
+    // 仍然只对超管渲染。
+    //
+    // 这里不能沿用「整组按 isSuperAdmin 决定要不要 push」的老写法：那样开发者与
+    // dba 根本看不到这个组，令牌页就只有超管能进——页面对所有人开放、菜单却藏起来，
+    // 是 a3851d3 把「授权审批」入口弄丢的同一类事故。
+    base.push({
+      key: 'group:system',
+      icon: <SettingOutlined />,
+      label: '系统管理',
+      children: [
+        {
+          key: '/tokens',
+          icon: <KeyOutlined />,
+          label: <Link to="/tokens">访问令牌</Link>,
+        },
+        ...(isSuperAdmin
+          ? [
+              { key: '/users', icon: <UsergroupAddOutlined />, label: <Link to="/users">用户管理</Link> },
+              { key: '/groups', icon: <TeamOutlined />, label: <Link to="/groups">组管理</Link> },
+              {
+                key: '/settings/notify',
+                icon: <NotificationOutlined />,
+                label: <Link to="/settings/notify">消息通知</Link>,
+              },
+              // 审计日志放在最后：它是排查 / 追责用的低频页，不是日常入口。
+              // 只给超管——日志里含「谁审批了谁」「谁改了通知配置」，
+              // 读取者必须比被审计对象高一档，dba 看到它等于知道谁在查自己。
+              {
+                key: '/audit-logs',
+                icon: <FileSearchOutlined />,
+                label: <Link to="/audit-logs">审计日志</Link>,
+              },
+            ]
+          : []),
+      ],
+    })
     return base
   }, [isDBA, isSuperAdmin])
 
@@ -243,6 +256,12 @@ export default function AppLayout() {
           <Dropdown
             menu={{
               items: [
+                {
+                  key: 'tokens',
+                  icon: <KeyOutlined />,
+                  label: '访问令牌',
+                  onClick: () => nav('/tokens'),
+                },
                 {
                   key: 'password',
                   icon: <KeyOutlined />,
