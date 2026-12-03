@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // Config 是全应用唯一的配置来源。所有模块只接受 Config，不直接读环境变量。
@@ -35,6 +37,19 @@ type Config struct {
 	// DefaultChangeSnapshotMaxRows）：超过上限的批量改动在提交时被拒绝并提示缩小范围，
 	// 而不是执行了却撤不回来。配 0 或负数按默认处理。
 	ChangeSnapshotMaxRows int
+
+	// DingTalkWebhook / DingTalkSecret 是钉钉群机器人的 webhook 与加签密钥。
+	//
+	// **只从环境变量来，不入库**：一条 webhook 就是一把凭据——拿到它的人
+	// 可以往群里发任意消息。放进 datasource 那样的表里，一次备份导出就等于泄露。
+	// Webhook 为空表示不启用通知（不是错误：很多部署没有群机器人）。
+	DingTalkWebhook string
+	DingTalkSecret  string
+
+	// NotifyBaseURL 是平台对外地址（如 https://datawarden.example.com），
+	// 用于拼通知里的跳转链接。空表示链接留空——宁可不带链接，
+	// 也不要发出一个 http://localhost:5173/... 这种只有本机点得开的地址。
+	NotifyBaseURL string
 }
 
 // DefaultChangeSnapshotMaxRows 是 CHANGE_SNAPSHOT_MAX_ROWS 缺省时的值，
@@ -44,21 +59,54 @@ const DefaultChangeSnapshotMaxRows = 50000
 // Load 从 getenv 读取配置。getenv 可注入，便于测试。
 func Load(getenv func(string) string) (*Config, error) {
 	cfg := &Config{
-		HTTPAddr:         orDefault(getenv("HTTP_ADDR"), ":8080"),
-		DatabaseURL:      getenv("DATABASE_URL"),
-		JWTSecret:        getenv("JWT_SECRET"),
-		QueryTimeoutSec:  orDefaultInt(getenv("QUERY_TIMEOUT_SEC"), 30),
-		RedisScanMaxKeys: orDefaultInt(getenv("REDIS_SCAN_MAX_KEYS"), 200),
-		QueryRowLimit:    orDefaultInt(getenv("QUERY_ROW_LIMIT"), 500),
-		AuthzRefreshSec:  orDefaultInt(getenv("AUTHZ_REFRESH_SEC"), 60),
-		ChangeExecTimeoutSec: orDefaultInt(getenv("CHANGE_EXEC_TIMEOUT_SEC"), 300),
+		HTTPAddr:              orDefault(getenv("HTTP_ADDR"), ":8080"),
+		DatabaseURL:           getenv("DATABASE_URL"),
+		JWTSecret:             getenv("JWT_SECRET"),
+		QueryTimeoutSec:       orDefaultInt(getenv("QUERY_TIMEOUT_SEC"), 30),
+		RedisScanMaxKeys:      orDefaultInt(getenv("REDIS_SCAN_MAX_KEYS"), 200),
+		QueryRowLimit:         orDefaultInt(getenv("QUERY_ROW_LIMIT"), 500),
+		AuthzRefreshSec:       orDefaultInt(getenv("AUTHZ_REFRESH_SEC"), 60),
+		ChangeExecTimeoutSec:  orDefaultInt(getenv("CHANGE_EXEC_TIMEOUT_SEC"), 300),
 		ChangeSnapshotMaxRows: positiveOrDefault(getenv("CHANGE_SNAPSHOT_MAX_ROWS"), DefaultChangeSnapshotMaxRows),
+		DingTalkWebhook:       strings.TrimSpace(getenv("DINGTALK_WEBHOOK")),
+		DingTalkSecret:        strings.TrimSpace(getenv("DINGTALK_SECRET")),
+		NotifyBaseURL:         strings.TrimRight(strings.TrimSpace(getenv("NOTIFY_BASE_URL")), "/"),
 	}
 
 	if cfg.DatabaseURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
+	if cfg.DingTalkWebhook != "" {
+		if err := checkHTTPURL("DINGTALK_WEBHOOK", cfg.DingTalkWebhook); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.NotifyBaseURL != "" {
+		if err := checkHTTPURL("NOTIFY_BASE_URL", cfg.NotifyBaseURL); err != nil {
+			return nil, err
+		}
+	}
 	return cfg, nil
+}
+
+// checkHTTPURL 校验配置里的对外地址只能是 http / https。
+//
+// 这两项都是**最容易填错又最难发现**的配置：漏了协议头、写错 scheme 的时候，
+// 静默忽略的结果是「上线一周后才发现一条通知都没收到」；而启动直接失败
+// 一眼就能看到。错误信息里只报变量名，不回显值——webhook 的 query 里带着
+// access_token，它会被打进启动日志。
+func checkHTTPURL(name, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s 不是合法 URL", name)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%s 必须以 http:// 或 https:// 开头", name)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s 缺少主机名", name)
+	}
+	return nil
 }
 
 // LoadFromOS 是 Load 的生产入口。
@@ -155,7 +203,6 @@ func loadSingleEnvFile(path string) error {
 	}
 	return nil
 }
-
 
 func orDefault(v, def string) string {
 	if v == "" {
