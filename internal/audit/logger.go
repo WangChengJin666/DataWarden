@@ -13,7 +13,12 @@ import (
 )
 
 // Logger 把审计事件写入 audit_log 表。
-// 表上有 BEFORE UPDATE OR DELETE 触发器，写入后不可篡改。
+//
+// 这是**唯一**写审计的地方，且只做 INSERT。audit_log 上曾经有一个
+// BEFORE UPDATE OR DELETE 的防篡改触发器，已在迁移 0022 移除
+// （TRUNCATE 本来就不受行级触发器约束，真正的边界在库账号权限上）。
+// 因此这里的纪律更重要：不要在这里或别处加「修改 / 删除审计记录」的能力，
+// 平台也没有提供任何这样的接口。
 //
 // 写入时除了原始的 action / object / detail，还会补三样东西（迁移 0021 加的列）：
 //

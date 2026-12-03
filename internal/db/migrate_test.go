@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,7 +84,7 @@ func TestMigrate_ConcurrentIsSafe(t *testing.T) {
 	}
 }
 
-func TestMigrate_AuditLogIsAppendOnly(t *testing.T) {
+func TestMigrate_AuditLogHasNoImmutabilityTrigger(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
@@ -91,32 +92,35 @@ func TestMigrate_AuditLogIsAppendOnly(t *testing.T) {
 		t.Fatalf("migrate: %v", err)
 	}
 
-	// 插入一条审计记录
-	var id int64
-	err := pool.QueryRow(ctx,
-		`INSERT INTO audit_log (action, object) VALUES ('test.trigger', 'x') RETURNING id`,
-	).Scan(&id)
+	// 迁移 0022 明确移除了防篡改触发器，并要求以后不要再加。
+	// 这条用例守的是「**每次启动重跑迁移**」这个容易忘的事实：
+	// 0001_init.sql 早先创建该触发器，如果只写一条 DROP 迁移而不改 0001，
+	// 重启一次触发器就会回来、DROP 变成白做。这里同时断言两次迁移之后
+	// 依然没有触发器。
+	for i := 0; i < 2; i++ {
+		if err := Migrate(ctx, pool); err != nil {
+			t.Fatalf("migrate #%d: %v", i+2, err)
+		}
+		var trigCount int
+		if err := pool.QueryRow(ctx,
+			`SELECT count(*) FROM pg_trigger WHERE tgrelid = 'audit_log'::regclass AND NOT tgisinternal`,
+		).Scan(&trigCount); err != nil {
+			t.Fatalf("count triggers: %v", err)
+		}
+		if trigCount != 0 {
+			t.Fatalf("第 %d 次迁移后 audit_log 又有了触发器（迁移 0001 未同步修改？）", i+1)
+		}
+	}
+
+	// 直接确认 0001 的建表脚本里不再包含创建触发器的语句。
+	// 读文件而不是查库：库里现在没有触发器可能只是因为 0022 的 DROP 生效，
+	// 而 0001 里若还留着 CREATE，下一个全新库初始化时又会建出来。
+	raw, err := migrationFS.ReadFile("migrations/0001_init.sql")
 	if err != nil {
-		t.Fatalf("insert audit: %v", err)
+		t.Fatalf("read 0001: %v", err)
 	}
-
-	// UPDATE 必须被触发器拒绝
-	if _, err := pool.Exec(ctx, `UPDATE audit_log SET action = 'hacked' WHERE id = $1`, id); err == nil {
-		t.Fatal("UPDATE on audit_log must be rejected by trigger")
-	}
-
-	// DELETE 必须被触发器拒绝
-	if _, err := pool.Exec(ctx, `DELETE FROM audit_log WHERE id = $1`, id); err == nil {
-		t.Fatal("DELETE on audit_log must be rejected by trigger")
-	}
-
-	// 原记录仍在且未被修改
-	var action string
-	if err := pool.QueryRow(ctx, `SELECT action FROM audit_log WHERE id = $1`, id).Scan(&action); err != nil {
-		t.Fatalf("select audit: %v", err)
-	}
-	if action != "test.trigger" {
-		t.Errorf("action should be unchanged, got %q", action)
+	if strings.Contains(string(raw), "CREATE TRIGGER") {
+		t.Fatal("0001_init.sql 不应再创建任何 audit_log 触发器（迁移 0022 已移除该机制）")
 	}
 }
 

@@ -14,8 +14,12 @@ import (
 
 // AuditLogStore 是审计日志的只读查询接口，由 store.AuditStore 实现。
 //
-// 只读是刻意的：审计日志写入后不可篡改（表上有 BEFORE UPDATE OR DELETE 触发器），
-// 平台不能给自己留一个「删掉不利于自己的记录」的入口。
+// 只读是刻意的：平台不能给自己留一个「删掉不利于自己的记录」的入口。
+//
+// 这条约束现在**只靠代码纪律**，不再有数据库触发器兜底（迁移 0022 移除了
+// 防篡改触发器，因为它拦不住 TRUNCATE、又让清理测试数据必须先去禁用）。
+// 所以：AuditLogStore 接口只声明读方法，任何「删除审计」的需求都应该
+// 通过库账号权限在数据库侧处理，而不是在平台里加接口。
 type AuditLogStore interface {
 	List(ctx context.Context, f store.AuditFilter) ([]model.AuditLog, int, error)
 	Actions(ctx context.Context) ([]string, error)

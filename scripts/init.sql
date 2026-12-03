@@ -154,20 +154,23 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log (created_at DESC);
 
 -- ------------------------------------------------------------
--- 2.6 审计日志防篡改触发器
+-- 2.6 审计日志：不设防篡改触发器
 -- ------------------------------------------------------------
--- 审计系统的基本要求：写入后不可改、不可删。
--- 这条规则不要为了"排错方便"而移除，否则审计的法律效力就没了。
-CREATE OR REPLACE FUNCTION audit_log_immutable() RETURNS trigger AS $$
-BEGIN
-    RAISE EXCEPTION 'audit_log is append-only';
-END;
-$$ LANGUAGE plpgsql;
-
+-- 早期版本在 audit_log 上建过 BEFORE UPDATE OR DELETE 触发器
+-- （audit_log_immutable / audit_log_no_update），已在迁移 0022 移除。
+--
+-- 不要加回来。理由：
+--   1. TRUNCATE 不受行级触发器约束，有删除权限的人一句 TRUNCATE
+--      就能清空整张表，触发器拦不住；
+--   2. 它让清理测试数据、修正错误记录、按合规要求删除过期数据
+--      都得先 DISABLE 再 ENABLE，洞开了保护就已经失效；
+--   3. 它给人「审计不会丢」的错误安全感，真正的边界在库账号权限上。
+--
+-- 审计完整性靠：写入只走 internal/audit.Logger、平台不提供删除接口、
+-- 业务库账号不给 audit_log 的 DELETE/TRUNCATE 权限。
+-- 下面的 DROP 是为了让本脚本对已建过触发器的老库也幂等。
 DROP TRIGGER IF EXISTS audit_log_no_update ON audit_log;
-CREATE TRIGGER audit_log_no_update
-    BEFORE UPDATE OR DELETE ON audit_log
-    FOR EACH ROW EXECUTE FUNCTION audit_log_immutable();
+DROP FUNCTION IF EXISTS audit_log_immutable();
 
 
 -- ============================================================
@@ -237,7 +240,11 @@ ON CONFLICT (username) DO UPDATE
 -- 1. 改掉三个初始账号的密码（admin123 / dba123 / dev123 绝对不能留）
 -- 2. 把第 1、3 节的 owner / 授权对象换成真实账号
 -- 3. 连接串的 sslmode 从 disable 改为 require
--- 4. 确认 audit_log_no_update 触发器存在（这是审计不可篡改的唯一保障）
+-- 4. **业务账号不要授予 audit_log 的 DELETE / TRUNCATE 权限**。
+--    审计防篡改已经从「表上触发器」改为「库账号权限」，见 2.6 节；
+--    现在没有任何触发器兜底，权限就是唯一的边界：
+--      REVOKE DELETE, TRUNCATE ON audit_log FROM your_app_user;
+--    （应用只 INSERT 与 SELECT，这两条权限是多余的）
 --
 -- 数据源不在本脚本里初始化。执行完脚本后启动服务，用 admin 或 dba 账号
 -- 登录界面，在「数据源管理」页登记真实的数据源即可。

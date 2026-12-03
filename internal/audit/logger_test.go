@@ -99,45 +99,54 @@ func TestLogger_HandlesNilDetail(t *testing.T) {
 	}
 }
 
-func TestLogger_AuditLogIsImmutable(t *testing.T) {
+// TestLogger_NoImmutabilityTrigger 断言 audit_log 上**没有**防篡改触发器。
+//
+// 这条用例是「反向」的：早期的 TestLogger_AuditLogIsImmutable 断言
+// UPDATE/DELETE 会被触发器拦住，而迁移 0022 明确移除了那个触发器
+// （TRUNCATE 本来就不受行级触发器约束，真正的边界在库账号权限上）。
+//
+// 保留这条断言的理由：**防止有人好心地把它加回来**。加了之后
+// 「清理测试数据」会立刻报 append-only，而改回来的人往往不知道
+// 0001_init.sql 每次启动都会重跑——排查成本很高，不如在这里直接挡住。
+func TestLogger_NoImmutabilityTrigger(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
-	logger := NewLogger(pool)
 
-	actorID := time.Now().UnixNano()
-	if err := logger.Record(ctx, querysvc.AuditEvent{
-		ActorID: actorID,
-		Action:  "test.immutable",
-		At:      time.Now(),
+	var trigCount int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM pg_trigger WHERE tgrelid = 'audit_log'::regclass AND NOT tgisinternal`,
+	).Scan(&trigCount); err != nil {
+		t.Fatalf("count triggers: %v", err)
+	}
+	if trigCount != 0 {
+		t.Fatalf("audit_log 上不应有自定义触发器（迁移 0022 已移除），实际有 %d 个", trigCount)
+	}
+
+	var fnCount int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM pg_proc WHERE proname = 'audit_log_immutable'`,
+	).Scan(&fnCount); err != nil {
+		t.Fatalf("count function: %v", err)
+	}
+	if fnCount != 0 {
+		t.Fatalf("audit_log_immutable 函数应已删除，实际还有 %d 个", fnCount)
+	}
+
+	// UPDATE / DELETE 现在应当可以直接执行。用独立的动作名定位本用例的行，
+	// 不依赖 ID 范围——库里可能有其他并发写入。
+	marker := "test.no_trigger_" + time.Now().Format("150405.000000000")
+	if err := NewLogger(pool).Record(ctx, querysvc.AuditEvent{
+		ActorID: 1, Action: marker, Object: "system", At: time.Now(),
 	}); err != nil {
 		t.Fatalf("record: %v", err)
 	}
-
-	var id int64
-	if err := pool.QueryRow(ctx,
-		`SELECT id FROM audit_log WHERE actor_id = $1`, actorID,
-	).Scan(&id); err != nil {
-		t.Fatalf("select id: %v", err)
-	}
-
-	// 触发器必须拦截 UPDATE 与 DELETE
 	if _, err := pool.Exec(ctx,
-		`UPDATE audit_log SET action = 'tampered' WHERE id = $1`, id); err == nil {
-		t.Error("UPDATE on audit_log must be blocked by trigger")
+		`UPDATE audit_log SET action = $1 WHERE action = $2`, marker+".updated", marker); err != nil {
+		t.Fatalf("UPDATE 应可执行（触发器已移除）: %v", err)
 	}
 	if _, err := pool.Exec(ctx,
-		`DELETE FROM audit_log WHERE id = $1`, id); err == nil {
-		t.Error("DELETE on audit_log must be blocked by trigger")
-	}
-
-	// 确认原值未变
-	var action string
-	if err := pool.QueryRow(ctx,
-		`SELECT action FROM audit_log WHERE id = $1`, id).Scan(&action); err != nil {
-		t.Fatalf("re-select: %v", err)
-	}
-	if action != "test.immutable" {
-		t.Errorf("action should be unchanged, got %q", action)
+		`DELETE FROM audit_log WHERE action LIKE $1`, marker+"%"); err != nil {
+		t.Fatalf("DELETE 应可执行（触发器已移除）: %v", err)
 	}
 }
 

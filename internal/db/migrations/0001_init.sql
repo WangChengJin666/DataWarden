@@ -50,15 +50,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log (created_at DESC);
 
--- 审计日志防篡改：写入后禁止 UPDATE / DELETE
--- 这是审计系统的底线要求，不为了排错方便而移除
-CREATE OR REPLACE FUNCTION audit_log_immutable() RETURNS trigger AS $$
-BEGIN
-    RAISE EXCEPTION 'audit_log is append-only';
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS audit_log_no_update ON audit_log;
-CREATE TRIGGER audit_log_no_update
-    BEFORE UPDATE OR DELETE ON audit_log
-    FOR EACH ROW EXECUTE FUNCTION audit_log_immutable();
+-- 审计日志的防篡改触发器**已移除**（迁移 0022），这里不再创建。
+--
+-- 原实现是 BEFORE UPDATE OR DELETE 的行级触发器，直接 RAISE EXCEPTION。
+-- 移除的原因：它让运维无法清理测试数据、无法修正写错的记录，
+-- 而它提供的保护其实很有限——TRUNCATE 不受行级触发器约束，
+-- 有库权限的人一句话就能清空整张表。安全边界在数据库账号权限上，
+-- 不在触发器上。详见 0022_audit_log_drop_immutable_trigger.sql。

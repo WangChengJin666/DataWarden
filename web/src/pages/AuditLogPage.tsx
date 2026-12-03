@@ -594,7 +594,10 @@ function rowSummary(r: AuditLogEntry): string {
  * 3. 详情：字段名中文化 + 按阅读顺序重排 + 补单位 / 翻枚举
  *
  * 另有三条硬约束：
- * - **只读**。表上有防篡改触发器，页面也不给任何删除 / 清理入口。
+ * - **只读**。页面不提供任何删除 / 清理入口，后端接口也只声明了读方法。
+ *   注意这不是数据库层的保证（防篡改触发器已在迁移 0022 移除，
+ *   因为它拦不住 TRUNCATE、又让清理测试数据必须先禁用），
+ *   所以文案不要说「不可篡改」——那是过度承诺。
  * - **原文随时可查**。每行能展开看未翻译的 detail，翻译只是首屏，
  *   不能让「看到的」与「库里存的」脱节。
  * - **分页在服务端**。审计只会越来越多，前端拉全量再切页迟早拖死浏览器。
@@ -794,7 +797,7 @@ export default function AuditLogPage() {
       extra={
         <Space>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            记录只读、不可修改，仅超级管理员可查看
+            本页仅支持查看，不提供修改与删除，仅超级管理员可访问
           </Text>
           <Button icon={<ReloadOutlined />} onClick={() => void load(applied, page)}>
             刷新
