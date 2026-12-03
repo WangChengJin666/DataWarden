@@ -94,29 +94,167 @@ export function tableRefsAt(doc: string, pos: number): TableRef[] {
  * 紧跟在关键字（或 `,`）之后即可，允许已输入一部分表名。
  *
  * 不做「整库任意位置都提示表名」：那会在 WHERE 里、字段名后面到处弹表名，
- * 候选几十上百条且大多无关，反而盖掉真正想要的字段。这和「输入表名自动补
- * 全」的直觉不同，但 Navicat / DataGrip 同样是按上下文收窄的。
+ * 候选几十上百条且大多无关，反而盖掉真正想要的字段。
  *
- * 返回替换起点（当前输入片段的起点）；不在表位置上返回 null。
+ * 返回 null 表示不在表位置；否则返回替换起点与已输入的片段（供候选预筛）。
  */
-export function tablePositionAt(doc: string, pos: number): number | null {
+export function tablePositionAt(doc: string, pos: number): { from: number; partial: string } | null {
   const { from } = statementRange(doc, pos)
-  const before = maskLiterals(doc.slice(from, pos))
-  // 表名允许 库.表（PG 的 schema.table），所以片段里可以有一个点
-  const m = /(?:^|[\s,(])(?:[A-Za-z_][\w$]*\.)?([A-Za-z_][\w$]*)?$/.exec(before)
-  if (!m) return null
-  const partial = m[1] ?? ''
-  // partial 之前那截（已扣掉当前输入）必须正好以「表位置关键字」结尾
-  const head = before.slice(0, before.length - partial.length)
-  if (!/(?:^|[\s,(])(?:from|join|update|into|truncate)(?:\s+[A-Za-z_][\w$]*\.)?\s*$/i.test(head)) return null
-  return pos - partial.length
+  const rawBefore = doc.slice(from, pos)
+  // 遮罩会把未闭合的 `"App` 一起遮成空白（maskLiterals 认所有引号），
+  // 那样正在输入的表名就看不见了。所以**片段切分走原文**，只在判断关键字时
+  // 用遮罩结果排除「字符串里的 from」。
+  const before = maskLiterals(rawBefore)
+
+  // 一段标识符：闭合的 "..." / `...`、未闭合到行尾的 "..." / `...`、普通或中文名
+  const SEG = String.raw`"[^"]*"?|` + '`[^`]*`?' + String.raw`|[A-Za-z_\u4e00-\u9fa5][\w$\u4e00-\u9fa5]*`
+  // 从末尾剥掉**一段**标识符（可以是空的：刚敲完 `FROM ` 时末尾没有片段）。
+  // 不用「可选组」一次匹配整条链：那样正则会把 `public.` 整段吃进可选的
+  // 限定段里，$1 变成空、head 退回全文，判断就失效了。
+  const tail = new RegExp(String.raw`(${SEG})$`).exec(rawBefore)
+  const raw = tail ? tail[1] : ''
+  const head = rawBefore.slice(0, rawBefore.length - raw.length)
+  const headMasked = before.slice(0, before.length - raw.length)
+
+  // head 必须以表位置关键字结尾；关键字后面允许已写完的 `库.` 限定段。
+  // 两边都判：原文匹配得上、遮罩后也匹配得上，才排除 `'from '` 这类字符串内容。
+  if (!endsWithTableKeyword(head) || !endsWithTableKeyword(headMasked)) return null
+
+  const partial = raw.replace(/^["`]/, '').replace(/["`]$/, '')
+  return { from: pos - raw.length, partial }
 }
 
-/** 表名候选：detail 里给字段数，方便一眼判断是不是要找的那张表。 */
-function tableOptions(schema: SchemaMap): Completion[] {
+/** 表位置关键字：出现在它们**后面**的位置才该提示表名。 */
+const TABLE_KEYWORDS = ['from', 'join', 'update', 'into', 'truncate']
+
+/**
+ * 会「结束」表列表的子句关键字。
+ *
+ * 从表位置关键字之后到当前逗号之间出现这些词，说明逗号已经不在表列表里了
+ * （`FROM a WHERE x IN (1, ` 的逗号属于 IN 列表）。`join` 不算终结：`FROM a JOIN b, c`
+ * 是合法的 MySQL 写法，join 之后仍可以跟逗号分隔的表。
+ */
+const CLAUSE_KEYWORDS = new Set([
+  'where',
+  'on',
+  'using',
+  'group',
+  'order',
+  'having',
+  'limit',
+  'offset',
+  'set',
+  'values',
+  'value',
+  'select',
+  'union',
+  'returning',
+  'window',
+  'for',
+])
+
+/**
+ * 补全期间「正在输入的标识符」的形态，供 `validFor` 使用。
+ *
+ * 必须包含中文：parse.ts 的 IDENT 认 `\u4e00-\u9fa5`，库里也有中文表名 / 列名。
+ * 两处候选（表名、字段）必须用同一个正则，否则会出现「表名能补中文、字段不能」。
+ */
+const IDENT_VALID_FOR = /^[\w$\u4e00-\u9fa5]*$/
+
+/** 文本里的「词」（标识符的一部分），用于子句关键字检测。 */
+const IDENT_WORD_RE = /[A-Za-z_][\w$]*/g
+
+/**
+ * text 是否以「表位置关键字 [表] [库.]」结尾。
+ *
+ * 三种合法形态：
+ *   `FROM `            → 关键字后直接是空白
+ *   `FROM a, `         → FROM 列表里逗号后的下一张表（多表关联的常见写法）
+ *   `FROM public.`     → 已写完库名，下一段是表名
+ *
+ * 不用一条大正则做这件事：`(?:from|join|...)(?:\s+标识符\s*\.)?\s*$` 这种写法在
+ * `FROM public.` 上会回溯错位（`public` 被当成分隔符后的限定段、`.` 又要求
+ * 后面紧跟结尾），实测判不出来。改成「剥末尾 → 取最后一个词 → 比对」的逐步形式。
+ */
+function endsWithTableKeyword(text: string): boolean {
+  let s = text.replace(/\s+$/, '')
+  // 1) 末尾是逗号：只允许出现在 FROM / JOIN 之后的表列表里（`FROM a, `）
+  if (s.endsWith(',')) {
+    return hasOpenTableList(s.slice(0, -1))
+  }
+  // 2) 末尾是一个或多个已写好的限定段（`FROM public.` / `FROM db.public.`）。
+  // 循环剥而不是剥一次：三段名 `db.schema.` 只剥一段会剩 `FROM db.schema`，
+  // 最后一个词变成 schema，就匹配不上关键字了。
+  //
+  // 正则必须只认「一段标识符 + 点」（不含前置分隔符）：`a.b.` 里 `b` 前面是点，
+  // 要求前置分隔符的写法根本匹配不上，循环一次都不进。
+  const dot = /("[^"]*"|`[^`]*`|[^\s,.(]+)\s*\.\s*$/
+  let m = dot.exec(s)
+  while (m) {
+    s = s.slice(0, m.index).replace(/\s+$/, '')
+    m = dot.exec(s)
+  }
+  // 3) 取文本里最后一个词，比对表位置关键字
+  m = /(?:^|[\s,(])([A-Za-z_]+)\s*$/.exec(s)
+  return !!m && TABLE_KEYWORDS.includes(m[1].toLowerCase())
+}
+
+/**
+ * 逗号前那截是否处在「还没结束的表列表」里。
+ *
+ * 判法：取**最后一个**表位置关键字（from/join/update/into/truncate，含它自己的
+ * 位置），看从它之后到逗号为止这段里有没有「结束表列表」的迹象：
+ *   - 出现 `(`       → 已经进了列名列表 / 函数参数 / 子查询
+ *   - 出现子句关键字（where / on / group / set …）→ 表列表已经结束
+ *
+ * 为什么不能只看「最近的关键字是不是 from」：`FROM a WHERE b, ` 里最近的关键字
+ * 确实是 from，但 where 已经结束了表列表——那样会把 WHERE 里的逗号误判成表位置，
+ * 在 `WHERE id IN (1, ` 后面弹一堆表名。
+ *
+ * 也**不对词数设上限**：`from a, b, c,`、`from a as t1,`、`from orders o as o1,`
+ * 都是合法表列表，按词数判会在三张表 / 带 AS 别名时失效（这两个都实测踩过）。
+ */
+function hasOpenTableList(beforeComma: string): boolean {
+  // 从后往前找最后一个表位置关键字
+  const kwRe = new RegExp(String.raw`(?:^|[\s,(])(${TABLE_KEYWORDS.join('|')})\b`, 'gi')
+  let last: RegExpExecArray | null = null
+  let m: RegExpExecArray | null
+  while ((m = kwRe.exec(beforeComma)) !== null) last = m
+  if (!last) return false
+
+  const after = beforeComma.slice(last.index + last[0].length)
+  // 出现了左括号就说明已经进了列表 / 子查询：`INSERT INTO t (a, ` 的逗号是列名分隔，
+  // `FROM (SELECT ...)` 的子查询也是。表列表里不会出现 `(`。
+  if (after.includes('(')) return false
+  // 按逗号切成若干「表引用段」。每段是「表名 [别名] [AS 别名]」这类写法，
+  // 词数不可靠（`orders o as o1` 有 4 个词却完全合法），所以**不对词数设硬上限**：
+  // 真正的判据是下面两条——段内出现 `(`（进了列表 / 子查询）、或出现子句关键字
+  // （where / on / group / set …，说明表列表已经结束）。
+  //
+  // 曾经的写法是「总词数 ≤ 2」，它把三张表以上的 `from a, b, c, ` 全判成非表位置；
+  // 改成「每段 ≤ 2 词」后又漏了带 AS 别名的 `from a as t1, `。结论：词数不是判据。
+  for (const seg of after.split(',')) {
+    if (seg.includes('(')) return false
+    const words = seg.match(IDENT_WORD_RE) ?? []
+    if (words.some((w) => CLAUSE_KEYWORDS.has(w.toLowerCase()))) return false
+  }
+  return true
+}
+
+/**
+ * 表名候选：detail 里给字段数，方便一眼判断是不是要找的那张表。
+ *
+ * `prefix` 是用户已输入的片段。**必须先按前缀筛再截断**：
+ * CodeMirror 的 `validFor` 只在候选生成之后做过滤，如果先 slice 到 500 张、
+ * 让它去筛，排在 500 之后（大写开头的表、按建表顺序靠后的业务表）的表
+ * 就永远搜不到了——用户看着「明明有这张表，就是不提示」。
+ */
+function tableOptions(schema: SchemaMap, prefix = ''): Completion[] {
+  const q = prefix.toLowerCase()
   const names = Object.keys(schema)
     // 只列裸表名：`库.表` 那份键是给「限定前缀」用的，重复出现只会让候选翻倍
     .filter((k) => !k.includes('.'))
+    .filter((k) => q === '' || k.toLowerCase().startsWith(q))
     .slice(0, MAX_TABLE_OPTIONS)
   return names.map((name) => ({
     label: name,
@@ -165,10 +303,12 @@ export function makeSchemaCompletion(getSchema: () => SchemaMap): CompletionSour
 
     // 表位置优先：`FROM app_us|` 里 `app_us` 也可能被当成限定前缀的一部分，
     // 先判表位置才能给出表名而不是空。
-    const tableFrom = tablePositionAt(doc, context.pos)
-    if (tableFrom !== null) {
-      const options = tableOptions(schema)
-      if (options.length > 0) return { from: tableFrom, options, validFor: /^[\w$]*$/ }
+    const tableAt = tablePositionAt(doc, context.pos)
+    if (tableAt !== null) {
+      const options = tableOptions(schema, tableAt.partial)
+      if (options.length > 0) {
+        return { from: tableAt.from, options, validFor: IDENT_VALID_FOR }
+      }
       return null
     }
 
@@ -180,7 +320,9 @@ export function makeSchemaCompletion(getSchema: () => SchemaMap): CompletionSour
 
     const options = columnOptions(schema, ref)
     if (options.length === 0) return null
-    return { from, options, validFor: /^[\w$]*$/ }
+    // 标识符允许中文（parse.ts 的 IDENT 也是这么定义的），validFor 必须一致：
+    // 只写 [\w$] 时中文列名打到一半候选就消失了
+    return { from, options, validFor: IDENT_VALID_FOR }
   }
 }
 

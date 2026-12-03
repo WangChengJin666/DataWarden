@@ -25,6 +25,14 @@ import { renderCommands, tooManyCommands, type RedisChange } from './redisComman
 
 const { Text } = Typography
 
+/**
+ * 表结构请求的防抖时长。
+ *
+ * 目标库是 AutoComplete 受控字段，逐字符变化；300ms 是「用户停顿后再拉」与
+ * 「选完库立刻能用提示」之间的平衡，与查询页库名输入的手感一致。
+ */
+const SCHEMA_DEBOUNCE_MS = 300
+
 /** 表结构提示的文案：把加载状态翻译成「能不能提示、为什么不能」。 */
 function schemaHint(state: 'idle' | 'ready' | 'empty' | 'denied') {
   switch (state) {
@@ -254,29 +262,60 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
 
   // 数据源或目标库变化就重拉表结构：留着上一个库的 schema 会让编辑器
   // 提示一堆根本不在当前库里的表，比没有提示更误导。
+  //
+  // 两个细节：
+  //   1) 必须防抖。目标库是 AutoComplete **受控**字段，用户每敲一个字符
+  //      form 的 database 就变一次，effect 跟着跑一次——不防抖时输入 `shop_db`
+  //      会打出 7 个 `/schema` 请求（`s`、`sh`、`sho`… 全是不存在的库，
+  //      还会把 schemaState 刷成「没有表信息」）。序号只能保证「最后到的那份
+  //      生效」，挡不住请求风暴。
+  //   2) 只在库**真的变了**时才清空 schemaMap。同库输入期间保留旧结构，
+  //      否则每敲一个字符都 setSchemaMap({})（新对象）→ 多一次渲染，
+  //      补全面板还会闪一下。
+  const schemaOwner = useRef<string>('')
   useEffect(() => {
-    if (!isSQL || !datasourceId || !database?.trim()) {
+    const db = database?.trim() ?? ''
+    if (!isSQL || !datasourceId || !db) {
       // 序号自增让在途请求的结果被丢弃（否则切回来时会被旧响应覆盖）
       schemaReqSeq.current += 1
-      setSchemaMap({})
+      if (schemaOwner.current !== '') {
+        schemaOwner.current = ''
+        setSchemaMap({})
+      }
       setSchemaState('idle')
       return
     }
-    void loadSchema(datasourceId, database.trim())
+    const owner = `${datasourceId}:${db}`
+    // 库变了：旧库的表名会给出错误提示，先清掉
+    if (schemaOwner.current !== owner) {
+      schemaOwner.current = owner
+      setSchemaMap({})
+    }
+    const id = window.setTimeout(() => void loadSchema(datasourceId, db), SCHEMA_DEBOUNCE_MS)
+    return () => window.clearTimeout(id)
     // loadSchema 是每次渲染重建的普通函数，依赖里只放真正决定请求的参数
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSQL, datasourceId, database])
 
   // 方言变化（改选 MySQL / PostgreSQL 数据源）时热替换语言支持。
   // 放在这里而不是扩展数组里：扩展只构造一次，直接写进数组就永远停在首帧的方言上。
+  //
+  // 必须防「视图已销毁」：Redis 模式下有两个 <CodeMirror>（Tabs 里的命令框与
+  // 非 Redis 那处），切数据源时旧编辑器会卸载，而 editorView.current 还攥着它。
+  // EditorView.destroyed 是私有字段（TS 不可访问），只能靠 try/catch 兜住——
+  // 这里出错没有任何用户可见的必要，吞掉即可。
   useEffect(() => {
     const view = editorView.current
     if (!view) return
-    view.dispatch({
-      effects: langCompartment.current.reconfigure(
-        sql({ dialect: dialectRef.current, upperCaseKeywords: true }),
-      ),
-    })
+    try {
+      view.dispatch({
+        effects: langCompartment.current.reconfigure(
+          sql({ dialect: dialectRef.current, upperCaseKeywords: true }),
+        ),
+      })
+    } catch {
+      // 视图已销毁：新编辑器挂载后由 onCreateEditor 覆盖 editorView.current
+    }
   }, [dsType])
 
   const editorExtensions = useMemo(

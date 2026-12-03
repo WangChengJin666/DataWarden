@@ -286,8 +286,15 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		return
 	}
 	db := strings.TrimSpace(c.Query("db"))
+	// 通配字符不是合法的库名：`?db=*` 会让 allowed(uid, dsID, "*", "*") 命中整源授权，
+	// 进而拿 "*" 去 information_schema 里查表结构（查不到任何东西，但语义上
+	// 「库名是通配」是不该被接受的外部输入）。
 	if db == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter is required"})
+		return
+	}
+	if strings.ContainsAny(db, "*%") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter must be a concrete database name"})
 		return
 	}
 
@@ -394,19 +401,39 @@ func (h *MetadataHandler) grantedTables(ctx context.Context, uid, dsID int64, db
 
 // listGrantedSchema 只为授权清单里的表取字段，不调用 ListSchema（那会连库列出全库表）。
 //
-// 单表查询失败时跳过而不是整包失败：授权记录是历史快照，表被改名 / 删除 /
-// 换了权限都是常态，一条过期授权不该让整个补全打挂。
+// 「表查不到」跳过，「一张都查不到」报错。两者必须分开：
+//
+//   - 单张表拿不到（被改名 / 删除、权限被回收）是历史授权快照的常态，
+//     不该让整包补全失败；
+//   - **全部**失败则几乎一定是故障（连不上、账号被回收、ctx 超时），
+//     这时返回空清单会让用户看到「这个库没有表信息」，把故障伪装成
+//     「没有数据」——与 databasesFor 里反复强调的口径相反。
 //
 // 调用方已把 ctx 设了 catalogTimeout，这里不再设超时；表名可能来自手工改库的
 // 脏数据，逐个查也不会拼进 SQL——全部走占位符参数。
 func listGrantedSchema(ctx context.Context, sr adapter.SchemaReader, db string, tables []string) ([]adapter.TableColumns, error) {
 	out := make([]adapter.TableColumns, 0, len(tables))
+	var firstErr error
 	for _, name := range tables {
 		cols, err := sr.ListTableSchema(ctx, db, name)
-		if err != nil || len(cols) == 0 {
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if len(cols) == 0 {
 			continue
 		}
 		out = append(out, adapter.TableColumns{Table: name, Columns: cols})
+	}
+	// 有表取到了字段就不算故障：个别表缺失是正常的
+	if len(out) > 0 {
+		return out, nil
+	}
+	// 一张都没取到，且至少有一次是错误（而不是「表都不存在」）→ 当作故障上报
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }

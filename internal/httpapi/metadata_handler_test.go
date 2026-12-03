@@ -665,6 +665,94 @@ func TestMetadata_Schema_MissingScopeListerIs502(t *testing.T) {
 	}
 }
 
+// db 参数只接受具体库名：`?db=*` 会经 keyMatch 命中整源授权，
+// 从而把通配符当库名送进 information_schema。必须 400。
+func TestMetadata_Schema_WildcardDBIs400(t *testing.T) {
+	h := &MetadataHandler{
+		Store:    &grantStorer{memDatasources: seedDS(), scopes: []string{"*"}},
+		Factory:  func(id int64) (adapter.Adapter, error) { return &schemaAdapter{okAdapter: &okAdapter{}}, nil },
+		Enforcer: allowAll{},
+	}
+	r := newMetadataRouter(t, h)
+
+	for _, db := range []string{"*", "%", "sh*op"} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db="+db, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("db=%q: status = %d, want 400, body=%s", db, w.Code, w.Body.String())
+		}
+	}
+}
+
+// 部分表授权下，如果**每一张表**都查不到（连不上 / 账号被回收），
+// 必须报 502 而不是 200 + 空清单：空清单会被前端显示成「这个库没有表信息」，
+// 把故障伪装成「没有数据」。
+func TestMetadata_Schema_PartialAllFailIs502(t *testing.T) {
+	store := &grantStorer{
+		memDatasources: seedDS(),
+		scopes:         []string{"shop:orders", "shop:users"},
+	}
+	h := &MetadataHandler{
+		Store: store,
+		Factory: func(id int64) (adapter.Adapter, error) {
+			return &failingTableSchemaAdapter{schemaAdapter: &schemaAdapter{okAdapter: &okAdapter{}}}, nil
+		},
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:orders"},
+	}
+	r := newMetadataRouter(t, h)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502（全表读取失败是故障，不能当成空库）, body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "connection reset") {
+		t.Errorf("响应应带上原始错误，body=%s", w.Body.String())
+	}
+}
+
+// 部分表授权下，个别表取不到（被删 / 改名）但其余正常：正常返回，不算故障。
+func TestMetadata_Schema_PartialSomeMissingIs200(t *testing.T) {
+	store := &grantStorer{
+		memDatasources: seedDS(),
+		scopes:         []string{"shop:orders", "shop:gone_table"},
+	}
+	ad := &schemaAdapter{
+		okAdapter: &okAdapter{},
+		tables:    []adapter.TableColumns{{Table: "orders", Columns: []string{"id"}}},
+	}
+	h := &MetadataHandler{
+		Store:    store,
+		Factory:  func(id int64) (adapter.Adapter, error) { return ad, nil },
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:orders"},
+	}
+	r := newMetadataRouter(t, h)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "orders") {
+		t.Errorf("应返回能取到的那张表，body=%s", body)
+	}
+	if strings.Contains(body, "gone_table") {
+		t.Errorf("取不到的表不该出现在结果里，body=%s", body)
+	}
+}
+
+// failingTableSchemaAdapter 让每张表的字段查询都失败，用于验证「全失败 = 故障」。
+type failingTableSchemaAdapter struct {
+	*schemaAdapter
+}
+
+func (f *failingTableSchemaAdapter) ListTableSchema(ctx context.Context, db, table string) ([]string, error) {
+	return nil, errors.New("connection reset")
+}
+
 // 数据源不存在时 404，不应穿透成 500。
 func TestMetadata_UnknownDatasourceIs404(t *testing.T) {
 	h := &MetadataHandler{
