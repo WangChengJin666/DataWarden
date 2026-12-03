@@ -19,6 +19,9 @@ import (
 type AuditLogStore interface {
 	List(ctx context.Context, f store.AuditFilter) ([]model.AuditLog, int, error)
 	Actions(ctx context.Context) ([]string, error)
+	// DatasourceNames 返回 id → 名称，用于把 object 里的 datasource:14
+	// 翻译成人能看懂的名字（见 auditLogResp 的 DatasourceNames）。
+	DatasourceNames(ctx context.Context) (map[int64]string, error)
 }
 
 // AuditLogHandler 暴露审计日志的查询接口。
@@ -43,6 +46,16 @@ type auditLogResp struct {
 	// 若服务端把 limit 从 1000 压到 200 而不告知，页码就全错位了。
 	Limit  int `json:"limit"`
 	Offset int `json:"offset"`
+	// DatasourceNames 是 id → 数据源名称的对照表，**随每一页一起下发**。
+	//
+	// 为什么放在响应里而不是加一个新的 /datasources/names 接口：
+	// 前端要渲染的只是「这一页出现过的几个 id」，多打一个请求既慢又多了
+	// 一处要同步的失败处理；而数据源数量在生产上是两位数，
+	// 每页带一份对照表的代价可以忽略。
+	//
+	// object 本身保持原样（datasource:14 这种程序标识不能改，它是审计事实）。
+	// 翻译放在展示层，这样「记录长什么样」与「怎么显示」两件事不会互相污染。
+	DatasourceNames map[int64]string `json:"datasource_names"`
 }
 
 // List 分页查询审计日志。
@@ -109,11 +122,20 @@ func (h *AuditLogHandler) List(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取审计日志失败"})
 		return
 	}
+	// 名称对照表取失败**不影响列表**：这一列的用途是「更好读」，
+	// 而不是判定依据。前端拿不到就退回显示原始 object。
+	names, err := h.Store.DatasourceNames(c.Request.Context())
+	if err != nil {
+		names = map[int64]string{}
+	}
 	// 回显实际生效的分页参数（空值被 store 归一成默认值）。
 	if f.Limit <= 0 {
 		f.Limit = auditDefaultLimit
 	}
-	c.JSON(http.StatusOK, auditLogResp{Items: items, Total: total, Limit: f.Limit, Offset: f.Offset})
+	c.JSON(http.StatusOK, auditLogResp{
+		Items: items, Total: total, Limit: f.Limit, Offset: f.Offset,
+		DatasourceNames: names,
+	})
 }
 
 // auditDefaultLimit 与 store 的默认页大小一致。这里只用于「回显」，

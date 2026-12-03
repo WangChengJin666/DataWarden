@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -22,8 +23,11 @@ type fakeAuditStore struct {
 	items   []model.AuditLog
 	total   int
 	actions []string
-	called  int
-	got     store.AuditFilter
+	// names 是名称对照表；namesErr 用于验证「取名字失败不影响列表」。
+	names    map[int64]string
+	namesErr error
+	called   int
+	got      store.AuditFilter
 }
 
 func (f *fakeAuditStore) List(_ context.Context, flt store.AuditFilter) ([]model.AuditLog, int, error) {
@@ -34,6 +38,13 @@ func (f *fakeAuditStore) List(_ context.Context, flt store.AuditFilter) ([]model
 
 func (f *fakeAuditStore) Actions(_ context.Context) ([]string, error) {
 	return f.actions, nil
+}
+
+func (f *fakeAuditStore) DatasourceNames(_ context.Context) (map[int64]string, error) {
+	if f.namesErr != nil {
+		return nil, f.namesErr
+	}
+	return f.names, nil
 }
 
 // auditAdminCtx 构造一个带指定角色的 gin 上下文。
@@ -78,6 +89,7 @@ func TestAuditLogList_SuperAdminOK(t *testing.T) {
 	fs := &fakeAuditStore{
 		items: []model.AuditLog{{ID: 2, ActorName: "alice", Action: "change.execute", Object: "datasource:3", CreatedAt: now}},
 		total: 41,
+		names: map[int64]string{3: "订单库"},
 	}
 	h := &AuditLogHandler{Store: fs}
 	c, rec := auditAdminCtx(model.RoleSuperAdmin)
@@ -107,7 +119,41 @@ func TestAuditLogList_SuperAdminOK(t *testing.T) {
 	if resp.Limit != 50 || resp.Offset != 100 {
 		t.Fatalf("limit/offset not echoed: %+v", resp)
 	}
+	// 名称对照表要跟列表一起下发：前端靠它把 datasource:3 显示成「订单库」。
+	if resp.DatasourceNames[3] != "订单库" {
+		t.Fatalf("datasource names missing: %+v", resp.DatasourceNames)
+	}
 }
+
+// TestAuditLogList_NamesFailureKeepsList 守住「翻译失败不能拖垮列表」。
+//
+// 名称只是让人更好读，不是判定依据。查名称的那条 SQL 一旦出错
+// （比如将来 datasource 表改名），列表必须照常返回原始 object，
+// 而不是整个接口 500——那会让审计页在最需要它的时候打不开。
+func TestAuditLogList_NamesFailureKeepsList(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fs := &fakeAuditStore{
+		items:    []model.AuditLog{{ID: 1, Object: "datasource:9"}},
+		total:    1,
+		namesErr: errNamesBoom,
+	}
+	h := &AuditLogHandler{Store: fs}
+	c, rec := auditAdminCtx(model.RoleSuperAdmin)
+	h.List(c)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200 even when names fail, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp auditLogResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Items) != 1 || resp.DatasourceNames == nil {
+		t.Fatalf("list lost when names fail: %+v", resp)
+	}
+}
+
+var errNamesBoom = errors.New("names query failed")
 
 // TestAuditLogList_BadTime 覆盖时间参数：区间反了要明确拒绝。
 //

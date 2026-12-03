@@ -491,6 +491,13 @@ export interface AuditLogPage {
   /** 服务端实际生效的页大小：可能被上限裁剪，以它为准算页码 */
   limit: number
   offset: number
+  /**
+   * 数据源 id → 名称，随每页一起下发。
+   *
+   * 用来把 object 里的 `datasource:14` 显示成「数据源 #14（订单库）」。
+   * 查不到的 id 表示数据源已被删除——那是要看见的历史，不该藏起来。
+   */
+  datasource_names: Record<number, string>
 }
 
 /** 审计日志的查询条件，空字段表示不限。 */

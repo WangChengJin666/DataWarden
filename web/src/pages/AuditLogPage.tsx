@@ -26,119 +26,519 @@ const { RangePicker } = DatePicker
 const PAGE_SIZE = 50
 
 /**
- * 审计动作 → 中文说明 + 标签色。
+ * 审计动作 → 中文说明 + 标签色 + 一句话摘要模板。
  *
- * 只翻译「页面主要看得到的那批」。查不到的 action 原样显示并按前缀
- * 归一个中性色，而不是写成「未知动作」：真实存在的动作名比一句
- * 猜出来的中文更有用（能拿去对照代码），而「未知」会让人以为是数据坏了。
+ * `summary` 是这一页可读性的核心：直接把 detail 的 JSON 摊给用户看，
+ * 得到的是 `{"ticket_id":12,"database":"shop","statements":2}` 这种
+ * 只有写代码的人看得懂的东西。摘要把关键字段挑出来拼成
+ * 「工单号 12 · 目标库 shop · 语句条数 2」，一眼能扫过去。
  *
- * 这张表是**展示**用的，不是枚举白名单：后端新增动作时这里不登记
- * 也能正常显示，只是少了中文说明。不要为了「显示好看」把它做成
- * 白名单过滤，那会让新动作的记录在页面上凭空消失。
+ * 模板里的 {字段名} 引用 detail 的原始 key，取不到就整段略过，
+ * 所以同一模板对不同动作的残缺 detail 也不会显出「undefined」。
  */
-const actionMeta: Record<string, { label: string; color: string }> = {
-  'query.execute': { label: '执行查询', color: 'blue' },
-  'query.export': { label: '导出查询结果', color: 'geekblue' },
-  'query.denied': { label: '查询被拒', color: 'red' },
-  'query.failed': { label: '查询失败', color: 'volcano' },
-  'export.sql': { label: '导出 SQL 结果', color: 'geekblue' },
-  'export.mongo': { label: '导出 Mongo 结果', color: 'geekblue' },
-  'export.redis': { label: '导出 Redis 结果', color: 'geekblue' },
-  'mongo.execute': { label: '执行 Mongo 查询', color: 'blue' },
-  'mongo.denied': { label: 'Mongo 查询被拒', color: 'red' },
-  'mongo.failed': { label: 'Mongo 查询失败', color: 'volcano' },
-  'redis.execute': { label: '执行 Redis 查询', color: 'blue' },
-  'redis.denied': { label: 'Redis 查询被拒', color: 'red' },
-  'redis.failed': { label: 'Redis 查询失败', color: 'volcano' },
-  'redis.change_preview': { label: '读取工单界面值', color: 'cyan' },
-  'redis.change_preview_denied': { label: '读取工单界面值被拒', color: 'red' },
-  'grant.submit': { label: '提交授权申请', color: 'gold' },
-  'grant.approve': { label: '审批通过授权', color: 'green' },
-  'grant.reject': { label: '驳回授权申请', color: 'orange' },
-  'grant.cancel': { label: '撤回授权申请', color: 'default' },
-  'grant.revoke': { label: '收回授权', color: 'red' },
-  'grant.set_export': { label: '调整导出权限', color: 'orange' },
-  'change.submit': { label: '提交变更工单', color: 'gold' },
-  'change.approve': { label: '审批通过工单', color: 'green' },
-  'change.approve_deferred': { label: '审批通过（执行中）', color: 'green' },
-  'change.reject': { label: '驳回工单', color: 'orange' },
-  'change.cancel': { label: '取消工单', color: 'default' },
-  'change.execute': { label: '执行变更', color: 'purple' },
-  'change.executed': { label: '变更完成', color: 'green' },
-  'change.failed': { label: '变更失败', color: 'red' },
-  'change.partial_failed': { label: '变更部分失败', color: 'volcano' },
-  'change.rollback': { label: '回滚变更', color: 'magenta' },
-  'change.rolled_back': { label: '回滚完成', color: 'green' },
-  'change.rollback_failed': { label: '回滚失败', color: 'red' },
-  'change.recover': { label: '补执行子单', color: 'orange' },
-  'change.skip_rollback': { label: '确认无需回滚', color: 'cyan' },
-  'datasource.create': { label: '新增数据源', color: 'geekblue' },
-  'datasource.update': { label: '修改数据源', color: 'gold' },
-  'datasource.delete': { label: '删除数据源', color: 'red' },
-  'datasource.test': { label: '测试数据源连接', color: 'cyan' },
-  'datasource.databases': { label: '拉取库列表', color: 'default' },
-  'user.create': { label: '新增用户', color: 'geekblue' },
-  'user.update': { label: '修改用户', color: 'gold' },
-  'user.delete': { label: '删除用户', color: 'red' },
-  'user.status': { label: '启用/停用用户', color: 'orange' },
-  'user.reset_password': { label: '重置用户密码', color: 'volcano' },
-  'user.change_password': { label: '修改自己的密码', color: 'default' },
-  'group.create': { label: '新增用户组', color: 'geekblue' },
-  'group.update': { label: '修改用户组', color: 'gold' },
-  'group.delete': { label: '删除用户组', color: 'red' },
-  'notify.config': { label: '修改通知配置', color: 'purple' },
-  'notify.test': { label: '发送测试通知', color: 'default' },
-  'notify.send': { label: '发送通知', color: 'default' },
+type ActionMeta = {
+  label: string
+  color: string
+  summary?: string
 }
 
-function actionTag(action: string) {
-  const m = actionMeta[action]
-  return <Tag color={m?.color ?? 'default'}>{m?.label ?? action}</Tag>
+const actionMeta: Record<string, ActionMeta> = {
+  // ---- 查询 ----
+  'query.execute': { label: '执行查询', color: 'blue', summary: '库 {database} · 返回 {row_count} 行 · 耗时 {elapsed_ms}' },
+  'query.failed': { label: '查询失败', color: 'volcano', summary: '库 {database}' },
+  'query.denied': { label: '查询被拒', color: 'red', summary: '库 {database} · 无权限' },
+  'mongo.execute': { label: '执行 Mongo 查询', color: 'blue', summary: '{op} {collection} · 返回 {row_count} 条 · 耗时 {elapsed_ms}' },
+  'mongo.failed': { label: 'Mongo 查询失败', color: 'volcano', summary: '{op} {collection}' },
+  'mongo.denied': { label: 'Mongo 查询被拒', color: 'red', summary: '{collection} · 无权限' },
+  'redis.execute': { label: '执行 Redis 查询', color: 'blue', summary: 'db {db} · {key} · 返回 {row_count}' },
+  'redis.failed': { label: 'Redis 查询失败', color: 'volcano', summary: 'db {db} · {key}' },
+  'redis.denied': { label: 'Redis 查询被拒', color: 'red', summary: 'db {db} · {key} · 无权限' },
+  'redis.change_preview': { label: '读取工单界面值', color: 'cyan', summary: 'db {db} · {key}' },
+  'redis.change_preview_denied': { label: '读取工单界面值被拒', color: 'red', summary: 'db {db} · {key}' },
+  'redis.change_preview_failed': { label: '读取工单界面值失败', color: 'volcano', summary: 'db {db} · {key}' },
+
+  // ---- 导出（数据外带，单独一档颜色） ----
+  'export.sql': { label: '导出查询结果', color: 'geekblue', summary: '库 {database} · 导出 {row_count} 行 · {bytes}' },
+  'export.mongo': { label: '导出 Mongo 结果', color: 'geekblue', summary: '{collection} · 导出 {row_count} 条 · {bytes}' },
+  'export.redis': { label: '导出 Redis 结果', color: 'geekblue', summary: 'db {db} · {keys} · {bytes}' },
+
+  // ---- 授权 ----
+  // 注意：提交申请本身没有单独的审计 action，它的留痕是那条通知
+  // （notify.send + event=grant.submit）。这个条目用于前端把通知记录
+  // 也翻译成「提交授权申请」，所以模板只引用确实存在于 detail 里的字段。
+  'grant.submit': { label: '提交授权申请', color: 'gold', summary: '{request_id} · {datasource_id}' },
+  'grant.approve': { label: '审批通过授权', color: 'green', summary: '{request_id} · 批给 {target_user} · {days} · {can_export}' },
+  'grant.reject': { label: '驳回授权申请', color: 'orange', summary: '申请单 {request_id}' },
+  'grant.cancel': { label: '撤回授权申请', color: 'default', summary: '申请单 {request_id}' },
+  'grant.revoke': { label: '收回授权', color: 'red', summary: '{grant_id} · 对象 {target_user} · {scope}' },
+  'grant.set_export': { label: '调整导出权限', color: 'orange', summary: '授权 {grant_id} · {target_user} · {can_export}' },
+
+  // ---- 数据变更工单 ----
+  'change.submit': { label: '提交变更工单', color: 'gold', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
+  'change.approve': { label: '审批通过工单', color: 'green', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
+  'change.approve_deferred': { label: '审批通过（待执行）', color: 'green', summary: '工单 {ticket_id}' },
+  'change.reject': { label: '驳回工单', color: 'orange', summary: '工单 {ticket_id}' },
+  'change.cancel': { label: '取消工单', color: 'default', summary: '工单 {ticket_id}' },
+  'change.execute': { label: '执行变更', color: 'purple', summary: '{ticket_id} · 库 {database} · {seq} · 影响 {affected_rows} · 耗时 {elapsed_ms}' },
+  'change.executed': { label: '变更执行完成', color: 'green', summary: '{ticket_id} · {seq} · 影响 {affected_rows}' },
+  'change.failed': { label: '变更执行失败', color: 'red', summary: '{ticket_id} · 库 {database} · {seq}' },
+  'change.partial_failed': { label: '变更部分失败', color: 'volcano', summary: '工单 {ticket_id}' },
+  'change.rollback': { label: '回滚变更', color: 'magenta', summary: '{ticket_id} · 库 {database} · {seq} · 影响 {affected_rows}' },
+  'change.rolled_back': { label: '回滚完成', color: 'green', summary: '{ticket_id} · {seq} · 影响 {affected_rows}' },
+  'change.rollback_failed': { label: '回滚失败', color: 'red', summary: '{ticket_id} · {seq}' },
+  'change.recover': { label: '重试该条语句', color: 'orange', summary: '{ticket_id} · {seq}' },
+  'change.skip_rollback': { label: '确认无需回滚', color: 'cyan', summary: '{ticket_id} · {seq}' },
+
+  // ---- 数据源 ----
+  'datasource.create': { label: '新增数据源', color: 'geekblue', summary: '「{name}」· {type} · {host}' },
+  'datasource.update': { label: '修改数据源', color: 'gold', summary: '「{name}」· {password_reset}' },
+  'datasource.delete': { label: '删除数据源', color: 'red' },
+  'datasource.test': { label: '测试数据源连接', color: 'cyan', summary: '{host} · {ok}' },
+  'datasource.databases': { label: '拉取库列表', color: 'default', summary: '共 {count}' },
+
+  // ---- 账号与用户组 ----
+  'user.create': { label: '新增用户', color: 'geekblue', summary: '{username} · {role}' },
+  'user.update': { label: '修改用户', color: 'gold', summary: '{username}' },
+  'user.delete': { label: '删除用户', color: 'red', summary: '{username}' },
+  'user.status': { label: '启用/停用用户', color: 'orange', summary: '{username} · {status}' },
+  'user.reset_password': { label: '重置用户密码', color: 'volcano', summary: '{username}' },
+  'user.change_password': { label: '修改自己的密码', color: 'default' },
+  'group.create': { label: '新增用户组', color: 'geekblue', summary: '{name}' },
+  'group.update': { label: '修改用户组', color: 'gold', summary: '{name}' },
+  'group.delete': { label: '删除用户组', color: 'red', summary: '{name}' },
+
+  // ---- 通知 ----
+  'notify.config': { label: '修改通知配置', color: 'purple', summary: '{enabled}{has_webhook}' },
+  'notify.test': { label: '发送测试通知', color: 'default', summary: '{ok}' },
+  // 通知记录：把 event 翻成人话（grant.submit → 提交授权申请），
+  // 然后附上这次通知有没有发出去。
+  'notify.send': { label: '发送通知', color: 'default', summary: '{event} · {ok}' },
 }
 
 /**
- * 把 detail 渲染成可读文本。
+ * detail 字段名 → 中文标签。
  *
- * 用两列省略的 `<pre>` 而不是 JSON 树控件：审计排查时人通常是
- * 「扫一眼这里有没有我要的那个 key」，展开树要点很多下才能看全。
- * 保留换行与等宽字体，长值靠 tooltip 看全文。
+ * 覆盖不到的新字段回落到「原字段名」，**不过滤、不丢弃**：
+ * 审计的约定是「写进去什么就能看到什么」，页面自作主张藏字段，
+ * 排查时就再也找不到那条线索了。
  */
-function detailText(detail: unknown): string {
-  if (detail == null) return ''
-  try {
-    return JSON.stringify(detail, null, 2)
-  } catch {
-    return String(detail)
+const detailLabels: Record<string, string> = {
+  ticket_id: '工单号',
+  request_id: '申请单号',
+  grant_id: '授权编号',
+  item_id: '子单编号',
+  seq: '第几条语句',
+  database: '目标库',
+  collection: '集合',
+  tables: '涉及表',
+  op: '操作',
+  args: '参数',
+  sql: 'SQL 语句',
+  sql_list: '语句清单',
+  statements: '语句条数',
+  description: '变更说明',
+  comment: '审批意见',
+  scope: '授权范围',
+  days: '有效天数',
+  can_export: '导出权限',
+  target_user: '被操作的用户',
+  user_id: '目标用户 ID',
+  username: '用户名',
+  role: '角色',
+  status: '状态',
+  name: '名称',
+  type: '类型',
+  host: '主机地址',
+  password_reset: '密码变更',
+  apply_enabled: '允许申请',
+  max_apply_days: '最长申请天数',
+  enabled: '是否启用',
+  base_url: '平台地址',
+  has_webhook: '机器人配置',
+  has_secret: '加签密钥',
+  webhook_changed: '机器人地址有变更',
+  secret_changed: '加签密钥有变更',
+  before_enabled: '变更前是否启用',
+  active: '当前会发送',
+  cleared: '凭据已清空',
+  event: '事件',
+  ok: '是否成功',
+  error: '错误信息',
+  result: '结果',
+  elapsed_ms: '耗时（毫秒）',
+  row_count: '返回行数',
+  affected_rows: '影响行数',
+  truncated: '结果被截断',
+  row_limit: '行数上限',
+  query: '查询内容',
+  bytes: '文件大小',
+  key: '键名',
+  keys: '键数量',
+  pattern: '匹配模式',
+  db: 'Redis db 号',
+  count: '数量',
+  index_want: '期望索引名',
+  index_used: '实际索引名',
+  outcome_unknown: '执行结果未定',
+  persist_failed: '状态未写入',
+  persist_error: '写入失败原因',
+}
+
+/** 常见枚举值的中文化。只是「更好读」，不改语义。 */
+const valueLabels: Record<string, string> = {
+  developer: '开发者',
+  dba: 'DBA',
+  superadmin: '超级管理员',
+  active: '启用',
+  disabled: '停用',
+  deleted: '已删除',
+  mysql: 'MySQL',
+  postgresql: 'PostgreSQL',
+  mongodb: 'MongoDB',
+  redis: 'Redis',
+  pending: '待审批',
+  approved: '已通过',
+  rejected: '已驳回',
+  canceled: '已撤销',
+  executing: '执行中',
+  rolled_back: '已回滚',
+  true: '是',
+  false: '否',
+}
+
+/**
+ * 摘要里「裸值」的默认前缀。
+ *
+ * 模板里只写 `{target_user}` 会渲染成一个光秃秃的「5」，读者不知道 5 是什么。
+ * 整段只有一个占位符时，按这张表补上语义；写成「库 {database}」这种
+ * 已经带字的段则不重复加（文字已经说明了是什么）。
+ */
+const badgePrefix: Record<string, string> = {
+  target_user: '用户 #',
+  datasource_id: '数据源 #',
+}
+
+const summaryPrefix: Record<string, string> = {
+  ticket_id: '工单 #',
+  request_id: '申请单 #',
+  grant_id: '授权 #',
+  target_user: '用户 #',
+  user_id: '用户 #',
+  datasource_id: '数据源 #',
+  days: '有效期 ',
+  name: '',
+  // 下面这些字段的值在 friendlyValue 里已经自带语义（「第 1 条」
+  // 「允许导出」「发送成功」「同时重置了登录密码」），显式配成空串表示
+  // 「不要再套字段名」，否则会读成「第几条语句 第 1 条」。
+  seq: '',
+  can_export: '',
+  ok: '',
+  password_reset: '',
+}
+
+/**
+ * 给数值带上单位。detail 里只有数字，没有单位——单位只存在于写代码的人脑子里。
+ *
+ * 注意 row_count 在 SQL/Mongo 下是「行」，在 Redis 下是「个 key」——
+ * 同一个字段名在不同数据源上语义不同。所以它**不在这里定单位**，
+ * 由调用方按 action 传入（见 renderSummary 的 extraUnits 参数）。
+ */
+const unitOf: Record<string, string> = {
+  affected_rows: ' 行',
+  elapsed_ms: ' ms',
+  statements: ' 条',
+  days: ' 天',
+  count: ' 个',
+  // keys 的模板里已写「键数量」，单位只补「个」
+  keys: ' 个',
+  row_limit: ' 行',
+}
+
+/**
+ * 把来源 IP 翻译成人话。
+ *
+ * `::1` 是 IPv6 的本机回环地址，等价于 127.0.0.1——直连服务器本机时
+ * 浏览器 / 反向代理就可能给这一串，管理员看到只会以为出了问题。
+ * IPv4 映射成 IPv6 的写法（::ffff:192.168.1.5）也还原成 IPv4，
+ * 否则同一个客户端在不同请求里看起来像两台机器。
+ *
+ * 返回 local 标志：本机操作往往意味着「运维或脚本」，与普通来源不同，
+ * 值得单独标一个标签。
+ */
+function prettyIP(ip: string): { text: string; local: boolean } {
+  const v = (ip || '').trim()
+  if (!v) return { text: '', local: false }
+  const lower = v.toLowerCase()
+  if (lower === '::1' || lower === 'localhost' || v.startsWith('127.')) {
+    return { text: '本机 (127.0.0.1)', local: true }
   }
+  // IPv4-mapped IPv6：::ffff:192.168.1.5 → 192.168.1.5
+  if (lower.startsWith('::ffff:') && v.length > 7) {
+    return { text: v.slice(7), local: false }
+  }
+  return { text: v, local: false }
+}
+
+/** 对象标识 → 人能看懂的名称。datasource:14 → 「数据源 #14（订单库）」。 */
+function prettyObject(object: string, names: Record<number, string>): string {
+  const v = (object || '').trim()
+  if (!v || v === 'system') return '系统'
+  const [kind, raw] = v.split(':')
+  const id = Number(raw)
+  switch (kind) {
+    case 'datasource':
+      // 查不到名字说明数据源已被删除——这恰恰是要看见的历史，不能显示成空
+      return names[id] ? `数据源 #${id}（${names[id]}）` : `数据源 #${id}（已删除）`
+    case 'user':
+      return `用户 #${raw}`
+    case 'group':
+      return `用户组 #${raw}`
+    case 'notify':
+      return '通知配置'
+    default:
+      return v
+  }
+}
+
+/**
+ * 单个值的展示文本。补单位、翻枚举、处理布尔与空值。
+ *
+ * extraUnits 用于覆盖单位（同一个 row_count 在 Redis 下是「个 key」）。
+ */
+function friendlyValue(key: string, raw: unknown, extraUnits?: Record<string, string>): string {
+  if (raw === null || raw === undefined || raw === '') return ''
+  // 布尔值要**先做 key 分支**再看通用兜底：can_export / password_reset /
+  // ok 这些字段的语义是「允许导出 / 同时重置了密码 / 发送成功」，
+  // 一上来就返回「是」，摘要里就会出现「· 是 ·」这种读不出意思的片段。
+  if (typeof raw === 'boolean') {
+    return friendlyBool(key, raw)
+  }
+  // bytes 必须先于数值分支：否则导出记录会显示成「2,334,100」这种字节数，
+  // 对读者毫无意义（同一个文件写成 2.3 MB 才有人能判断大小）
+  // fileSize 的返回值已经带「文件」前缀，这里不再叠「文件大小」标签
+  if (key === 'bytes') return fileSize(raw)
+  if (typeof raw === 'number') {
+    // seq 是数值，必须在数值分支里处理：放到下面 String(raw) 那段够不着，
+    // 结果是摘要里出现一个孤零零的「1」——读者不知道那是「第 1 条语句」。
+    if (key === 'seq') return `第 ${raw} 条`
+    const n = Number.isInteger(raw) ? raw.toLocaleString('zh-CN') : String(raw)
+    return n + (extraUnits?.[key] ?? unitOf[key] ?? '')
+  }
+  const s = String(raw)
+  // 布尔值在 JSON 里是 true/false，但历史数据里有写成字符串 "true" 的
+  // （早期版本写入），两种都认，否则「密码变更」会显示成「是」。
+  const truthy = raw === true || s === 'true'
+  // scope 这类有专门语义的值单独处理
+  if (key === 'scope') return s === '*' ? '整个数据源' : s
+  if (key === 'ok') return truthy ? '发送成功' : '发送失败'
+  // 只拿到 id、没有名字，就原样给 id。加不加「用户 #」由 summaryPrefix 决定：
+  // 独占一段时要加（否则是个裸数字），已经在「批给 {x}」里时不加。
+  if (key === 'target_user' || key === 'user_id') return s
+  // datasource_id 几乎不会单独成段（模板里都写在「针对 {x}」里），
+  // 所以固定带「数据源 #」，避免出现「针对 14」。
+  if (key === 'datasource_id') return `数据源 #${s}`
+  if (key === 'has_webhook') return truthy ? '已配置' : '未配置'
+  if (key === 'has_secret') return truthy ? '已配置' : '未配置'
+  if (key === 'enabled') return truthy ? '已启用' : '未启用'
+  // 只在 true 时有内容：false 表示「这次没改密码」，那是噪音不是信息，
+  // 返回空串让模板整段消失（模板写作「{name} · {password_reset}」）
+  if (key === 'password_reset') return truthy ? '同时重置了登录密码' : ''
+  if (key === 'can_export') return truthy ? '允许导出' : '不可导出'
+  // 通知事件名与业务动作同名（notify.Event.Type 的约定），翻成同一句中文，
+  // 这样「提交申请」在 notify.send 记录里也能一眼看懂。
+  if (key === 'event') return actionMeta[s]?.label ?? s
+  return valueLabels[s] ?? s
+}
+
+/**
+ * 布尔字段的语义化文本。
+ *
+ * 同一个 true 在不同字段上意思完全不同：can_export 是「允许导出」、
+ * password_reset 是「同时重置了登录密码」、ok 是「发送成功」。
+ * 没登记过的布尔字段才退回通用的「是 / 否」。
+ */
+function friendlyBool(key: string, v: boolean): string {
+  switch (key) {
+    case 'can_export':
+      return v ? '允许导出' : '不可导出'
+    case 'password_reset':
+      return v ? '同时重置了登录密码' : ''
+    case 'ok':
+      return v ? '发送成功' : '发送失败'
+    case 'has_webhook':
+    case 'has_secret':
+      return v ? '已配置' : '未配置'
+    case 'enabled':
+      return v ? '已启用' : '未启用'
+    case 'active':
+      return v ? '会发送' : '不会发送'
+    case 'webhook_changed':
+    case 'secret_changed':
+      return v ? '有变更' : ''
+    case 'cleared':
+      return v ? '已清空凭据' : ''
+    case 'apply_enabled':
+      return v ? '允许申请' : '不允许申请'
+    case 'truncated':
+      return v ? '已截断' : ''
+    case 'outcome_unknown':
+      return v ? '执行结果未定' : ''
+    case 'persist_failed':
+      return v ? '状态未写入数据库' : ''
+    default:
+      return v ? '是' : '否'
+  }
+}
+
+/** 文件大小：字节数对运维毫无意义，换成 KB / MB。 */
+function fileSize(bytes: unknown): string {
+  const n = Number(bytes)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${Math.max(1, Math.round(n / 1024))} KB`
+}
+
+/**
+ * 渲染摘要模板：{x} 取 detail.x，缺失或空值就让整段消失（连同分隔符）。
+ *
+ * 分隔符统一用「 · 」，某一段渲染成空时不能留下孤零零的「·」——
+ * 残缺的 detail（比如失败记录没有 row_count）会让摘要变得很难看。
+ */
+function renderSummary(
+  tpl: string,
+  detail: Record<string, unknown>,
+  extraUnits?: Record<string, string>,
+): string {
+  const parts = tpl.split(/\s*·\s*/)
+  const out: string[] = []
+  for (const part of parts) {
+    // 整段就是一个占位符（形如 "{days}"）：值本身不带语义，必须补个说法，
+    // 否则读者看到的是「5 」这种孤零零的数字。模板里已经写成
+    // 「库 {database}」这样带字的段不走这里，避免「库名 库 shop」的重复。
+    const solo = /^\{(\w+)\}$/.exec(part.trim())
+    if (solo) {
+      const key = solo[1]
+      const v = friendlyValue(key, detail[key], extraUnits)
+      if (!v) continue
+      // 三档优先级：显式前缀（含空串表示「值已自带语义」）→ 字段名 + 空格。
+      // 用 hasOwnProperty 而不是 ?? ，否则显式配置的空串会被当成缺失，
+      // 结果给「用户 #5」又套上一层「被操作的用户」，或给「第 1 条」套上「序号」。
+      // 用 in 而不是 Object.hasOwn：后者要 ES2022 的 lib，
+      // 而这里的 tsconfig 目标是更低的版本。summaryPrefix 是普通对象字面量，
+      // 用 in 判断自有键在这份数据上等价。
+      const prefix = key in summaryPrefix ? summaryPrefix[key] : `${detailLabels[key] ?? key} `
+      out.push(prefix + v)
+      continue
+    }
+    let ok = true
+    const text = part.replace(/\{(\w+)\}/g, (_, key: string) => {
+      const v = friendlyValue(key, detail[key], extraUnits)
+      if (!v) {
+        ok = false
+        return ''
+      }
+      // 行内也要补前缀：「批给 {target_user}」的 friendlyValue 只回 id（5），
+      // 不补就成「批给 5」。已经自带语义的字段前缀是空串，天然不受影响。
+      return (badgePrefix[key] ?? '') + v
+    })
+    if (ok && text.trim()) out.push(text.trim())
+  }
+  return out.join(' · ')
+}
+
+/**
+ * 详情面板的条目：按「人阅读的顺序」重排，跳过空值。
+ *
+ * 顺序固定为「主体 → 内容 → 结果 → 错误」而不是 JSON 的键序：
+ * 排查时人先看「动的是哪个库」，再看「结果如何」，
+ * 让 error 混在中间每次都要重新找一遍。
+ */
+const detailOrder = [
+  'ticket_id', 'request_id', 'grant_id', 'item_id', 'seq',
+  'database', 'collection', 'tables', 'op', 'scope',
+  'target_user', 'user_id', 'username', 'name', 'type', 'host', 'role', 'status',
+  'days', 'can_export', 'password_reset', 'apply_enabled', 'max_apply_days',
+  'enabled', 'before_enabled', 'active', 'base_url', 'has_webhook', 'has_secret',
+  'webhook_changed', 'secret_changed', 'cleared',
+  'description', 'comment',
+  'statements', 'sql', 'sql_list', 'args', 'query',
+  'row_count', 'affected_rows', 'truncated', 'row_limit', 'elapsed_ms', 'bytes',
+  'key', 'keys', 'pattern', 'db', 'count',
+  'event', 'ok', 'result', 'error',
+]
+
+/**
+ * 需要按动作覆盖单位的字段。
+ *
+ * row_count 在 SQL / Mongo 下是「行」、「条文档」，在 Redis 下是「个 key」：
+ * 同一个字段名在不同数据源上根本不是一回事，照搬「行」会直接误导人。
+ */
+const REVERSED_UNITS: Record<string, Record<string, string>> = {
+  'redis.execute': { row_count: ' 个 key' },
+  'export.redis': { row_count: ' 个 key' },
+  // mongo 的模板已经自带「条」，这里不能再补单位（会变成「12 条 条」）
+}
+
+type DetailRow = { key: string; label: string; text: string; mono: boolean }
+
+function detailRows(detail: Record<string, unknown>): DetailRow[] {
+  if (!detail || typeof detail !== 'object') return []
+  const seen = new Set<string>()
+  const rows: DetailRow[] = []
+  const push = (key: string) => {
+    const v = detail[key]
+    if (v === null || v === undefined || v === '') return
+    const text = typeof v === 'object' ? JSON.stringify(v, null, 2) : friendlyValue(key, v)
+    if (!text) return
+    rows.push({
+      key,
+      label: detailLabels[key] ?? key,
+      text,
+      // SQL / 参数 / 清单要等宽：一段 SQL 挤在比例字体里没法读
+      mono: ['sql', 'sql_list', 'args', 'query', 'error', 'pattern'].includes(key),
+    })
+  }
+  for (const k of detailOrder) {
+    if (k in detail) {
+      push(k)
+      seen.add(k)
+    }
+  }
+  // 未登记的字段追加在末尾，绝不丢
+  for (const k of Object.keys(detail)) {
+    if (!seen.has(k)) push(k)
+  }
+  return rows
 }
 
 /**
  * 审计日志（/audit-logs，仅超级管理员）。
  *
- * 为什么要单独一页：审计一直在写（querysvc / handler 都调 auditEvent），
- * 但在此之前平台没有任何读取入口——只有能连元数据库的人看得到，
- * 于是「审计」对日常使用而言等于不存在。这一页补的是「谁在什么时候
- * 动了什么」，属于事后追查的最后一环。
+ * 这一页的目标只有一个：**让人看得懂**。原始记录是
+ * `object=datasource:14`、`detail={"ticket_id":12,"database":"shop"}`、
+ * `ip=::1` 这种机器形态，直接把 JSON 铺到表格里只有写这块代码的人能用。
+ * 所以做了三层翻译，全部在展示层，**不改库里存的原始值**：
  *
- * 三条设计约束：
+ * 1. 对象：datasource:14 → 数据源 #14（订单库）；system → 系统
+ * 2. 摘要：从 detail 挑关键字段拼成一句话（见 actionMeta.summary）
+ * 3. 详情：字段名中文化 + 按阅读顺序重排 + 补单位 / 翻枚举
  *
- * 1. **只读**。没有删除、没有编辑、没有「清理历史」。表上有
- *    BEFORE UPDATE OR DELETE 触发器，页面也不给它留任何按钮。
- * 2. **条件全部可选，默认只看最新**。进页面不做任何筛选就能看到
- *    最近 50 条，这是绝大多数场景（「刚才谁动了这个库」）。
- * 3. **分页靠服务端**。审计量会一直增长，前端拿到全量再切页
- *    迟早会把浏览器拖死，也让「今天到底有多少条」无从展示。
+ * 另有三条硬约束：
+ * - **只读**。表上有防篡改触发器，页面也不给任何删除 / 清理入口。
+ * - **原文随时可查**。每行能展开看未翻译的 detail，翻译只是首屏，
+ *   不能让「看到的」与「库里存的」脱节。
+ * - **分页在服务端**。审计只会越来越多，前端拉全量再切页迟早拖死浏览器。
  */
 export default function AuditLogPage() {
   const [items, setItems] = useState<AuditLogEntry[]>([])
+  const [names, setNames] = useState<Record<number, string>>({})
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [loading, setLoading] = useState(false)
   const [actions, setActions] = useState<string[]>([])
 
   // 表单里「正在编辑」的条件与「已提交」的条件分开：
-  // 输入框里打字时不该每敲一个字就发一次请求，也不该让列表在
-  // 打字过程中反复闪动。点「查询」才把 draft 提交成 applied。
+  // 输入框里打字时不该每敲一个字就发一次请求，也不该让列表反复闪动。
   const [draft, setDraft] = useState<{
     action?: string
     actor?: string
@@ -148,38 +548,36 @@ export default function AuditLogPage() {
   }>({ range: null })
   const [applied, setApplied] = useState<typeof draft>({ range: null })
 
-  const load = useCallback(
-    async (f: typeof draft, p: number) => {
-      setLoading(true)
-      try {
-        // 时间区间按**整天**解释：用户选 12-01 ~ 12-03 时期望包含 12-03 全天，
-        // 所以结束日用次日零点作右开边界（后端 until 是不含端点的）。
-        const since = f.range ? f.range[0].startOf('day').toISOString() : undefined
-        const until = f.range ? f.range[1].add(1, 'day').startOf('day').toISOString() : undefined
-        const res = await listAuditLogs({
-          action: f.action || undefined,
-          actor: f.actor?.trim() || undefined,
-          object: f.object?.trim() || undefined,
-          keyword: f.keyword?.trim() || undefined,
-          since,
-          until,
-          limit: PAGE_SIZE,
-          offset: (p - 1) * PAGE_SIZE,
-        })
-        setItems(res.items)
-        setTotal(res.total)
-      } catch (e) {
-        message.error((e as Error).message)
-      } finally {
-        setLoading(false)
-      }
-    },
-    [],
-  )
+  const load = useCallback(async (f: typeof draft, p: number) => {
+    setLoading(true)
+    try {
+      // 时间区间按**整天**解释：用户选 12-01 ~ 12-03 时期望包含 12-03 全天，
+      // 所以结束日用次日零点作右开边界（后端 until 不含端点）。
+      const since = f.range ? f.range[0].startOf('day').toISOString() : undefined
+      const until = f.range ? f.range[1].add(1, 'day').startOf('day').toISOString() : undefined
+      const res = await listAuditLogs({
+        action: f.action || undefined,
+        actor: f.actor?.trim() || undefined,
+        object: f.object?.trim() || undefined,
+        keyword: f.keyword?.trim() || undefined,
+        since,
+        until,
+        limit: PAGE_SIZE,
+        offset: (p - 1) * PAGE_SIZE,
+      })
+      setItems(res.items)
+      setTotal(res.total)
+      setNames(res.datasource_names ?? {})
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
     void load({ range: null }, 1)
-    // 动作清单取一次即可：它的变化只来自「后端新增了动作」，
+    // 动作清单取一次即可：它只随「后端新增动作」变化，
     // 跟着翻页重拉没有意义，失败也不该挡住列表。
     listAuditActions()
       .then(setActions)
@@ -202,81 +600,118 @@ export default function AuditLogPage() {
 
   const columns: ColumnsType<AuditLogEntry> = useMemo(
     () => [
-      { title: 'ID', dataIndex: 'id', width: 80, fixed: 'left' },
       {
         title: '时间',
         dataIndex: 'created_at',
-        width: 170,
-        render: (v: string) => (
-          <Tooltip title={dayjs(v).format('YYYY-MM-DD HH:mm:ss.SSS')}>
-            {dayjs(v).format('MM-DD HH:mm:ss')}
-          </Tooltip>
-        ),
+        width: 110,
+        fixed: 'left',
+        // 当天只显示时分秒、跨天才带日期：审计页多是「看最近发生的事」，
+        // 日期挤在每一行只是噪音。完整时间在 tooltip 与展开行里。
+        render: (v: string) => {
+          const t = dayjs(v)
+          return (
+            <Tooltip title={t.format('YYYY-MM-DD HH:mm:ss')}>
+              <span>{t.isSame(dayjs(), 'day') ? t.format('HH:mm:ss') : t.format('MM-DD HH:mm')}</span>
+            </Tooltip>
+          )
+        },
       },
       {
         title: '操作人',
         dataIndex: 'actor_name',
-        width: 140,
-        render: (v: string, r: AuditLogEntry) =>
-          v ? (
-            <Space size={4}>
+        width: 120,
+        render: (v: string, r) => {
+          if (!v) return <Text type="secondary">系统</Text>
+          return (
+            <Tooltip title={`用户 ID ${r.actor_id}`}>
               <Text>{v}</Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                #{r.actor_id}
-              </Text>
-            </Space>
-          ) : (
-            <Text type="secondary">系统 / 匿名</Text>
-          ),
+            </Tooltip>
+          )
+        },
       },
       {
         title: '动作',
         dataIndex: 'action',
-        width: 180,
-        render: (v: string) => (
-          <Tooltip title={v}>
-            {actionTag(v)}
-          </Tooltip>
-        ),
+        width: 150,
+        render: (v: string) => {
+          const m = actionMeta[v]
+          // 未登记的动作原样显示动作名（而不是「未知」）：
+          // 真实名字能拿去对照代码，「未知」只会让人以为数据坏了。
+          return (
+            <Tooltip title={m ? v : undefined}>
+              <Tag color={m?.color ?? 'default'}>{m?.label ?? v}</Tag>
+            </Tooltip>
+          )
+        },
       },
       {
         title: '对象',
         dataIndex: 'object',
-        width: 150,
-        render: (v: string) => (v ? <Text code>{v}</Text> : <Text type="secondary">—</Text>),
+        width: 180,
+        render: (v: string) => {
+          const text = prettyObject(v, names)
+          return text === '系统' ? <Text type="secondary">系统</Text> : <Text>{text}</Text>
+        },
       },
       {
-        title: '详情',
+        title: '做了什么',
         dataIndex: 'detail',
-        render: (v: unknown) => {
-          const text = detailText(v)
-          if (!text) return <Text type="secondary">—</Text>
+        // 摘要优先，扫一眼就明白；要原文展开行。没有模板的动作退回
+        // 「前两个字段」，仍比一坨 JSON 好读。
+        render: (v: Record<string, unknown> | null, r) => {
+          const m = actionMeta[r.action]
+          const summary = m?.summary
+            ? renderSummary(m.summary, v ?? {}, REVERSED_UNITS[r.action])
+            : ''
+          if (summary) return <Text>{summary}</Text>
+          const rows = detailRows(v ?? {})
+          if (rows.length === 0) return <Text type="secondary">—</Text>
           return (
-            <Paragraph
-              style={{ margin: 0, maxWidth: 520, fontSize: 12 }}
-              ellipsis={{ rows: 2, expandable: true, symbol: '展开' }}
-            >
-              <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{text}</pre>
+            <Paragraph style={{ margin: 0 }} ellipsis={{ rows: 1 }}>
+              <Text>
+                {rows
+                  .slice(0, 2)
+                  .map((x) => `${x.label} ${x.text}`)
+                  .join(' · ')}
+              </Text>
             </Paragraph>
           )
         },
       },
       {
-        title: 'IP',
+        title: '来源 IP',
         dataIndex: 'ip',
-        width: 130,
-        render: (v: string) => v || <Text type="secondary">—</Text>,
+        width: 150,
+        render: (v: string) => {
+          const p = prettyIP(v)
+          if (!p.text) return <Text type="secondary">—</Text>
+          return (
+            <Space size={4}>
+              <Text>{p.text}</Text>
+              {p.local && (
+                <Tooltip title="请求来自服务器本机：通常是运维操作或自动化脚本">
+                  <Tag color="default">本机</Tag>
+                </Tooltip>
+              )}
+            </Space>
+          )
+        },
       },
     ],
-    [],
+    [names],
   )
+
+  const hasFilter =
+    !!applied.action || !!applied.actor || !!applied.object || !!applied.keyword || !!applied.range
 
   return (
     <Card
       title="审计日志"
       extra={
         <Space>
-          <Text type="secondary">仅超级管理员可查看</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            记录只读、不可修改，仅超级管理员可查看
+          </Text>
           <Button icon={<ReloadOutlined />} onClick={() => void load(applied, page)}>
             刷新
           </Button>
@@ -293,32 +728,34 @@ export default function AuditLogPage() {
         <Select
           allowClear
           showSearch
-          placeholder="动作"
+          placeholder="操作类型"
           style={{ width: 200 }}
           value={draft.action}
           onChange={(v) => setDraft((d) => ({ ...d, action: v }))}
+          // 下拉显示中文名，搜索也按中文匹配
+          optionFilterProp="label"
           options={actions.map((a) => ({
             value: a,
-            label: actionMeta[a] ? `${actionMeta[a].label}（${a}）` : a,
+            label: actionMeta[a] ? actionMeta[a].label : a,
           }))}
         />
         <Input
           placeholder="操作人（用户名或 ID）"
-          style={{ width: 200 }}
+          style={{ width: 180 }}
           value={draft.actor}
           onChange={(e) => setDraft((d) => ({ ...d, actor: e.target.value }))}
           onPressEnter={search}
         />
         <Input
-          placeholder="对象前缀，如 datasource:"
-          style={{ width: 200 }}
+          placeholder="对象，如 datasource:14"
+          style={{ width: 180 }}
           value={draft.object}
           onChange={(e) => setDraft((d) => ({ ...d, object: e.target.value }))}
           onPressEnter={search}
         />
         <Input
-          placeholder="关键字（详情 / 对象）"
-          style={{ width: 200 }}
+          placeholder="关键字（库名 / 工单号 / SQL 片段）"
+          style={{ width: 240 }}
           value={draft.keyword}
           onChange={(e) => setDraft((d) => ({ ...d, keyword: e.target.value }))}
           onPressEnter={search}
@@ -335,42 +772,69 @@ export default function AuditLogPage() {
         loading={loading}
         columns={columns}
         dataSource={items}
-        scroll={{ x: 1100 }}
-        locale={{
-          emptyText: (
-            <Empty
-              description={
-                applied.action || applied.actor || applied.object || applied.keyword || applied.range
-                  ? '没有符合条件的记录'
-                  : '还没有审计记录'
-              }
-            />
-          ),
-        }}
+        locale={{ emptyText: <Empty description={hasFilter ? '没有符合条件的记录' : '还没有审计记录'} /> }}
         expandable={{
-          // 展开行显示 IP / UA 与完整 detail：这两项在列里挤成一团没法读，
-          // 但排查「是不是同一台机器」「是不是脚本调用」时又必须能看全。
-          expandedRowRender: (r) => (
-            <Descriptions size="small" column={1} bordered>
-              <Descriptions.Item label="IP">{r.ip || '—'}</Descriptions.Item>
-              <Descriptions.Item label="User-Agent">
-                <Text style={{ wordBreak: 'break-all' }}>{r.user_agent || '—'}</Text>
-              </Descriptions.Item>
-              <Descriptions.Item label="详情">
-                <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
-                  {detailText(r.detail) || '—'}
-                </pre>
-              </Descriptions.Item>
-            </Descriptions>
-          ),
+          // 展开行是「核对视图」：翻译后的那一栏用于扫读，这里用于核对。
+          // 保留原始标识（object 原值、完整 UA、记录编号）的用意是——
+          // 排查时经常要把某个值原封不动贴出来，对着代码或日志比对。
+          expandedRowRender: (r) => {
+            const rows = detailRows(r.detail ?? {})
+            return (
+              <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                {rows.length > 0 ? (
+                  <Descriptions size="small" column={2} bordered>
+                    {rows.map((x) => (
+                      <Descriptions.Item key={x.key} label={x.label} span={x.mono ? 2 : 1}>
+                        {x.mono ? (
+                          <pre
+                            style={{
+                              margin: 0,
+                              maxHeight: 220,
+                              overflow: 'auto',
+                              whiteSpace: 'pre-wrap',
+                              wordBreak: 'break-all',
+                              fontSize: 12,
+                            }}
+                          >
+                            {x.text}
+                          </pre>
+                        ) : (
+                          <Text>{x.text}</Text>
+                        )}
+                      </Descriptions.Item>
+                    ))}
+                  </Descriptions>
+                ) : (
+                  <Text type="secondary">这条记录没有附加详情</Text>
+                )}
+                <Descriptions size="small" column={2} bordered>
+                  <Descriptions.Item label="记录编号">#{r.id}</Descriptions.Item>
+                  <Descriptions.Item label="完整时间">
+                    {dayjs(r.created_at).format('YYYY-MM-DD HH:mm:ss')}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="来源 IP">
+                    {prettyIP(r.ip).text || '—'}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="原始对象标识">
+                    <Text code>{r.object || 'system'}</Text>
+                  </Descriptions.Item>
+                  <Descriptions.Item label="浏览器 / 客户端" span={2}>
+                    <Text style={{ wordBreak: 'break-all' }} copyable={!!r.user_agent}>
+                      {r.user_agent || '—'}
+                    </Text>
+                  </Descriptions.Item>
+                </Descriptions>
+              </Space>
+            )
+          },
         }}
         pagination={{
           current: page,
           pageSize: PAGE_SIZE,
           total,
           showSizeChanger: false,
-          // 显示总数有实际用途：它回答「这一批操作到底有多少条」，
-          // 是判断「是否有人在刷接口」的第一步。
+          // 总数有实际用途：它回答「这一批操作到底有多少条」，
+          // 是判断「有没有人在刷接口」的第一步。
           showTotal: (t) => `共 ${t} 条`,
           onChange: (p) => {
             setPage(p)

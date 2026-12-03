@@ -174,6 +174,38 @@ func (s *AuditStore) Actions(ctx context.Context) ([]string, error) {
 	return out, rows.Err()
 }
 
+// DatasourceNames 返回 id → 名称，用于把审计里的 datasource:14 翻译成
+// 「数据源 #14（订单库）」。
+//
+// 为什么不在 List 的 SQL 里 JOIN datasource：审计记录的 object 是自由格式字符串
+// （datasource:3 / user:7 / group:2 / notify:1 / system），JOIN 只能覆盖其中一类，
+// 而 datasource 表里的行**可能已被删除**——这是审计最需要看的历史，
+// JOIN 会让「数据源已删」的记录凭空消失。所以单独一次小查询做名称映射，
+// 查不到的 id 由前端显示成「#14（已删除）」。
+//
+// 只取 id 与 name：审计页不需要 host/port 等连接信息，
+// 多带一列就多一份扩散到前端的可能。
+func (s *AuditStore) DatasourceNames(ctx context.Context) (map[int64]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, name FROM datasource`)
+	if err != nil {
+		return nil, fmt.Errorf("list datasource names: %w", err)
+	}
+	defer rows.Close()
+
+	out := map[int64]string{}
+	for rows.Next() {
+		var (
+			id   int64
+			name string
+		)
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, fmt.Errorf("scan datasource name: %w", err)
+		}
+		out[id] = name
+	}
+	return out, rows.Err()
+}
+
 // isDigits 判断是否全为十进制数字（用于区分 actor 的 id 与用户名）。
 //
 // LIKE 元字符的转义复用 user_store.go 里的 escapeLike（只此一份，
