@@ -10,7 +10,35 @@
 
 ## [Unreleased]
 
-（暂无）
+### 新增
+
+- **MCP 服务**：`POST /api/v1/mcp`（MCP Streamable HTTP，无状态），7 个工具 ——
+  `list_datasources` / `list_databases` / `list_tables` / `describe_table` /
+  `query_sql` / `query_mongo` / `query_redis` / `submit_change_ticket`。
+  写能力只到「提工单」，审批与执行仍在网页。
+- **个人访问令牌**：`access_token` 表（迁移 **0023**）+ 「系统管理 → 访问令牌」页面。
+  只存 SHA-256 哈希，明文仅在创建时显示一次；撤销 / 停用 / 删除**即时生效**。
+- 审计新增 `token.create` / `token.revoke` / `mcp.call`；查询与建单审计新增
+  `source` 字段（`web` / `mcp`）。
+- 新增配置项 `MCP_ENABLED`（默认 `true`）与 `MCP_MAX_ROWS`（默认 `200`）。
+
+### 变更
+
+- **「系统管理」菜单对所有角色可见**（组内新增「访问令牌」，其余四项仍仅超管）。
+  在此之前该分组整体只对超管渲染。
+- 建单编排从 `ChangeTicketHandler.Create` 抽出为共享函数 `createTicket`，
+  网页与 MCP 共用一份；`Create` 变为 HTTP 薄壳（行为不变）。
+- Mongo / Redis 的参数归一抽到 `querysvc`（`NormalizeMongoInput` / `RedisSubject`），
+  网页与 MCP 共用同一份判定。
+
+### 升级注意
+
+- 新增迁移 0023（`access_token` 表），启动时自动执行，幂等。
+- 不配置任何新环境变量也能用：`MCP_ENABLED` 缺省为开，
+  但**没有任何令牌时 MCP 端点一律 401**，等于没人能用。
+  不需要 MCP 的部署建议显式设 `MCP_ENABLED=false`（端点回 404）。
+- 结果脱敏仍按**列名关键字**匹配（`SELECT phone AS p` 不脱敏）。
+  MCP 会把结果交给第三方模型，敏感表请从**目标库账号权限**层面收窄，详见 `SECURITY.md`。
 
 ---
 

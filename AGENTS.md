@@ -8,7 +8,7 @@ Go + Gin 单体后端（`cmd/server`）+ React SPA 前端（`web/`），元数�
 当前状态：阶段一（地基 + 只读查询 + Redis 通道）已交付；阶段二的数据更新工单（审批通过自动执行、
 回滚语句由平台按执行前快照自动生成、DBA 可回滚，四类数据源全覆盖）已交付；
 阶段三（授权申请 / 变更工单的钉钉消息通知）已交付。
-阶段四（MCP 服务）**尚未开始**，见文末「对外集成」。
+阶段四（MCP 服务 + 个人访问令牌）已交付，见文末「对外集成」。
 
 不显然的依赖：
 
@@ -63,7 +63,7 @@ internal/
   querysvc/               # 查询编排：鉴权 → 只读校验 → 限行 → 执行 → 脱敏 → 审计
   changesvc/              # 工单语句校验（一条语句、禁止 DROP TABLE 等）与变更语句的执行编排
   notify/                 # 消息通知：Event / Notifier / Multi / Async + 钉钉实现；业务代码只依赖接口
-  mcp/                    # 【阶段四待建】MCP 工具注册（query / submit_change_ticket），复用 querysvc
+  mcp/                    # MCP 工具注册（7 个工具），只做参数搬运与错误翻译，权限判定全在 querysvc / createTicket
   redisq/                 # Redis 查询与 SCAN 安全护栏
   audit/                  # 审计落库
   httpapi/                # Gin handler + middleware + router，每类 handler 配同名 _test.go
@@ -86,7 +86,7 @@ docs/superpowers/         # plans / specs，内部设计资料
 | 日常查询 | 数据查询 / 申请授权（仅开发者） | `/query`、`/apply` |
 | 数据变更 | 工单审批（仅 DBA，置顶）/ 提交工单 / 我的工单 | `/changes/review`、`/changes/new`、`/changes/mine` |
 | 安全管控（仅 DBA） | 授权审批 / 授权管理 / 数据源管理 | `/review`、`/grants`、`/datasources` |
-| 系统管理（仅超管） | 用户管理 / 组管理 / 消息通知 | `/users`、`/groups`、`/settings/notify` |
+| 系统管理（分组对所有角色可见，组内按角色过滤） | 访问令牌 / 用户管理 / 组管理 / 消息通知 / 审计日志 | `/tokens`、`/users`、`/groups`、`/settings/notify`、`/audit-logs` |
 
 - `AppLayout.tsx` 的 `groupOfPath` 决定「进入某页面时自动展开哪个一级分类」，加页面必须补一条。
 - 一级节点的 key 带 `group:` 前缀，与页面路径区分开。
@@ -395,11 +395,48 @@ docs/superpowers/         # plans / specs，内部设计资料
   `runTicket` 的回滚路径遇「回滚失败 + 前向结果未定」用 `ticketRollbackNotApplicable`。
   它**不让工单继续往下执行**（父单仍要等 DBA「继续执行」或回滚）。普通 executed 不能标记；审计 `change.skip_rollback` / `change.recover`。
 
+### MCP 与个人访问令牌（阶段四）
+
+- **令牌鉴权只产出与 JWT 相同的 context 三件套**（`ctxUserID` / `ctxUsername` / `ctxRole`）。
+  这是刻意的：任何 handler 的 `currentUser(c)` 天然支持两种凭证，不会出现「只对网页生效的权限判定」。
+  新加鉴权方式时也照此办理，别另起一套身份传递。
+- **`internal/mcp` 里不得有任何权限判定**，一律调 `querysvc` 与 `httpapi.createTicket`。
+  它对 `httpapi` 的建单结构用的是自己的 `CreateTicketInput` / `TicketResult`，
+  由 `httpapi.MCPDeps` 显式搬字段——直接引用 `httpapi` 的类型会形成循环依赖。
+- **MCP 的两条入口共享同一批函数**：`querysvc.NormalizeMongoInput` / `RedisSubject` /
+  `MetadataHandler.databasesForTool` / `RedisHandler.queryRedisForTool`。
+  要改判定，改这些共享函数，不要在 mcp 包重写。
+- **`mcp.call` 审计走 `recordMCPCall`**（标准 context + 自己 recover），
+  工具拿不到 `gin.Context`，**不要**伪造一个去调 `auditEventCtx`（`ClientIP()` 会是空且掩盖问题）。
+- **行数上限由 `mcp.New(deps, maxRows)` 注入**，不是包级常量——否则 `MCP_MAX_ROWS` 改了不生效且不报错。
+- **令牌只存 SHA-256 哈希**；撤销 / 停用 / 删除都靠每次调用查库即时生效。
+  创建令牌要校验当前密码（长期凭证不能只凭会话签发）。
+- **`ParseAccessToken` 必须按固定位置解析**，不能用 `strings.Split(raw, "_")`：
+  base64url 的字母表含 `_`，约 1/4 的令牌体里出现下划线会被切成 4 段而判非法。
+
 ## 对外集成：已做的与要做的（动手前先读）
 
-阶段三（消息通知）**已交付**，阶段四（MCP）尚未开始。两者都是**对外集成**，
+阶段三（消息通知）与阶段四（MCP）**均已交付**。两者都是**对外集成**，
 不改现有权限模型与工单状态机。原「临时账号」方案已取消，
 不要再按它设计（旧设计文档里的相关章节已标注作废）。
+
+### 阶段四：MCP 服务（已实现）
+
+- **端点**：`POST /api/v1/mcp`（MCP Streamable HTTP，`Stateless: true`）。**不放进 `authed` 组**：
+  它挂的是 `TokenAuthMiddleware`（个人访问令牌），不是 JWT。两条入口共用同一组 context key。
+- **落位**：`internal/mcp/`（工具定义 + 结果序列化 + 错误分层，不依赖 gin）
+  + `httpapi/mcp_handler.go`（装配与身份桥）+ `httpapi/mcp_recorder.go`（`mcp.call` 审计）。
+  请求路径：`TokenAuthMiddleware` → `identityBridge`（身份进标准 context）→ SDK handler。
+- **工具**（7 个）：`list_datasources` / `list_databases` / `list_tables` / `describe_table` /
+  `query_sql` / `query_mongo` / `query_redis` / `submit_change_ticket`。
+  查询按数据源类型拆开：合成一个 union 参数会让模型填错参数的概率明显上升。
+- **权限判定零新增**：查询走 `querysvc`，建单走 `httpapi.createTicket`（与网页同一个函数）。
+  `internal/mcp` 里出现任何「角色判断 / 库判断」都是错的。
+- **审计**：`querysvc.SQLRequest.Source = "mcp"` 进 `query.execute` 的 detail；
+  另外每次工具调用由 `Server.invoke` 统一记一条 `mcp.call`（含失败与耗时）。
+- **错误分层**：`toolError`（本包参数错）/ `UserInputError`（下层判定「改参数能解决」）原样给模型；
+  其余脱敏 + 200 字截断后给。`redactNativeError` 去掉库表名、主机端口、凭据，保留 `near ...`。
+- **关闭**：`MCP_ENABLED=false` 时 `/api/v1/mcp` 回 404（不是 403：客户端会把 403 当配置错误重试）。
 
 ### 阶段三：申请与工单的钉钉消息通知（已实现）
 
