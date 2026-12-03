@@ -44,16 +44,14 @@
 
 | 版本 | 安全更新 |
 |---|---|
-| 最新 Release（`main` 分支最新 tag） | ✅ 支持 |
+| 最新 Release（当前 [`v0.1.0`](https://github.com/WangChengJin666/DataWarden/releases/tag/v0.1.0)） | ✅ 支持 |
 | `main` 分支最新提交 | ⚠️ 尽力而为，不保证回溯 |
 | 更早的 tag / 已 fork 的旧版本 | ❌ 不支持，请升级 |
 
 本项目尚未发布 1.0，版本号在 0.x 阶段不保证 API 与配置向后兼容。
 **升级前请阅读对应 Release 的说明，尤其是涉及数据库迁移的版本。**
 
-> 说明：在上表出现第一个 Release 之前（即还没有 tag 时），
-> 请以 `main` 分支最新提交为准——此时「最新 Release」与 `main` 是同一条线。
-> Release 页：<https://github.com/WangChengJin666/DataWarden/releases>
+全部版本：<https://github.com/WangChengJin666/DataWarden/releases>
 
 ## 本项目的安全敏感点
 
