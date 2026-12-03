@@ -54,6 +54,24 @@ func NewDingTalk(cfg DingTalkConfig) Notifier {
 // Name 实现 Notifier。
 func (*dingTalk) Name() string { return "dingtalk" }
 
+// Tester 是「发一条测试消息」的能力。
+//
+// 单独一个接口而不是塞进 Notifier：只有真人会点这个按钮，业务事件永远不走它；
+// 把它放进 Notifier 会让「哪些调用点可能同步等待网络」变得不清楚。
+type Tester interface {
+	// Test 同步发送一条消息，返回渠道自己的错误（已脱敏，可直接展示给管理员）。
+	Test(ctx context.Context, e Event) error
+}
+
+// Test 让钉钉渠道支持「保存前先试一下」。
+//
+// 同步、不重试、不复用队列：管理员正盯着这个按钮，需要的是**此刻**的真实结果
+// （签名对不对、关键词过不过、机器人还在不在群里）。走异步队列只会让人
+// 点完看到一个「已提交」却不知道到底发没发出去。
+func (d *dingTalk) Test(ctx context.Context, e Event) error {
+	return d.Notify(ctx, e)
+}
+
 // dingTalkMsg 是钉钉 markdown 消息体。
 type dingTalkMsg struct {
 	MsgType  string `json:"msgtype"`

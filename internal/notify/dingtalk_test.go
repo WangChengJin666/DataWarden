@@ -283,9 +283,24 @@ func TestNew_NoChannelIsNoop(t *testing.T) {
 
 // 配了渠道时被 Async 包住（调用方拿到的 Name 能看出这一层）。
 func TestNew_WrapsAsync(t *testing.T) {
-	n := New(context.Background(), Settings{DingTalk: DingTalkConfig{Webhook: "https://example.com/robot"}})
+	n := New(context.Background(), Settings{
+		Enabled:  true,
+		DingTalk: DingTalkConfig{Webhook: "https://example.com/robot"},
+	})
 	if !strings.HasPrefix(n.Name(), "async:") {
 		t.Fatalf("应包一层 Async，得到 %q", n.Name())
+	}
+}
+
+// 总开关关闭时即使凭据齐全也返回 Noop——不要留一个「装了渠道但永不发送」
+// 的实现：后台协程还在跑却一条也不发，最容易让人误判「通知是开着的」。
+func TestNew_DisabledIsNoop(t *testing.T) {
+	n := New(context.Background(), Settings{
+		Enabled:  false,
+		DingTalk: DingTalkConfig{Webhook: "https://example.com/robot"},
+	})
+	if _, ok := n.(Noop); !ok {
+		t.Fatalf("关闭时 New 应返回 Noop，得到 %T", n)
 	}
 }
 

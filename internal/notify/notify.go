@@ -16,6 +16,7 @@ import (
 	"context"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -107,17 +108,70 @@ const asyncSendTimeout = 5 * time.Second
 //
 // 它是被推荐的使用方式：审批接口 200ms 返回与 5s 返回的差别，用户是感觉得到的，
 // 而「这条通知有没有发出去」用户并不知道，也几乎从不需要等它。
+//
+// 它可被 Close：配置在页面上热替换时，旧实例必须能停下来，
+// 否则每保存一次配置就永久多一个后台协程。
 type Async struct {
 	inner Notifier
 	queue chan Event
+	// cancel 停掉后台协程；done 在协程真正退出后关闭。
+	cancel  context.CancelFunc
+	done    chan struct{}
+	closing atomic.Bool
 }
 
-// NewAsync 启动后台发送协程。ctx 结束（进程退出）时协程随之退出，
-// 队列里未发送的通知直接丢弃——进程正在关闭，没有时间等它。
+// NewAsync 启动后台发送协程。
+//
+// 生命周期取两者之中先结束的那个：外部 ctx（进程退出）或 Close（配置热替换）。
+// 进程退出时队列里未发送的通知直接丢弃——正在关闭的服务没有时间等它。
 func NewAsync(ctx context.Context, inner Notifier) *Async {
-	a := &Async{inner: inner, queue: make(chan Event, asyncQueueSize)}
-	go a.loop(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	a := &Async{
+		inner:  inner,
+		queue:  make(chan Event, asyncQueueSize),
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	go a.loop(runCtx)
 	return a
+}
+
+// Close 停止后台协程：先把队列里已经排上的消息发完，再退出。
+//
+// 之所以不直接丢弃：热替换发生在管理员点保存的那一刻，队列里通常是
+// 「刚提交的那张工单」的通知——正是最该发出去的一条。发完再走，
+// 最长也只是几条 × 5 秒的发送超时，而且这里是后台，不挡任何人。
+//
+// 可重复调用（第二次直接返回）。
+func (a *Async) Close() {
+	if !a.closing.CompareAndSwap(false, true) {
+		return
+	}
+	// 先等队列排干，再断 ctx。顺序不能反：先 cancel 的话 loop 立刻从
+	// ctx.Done() 分支退出，队列里剩下的消息（往往正是刚提交那张工单的）
+	// 就静默丢了。排干期间 loop 仍能正常发送，最长只是几条 × 5 秒超时。
+	a.drain(asyncCloseDrainTimeout)
+	a.cancel()
+	<-a.done
+}
+
+// Closed 表示这个实例已不再接收新消息。热替换之后旧实例会变成 true。
+func (a *Async) Closed() bool { return a.closing.Load() }
+
+// asyncCloseDrainTimeout 是 Close 时等待队列排干的上限。
+//
+// 不能无限等：机器人挂掉时每条都要等满发送超时，队列满时就是
+// 256 × 5 秒。超过这个时间剩下的直接丢弃——配置已经换新的了，
+// 旧渠道里滞留的消息本来也就该由新配置重新发。
+const asyncCloseDrainTimeout = 10 * time.Second
+
+// drain 等队列变空（最多等 d）。轮询而不是用信号：
+// 队列空是 loop 侧的状态，多引一个 channel 反而更容易写错。
+func (a *Async) drain(d time.Duration) {
+	deadline := time.Now().Add(d)
+	for len(a.queue) > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // Name 实现 Notifier。
@@ -125,7 +179,14 @@ func (a *Async) Name() string { return "async:" + a.inner.Name() }
 
 // Notify 实现 Notifier：投递到队列。队列满时**丢弃并返回错误**，
 // 但绝不阻塞——调用方在 handler 的请求路径上，等不起。
+//
+// 已 Close 的实例不再接收新消息，返回 ErrClosed：
+// 热替换时旧实例可能还被某个正在结束的请求持有，投进去会静默丢失
+// （后台协程已经退出），明确回一个错误比丢掉更容易排查。
 func (a *Async) Notify(_ context.Context, e Event) error {
+	if a.closing.Load() {
+		return ErrClosed
+	}
 	select {
 	case a.queue <- e:
 		return nil
@@ -135,6 +196,7 @@ func (a *Async) Notify(_ context.Context, e Event) error {
 }
 
 func (a *Async) loop(ctx context.Context) {
+	defer close(a.done)
 	for {
 		select {
 		case <-ctx.Done():
@@ -158,6 +220,15 @@ var ErrQueueFull = errQueueFull{}
 type errQueueFull struct{}
 
 func (errQueueFull) Error() string { return "通知队列已满，本条通知已丢弃" }
+
+// ErrClosed 表示这个通知器已经被替换 / 关闭，本条通知没有被接收。
+var ErrClosed = errClosed{}
+
+type errClosed struct{}
+
+func (errClosed) Error() string {
+	return "通知渠道已关闭（配置已变更），本条通知未发送"
+}
 
 // joinNonEmpty 返回去掉空白行后的正文。
 //
