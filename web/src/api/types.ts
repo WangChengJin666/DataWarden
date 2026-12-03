@@ -462,3 +462,47 @@ export interface NotifyConfig {
   active: boolean
   updated_at?: string
 }
+
+/**
+ * 一条审计日志（仅超管可读）。
+ *
+ * detail 是后端写入时自己决定的自由结构（各 action 内容不同），
+ * 这里保持 unknown 而不是具体接口：给了具体类型就等于承诺了
+ * 「所有 action 的 detail 都长这样」，而实际上它就是给人看的上下文。
+ */
+export interface AuditLogEntry {
+  id: number
+  actor_id: number
+  actor_name: string
+  /** 动作名，形如 change.execute / query.execute / user.update */
+  action: string
+  /** 对象标识，形如 datasource:3 / user:7 / notify:1 / system */
+  object: string
+  detail: Record<string, unknown> | null
+  ip: string
+  user_agent: string
+  created_at: string
+}
+
+/** 审计日志的一页。total 是符合条件的总数，用于分页器。 */
+export interface AuditLogPage {
+  items: AuditLogEntry[]
+  total: number
+  /** 服务端实际生效的页大小：可能被上限裁剪，以它为准算页码 */
+  limit: number
+  offset: number
+}
+
+/** 审计日志的查询条件，空字段表示不限。 */
+export interface AuditLogFilter {
+  action?: string
+  actor?: string
+  object?: string
+  keyword?: string
+  /** RFC3339，含端点 */
+  since?: string
+  /** RFC3339，不含端点 */
+  until?: string
+  limit?: number
+  offset?: number
+}

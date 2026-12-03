@@ -5,6 +5,7 @@ import {
   DatabaseOutlined,
   FileDoneOutlined,
   FileProtectOutlined,
+  FileSearchOutlined,
   FormOutlined,
   KeyOutlined,
   LogoutOutlined,
@@ -45,6 +46,7 @@ const groupOfPath: Record<string, string> = {
   '/users': 'group:system',
   '/groups': 'group:system',
   '/settings/notify': 'group:system',
+  '/audit-logs': 'group:system',
 }
 
 export default function AppLayout() {
@@ -166,6 +168,14 @@ export default function AppLayout() {
             key: '/settings/notify',
             icon: <NotificationOutlined />,
             label: <Link to="/settings/notify">消息通知</Link>,
+          },
+          // 审计日志放在最后：它是排查 / 追责用的低频页，不是日常入口。
+          // 只给超管——日志里含「谁审批了谁」「谁改了通知配置」，
+          // 读取者必须比被审计对象高一档，dba 看到它等于知道谁在查自己。
+          {
+            key: '/audit-logs',
+            icon: <FileSearchOutlined />,
+            label: <Link to="/audit-logs">审计日志</Link>,
           },
         ],
       })

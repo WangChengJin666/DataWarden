@@ -164,7 +164,10 @@ func main() {
 		Notifier:      notifier,
 		NotifyBaseURL: cfg.NotifyBaseURL,
 		NotifyConfig:  &httpapi.NotifyConfigHandler{Store: notifyStore, Hub: notifier},
-		AuthHandler:   &httpapi.AuthHandler{Users: userStore, Issuer: issuer},
+		// 审计日志的读取入口（仅超管）。与写入无关：写入一直走 Auditor，
+		// 这个 handler 只负责把已经落库的记录翻出来。
+		Audit:       &httpapi.AuditLogHandler{Store: store.NewAuditStore(pool)},
+		AuthHandler: &httpapi.AuthHandler{Users: userStore, Issuer: issuer},
 		Datasource: &httpapi.DatasourceHandler{
 			Store:  dsStore,
 			Tester: adapterProbe{},

@@ -1,0 +1,191 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/opensourceprj/datawarden/internal/model"
+)
+
+// AuditStore 读取 audit_log。
+//
+// 只读，没有 Insert / Update / Delete：写入走 internal/audit.Logger
+// （querysvc.Auditor 的实现），表上还有 BEFORE UPDATE OR DELETE 触发器。
+// 这里刻意不提供任何「清理历史审计」的能力——审计表的价值就在于
+// 谁都不能改它，包括平台自己的管理员。
+type AuditStore struct {
+	pool *pgxpool.Pool
+}
+
+func NewAuditStore(pool *pgxpool.Pool) *AuditStore {
+	return &AuditStore{pool: pool}
+}
+
+// AuditFilter 是审计日志的查询条件。零值表示「不限」。
+//
+// 每项都刻意留空即忽略：这个页面是排查工具，用户通常是
+// 「记得大概是昨天下午、谁动的某个数据源」，先给一两个条件就出结果，
+// 逼他填满全部字段只会让人干脆不用。
+type AuditFilter struct {
+	// Action 是精确匹配的审计动作（如 change.execute）。不做前缀匹配：
+	// 动作名是枚举值，前缀匹配会让 "change." 这类输入把整类混在一起，
+	// 而分类浏览本来就是前端下拉的职责。
+	Action string
+	// Actor 按操作人匹配，空则不限。数字走 actor_id 精确匹配，
+	// 其它按 actor_name 精确匹配——用名字模糊匹配会让 "li" 命中一堆人。
+	Actor string
+	// Object 按审计对象前缀匹配：object 形如 datasource:3 / user:7 / notify:1，
+	// 用前缀而不是等值，是为了让 "datasource:" 能一次捞出所有数据源相关的动作。
+	Object string
+	// Keyword 在 detail（JSONB 文本）与 object 里做不区分大小写的包含匹配。
+	// 用 ILIKE 而不是全文检索：审计量在生产上不大，而 ILIKE 能直接命中
+	// 用户在工单号 / 库名 / 对象 ID 上的随手搜索。
+	Keyword string
+	// Since / Until 是左闭右开的时间区间，零值表示不限。
+	Since time.Time
+	Until time.Time
+	// Limit / Offset 是分页。Limit 由调用方归一（见 AuditStore.List）。
+	Limit  int
+	Offset int
+}
+
+// auditPageLimit 是单页上限。审计详情里有 SQL 片段与工单内容，
+// 一页取太多既拖慢响应，也让浏览器渲染成一张没法看的表。
+const auditPageLimit = 200
+
+// List 按条件分页查询审计日志，同时返回符合条件的总数（用于分页器）。
+//
+// 返回顺序是最新在前：审计日志几乎总是「找刚发生的事」，
+// 按 id 倒序即按写入顺序倒序（id 是 BIGSERIAL，比 created_at 更能
+// 保证同一毫秒内的先后关系——批量写入时 created_at 可能完全相同）。
+func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog, int, error) {
+	// 单页上限在这里统一兜住，不指望每个调用方都记得。
+	if f.Limit <= 0 || f.Limit > auditPageLimit {
+		f.Limit = auditPageLimit
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+
+	// 条件按位置参数动态拼接。**值一律走 $n 绑定**，
+	// 不把任何用户输入拼进 SQL 文本。
+	//
+	// 关键字里的 % / _ 必须转义：用户搜 "a_b" 时不该命中 "axb"，
+	// 搜 "%" 时也不该把整张表捞出来。用反斜杠转义 + ESCAPE 声明，
+	// 与 PostgreSQL LIKE 的默认转义字符一致。
+	where := make([]string, 0, 5)
+	args := make([]any, 0, 8)
+
+	if a := strings.TrimSpace(f.Action); a != "" {
+		args = append(args, a)
+		where = append(where, fmt.Sprintf("action = $%d", len(args)))
+	}
+	if a := strings.TrimSpace(f.Actor); a != "" {
+		// 纯数字按 id 匹配：页面上「操作人」列同时显示名字和 id，
+		// 用户复制过来的是哪个都能查。
+		if isDigits(a) {
+			args = append(args, a)
+			where = append(where, fmt.Sprintf("actor_id = $%d::bigint", len(args)))
+		} else {
+			args = append(args, a)
+			where = append(where, fmt.Sprintf("actor_name = $%d", len(args)))
+		}
+	}
+	if o := strings.TrimSpace(f.Object); o != "" {
+		args = append(args, escapeLike(o)+"%")
+		where = append(where, fmt.Sprintf("object LIKE $%d ESCAPE '\\'", len(args)))
+	}
+	if k := strings.TrimSpace(f.Keyword); k != "" {
+		pat := "%" + escapeLike(k) + "%"
+		args = append(args, pat)
+		where = append(where, fmt.Sprintf("(detail::text ILIKE $%d ESCAPE '\\' OR object ILIKE $%d ESCAPE '\\')", len(args), len(args)))
+	}
+	if !f.Since.IsZero() {
+		args = append(args, f.Since)
+		where = append(where, fmt.Sprintf("created_at >= $%d", len(args)))
+	}
+	if !f.Until.IsZero() {
+		args = append(args, f.Until)
+		where = append(where, fmt.Sprintf("created_at < $%d", len(args)))
+	}
+
+	cond := ""
+	if len(where) > 0 {
+		cond = " WHERE " + strings.Join(where, " AND ")
+	}
+
+	var total int
+	if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM audit_log"+cond, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count audit log: %w", err)
+	}
+
+	// LIMIT / OFFSET 拼成位置参数而不是格式化整数：两者已在上面归一为
+	// 非负整数，但仍走绑定，保持「SQL 文本里不出现任何变量」这条纪律。
+	pageArgs := append(append([]any{}, args...), f.Limit, f.Offset)
+	q := "SELECT id, actor_id, actor_name, action, object, detail, ip, user_agent, created_at " +
+		"FROM audit_log" + cond +
+		fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+
+	rows, err := s.pool.Query(ctx, q, pageArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query audit log: %w", err)
+	}
+	defer rows.Close()
+
+	out := []model.AuditLog{}
+	for rows.Next() {
+		var a model.AuditLog
+		if err := rows.Scan(&a.ID, &a.ActorID, &a.ActorName, &a.Action, &a.Object,
+			&a.Detail, &a.IP, &a.UserAgent, &a.CreatedAt); err != nil {
+			return nil, 0, fmt.Errorf("scan audit log: %w", err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate audit log: %w", err)
+	}
+	return out, total, nil
+}
+
+// Actions 返回出现过的审计动作清单，供前端下拉使用。
+//
+// 从数据里取而不是在代码里维护一份常量表：动作名散落在各 handler 里
+// （query.execute / change.rollback / grant.set_export…），
+// 手工维护的清单一定会漏，而漏掉的项在页面上表现为
+// 「这个动作的记录搜不到」。这里取的是事实，代码里有没有登记都算。
+func (s *AuditStore) Actions(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT action FROM audit_log ORDER BY action`)
+	if err != nil {
+		return nil, fmt.Errorf("list audit actions: %w", err)
+	}
+	defer rows.Close()
+
+	out := []string{}
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, fmt.Errorf("scan audit action: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// isDigits 判断是否全为十进制数字（用于区分 actor 的 id 与用户名）。
+//
+// LIKE 元字符的转义复用 user_store.go 里的 escapeLike（只此一份，
+// 两处各写一遍迟早会有一处忘了转反斜杠）。
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}

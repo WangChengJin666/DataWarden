@@ -2,6 +2,8 @@ import axios, { AxiosError } from 'axios'
 import { message } from 'antd'
 import type {
   ApplyableDatasource,
+  AuditLogFilter,
+  AuditLogPage,
   ChangeTicket,
   ChangeTicketStatus,
   ChangeTicketResult,
@@ -836,4 +838,32 @@ export async function testNotifyConfig(input: {
 }): Promise<{ ok: boolean }> {
   const { data } = await http.post<{ ok: boolean }>('/notify/test', input)
   return data
+}
+
+// ---------- 审计日志（仅超管） ----------
+
+/**
+ * 分页查询审计日志。
+ *
+ * 后端只给 superadmin 开这条路（路由中间件 + handler 内二次校验）：
+ * 日志里同时有「谁审批了谁」「谁改了通知配置」「谁被提成超管」，
+ * 读取者必须比被审计对象高一档，否则审计只对低权限角色生效。
+ *
+ * 空字段一律不传（置 undefined 会被 axios 丢掉）：后端把「参数不存在」
+ * 解释成「不限」，而传空串进去会让 action = '' 这种条件把结果清空。
+ */
+export async function listAuditLogs(filter: AuditLogFilter = {}): Promise<AuditLogPage> {
+  const { data } = await http.get<AuditLogPage>('/audit-logs', { params: filter })
+  return { ...data, items: data.items ?? [] }
+}
+
+/**
+ * 取审计动作清单（用于过滤下拉）。
+ *
+ * 从数据里 DISTINCT 出来，不是前端写死的枚举：动作名散落在各 handler，
+ * 手维护的清单一定漏项，而漏掉的项表现成「这个动作的记录搜不到」。
+ */
+export async function listAuditActions(): Promise<string[]> {
+  const { data } = await http.get<{ items: string[] }>('/audit-logs/actions')
+  return data.items ?? []
 }

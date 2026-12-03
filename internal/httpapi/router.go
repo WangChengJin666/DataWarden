@@ -36,6 +36,10 @@ type Deps struct {
 	NotifyBaseURL string
 	// NotifyConfig 是通知配置的读写与热替换（仅 superadmin 可访问）。
 	NotifyConfig *NotifyConfigHandler
+	// Audit 是审计日志的只读查询（仅 superadmin 可访问），可为 nil。
+	// 审计一直在写（Auditor），但直到加了这个 handler 才「看得见」——
+	// 写进表却没有任何读取入口，等于审计只对能连库的人有效。
+	Audit *AuditLogHandler
 }
 
 // NewRouter 注册全部路由。公开路由只有登录。
@@ -172,6 +176,20 @@ func NewRouter(d Deps) *gin.Engine {
 			// 测试消息是同步路径（唯一一个），只给 superadmin 且限流靠人工自觉：
 			// 它每点一次就往群里发一条，没有业务价值，不值得为它做限流表。
 			authed.POST("/notify/test", requireSuperAdminMiddleware(), d.NotifyConfig.Test)
+		}
+
+		// 审计日志：只读，仅 superadmin。
+		//
+		// 不给 DBA 的理由见 AuditLogHandler 的注释：日志里同时包含
+		// 「谁审批了谁」「谁改了通知配置」「谁提了权限」，读取者必须比
+		// 被审计对象高一档，否则「审计」只是对开发者生效的约束。
+		// handler 内还有第二道 requireSuperAdmin，两层都在。
+		if d.Audit != nil {
+			authed.GET("/audit-logs", requireSuperAdminMiddleware(), d.Audit.List)
+			// 动作清单单独一条路径，放在 /audit-logs/:id 之前（将来若加详情接口）。
+			// 现在没有 /:id 路由，但保持「字面量路径在前」的习惯，
+			// 免得将来加详情时 /audit-logs/actions 被当成 id。
+			authed.GET("/audit-logs/actions", requireSuperAdminMiddleware(), d.Audit.Actions)
 		}
 
 		// 修改自己的密码：任何已登录角色都能用，**不要**挂角色中间件。

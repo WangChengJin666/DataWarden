@@ -12,6 +12,7 @@ import GrantsPage from './pages/GrantsPage'
 import GroupsPage from './pages/GroupsPage'
 import UsersPage from './pages/UsersPage'
 import NotifySettingsPage from './pages/NotifySettingsPage'
+import AuditLogPage from './pages/AuditLogPage'
 import { getCurrentUser, getToken, isPrivilegedRole } from './api/client'
 
 // RequireAuth 同时要求 token 与本地身份都在。
@@ -168,6 +169,17 @@ export default function App() {
           element={
             <RequireSuperAdmin>
               <NotifySettingsPage />
+            </RequireSuperAdmin>
+          }
+        />
+        {/* 审计日志：只读，仅超管。dba 也能看到这里的话，「谁审批了谁」
+            「谁改了通知配置」就落不到「读取者必须比被审计者高」这条上，
+            审计会退化成只约束开发者的工具。后端接口同口径。 */}
+        <Route
+          path="audit-logs"
+          element={
+            <RequireSuperAdmin>
+              <AuditLogPage />
             </RequireSuperAdmin>
           }
         />
