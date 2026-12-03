@@ -1,0 +1,228 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+
+	"github.com/opensourceprj/datawarden/internal/changesvc"
+	"github.com/opensourceprj/datawarden/internal/model"
+)
+
+// Actor 是一次变更的提交人。两条入口（网页 POST /change-tickets 与
+// MCP submit_change_ticket）都构造这个结构，不各自拆字段——
+// 否则漏传 Role 会让审计里的「操作当时的角色」变成空串，
+// 而那是事后判断「谁以什么身份做的」的唯一依据。
+type Actor struct {
+	UserID    int64
+	Username  string
+	Role      model.Role
+	IP        string
+	UserAgent string
+}
+
+// CreateTicketInput 是建单的输入。字段与 createChangeTicketReq 对应，
+// 但已去掉 HTTP 相关的 binding tag 与过时的兼容字段（title / reason / rollback_sql）。
+type CreateTicketInput struct {
+	DatasourceID int64
+	Database     string
+	Description  string
+	Statements   []string
+}
+
+// BuildTicketResult 是建单成功的结果。
+type BuildTicketResult struct {
+	TicketID       int64
+	DatasourceID   int64
+	Database       string
+	DatasourceName string
+	StatementCount int
+	SQLList        []string
+	// Items 是落库后的子单（含平台生成的回滚语句），供需要时回显。
+	Items []model.ChangeTicketItem
+}
+
+// ErrAuthzNotConfigured 表示授权判定器没有装配。
+//
+// 不用 inputError 包一层：这类故障与用户输入无关，回 400「你填错了」
+// 会把部署问题说成用户问题，排障会往错误的方向走。
+var ErrAuthzNotConfigured = errors.New("authz not configured")
+
+// inputError 标记「用户能改的输入问题」，与内部故障区分开。
+//
+// 调用方据此决定状态码：网页回 400，MCP 原样作为工具错误返回（模型可以
+// 据此改参数重试）。内部故障对 MCP 只给一句脱敏后的通用文案。
+//
+// UserActionable 是**跨包**的判定出口：internal/mcp 用它实现
+// appmcp.UserInputError，从而不必依赖 httpapi 的私有类型。
+type inputError struct{ msg string }
+
+func (e *inputError) Error() string { return e.msg }
+
+// UserActionable 表示「这条错误改参数就能解决」，MCP 侧可原样交给模型。
+func (e *inputError) UserActionable() bool { return true }
+
+// createTicket 是网页与 MCP 共用的建单编排：
+// 取数据源 → 归一目标库 → 逐条校验 → 库级授权 → 探写权限 → 逐条快照与生成回滚 → 落库。
+//
+// 校验顺序刻意把便宜的放前面：语句形态 → 数据源类型 → 开发者授权 →
+// 写权限探测（要连目标库）。先连库再报「语句不合法」是白白浪费一次连接。
+//
+// 为什么不拆成「校验」与「建单」两个导出函数：中间产物（父子单结构）只对
+// 建单有意义，拆开会让调用方有机会「只校验不建单」，那正是设计文档明确
+// 否掉的「预演」路径——预演与真提交之间隔着数据漂移，得到的结论并不可信。
+func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in CreateTicketInput) (*BuildTicketResult, error) {
+	if h.Service == nil {
+		return nil, fmt.Errorf("change service not configured")
+	}
+	ds, err := h.Datasrc.Get(ctx, in.DatasourceID)
+	if err != nil {
+		return nil, &inputError{"数据源不存在"}
+	}
+	if !ChangeTypeSupported(ds.Type) {
+		return nil, &inputError{"该数据源类型不支持数据更新工单"}
+	}
+
+	database := strings.TrimSpace(in.Database)
+	// Redis 的目标库是 db 号：数据源不绑定 db，申请人提交时自己选。
+	//
+	// 校验后归一成纯十进制（"03" → "3"），之后的授权判定、工单落库、
+	// 执行时建连接用的都是这个归一值。三者必须同源：此前鉴权对象拼的是
+	// 原始串、连接却取 "x/3" 的尾段，持 ds:<id>:3:* 的人提交 "3:x/5"
+	// 就能通过授权、却把快照和写入落在 db 5。
+	if ds.Type == model.TypeRedis {
+		normalized, dbErr := normalizeTicketRedisDB(database)
+		if dbErr != nil {
+			return nil, &inputError{dbErr.Error()}
+		}
+		database = normalized
+	}
+
+	stmts := make([]string, 0, len(in.Statements))
+	for i, raw := range in.Statements {
+		s := strings.TrimSpace(raw)
+		prefix := ""
+		if len(in.Statements) > 1 {
+			prefix = fmt.Sprintf("第 %d 条：", i+1)
+		}
+		if s == "" {
+			return nil, &inputError{prefix + "变更语句不能为空"}
+		}
+		// 逐条校验（放在取到数据源之后：`#` 是否算注释取决于方言）。
+		// SQL 走原有通用校验（条数 / 禁止关键字 / 方言），Redis 与 MongoDB
+		// 走各自的命令或操作白名单——它们不是 SQL，不能塞进同一条词法规则里。
+		if dialectOK(ds.Type) {
+			if verr := changesvc.ValidateChangeSQL(s, dialectOf(ds.Type)); verr != nil {
+				return nil, &inputError{prefix + changeSQLErrorText(verr)}
+			}
+		} else {
+			normalized, _, perr := changesvc.Prepare(ds.Type, s)
+			if perr != nil {
+				return nil, &inputError{prefix + changeStatementErrorText(ds.Type, perr)}
+			}
+			s = normalized
+		}
+		stmts = append(stmts, s)
+	}
+
+	// 开发者必须对目标库有查询授权：能提工单的人至少应该是能看这个库的人，
+	// 否则工单成了绕过授权体系触达数据的旁路（审批人未必核对申请人有没有权限）。
+	if !actor.Role.IsPrivileged() {
+		if h.Enforcer == nil {
+			// 不是 inputError：装配缺失不是用户能改的问题。
+			// 网页回 503（部署问题），MCP 回脱敏后的通用文案。
+			return nil, ErrAuthzNotConfigured
+		}
+		obj := fmt.Sprintf("ds:%d:%s:*", in.DatasourceID, database)
+		if !h.Enforcer.Enforce(SubjectOf(actor.UserID), obj, "read") {
+			return nil, &inputError{"你对目标库没有查询授权，无法提交该库的变更工单"}
+		}
+	}
+
+	// 打开一次变更连接：写权限探测、前置状态采集、自动回滚生成都在它上面做。
+	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, database)
+	if err != nil {
+		return nil, &inputError{"无法连接数据源：" + err.Error()}
+	}
+	defer closeBackend()
+	if perr := probeBackend(ctx, backend); perr != nil {
+		return nil, &inputError{perr.Error()}
+	}
+
+	// 逐条采集前置状态并生成回滚语句。生成不了就直接拒绝提交：
+	// 平台上每一张工单都必须能回滚，不允许存在「点回滚什么都不会发生」的工单。
+	target := changesvc.Target{DatasourceID: ds.ID, Type: ds.Type, Database: database}
+	parent := model.ChangeTicket{
+		UserID:       actor.UserID,
+		DatasourceID: in.DatasourceID,
+		Database:     database,
+		Description:  strings.TrimSpace(in.Description),
+		// 整段原文按提交顺序拼回去：详情展示与审计用，真正执行的是子单的 sql_text。
+		SQLText: strings.Join(stmts, ";\n"),
+	}
+	for i, st := range stmts {
+		prefix := ""
+		if len(stmts) > 1 {
+			prefix = fmt.Sprintf("第 %d 条：", i+1)
+		}
+		snap, gen := h.Service.SnapshotChange(ctx, target, &backend, st)
+		source := model.RollbackAuto
+		if gen == "" {
+			source = model.RollbackNone
+		}
+		// 「执行后才知道主键」的插入类变更允许先空着：执行成功会补上。
+		pending := source == model.RollbackNone && insertPendingRollback(ds.Type, st)
+		if gen == "" && !pending {
+			msg := prefix + "这条变更无法生成回滚语句，不能提交"
+			if snap != nil && snap.Warning != "" {
+				msg = prefix + snap.Warning
+			}
+			return nil, &inputError{msg}
+		}
+		if pending && snap != nil && snap.Warning != "" {
+			// 能补回滚，但提交时看不到内容：把原因带到子单上，审批人要知道
+			// 「执行后才有回滚语句」而不是「这条回滚不了」。
+			snap.Warning = ""
+		}
+		warn := ""
+		if snap != nil {
+			warn = snap.Warning
+		}
+		// 快照落库。序列化失败只记日志：它影响的是「以后能不能自动回滚」，
+		// 不该让工单提交失败（回滚语句此时已经生成好了，人是看得到的）。
+		var snapJSON []byte
+		if snap != nil {
+			b, jerr := json.Marshal(snap)
+			if jerr != nil {
+				log.Printf("marshal change snapshot (ds=%d): %v", ds.ID, jerr)
+			} else if string(b) != "null" {
+				snapJSON = b
+			}
+		}
+		parent.Items = append(parent.Items, model.ChangeTicketItem{
+			Seq:             i + 1,
+			SQLText:         st,
+			RollbackSQL:     gen,
+			RollbackSource:  source,
+			RollbackWarning: warn,
+			Snapshot:        snapJSON,
+		})
+	}
+
+	id, err := h.Tickets.CreateTicket(ctx, &parent)
+	if err != nil {
+		return nil, err
+	}
+	return &BuildTicketResult{
+		TicketID:       id,
+		DatasourceID:   in.DatasourceID,
+		Database:       database,
+		DatasourceName: ds.Name,
+		StatementCount: len(stmts),
+		SQLList:        stmts,
+		Items:          parent.Items,
+	}, nil
+}

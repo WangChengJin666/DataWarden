@@ -1024,6 +1024,8 @@ func TestChangeTicket_Create_Permission(t *testing.T) {
 		f := newChangeFixture(t, "developer", false)
 		f.handler.Enforcer = nil
 		code, body := f.do(t, loginAndGetToken(t, f.engine, "alice", "correct"), http.MethodPost, "/api/v1/change-tickets", valid)
+		// 503 而不是 500：装配缺失是部署问题，与用户输入无关；
+		// 前端据 503 提示「服务暂不可用」，而不是「你填错了」。
 		if code != http.StatusServiceUnavailable {
 			t.Fatalf("code = %d, body = %v", code, body)
 		}

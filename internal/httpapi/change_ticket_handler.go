@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -141,6 +140,9 @@ func mergeTitleReason(title, reason string) string {
 
 // Create 提交工单：一张父单 + N 条子单（每条语句一个子单）。
 //
+// 真正的编排在 createTicket（change_create.go）：MCP 的 submit_change_ticket
+// 走同一个函数。这里只负责 HTTP 层的事——绑参、拼说明、审计、通知、状态码。
+//
 // 校验顺序刻意把便宜的放前面：语句形态 → 数据源类型 → 开发者授权 →
 // 写权限探测（要连目标库）。先连库再报「语句不合法」是白白浪费一次连接。
 func (h *ChangeTicketHandler) Create(c *gin.Context) {
@@ -175,168 +177,36 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	}
 
 	uid, username, role := currentUser(c)
-
-	// 四种数据源都支持变更工单。先查数据源再建连接：语句形态与目标库语义
-	// 都取决于类型（Redis 是 db 号、MongoDB 是库名、PostgreSQL 是 schema）。
-	ds, err := h.Datasrc.Get(c.Request.Context(), req.DatasourceID)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "数据源不存在"})
-		return
-	}
-	if !ChangeTypeSupported(ds.Type) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "该数据源类型不支持数据更新工单"})
-		return
-	}
-	// Redis 的目标库是 db 号：数据源不绑定 db，申请人提交时自己选。
-	//
-	// 校验后把 req.Database 归一成纯十进制（"03" → "3"），之后的授权判定、
-	// 工单落库、执行时建连接用的都是这个归一值。三者必须同源：
-	// 此前鉴权对象拼的是原始串、连接却取 "x/3" 的尾段，持 ds:<id>:3:*
-	// 的人提交 "3:x/5" 就能通过授权、却把快照和写入落在 db 5。
-	if ds.Type == model.TypeRedis {
-		normalized, dbErr := normalizeTicketRedisDB(req.Database)
-		if dbErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": dbErr.Error()})
-			return
-		}
-		req.Database = normalized
-	}
-
-	for i, s := range req.Statements {
-		s.SQLText = strings.TrimSpace(s.SQLText)
+	stmts := make([]string, 0, n)
+	for _, s := range req.Statements {
 		// 旧调用方带过来的回滚语句一律丢弃：回滚只能由平台按原值生成，
 		// 接受了它就会出现「平台以为能回滚、实际是别人随手写的一句话」。
-		s.RollbackSQL = ""
-		req.Statements[i] = s
-		// 逐条校验（放在取到数据源之后：`#` 是否算注释取决于方言）。第几条要报清楚：
-		// 审批人按条看，申请人也得知道改哪一条。
-		prefix := ""
-		if n > 1 {
-			prefix = fmt.Sprintf("第 %d 条：", i+1)
-		}
-		if s.SQLText == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": prefix + "变更语句不能为空"})
-			return
-		}
-		// SQL 走原有的通用校验（条数 / 禁止关键字 / 方言），Redis 与 MongoDB
-		// 走各自的命令或操作白名单——它们不是 SQL，不能塞进同一条词法规则里。
-		if dialectOK(ds.Type) {
-			if err := changesvc.ValidateChangeSQL(s.SQLText, dialectOf(ds.Type)); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": prefix + changeSQLErrorText(err)})
-				return
-			}
-			req.Statements[i] = s
-		} else {
-			normalized, _, err := changesvc.Prepare(ds.Type, s.SQLText)
-			if err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": prefix + changeStatementErrorText(ds.Type, err)})
-				return
-			}
-			s.SQLText = normalized
-			req.Statements[i] = s
-		}
+		stmts = append(stmts, s.SQLText)
 	}
 
-	// 开发者必须对目标库有查询授权：能提工单的人至少应该是能看这个库的人，
-	// 否则工单成了绕过授权体系触达数据的旁路（审批人未必核对申请人有没有权限）。
-	if !model.Role(role).IsPrivileged() {
-		if h.Enforcer == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "authz not configured"})
-			return
-		}
-		obj := fmt.Sprintf("ds:%d:%s:*", req.DatasourceID, req.Database)
-		if !h.Enforcer.Enforce(SubjectOf(uid), obj, "read") {
-			// 用 400 而不是 403：前端把 403 统一当成「权限被改了」并强制重新登录，
-			// 而这里只是选了一个没授权的库，重新登录解决不了问题。
-			c.JSON(http.StatusBadRequest, gin.H{"error": "你对目标库没有查询授权，无法提交该库的变更工单"})
-			return
-		}
-	}
-
-	// 打开一次变更连接：写权限探测、前置状态采集、自动回滚生成都在它上面做。
-	// 先探测再建工单：账号只有查询权限时在申请时就拦住，而不是等审批通过执行才失败。
-	// Redis 的快照与回滚必须落在工单选的 db 上，与执行阶段用的是同一个 db。
-	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, req.Database)
-	if err != nil {
-		writeChangeError(c, fmt.Errorf("无法连接数据源：%w", err))
-		return
-	}
-	defer closeBackend()
-	if err := probeBackend(c.Request.Context(), backend); err != nil {
-		writeChangeError(c, err)
-		return
-	}
-
-	// 逐条采集前置状态并生成回滚语句。生成不了就直接拒绝提交：
-	// 平台上每一张工单都必须能回滚，不允许存在「点回滚什么都不会发生」的工单。
-	// 拒绝的原因要具体——用户能改的是自己的语句，不是去补一句回滚。
-	//
-	// 每条都先验证「回滚能不能生成」，再落库：先建后补的话，
-	// 中途某条生成失败会留下只有前一半子单的工单。
-	target := changesvc.Target{DatasourceID: ds.ID, Type: ds.Type, Database: req.Database}
-	sqlList := make([]string, 0, n)
-	for _, st := range req.Statements {
-		sqlList = append(sqlList, st.SQLText)
-	}
-	parent := model.ChangeTicket{
-		UserID:       uid,
+	res, err := h.createTicket(c.Request.Context(), Actor{
+		UserID:    uid,
+		Username:  username,
+		Role:      model.Role(role),
+		IP:        c.ClientIP(),
+		UserAgent: c.Request.UserAgent(),
+	}, CreateTicketInput{
 		DatasourceID: req.DatasourceID,
 		Database:     req.Database,
 		Description:  req.Description,
-		// 整段原文按提交顺序拼回去：详情展示与审计用，真正执行的是子单的 sql_text。
-		SQLText: strings.Join(sqlList, ";\n"),
-	}
-	for i, st := range req.Statements {
-		prefix := ""
-		if n > 1 {
-			prefix = fmt.Sprintf("第 %d 条：", i+1)
-		}
-		snap, gen := h.Service.SnapshotChange(c.Request.Context(), target, &backend, st.SQLText)
-		source := model.RollbackAuto
-		if gen == "" {
-			source = model.RollbackNone
-		}
-		// 「执行后才知道主键」的插入类变更允许先空着：执行成功会补上。
-		pending := source == model.RollbackNone && insertPendingRollback(ds.Type, st.SQLText)
-		if gen == "" && !pending {
-			msg := prefix + "这条变更无法生成回滚语句，不能提交"
-			if snap != nil && snap.Warning != "" {
-				msg = prefix + snap.Warning
-			}
-			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		Statements:   stmts,
+	})
+	if err != nil {
+		if errors.Is(err, ErrAuthzNotConfigured) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "authz not configured"})
 			return
 		}
-		if pending && snap != nil && snap.Warning != "" {
-			// 能补回滚，但提交时看不到内容：把原因带到子单上，审批人要知道
-			// 「执行后才有回滚语句」而不是「这条回滚不了」。
-			snap.Warning = ""
+		var ie *inputError
+		if errors.As(err, &ie) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": ie.Error()})
+			return
 		}
-		warn := ""
-		if snap != nil {
-			warn = snap.Warning
-		}
-		// 快照落库。序列化失败只记日志：它影响的是「以后能不能自动回滚」，
-		// 不该让工单提交失败（回滚语句此时已经生成好了，人是看得到的）。
-		var snapJSON []byte
-		if snap != nil {
-			b, jerr := json.Marshal(snap)
-			if jerr != nil {
-				log.Printf("marshal change snapshot (ds=%d): %v", ds.ID, jerr)
-			} else if string(b) != "null" {
-				snapJSON = b
-			}
-		}
-		parent.Items = append(parent.Items, model.ChangeTicketItem{
-			Seq:             i + 1,
-			SQLText:         st.SQLText,
-			RollbackSQL:     gen,
-			RollbackSource:  source,
-			RollbackWarning: warn,
-			Snapshot:        snapJSON,
-		})
-	}
-	id, err := h.Tickets.CreateTicket(c.Request.Context(), &parent)
-	if err != nil {
+		log.Printf("create change ticket (ds=%d): %v", req.DatasourceID, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
@@ -345,22 +215,23 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
 	defer acancel()
 	// 每条语句都记下来：只记第 1 条的话，审计里看不出后面改了什么
-	auditEventCtx(actx, c, uid, username, "change.submit", req.DatasourceID, map[string]any{
-		"ticket_id":   id,
-		"database":    req.Database,
+	auditEventCtx(actx, c, uid, username, "change.submit", res.DatasourceID, map[string]any{
+		"ticket_id":   res.TicketID,
+		"database":    res.Database,
 		"description": req.Description,
-		"statements":  n,
-		"sql":         parent.Items[0].SQLText,
-		"sql_list":    sqlList,
+		"statements":  res.StatementCount,
+		"sql":         res.SQLList[0],
+		"sql_list":    res.SQLList,
 	})
 	// 通知 DBA 群：有新的待审批工单。正文只有单据号、目标库与条数，
 	// 不含变更说明与 SQL（见 notifyEvent 的注释）。
 	notifyEvent(c, "change", "change.submit",
-		changeNotifyLines(id, ds.Name, req.Database, n, model.TicketPending, 0),
-		"/changes/review", map[string]string{"ticket": itoaInt64(id)},
-		map[string]any{"ticket_id": id, "datasource_id": req.DatasourceID})
+		changeNotifyLines(res.TicketID, res.DatasourceName, res.Database,
+			res.StatementCount, model.TicketPending, 0),
+		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
+		map[string]any{"ticket_id": res.TicketID, "datasource_id": res.DatasourceID})
 
-	c.JSON(http.StatusCreated, gin.H{"id": id})
+	c.JSON(http.StatusCreated, gin.H{"id": res.TicketID})
 }
 
 // dialectOf 把数据源类型映射成语句校验用的方言。

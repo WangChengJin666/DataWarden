@@ -40,6 +40,19 @@ func TestGenerateAccessToken_Unique(t *testing.T) {
 }
 
 func TestParseAccessToken(t *testing.T) {
+	// 关键回归：base64url 的字母表含 `_`，随机体里约 1/4 的令牌会出现下划线。
+	// 曾经用 strings.Split(raw,"_") 切三段，这些令牌会切出 4 段而判定非法——
+	// 「刚创建的令牌自己就验不过」，且只有四分之一的概率，抽查很难发现。
+	for i := 0; i < 500; i++ {
+		tok, _, _, err := GenerateAccessToken()
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		if _, ok := ParseAccessToken(tok); !ok {
+			t.Fatalf("generated token %q was rejected (underscore in body?)", tok)
+		}
+	}
+
 	tok, prefix, _, _ := GenerateAccessToken()
 
 	cases := []struct {
