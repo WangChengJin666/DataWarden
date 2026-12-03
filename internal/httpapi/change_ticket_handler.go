@@ -532,7 +532,7 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 	// 与其它「已审批未执行」的分支同一形状（deferred），前端据此提示「通过成功但未执行」。
 	if h.Service == nil || h.Factory == nil {
 		// 没有自动执行时也要通知：工单停在「已通过待执行」，需要人去点执行。
-		h.notifyChange("change.approve", existing,
+		h.notifyChange(c, "change.approve", existing,
 			changeNotifyLines(existing.ID, existing.DatasourceName, existing.Database,
 				len(existing.Items), model.TicketApproved, 0))
 		c.JSON(http.StatusOK, gin.H{"ticket_id": id, "status": model.TicketApproved, "deferred": true,
@@ -541,19 +541,48 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		return
 	}
 
-	h.notifyChange("change.approve", existing,
+	h.notifyChange(c, "change.approve", existing,
 		changeNotifyLines(existing.ID, existing.DatasourceName, existing.Database,
 			len(existing.Items), model.TicketApproved, 0))
 
 	h.respondTicket(c, h.runTicket(c, uid, username, existing, runAfterApprove))
 }
 
+// datasourceNameForNotify 取数据源名用于通知正文：优先用已有的，没有再查一次。
+//
+// 三件事必须同时做到，缺一个就会在别的调用点上翻车（这是第二处用到它）：
+//  1. **判空 store**：部分测试与将来的装配可能不带 Datasrc，
+//     裸调用会 nil 解引用 panic——而这条路径是在审批成功之后。
+//  2. **带超时**：审批 / 执行路径上的同步调用，平台库一慢就会把响应拖住。
+//  3. **失败即空**：查不到名字不算错，消息里还有单号与目标库，足够定位；
+//     空值那一行由发送侧过滤掉。
+func datasourceNameForNotify(src interface {
+	Get(ctx context.Context, id int64) (*model.Datasource, error)
+}, id int64, known string) string {
+	if known != "" || src == nil || id <= 0 {
+		return known
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), notifyLookupTimeout)
+	defer cancel()
+	ds, err := src.Get(ctx, id)
+	if err != nil || ds == nil {
+		return ""
+	}
+	return ds.Name
+}
+
+// notifyLookupTimeout 是「为通知补查数据源名」的上限。
+//
+// 500ms 足够一次元数据库单行查询；超过说明平台库有问题，
+// 这时更该让审批尽快返回（用户还能重试执行），而不是陪着通知一起挂住。
+const notifyLookupTimeout = 500 * time.Millisecond
+
 // notifyChange 是工单类通知的统一入口：补上数据源名与「哪张单子」的跳转链接。
 //
 // 数据源名在 Create 之外的地方不一定已经填好（列表 / 详情来自 JOIN，审批时
 // 拿到的是 Get 的父单），所以这里按 Datasrc 再查一次；查不到就发空值——
 // notify 侧会过滤掉空行，消息仍然可读（还有单号）。
-func (h *ChangeTicketHandler) notifyChange(typ string, t *model.ChangeTicket, lines []string) {
+func (h *ChangeTicketHandler) notifyChange(c *gin.Context, typ string, t *model.ChangeTicket, lines []string) {
 	// t 为 nil 说明调用点的工单对象没取到：什么都不发比 panic 好。
 	// 这条分支曾经真的能走到——通知在审批路径上补发，写错一处就会让整个
 	// 请求变成 500，而审批其实已经生效了（用户只会看到「报错了」，然后
@@ -561,12 +590,7 @@ func (h *ChangeTicketHandler) notifyChange(typ string, t *model.ChangeTicket, li
 	if t == nil {
 		return
 	}
-	dsName := t.DatasourceName
-	if dsName == "" && h.Datasrc != nil {
-		if ds, err := h.Datasrc.Get(context.Background(), t.DatasourceID); err == nil {
-			dsName = ds.Name
-		}
-	}
+	dsName := datasourceNameForNotify(h.Datasrc, t.DatasourceID, t.DatasourceName)
 	// 不改调用方传进来的行：它可能是 append 出来的切片，改元素会顺手改到别处。
 	// 只把「数据源：」那一行换成查到的名字（调用点可能只拿到了 id）。
 	fixed := make([]string, 0, len(lines))
@@ -576,7 +600,10 @@ func (h *ChangeTicketHandler) notifyChange(typ string, t *model.ChangeTicket, li
 		}
 		fixed = append(fixed, l)
 	}
-	notifyEvent(nil, "change", typ, fixed,
+	// 透传请求的 gin.Context：它只用来取 actor 与 IP 写审计。
+	// 早先传 nil，而 auditEventCtx 里会读 c.ClientIP() —— 被 recover 兜住，
+	// 代价是**工单链路的 notify.send 审计 100% 丢失**（消息发得出去，查不到记录）。
+	notifyEvent(c, "change", typ, fixed,
 		"/changes/review", map[string]string{"ticket": itoaInt64(t.ID)},
 		map[string]any{"ticket_id": t.ID, "datasource_id": t.DatasourceID})
 }
@@ -625,7 +652,7 @@ func (h *ChangeTicketHandler) Reject(c *gin.Context) {
 		"comment":   req.Comment,
 	})
 	// 驳回原因不进群消息（同授权驳回）。
-	h.notifyChange("change.reject", existing, []string{
+	h.notifyChange(c, "change.reject", existing, []string{
 		"工单：#" + itoaInt64(id), "目标库：" + existing.Database, "状态：已驳回",
 	})
 	c.JSON(http.StatusOK, gin.H{"status": model.TicketRejected})

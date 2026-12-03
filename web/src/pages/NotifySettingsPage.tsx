@@ -66,16 +66,22 @@ export default function NotifySettingsPage() {
     try {
       const next = await saveNotifyConfig({
         enabled: v.enabled,
+        // 凭据：留空 = 不修改（后端就是这么约定的，输入框永远为空）
         webhook: v.webhook?.trim() || undefined,
         secret: v.secret?.trim() || undefined,
-        base_url: v.base_url?.trim() || undefined,
+        // 对外地址：**总是传字符串**，删空就是清空。
+        // 这里不能写 `|| undefined`——那样「删空想清掉地址」的请求里根本没有
+        // 这个字段，后端按「不修改」处理，界面却显示已清空，用户被静默误导。
+        base_url: v.base_url?.trim() ?? '',
       })
       setCfg(next)
+      // 凭据输入框清空是安全设计（永不回显）；但用户刚填完就看到输入框空了，
+      // 容易以为没保存上，所以提示里点明这一点。
       form.setFieldsValue({ webhook: '', secret: '' })
       if (next.enabled && !next.has_webhook) {
         message.warning('已保存，但没有填机器人地址，通知不会发送')
       } else {
-        message.success('已保存，立即生效')
+        message.success('已保存，立即生效（机器人凭据出于安全不回显，输入框已清空）')
       }
     } catch (e) {
       message.error((e as Error).message)
@@ -111,7 +117,7 @@ export default function NotifySettingsPage() {
       const next = await saveNotifyConfig({ enabled: false, clear: true })
       setCfg(next)
       form.setFieldsValue({ enabled: false, webhook: '', secret: '', base_url: next.base_url })
-      message.success('已清空机器人凭据，通知已关闭')
+      message.success('已清空机器人凭据并关闭通知（平台对外地址保留，可单独修改）')
     } catch (e) {
       message.error((e as Error).message)
     } finally {
@@ -196,7 +202,7 @@ export default function NotifySettingsPage() {
         <Form.Item
           name="base_url"
           label="平台对外地址"
-          extra="用于拼通知里的「查看详情」链接，例如 https://datawarden.example.com。留空则通知不带链接。"
+          extra="用于拼通知里的「查看详情」链接，例如 https://datawarden.example.com。删空后保存＝通知不带链接（通知照发）。"
         >
           <Input placeholder="https://datawarden.example.com" />
         </Form.Item>
@@ -211,7 +217,7 @@ export default function NotifySettingsPage() {
           {cfg?.has_webhook && (
             <Popconfirm
               title="清空机器人凭据？"
-              description="清空后通知会关闭，需要重新填写 Webhook 才能恢复。"
+              description="清空后通知会关闭，需要重新填写 Webhook 才能恢复。平台对外地址不会被清空。"
               okButtonProps={{ danger: true }}
               okText="清空"
               onConfirm={() => void clear()}

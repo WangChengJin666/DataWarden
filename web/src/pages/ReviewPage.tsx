@@ -71,6 +71,8 @@ export default function ReviewPage() {
   useEffect(() => {
     if (!requestParam || !isDBA) return
     const id = Number(requestParam)
+    // 先校验再清参数：非法 id 直接清掉的话，用户刷新就回不到这个链接。
+    if (!Number.isInteger(id) || id <= 0) return
     setParams(
       (prev) => {
         const next = new URLSearchParams(prev)
@@ -79,7 +81,6 @@ export default function ReviewPage() {
       },
       { replace: true },
     )
-    if (!Number.isInteger(id) || id <= 0) return
     let alive = true
     void (async () => {
       try {

@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/opensourceprj/datawarden/internal/auth"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/notify"
 )
@@ -63,7 +65,11 @@ func (m *memNotifyStore) snapshot() model.NotifySettings {
 	return m.s
 }
 
-// notifyConfigFixture 起一个只挂通知配置路由的引擎，并注入指定角色。
+// notifyConfigFixture 用**真实的 NewRouter** 装配，并带一个真实签发的令牌。
+//
+// 刻意不复用「自己 gin.New() 再挂三条路由」的写法：那样 router.go 里漏注册、
+// 前缀挂错、中间件顺序调乱，这组测试依然全绿。测试要守住的是「上线后的
+// 真实链路」——包括 `/api/v1` 前缀、AuthMiddleware 与 requireSuperAdminMiddleware。
 func notifyConfigFixture(t *testing.T, role model.Role) (*gin.Engine, *memNotifyStore, *notify.Hub) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -71,18 +77,30 @@ func notifyConfigFixture(t *testing.T, role model.Role) (*gin.Engine, *memNotify
 	hub := notify.NewHub()
 	t.Cleanup(hub.Close)
 
-	h := &NotifyConfigHandler{Store: store, Hub: hub}
-	r := gin.New()
-	r.Use(func(c *gin.Context) {
-		c.Set(ctxUserID, int64(1))
-		c.Set(ctxUsername, "admin")
-		c.Set(ctxRole, string(role))
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer:       issuer,
+		AuthHandler:  &AuthHandler{Users: &changeUsers{passwords: map[string]string{"admin": "pw"}, role: string(role)}, Issuer: issuer},
+		NotifyConfig: &NotifyConfigHandler{Store: store, Hub: hub},
+	})
+	// 带一个真实令牌：角色由 changeUsers 决定，与生产路径完全一致
+	// （不是伪造 context 跳过中间件——那样会绕开角色中间件本身）。
+	token := loginAndGetToken(t, r, "admin", "pw")
+	return withToken(r, token), store, hub
+}
+
+// withToken 给每个请求自动带上令牌，省得每个用例写一遍 header。
+func withToken(r *gin.Engine, token string) *gin.Engine {
+	outer := gin.New()
+	outer.Use(func(c *gin.Context) {
+		c.Request.Header.Set("Authorization", "Bearer "+token)
 		c.Next()
 	})
-	r.GET("/notify/config", requireSuperAdminMiddleware(), h.Get)
-	r.PUT("/notify/config", requireSuperAdminMiddleware(), h.Update)
-	r.POST("/notify/test", requireSuperAdminMiddleware(), h.Test)
-	return r, store, hub
+	outer.Any("/*path", func(c *gin.Context) {
+		r.ServeHTTP(c.Writer, c.Request)
+		c.Abort()
+	})
+	return outer
 }
 
 func doNotify(t *testing.T, r *gin.Engine, method, path, body string) (int, map[string]any) {
@@ -114,7 +132,7 @@ func TestNotifyConfig_GetNeverReturnsCredentials(t *testing.T) {
 		BaseURL: "https://dw.example.com",
 	}
 
-	code, resp := doNotify(t, r, http.MethodGet, "/notify/config", "")
+	code, resp := doNotify(t, r, http.MethodGet, "/api/v1/notify/config", "")
 	if code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
@@ -141,9 +159,9 @@ func TestNotifyConfig_OnlySuperAdmin(t *testing.T) {
 	for _, role := range []model.Role{model.RoleDBA, model.RoleDeveloper} {
 		r, _, _ := notifyConfigFixture(t, role)
 		for _, tc := range []struct{ method, path, body string }{
-			{http.MethodGet, "/notify/config", ""},
-			{http.MethodPut, "/notify/config", `{"enabled":true}`},
-			{http.MethodPost, "/notify/test", `{}`},
+			{http.MethodGet, "/api/v1/notify/config", ""},
+			{http.MethodPut, "/api/v1/notify/config", `{"enabled":true}`},
+			{http.MethodPost, "/api/v1/notify/test", `{}`},
 		} {
 			if code, _ := doNotify(t, r, tc.method, tc.path, tc.body); code != http.StatusForbidden {
 				t.Errorf("%s %s as %s = %d, want 403", tc.method, tc.path, role, code)
@@ -166,7 +184,7 @@ func TestNotifyConfig_UpdateKeepsBlankCredentials(t *testing.T) {
 	}
 	store.s = prev
 
-	code, resp := doNotify(t, r, http.MethodPut, "/notify/config",
+	code, resp := doNotify(t, r, http.MethodPut, "/api/v1/notify/config",
 		`{"enabled":true,"base_url":"https://new.example.com"}`)
 	if code != http.StatusOK {
 		t.Fatalf("status = %d %v", code, resp)
@@ -185,7 +203,7 @@ func TestNotifyConfig_ClearCredentials(t *testing.T) {
 	r, store, hub := notifyConfigFixture(t, model.RoleSuperAdmin)
 	store.s = model.NotifySettings{Enabled: true, Webhook: "https://hook/x", Secret: "s", BaseURL: "https://dw"}
 
-	code, _ := doNotify(t, r, http.MethodPut, "/notify/config", `{"clear":true}`)
+	code, _ := doNotify(t, r, http.MethodPut, "/api/v1/notify/config", `{"clear":true}`)
 	if code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
@@ -208,7 +226,7 @@ func TestNotifyConfig_SaveInstallsHot(t *testing.T) {
 		t.Fatal("初始应为未启用")
 	}
 
-	code, resp := doNotify(t, r, http.MethodPut, "/notify/config",
+	code, resp := doNotify(t, r, http.MethodPut, "/api/v1/notify/config",
 		`{"enabled":true,"webhook":"https://hook.example.com/?access_token=t","secret":"SECabc","base_url":"https://dw.example.com"}`)
 	if code != http.StatusOK {
 		t.Fatalf("status = %d %v", code, resp)
@@ -225,7 +243,7 @@ func TestNotifyConfig_SaveInstallsHot(t *testing.T) {
 // 页面据此提示「配置已保存但不会发送」，避免「开了却没发」的困惑。
 func TestNotifyConfig_EnabledWithoutWebhookIsInactive(t *testing.T) {
 	r, _, hub := notifyConfigFixture(t, model.RoleSuperAdmin)
-	code, resp := doNotify(t, r, http.MethodPut, "/notify/config", `{"enabled":true}`)
+	code, resp := doNotify(t, r, http.MethodPut, "/api/v1/notify/config", `{"enabled":true}`)
 	if code != http.StatusOK {
 		t.Fatalf("status = %d %v", code, resp)
 	}
@@ -241,7 +259,7 @@ func TestNotifyConfig_EnabledWithoutWebhookIsInactive(t *testing.T) {
 func TestNotifyConfig_RejectsBadURL(t *testing.T) {
 	r, store, _ := notifyConfigFixture(t, model.RoleSuperAdmin)
 
-	code, resp := doNotify(t, r, http.MethodPut, "/notify/config",
+	code, resp := doNotify(t, r, http.MethodPut, "/api/v1/notify/config",
 		`{"enabled":true,"webhook":"oapi.dingtalk.com/robot/send?access_token=t"}`)
 	if code != http.StatusBadRequest {
 		t.Fatalf("漏协议头应 400，得到 %d %v", code, resp)
@@ -250,7 +268,7 @@ func TestNotifyConfig_RejectsBadURL(t *testing.T) {
 		t.Errorf("提示应点名是哪一项，得到 %v", resp["error"])
 	}
 
-	code, _ = doNotify(t, r, http.MethodPut, "/notify/config",
+	code, _ = doNotify(t, r, http.MethodPut, "/api/v1/notify/config",
 		`{"enabled":true,"base_url":"dw.example.com"}`)
 	if code != http.StatusBadRequest {
 		t.Fatalf("平台地址不合法应 400，得到 %d", code)
@@ -268,7 +286,7 @@ func TestNotifyConfig_TestMessage(t *testing.T) {
 	defer srv.Close()
 
 	r, _, _ := notifyConfigFixture(t, model.RoleSuperAdmin)
-	code, resp := doNotify(t, r, http.MethodPost, "/notify/test",
+	code, resp := doNotify(t, r, http.MethodPost, "/api/v1/notify/test",
 		`{"webhook":"`+srv.URL+`/?access_token=t"}`)
 	if code != http.StatusOK || resp["ok"] != true {
 		t.Fatalf("status = %d %v", code, resp)
@@ -282,7 +300,7 @@ func TestNotifyConfig_TestMessageFailure(t *testing.T) {
 	defer srv.Close()
 
 	r, _, _ := notifyConfigFixture(t, model.RoleSuperAdmin)
-	code, resp := doNotify(t, r, http.MethodPost, "/notify/test",
+	code, resp := doNotify(t, r, http.MethodPost, "/api/v1/notify/test",
 		`{"webhook":"`+srv.URL+`/?access_token=t","secret":"SECwrong"}`)
 	if code != http.StatusBadGateway {
 		t.Fatalf("status = %d %v", code, resp)
@@ -307,12 +325,70 @@ func TestNotifyConfig_TestUsesFormValueFirst(t *testing.T) {
 		Enabled: true, Webhook: "https://stale.example.com/?access_token=OLD",
 	}
 
-	code, _ := doNotify(t, r, http.MethodPost, "/notify/test",
+	code, _ := doNotify(t, r, http.MethodPost, "/api/v1/notify/test",
 		`{"webhook":"`+srv.URL+`/?access_token=NEW"}`)
 	if code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
 	if hit != "NEW" {
 		t.Fatalf("应优先用页面上的值，实际请求了 %q", hit)
+	}
+}
+
+// base_url 是三态的：不传＝不改、传空＝清空、传值＝覆盖。
+//
+// 早先后端无条件覆盖、前端传 `|| undefined`（字段整个消失），
+// 语义恰好相反，靠「碰巧」工作：用户删空地址后保存，界面显示已清空，
+// 实际请求里根本没有这个字段。这条用例锁住三态本身。
+func TestNotifyConfig_BaseURLThreeStates(t *testing.T) {
+	r, store, _ := notifyConfigFixture(t, model.RoleSuperAdmin)
+	store.s = model.NotifySettings{Enabled: true, BaseURL: "https://old.example.com"}
+
+	// 1) 不传：保持原值（老客户端 / 只改开关）
+	if code, resp := doNotify(t, r, http.MethodPut, "/api/v1/notify/config", `{"enabled":true}`); code != http.StatusOK {
+		t.Fatalf("status = %d %v", code, resp)
+	}
+	if got := store.snapshot().BaseURL; got != "https://old.example.com" {
+		t.Fatalf("不传 base_url 时不应改动，得到 %q", got)
+	}
+
+	// 2) 传空串：清空
+	if code, resp := doNotify(t, r, http.MethodPut, "/api/v1/notify/config", `{"enabled":true,"base_url":""}`); code != http.StatusOK {
+		t.Fatalf("status = %d %v", code, resp)
+	}
+	if got := store.snapshot().BaseURL; got != "" {
+		t.Fatalf("传空串应清空对外地址，得到 %q", got)
+	}
+
+	// 3) 传值：覆盖，且末尾斜杠被吃掉
+	if code, _ := doNotify(t, r, http.MethodPut, "/api/v1/notify/config", `{"enabled":true,"base_url":"https://new.example.com/"}`); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if got := store.snapshot().BaseURL; got != "https://new.example.com" {
+		t.Fatalf("应写入新地址并去掉末尾斜杠，得到 %q", got)
+	}
+}
+
+// 保存校验失败时要点名是哪一项，且不落库。
+func TestNotifyConfig_RejectsBadBaseURLWithoutSaving(t *testing.T) {
+	r, store, _ := notifyConfigFixture(t, model.RoleSuperAdmin)
+	store.s = model.NotifySettings{Enabled: true, BaseURL: "https://keep.example.com"}
+
+	code, resp := doNotify(t, r, http.MethodPut, "/api/v1/notify/config", `{"enabled":true,"base_url":"javascript:alert(1)"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("非法 scheme 应 400，得到 %d %v", code, resp)
+	}
+	if got := store.snapshot().BaseURL; got != "https://keep.example.com" {
+		t.Fatalf("校验失败不应改动已存值，得到 %q", got)
+	}
+}
+
+// 只有 http:// 没有 host 的地址要拒绝：存进去之后每次发送都失败，
+// 而错误会以「发送失败」的形式出现，不是「地址不合法」，很难查。
+func TestNotifyConfig_RejectsSchemeOnlyURL(t *testing.T) {
+	r, _, _ := notifyConfigFixture(t, model.RoleSuperAdmin)
+	code, resp := doNotify(t, r, http.MethodPut, "/api/v1/notify/config", `{"enabled":true,"webhook":"https://"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("只有 scheme 没有 host 应 400，得到 %d %v", code, resp)
 	}
 }

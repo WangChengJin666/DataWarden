@@ -271,21 +271,25 @@ func (h *GrantRequestHandler) Approve(c *gin.Context) {
 		"grant_id":   g.ID,
 	})
 
-	// 通知放在 OnApprove（刷新策略，可能要几十毫秒）之后：授权已经真正生效，
-	// 这时群里说「已通过」才是真的。反过来先发通知的话，策略刷新失败时
-	// 群里已经宣布了通过，而接口返回的却是错误。
-	dsName := ""
-	if ds, derr := h.Datasrc.Get(c.Request.Context(), existing.DatasourceID); derr == nil {
-		dsName = ds.Name
+	// 先刷新策略，再发通知。
+	//
+	// 顺序是有讲究的：OnApprove 负责重建 Casbin（可能要几十毫秒，还可能失败）。
+	// 如果先发通知，策略刷新失败时群里已经宣布「授权已通过」，而申请人实际
+	// 还查不了数据——一条错误的好消息比晚几毫秒的准确消息糟糕得多。
+	// 早先这里的注释就是这么写的，但代码写反了，改成与注释一致。
+	if h.OnApprove != nil {
+		h.OnApprove(c.Request.Context(), g)
 	}
+
+	// 数据源名：判空 + 短超时 + 失败即空，三件事都在这个 helper 里，
+	// 与工单侧共用同一份实现（早先这里裸调用，测试构造不带 Datasrc 时会 panic）。
+	dsName := datasourceNameForNotify(h.Datasrc, existing.DatasourceID, "")
+
 	notifyEvent(c, "grant", "grant.approve",
 		append(grantNotifyLines(id, dsName, existing.Days, existing.CanExport), "有效期至："+g.ExpiresAt.Format("2006-01-02 15:04")),
 		"/review", map[string]string{"request": itoaInt64(id)},
 		map[string]any{"request_id": id, "grant_id": g.ID, "datasource_id": existing.DatasourceID})
 
-	if h.OnApprove != nil {
-		h.OnApprove(c.Request.Context(), g)
-	}
 	c.JSON(http.StatusOK, gin.H{"grant_id": g.ID, "expires_at": g.ExpiresAt})
 }
 

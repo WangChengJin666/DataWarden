@@ -347,7 +347,7 @@ func (panicAuditor) Record(context.Context, querysvc.AuditEvent) error {
 // notifyChange 拿到 nil 工单时静默返回，不 panic。
 func TestNotifyChange_NilTicketIsNoop(t *testing.T) {
 	h := &ChangeTicketHandler{Datasrc: &memDatasources{}}
-	h.notifyChange("change.executed", nil, []string{"工单：#1"})
+	h.notifyChange(nil, "change.executed", nil, []string{"工单：#1"})
 }
 
 // Safe(nil) 必须原样返回 nil：装配时「没配通知」这条路径不能被改变。

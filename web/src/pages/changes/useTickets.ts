@@ -94,6 +94,9 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
   useEffect(() => {
     if (!ticketParam) return
     const id = Number(ticketParam)
+    // 先校验再清参数：非法 id 直接清掉的话，用户刷新就回不到这个链接，
+    // 也没法把地址复制给别人排查。非法值留着，让人看到自己点的是什么。
+    if (!Number.isInteger(id) || id <= 0) return
     setParams(
       (prev) => {
         const next = new URLSearchParams(prev)
@@ -102,7 +105,6 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
       },
       { replace: true },
     )
-    if (!Number.isInteger(id) || id <= 0) return
     let alive = true
     void (async () => {
       try {

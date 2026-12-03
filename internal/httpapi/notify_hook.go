@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -12,18 +13,42 @@ import (
 	"github.com/opensourceprj/datawarden/internal/notify"
 )
 
-// notifyDeps 是通知依赖，由 NewRouter 注入，与 auditDeps 同一形态：
-// 只在启动时赋值一次，运行期只读。
-var notifyDeps struct {
+// notifyDep 是通知依赖的一个不可变快照。
+//
+// 早先用普通 struct 装 notifier + baseURL，注释写「运行期只读」——
+// 配置搬到页面之后这句话就不成立了：保存配置会在运行期改写 baseURL，
+// 与审批路径上的并发读构成 data race（string 头是 ptr+len，撕裂读理论上
+// 能读到不配套的一对）。改成 atomic.Pointer 存整个快照，
+// 「换配置」与「读配置」不会再看到半新半旧的组合。
+type notifyDep struct {
 	notifier notify.Notifier
 	baseURL  string
+}
+
+var notifyDeps atomic.Pointer[notifyDep]
+
+func init() {
+	notifyDeps.Store(&notifyDep{})
 }
 
 // SetNotifier 由 NewRouter 调用。notifier 为 nil 表示没配渠道（不发）。
 // baseURL 为空时通知里不带链接——宁可不给，也不要发出本机地址。
 func SetNotifier(n notify.Notifier, baseURL string) {
-	notifyDeps.notifier = n
-	notifyDeps.baseURL = baseURL
+	notifyDeps.Store(&notifyDep{notifier: n, baseURL: baseURL})
+}
+
+// SetBaseURL 在**运行期**更新平台对外地址（配置页保存后调用）。
+//
+// 只改 baseURL、不碰 notifier：渠道的替换由 notify.Hub 负责，
+// 链接的地址在这里。整体换快照保证并发读不会读到「新渠道 + 旧地址」。
+func SetBaseURL(baseURL string) {
+	for {
+		cur := notifyDeps.Load()
+		next := &notifyDep{notifier: cur.notifier, baseURL: baseURL}
+		if notifyDeps.CompareAndSwap(cur, next) {
+			return
+		}
+	}
 }
 
 // Safe 把通知器包成「永不 panic、永不阻塞调用方」的实现。
@@ -70,7 +95,8 @@ func (s safeNotifier) Notify(ctx context.Context, e notify.Event) (err error) {
 // 用独立 ctx：调用点大多在审批 / 执行落库之后，请求 ctx 可能已经取消，
 // 而「审批成功但没通知到」正是最需要留痕的情况。
 func notifyEvent(c *gin.Context, source, typ string, lines []string, path string, query map[string]string, detail map[string]any) {
-	n := notifyDeps.notifier
+	dep := notifyDeps.Load()
+	n := dep.notifier
 	if n == nil {
 		return
 	}
@@ -86,17 +112,13 @@ func notifyEvent(c *gin.Context, source, typ string, lines []string, path string
 		Type:   typ,
 		Title:  notifyTitle(typ),
 		Lines:  lines,
-		URL:    notify.Link(notifyDeps.baseURL, path, query),
+		URL:    notify.Link(dep.baseURL, path, query),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), notifyDeliverTimeout)
-	defer cancel()
-	err := n.Notify(ctx, ev)
+	dctx, dcancel := context.WithTimeout(context.Background(), notifyDeliverTimeout)
+	defer dcancel()
+	err := n.Notify(dctx, ev)
 
-	actorID, actorName := int64(0), ""
-	if c != nil {
-		actorID, actorName, _ = currentUser(c)
-	}
 	rec := map[string]any{
 		"event": typ,
 		"ok":    err == nil,
@@ -108,7 +130,44 @@ func notifyEvent(c *gin.Context, source, typ string, lines []string, path string
 		rec["error"] = err.Error()
 		log.Printf("notify %s: %v", typ, err)
 	}
-	auditEventCtx(ctx, c, actorID, actorName, "notify.send", datasourceIDOf(detail), rec)
+	actx, acancel := auditCtx()
+	defer acancel()
+	auditEventCtx(actx, c, actorIDOf(c), actorNameOf(c), "notify.send", datasourceIDOf(detail), rec)
+}
+
+// auditCtx 给 notify.send 审计单独开一个 ctx。
+//
+// **不能复用投递用的那个 ctx**：它只有 3 秒，是给「入队」花的预算；
+// 一旦投递本身耗掉大半（同步渠道 / 渠道关闭 + 重试），紧接着写审计时
+// 这个 ctx 已过期，pgx 立刻返回 context canceled，而审计失败是被吞掉的——
+// 「这条通知没发出去」这个最该留痕的场景，恰好最可能写不进审计。
+// 投递超时与审计写入超时是两件事，各用各的。
+func auditCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), notifyAuditTimeout)
+}
+
+// notifyAuditTimeout 是 notify.send 审计的写入上限。
+//
+// 取 3 秒而不是工单侧 audit 的 10 秒：notifyEvent 是**同步**调用，且发生在
+// 审批 / 执行落库之后、响应返回之前；一次审批最多三条通知（approve + 结果
+// + deferred），10 秒 × 3 会把「通知不能拖慢业务」这条硬约束反向突破。
+// 审计丢了只影响可观测性，拖慢审批会诱发重复操作，取舍明确。
+const notifyAuditTimeout = 3 * time.Second
+
+func actorIDOf(c *gin.Context) int64 {
+	if c == nil {
+		return 0
+	}
+	id, _, _ := currentUser(c)
+	return id
+}
+
+func actorNameOf(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	_, name, _ := currentUser(c)
+	return name
 }
 
 // notifyDeliverTimeout 是「投递到队列」的上限。真正的发送在 Async 的后台协程里，
@@ -143,7 +202,12 @@ func notifyTitle(typ string) string {
 	case "change.submit":
 		return "【数据变更】有待审批的新工单"
 	case "change.approve":
-		return "【数据变更】工单审批通过，开始执行"
+		return "【数据变更】工单审批通过"
+	// 审批通过但本次没执行（工单被占用 / 状态刚被改动 / 占位失败）：
+	// 必须单独说一句「没有执行」，否则群里只看到「审批通过」，
+	// 没人知道还得去点一次执行。
+	case "change.approve_deferred":
+		return "【数据变更】工单审批通过，但本次没有执行"
 	case "change.reject":
 		return "【数据变更】工单已驳回"
 	case "change.executed":

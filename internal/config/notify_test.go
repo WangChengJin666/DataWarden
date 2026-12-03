@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // 未配置 webhook 时通知整个关闭：BaseURL 仍可配（不影响启动），
 // 这样「先把地址填上、机器人等运维去建」这种上线顺序不会被卡住。
@@ -33,8 +36,8 @@ func TestLoad_RejectsInvalidDingTalkWebhook(t *testing.T) {
 		"://bad",
 	} {
 		env := map[string]string{
-			"DATABASE_URL":      "postgres://localhost/datawarden",
-			"DINGTALK_WEBHOOK":  wh,
+			"DATABASE_URL":     "postgres://localhost/datawarden",
+			"DINGTALK_WEBHOOK": wh,
 		}
 		if _, err := Load(func(key string) string { return env[key] }); err == nil {
 			t.Errorf("webhook %q 应被拒绝", wh)
@@ -74,5 +77,24 @@ func TestLoad_RejectsInvalidNotifyBaseURL(t *testing.T) {
 	}
 	if _, err := Load(func(key string) string { return env[key] }); err == nil {
 		t.Fatal("不带协议头的 NOTIFY_BASE_URL 应被拒绝")
+	}
+}
+
+// 校验失败的错误信息**不能回显配置值**：webhook 的 query 里就是 access_token，
+// 而启动期的错误会被打进日志。
+func TestLoad_WebhookErrorDoesNotEchoSecret(t *testing.T) {
+	env := map[string]string{
+		"DATABASE_URL":     "postgres://localhost/datawarden",
+		"DINGTALK_WEBHOOK": "oapi.dingtalk.com/robot/send?access_token=SUPERSECRETVALUE",
+	}
+	_, err := Load(func(key string) string { return env[key] })
+	if err == nil {
+		t.Fatal("漏协议头应被拒绝")
+	}
+	if strings.Contains(err.Error(), "SUPERSECRETVALUE") {
+		t.Fatalf("错误信息泄露了凭据：%v", err)
+	}
+	if strings.Contains(err.Error(), "access_token") {
+		t.Fatalf("错误信息不应包含 query 片段：%v", err)
 	}
 }

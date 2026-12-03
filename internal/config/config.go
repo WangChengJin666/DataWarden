@@ -38,17 +38,24 @@ type Config struct {
 	// 而不是执行了却撤不回来。配 0 或负数按默认处理。
 	ChangeSnapshotMaxRows int
 
-	// DingTalkWebhook / DingTalkSecret 是钉钉群机器人的 webhook 与加签密钥。
+	// DingTalkWebhook / DingTalkSecret 是钉钉群机器人的凭据，**只用于首次导入**。
 	//
-	// **只从环境变量来，不入库**：一条 webhook 就是一把凭据——拿到它的人
-	// 可以往群里发任意消息。放进 datasource 那样的表里，一次备份导出就等于泄露。
-	// Webhook 为空表示不启用通知（不是错误：很多部署没有群机器人）。
+	// 通知配置已经改为在页面上维护，存在元数据库的 notify_settings 表里
+	// （保存后经 notify.Hub 热替换即时生效，不需要重启）。启动时如果库里的
+	// 配置从未初始化过，这三个值会被导入一次，避免老部署升级后通知静默消失。
+	//
+	// 也就是说：**运行时以库为准，env 不是权威来源**。
+	// 管理员在页面上改过之后，env 里的值不再起作用；清空配置也不会被 env 复活
+	// （判断依据是 notify_settings.seeded_at，见迁移 0020）。
+	//
+	// 凭据在库里是明文存放，与 datasource.password 同一口径，理由见迁移 0019。
 	DingTalkWebhook string
 	DingTalkSecret  string
 
 	// NotifyBaseURL 是平台对外地址（如 https://datawarden.example.com），
 	// 用于拼通知里的跳转链接。空表示链接留空——宁可不带链接，
 	// 也不要发出一个 http://localhost:5173/... 这种只有本机点得开的地址。
+	// 同样只用于首次导入，之后以页面上的设置为准。
 	NotifyBaseURL string
 }
 

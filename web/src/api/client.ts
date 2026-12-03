@@ -781,11 +781,16 @@ export async function getNotifyConfig(): Promise<NotifyConfig> {
  * webhook / secret **留空表示不修改**（与数据源密码同约定）：密钥不回显，
  * 页面上永远是空的，把空当清空会让「只改一下对外地址」抹掉机器人凭据。
  * 真的要清空走 clear: true。
+ *
+ * base_url 相反：**总是传字符串，空串表示清空**。它不是秘密、页面上回显着，
+ * 「把输入框删空」对管理员来说就是「不要这个地址」。用 `|| undefined` 传
+ * 会让请求里根本没有这个字段（后端按不修改处理），而界面以为已经清掉。
  */
 export async function saveNotifyConfig(input: {
   enabled: boolean
   webhook?: string
   secret?: string
+  /** 传空串＝清空；不传＝不修改 */
   base_url?: string
   clear?: boolean
 }): Promise<NotifyConfig> {

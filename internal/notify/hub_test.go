@@ -60,6 +60,9 @@ func TestHub_InstallNilDisables(t *testing.T) {
 
 // 保存配置时会反复 Install；旧的后台协程必须被关掉，
 // 否则每次保存都永久多一个协程（长跑之后是资源泄漏）。
+//
+// 注意 Install 对旧实例是**后台**关停（同步关停会让保存按钮卡十秒），
+// 所以这里不能立刻断言「已关闭」，要等它关完。
 func TestHub_RepeatedInstallClosesOld(t *testing.T) {
 	h := NewHub()
 	var asyncs []*Async
@@ -69,19 +72,14 @@ func TestHub_RepeatedInstallClosesOld(t *testing.T) {
 		asyncs = append(asyncs, a)
 		h.Install(a)
 	}
-	// 前 4 个都应已关闭，最后一个仍可用
-	for i, a := range asyncs {
-		last := i == len(asyncs)-1
-		if last {
-			if a.Closed() {
-				t.Fatalf("第 %d 个（当前生效）不应被关闭", i)
-			}
-			continue
+	// 前 4 个最终都应关闭，最后一个仍可用
+	for i, a := range asyncs[:len(asyncs)-1] {
+		if !waitClosed(a, 2*time.Second) {
+			t.Fatalf("第 %d 个应被后台关闭", i)
 		}
-		// Close 是同步的：返回时协程已退出
-		if !a.Closed() {
-			t.Fatalf("第 %d 个应已被关闭", i)
-		}
+	}
+	if asyncs[len(asyncs)-1].Closed() {
+		t.Fatal("当前生效的那一代不应被关闭")
 	}
 	h.Close()
 	for i, a := range asyncs {
@@ -89,6 +87,48 @@ func TestHub_RepeatedInstallClosesOld(t *testing.T) {
 			t.Errorf("Hub.Close 后第 %d 个仍标记为可用", i)
 		}
 	}
+}
+
+// waitClosed 等一个 Async 进入关闭状态（Install 是后台关停，需要等）。
+func waitClosed(a *Async, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if a.Closed() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return a.Closed()
+}
+
+// Install 必须**立即返回**，不能被旧实例的排干拖住。
+//
+// 旧实例里压着一条发不出去的慢消息（发送阻塞 5 秒 × N），
+// 如果 Install 同步等它排干，保存配置的请求就会跟着卡住——
+// 那正是「通知不能拖慢业务」要防的事，而配置保存也是一次业务请求。
+func TestHub_InstallDoesNotBlockOnDrain(t *testing.T) {
+	h := NewHub()
+	defer h.Close()
+
+	block := make(chan struct{})
+	slow := &recordingNotifier{block: block}
+	old := NewAsync(context.Background(), slow)
+	h.Install(old)
+	// 塞几条进去，让旧实例的队列有东西可排
+	for i := 0; i < 3; i++ {
+		if err := old.Notify(context.Background(), Event{Type: "slow"}); err != nil {
+			t.Fatalf("notify: %v", err)
+		}
+	}
+	// 等后台协程真正开始处理第一条（它阻塞在 block 上）
+	time.Sleep(30 * time.Millisecond)
+
+	start := time.Now()
+	h.Install(NewAsync(context.Background(), &recordingNotifier{}))
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Fatalf("Install 被旧实例排干拖住了 %v（应在毫秒级返回）", d)
+	}
+	close(block)
 }
 
 // 关闭时要把队列里已排上的消息发完，再退出协程。

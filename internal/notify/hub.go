@@ -26,6 +26,8 @@ type Hub struct {
 	// 否则每次保存漏掉的协程会一直挂着读空队列。
 	swapMu sync.Mutex
 	prev   []*Async
+	// closed 表示 Hub 已关停（服务退出）。用它挡住「退出期间又装上一个新实例」。
+	closed bool
 }
 
 // installed 是一代已装配的通知器。
@@ -65,17 +67,31 @@ func (h *Hub) Install(n Notifier) {
 		next.async = a
 	}
 
+	// Hub 已关停（进程正在退出）就不再接收新实例：那个实例没有人在退出时
+	// 关它，队列里的消息会随进程一起消失且不留痕迹。直接关掉更诚实。
 	h.swapMu.Lock()
+	if h.closed {
+		h.swapMu.Unlock()
+		if next.async != nil {
+			next.async.Close()
+		}
+		return
+	}
 	old := h.cur.Load()
 	h.prev = append(h.prev, next.async)
 	// 再整体换掉指针，保证读路径看到的一定是完整的一代
 	h.cur.Store(next)
 	h.swapMu.Unlock()
 
-	// 旧的那一代在这里关停：先换指针再关，顺序不能反——
-	// 反过来的话，关停与切换之间进来的请求会投到一个已经关闭的队列上。
+	// 旧的那一代在**后台**关停。顺序：先换指针，再异步关——反过来会让
+	// 「关停与切换之间进来的请求」投到一个已经关闭的队列上。
+	//
+	// 为什么不能在 Install 里同步 Close：Close 会等旧队列排干（最长 10 秒），
+	// 而 Install 在 HTTP 保存配置的响应路径上——管理员会看到保存按钮卡十秒，
+	// 然后重复点击，把刚装上的这一代也关掉。指针已经换过了，新消息走新实例，
+	// 旧实例在后台慢慢排干不会串。
 	if old != nil && old.async != nil && old.async != next.async {
-		old.async.Close()
+		go old.async.Close()
 	}
 }
 
@@ -89,10 +105,15 @@ func (h *Hub) Enabled() bool {
 }
 
 // Close 关停全部由 Hub 创建的后台协程。服务退出时调用。
+//
+// 这里**必须同步**逐个等：进程马上就要退出，协程没关完就被带走的话，
+// 队列里剩下的消息连日志都来不及打。与 Install 的后台关停是两种语义，
+// 刻意不共用同一个方法。
 func (h *Hub) Close() {
 	h.swapMu.Lock()
 	pending := h.prev
 	h.prev = nil
+	h.closed = true
 	h.cur.Store(&installed{notifier: Noop{}})
 	h.swapMu.Unlock()
 
@@ -101,4 +122,14 @@ func (h *Hub) Close() {
 			a.Close()
 		}
 	}
+}
+
+// IsClosed 表示这个 Hub 已经关停（进程在退出）。
+//
+// 只用于「关闭之后再 Install」这条路径的守卫：进程退出期间管理员不该还能把
+// 通知打开，否则那个新实例没有人在退出时关它。
+func (h *Hub) IsClosed() bool {
+	h.swapMu.Lock()
+	defer h.swapMu.Unlock()
+	return h.closed
 }

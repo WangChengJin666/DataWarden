@@ -2,13 +2,17 @@ package httpapi
 
 import (
 	"context"
+	"errors"
+	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/notify"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // NotifySettingsStore 是通知配置的持久化接口。
@@ -45,9 +49,19 @@ type NotifyConfigHandler struct {
 type notifyConfigReq struct {
 	Enabled bool `json:"enabled"`
 	// Webhook / Secret 留空表示不修改。
+	//
+	// 这两个字段**必须是**「空 = 不修改」：它们不回显给前端，输入框永远是空的，
+	// 若把空当清空，管理员改一下对外地址就会抹掉机器人凭据。
 	Webhook string `json:"webhook"`
 	Secret  string `json:"secret"`
-	BaseURL string `json:"base_url"`
+	// BaseURL 用指针区分「没传」与「传空」：
+	//   nil      → 不修改（老客户端 / 只改开关的请求）
+	//   非 nil   → 以该值为准，**空串就是清空**
+	// 它和凭据相反，是因为它不是秘密、页面上回显着，
+	// 「把输入框删空再保存」对管理员来说就是「不要这个地址」，
+	// 而用普通 string 时这两件事在 JSON 里无法区分（早先靠「后端恰好无条件覆盖」
+	// 碰巧工作，前端还在传 undefined——两边语义是反的）。
+	BaseURL *string `json:"base_url"`
 	// Clear 为 true 时清空凭据（并自动关闭通知）。
 	// 不做成「传空 webhook 就等于清空」：那样与「不修改」无法区分，
 	// 而这个区别决定了管理员改一次地址会不会把机器人凭据抹掉。
@@ -112,7 +126,12 @@ func (h *NotifyConfigHandler) Update(c *gin.Context) {
 
 	webhook := strings.TrimSpace(req.Webhook)
 	secret := strings.TrimSpace(req.Secret)
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	// baseURL 只在请求明确给了值时才参与更新；nil 表示「不动」。
+	var baseURL *string
+	if req.BaseURL != nil {
+		v := strings.TrimRight(strings.TrimSpace(*req.BaseURL), "/")
+		baseURL = &v
+	}
 
 	// 地址校验放在落库之前：填错的 URL 拿去签名只会得到 310000，
 	// 而「保存成功」会让管理员以为已经配好了。
@@ -122,8 +141,8 @@ func (h *NotifyConfigHandler) Update(c *gin.Context) {
 			return
 		}
 	}
-	if baseURL != "" {
-		if err := checkHTTPURL("平台地址", baseURL); err != nil {
+	if baseURL != nil && *baseURL != "" {
+		if err := checkHTTPURL("平台地址", *baseURL); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -139,17 +158,23 @@ func (h *NotifyConfigHandler) Update(c *gin.Context) {
 
 	if req.Clear {
 		if err := h.Store.ClearCredentials(c.Request.Context(), uid); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "清空通知凭据失败"})
+			writeNotifyStoreError(c, err, "清空通知凭据失败")
 			return
 		}
 	} else {
+		// base_url 的处理分两种情况：请求给了（含空串，表示清空）就直写；
+		// 没给就沿用现值——store.Update 对它是无条件覆盖，不能让它被 nil 误清。
+		nextBase := before.BaseURL
+		if baseURL != nil {
+			nextBase = *baseURL
+		}
 		if err := h.Store.Update(c.Request.Context(), &model.NotifySettings{
 			Enabled: req.Enabled,
 			Webhook: webhook,
 			Secret:  secret,
-			BaseURL: baseURL,
+			BaseURL: nextBase,
 		}, uid); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存通知配置失败"})
+			writeNotifyStoreError(c, err, "保存通知配置失败")
 			return
 		}
 	}
@@ -157,13 +182,17 @@ func (h *NotifyConfigHandler) Update(c *gin.Context) {
 	after, err := h.Store.Get(c.Request.Context())
 	if err != nil {
 		// 落库已成功，只是读不回来：仍然按新值装配，别让配置「保存成功但不生效」。
-		after = &model.NotifySettings{Enabled: req.Enabled, Webhook: webhook, Secret: secret, BaseURL: baseURL}
+		fallbackBase := before.BaseURL
+		if baseURL != nil {
+			fallbackBase = *baseURL
+		}
+		after = &model.NotifySettings{Enabled: req.Enabled, Webhook: webhook, Secret: secret, BaseURL: fallbackBase}
 	}
 	h.apply(after)
 
 	// 审计只记**变更项**与凭据的「有 / 无」，绝不记值：
 	// 审计日志的读取者比配置页宽得多，一条 access_token 写进去就再也收不回来。
-	auditAccountEvent(c, uid, username, "notify.config", "notify:settings", map[string]any{
+	auditAccountEvent(c, uid, username, "notify.config", "notify:1", map[string]any{
 		"enabled":         after.Enabled,
 		"base_url":        after.BaseURL,
 		"has_webhook":     after.Webhook != "",
@@ -176,6 +205,20 @@ func (h *NotifyConfigHandler) Update(c *gin.Context) {
 	})
 
 	c.JSON(http.StatusOK, notifyConfigView(after))
+}
+
+// writeNotifyStoreError 把配置存储的错误翻成可读提示。
+//
+// 「配置行不存在」单独处理：它不是用户的问题，但必须说清楚——
+// 否则页面显示「保存成功」而库里什么都没写，重启后配置凭空消失。
+func writeNotifyStoreError(c *gin.Context, err error, fallback string) {
+	if errors.Is(err, store.ErrSettingsRowMissing) {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "通知配置行不存在（notify_settings 的种子行缺失），本次没有保存。请检查数据库迁移是否执行完整",
+		})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": fallback})
 }
 
 // Test 同步发一条测试消息，把渠道的错误原样（已脱敏）返回给管理员。
@@ -223,7 +266,7 @@ func (h *NotifyConfigHandler) Test(c *gin.Context) {
 		Lines: []string{"这是一条测试消息，收到即表示机器人配置可用。", "如果你不认识这个平台，请联系管理员。"},
 	})
 
-	auditAccountEvent(c, uid, username, "notify.test", "notify:settings", map[string]any{
+	auditAccountEvent(c, uid, username, "notify.test", "notify:1", map[string]any{
 		"ok":   serr == nil,
 		"used": "form_or_stored",
 	})
@@ -247,6 +290,15 @@ const notifyTestTimeout = 12 * time.Second
 // 后者在管理员点了关闭之后仍会继续发消息，是最吓人的一类 bug。
 func (h *NotifyConfigHandler) apply(s *model.NotifySettings) {
 	if h.Hub == nil {
+		// 装配没给 Hub：能落库但不会生效。记一条日志，别让人对着「保存成功」猜。
+		log.Printf("notify config: Hub not configured, saved settings will not take effect")
+		return
+	}
+	// 进程正在退出：Hub 已关停，装进去的实例没人关、也不会发。
+	// 此时连 baseURL 一起别动——否则 notifyDeps 会指向一个已 Close 的渠道，
+	// 之后每条通知审计都写成「配置已变更」，错因误导排查。
+	if h.Hub.IsClosed() {
+		log.Printf("notify config: hub already closed (shutting down), settings saved but not applied")
 		return
 	}
 	h.Hub.Install(notify.New(context.Background(), notify.Settings{
@@ -254,25 +306,39 @@ func (h *NotifyConfigHandler) apply(s *model.NotifySettings) {
 		DingTalk: notify.DingTalkConfig{Webhook: s.Webhook, Secret: s.Secret},
 		BaseURL:  s.BaseURL,
 	}))
-	// BaseURL 不是渠道的一部分，但链接要靠它。放进包级配置，
+	// BaseURL 不是渠道的一部分，但链接要靠它。放进包级快照，
 	// 因为 notifyEvent 在其它 handler 里被调用，拿不到这里的字段。
-	notifyDeps.baseURL = s.BaseURL
+	// 放在 Install 之后：先把渠道换好，再让链接跟上（这中间发出的消息
+	// 用旧地址，比「新地址 + 旧渠道」更无害）。
+	SetBaseURL(s.BaseURL)
 }
 
-// checkHTTPURL 校验对外地址只能是 http / https。
+// checkHTTPURL 校验对外地址只能是 http / https 且必须有主机名。
 //
-// 与 config.checkHTTPURL 同一规则，但那边是启动期、这里是保存期，
-// 错误文案要面向管理员（点名是哪一项填错了），所以不共用一个导出函数——
-// config 包不该为了这条文案对外暴露一个半公开的校验器。
+// 与 config.checkHTTPURL 的规则必须一致（那边是启动期的 env 校验，这里是
+// 保存期的页面校验）。早先这里只做 `HasPrefix("http://")`，于是
+// `https://` 这种只有 scheme 没有 host 的值能存进库——之后每次发送都失败，
+// 而报错是「发送失败」不是「地址不合法」，非常难查。
+//
+// 之所以没把 config 的那个导出复用：两边错误文案的对象不同（启动期是运维，
+// 保存期是管理员），但**规则**必须一样。改这里请同步改 config 的那份。
 func checkHTTPURL(name, raw string) error {
-	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
-		return &urlSchemeError{name: name}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return &urlSchemeError{name: name, why: "不是合法的地址"}
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return &urlSchemeError{name: name, why: "必须以 http:// 或 https:// 开头"}
+	}
+	if u.Host == "" {
+		return &urlSchemeError{name: name, why: "缺少主机名"}
 	}
 	return nil
 }
 
-type urlSchemeError struct{ name string }
-
-func (e *urlSchemeError) Error() string {
-	return e.name + "必须以 http:// 或 https:// 开头"
+type urlSchemeError struct {
+	name string
+	why  string
 }
+
+func (e *urlSchemeError) Error() string { return e.name + e.why }

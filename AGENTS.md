@@ -422,7 +422,11 @@ docs/superpowers/         # plans / specs，内部设计资料
   所以管理员清空后重启不会被 env 复活——**别改成「看 env 有没有配」**。
 - 日志里出现钉钉错误时，`access_token` 已被 `redactURLErr` 去掉——**别改成直接打印 err**。
 - `change.approve` 的通知发在 `runTicket` **之前**：即便执行失败，「审批通过」
-  这条消息描述的也是事实，结果另有事件；改成本事后发时记得 deferred 分支一起改。
+  这条消息描述的也是事实，结果另有事件。
+  **deferred 出口（工单被占用 / 状态刚被改动 / 占位失败）必须另发
+  `change.approve_deferred`**：群里只看到「审批通过」会以为语句在跑，实际
+  需要人去点执行。判断原因用 `deferredTicket*` 常量做子串匹配，改文案时
+  记得同步 `notifyDeferred` 里的分支（这几句是给用户看的，随时可能被改）。
 - **钉钉签名**是 `HMAC-SHA256(timestamp + "\n" + secret)` 的 base64，**不是对 body 签名**；
   成败看响应 `errcode`（大量失败是 HTTP 200 + errcode≠0），不能只看状态码。
 - 跳转链接：`/changes/review?ticket=<id>`、`/changes/mine?ticket=<id>`、`/review?request=<id>`，

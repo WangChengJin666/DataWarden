@@ -316,7 +316,7 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 	if !h.Tickets.LockTicket(t.ID) {
 		if mode == runAfterApprove {
 			// 审批已经落库：说实话，并告诉审批人怎么继续。
-			return deferredTicket(t, deferredTicketBusy)
+			return h.deferredTicket(c, t, deferredTicketBusy)
 		}
 		return ticketOutcome{code: http.StatusConflict, msg: "该工单正在执行或回滚，请等它结束后再试"}
 	}
@@ -348,7 +348,7 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 		h.settleTicket(t.ID, uid, rollback, ticketBeginSettleNote)
 		if mode == runAfterApprove {
 			// 审批已经落库：回 200 + deferred，否则审批人会以为没批上再点一次通过。
-			return deferredTicket(t, deferredTicketBegin)
+			return h.deferredTicket(c, t, deferredTicketBegin)
 		}
 		if rollback {
 			// 回滚占位只写 rollback_by、不改 status：工单不会显示「执行中」，
@@ -364,7 +364,7 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 		if mode == runAfterApprove {
 			// 审批已落库而没占到：多半是工单状态刚被别人改动。重新读一次确认，不要凭猜。
 			if cur, gerr := h.freshGet(t.ID); gerr == nil && cur.Status == model.TicketApproved {
-				return deferredTicket(t, deferredTicketTaken)
+				return h.deferredTicket(c, t, deferredTicketTaken)
 			}
 		}
 		return h.takenRun(t.ID)
@@ -516,7 +516,7 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 		// 通知 DBA 群的**最终结果**：执行是危险动作，做完了必须有人说一句。
 		// 放在 freshGet 之后：只有真正落定的状态才值得通知，「落定失败」那条
 		// 已经在 stoppedMsg 里让人去页面看，群里发一个「状态未知」只是噪音。
-		h.notifyRunResult(fin, total)
+		h.notifyRunResult(c, fin, total)
 	}
 	return ticketOutcome{body: body}
 }
@@ -542,12 +542,12 @@ func notifyChangeTypeFor(s model.ChangeTicketStatus) (string, bool) {
 }
 
 // notifyRunResult 是执行 / 回滚结束后的通知。total 是本次影响行数之和。
-func (h *ChangeTicketHandler) notifyRunResult(t *model.ChangeTicket, total int64) {
+func (h *ChangeTicketHandler) notifyRunResult(c *gin.Context, t *model.ChangeTicket, total int64) {
 	typ, ok := notifyChangeTypeFor(t.Status)
 	if !ok {
 		return
 	}
-	h.notifyChange(typ, t,
+	h.notifyChange(c, typ, t,
 		changeNotifyLines(t.ID, t.DatasourceName, t.Database, len(t.Items), t.Status, total))
 }
 
@@ -665,7 +665,16 @@ func rowAffected(o runOutcome) int64 {
 
 // deferredTicket：审批已生效但本次没有执行。回 200 而不是 409：
 // 工单现在确实是 approved，照 409 的提示「刷新后查看」再点通过只会一直 409。
-func deferredTicket(t *model.ChangeTicket, why string) ticketOutcome {
+//
+// 返回前**补一条 change.approve_deferred 通知**：审批通过的那条消息（在
+// runTicket 之前发的）标题是「工单审批通过」，群里看到之后默认语句在跑；
+// 而这里实际一条都没执行、需要人去点「执行」。不补这一条，群里就永远
+// 停在一个「好像正在执行」的印象上，没人会去点。c 为 nil 时不发
+// （测试里直接构造 outcome 的情形）。
+func (h *ChangeTicketHandler) deferredTicket(c *gin.Context, t *model.ChangeTicket, why string) ticketOutcome {
+	if c != nil {
+		h.notifyDeferred(c, t, why)
+	}
 	return ticketOutcome{body: gin.H{
 		"ticket_id": t.ID,
 		"status":    model.TicketApproved,
@@ -673,6 +682,30 @@ func deferredTicket(t *model.ChangeTicket, why string) ticketOutcome {
 		"stopped":   true,
 		"error":     why,
 	}}
+}
+
+// notifyDeferred 是「审批通过但没执行」的群消息。
+//
+// 只发一条短消息（单号 + 目标库 + 原因摘要），原因用固定措辞而不透传
+// why 的全文：why 里有操作指引，适合页面不适合群聊。
+func (h *ChangeTicketHandler) notifyDeferred(c *gin.Context, t *model.ChangeTicket, why string) {
+	if t == nil {
+		return
+	}
+	lines := []string{
+		"工单：#" + strconv.FormatInt(t.ID, 10),
+		"数据源：" + t.DatasourceName,
+		"目标库：" + t.Database,
+		"状态：已通过待执行（本次没有执行任何语句）",
+	}
+	if strings.Contains(why, "正在执行或回滚") {
+		lines = append(lines, "原因：该工单正在被执行或回滚")
+	} else if strings.Contains(why, "被别人改动") {
+		lines = append(lines, "原因：工单状态刚被别人改动")
+	} else {
+		lines = append(lines, "原因：自动执行没有开始，请在工单里手动点「执行」")
+	}
+	h.notifyChange(c, "change.approve_deferred", t, lines)
 }
 
 const (

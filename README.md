@@ -806,6 +806,7 @@ dba 可以把自己提成 superadmin，角色分级就形同虚设。
 |---|---|
 | `grant.submit` / `grant.approve` / `grant.reject` | `GrantRequestHandler` 的 Create / Approve / Reject |
 | `change.submit` / `change.approve` / `change.reject` | `ChangeTicketHandler` 的 Create / Approve / Reject |
+| `change.approve_deferred` | 审批已生效但**本次没有执行**（工单被占用 / 状态刚被改动 / 占位失败），`deferredTicket` |
 | `change.executed` / `partial_failed` / `failed` / `rolled_back` / `rollback_failed` | `runTicket` 落定父单结果后 |
 
 **接法与边界**：

@@ -56,7 +56,11 @@ func requireDBAMiddleware() gin.HandlerFunc {
 	}
 }
 
-// requireSuperAdminMiddleware 在路由层拦下非超级管理员的账号管理请求。
+// requireSuperAdminMiddleware 在路由层拦下非超级管理员的管理类请求
+// （账号管理与消息通知配置都复用它）。
+//
+// 错误文案刻意中性（"superadmin only"）而不是"only superadmin can manage accounts"：
+// 后者在通知配置页面上会让人以为进错了地方，排查时也会误判成账号权限问题。
 //
 // 为什么账号管理不走 Casbin 而直接判角色：
 // Casbin 的策略主体来自 app_user.role（SyncRoles 每次重建），
@@ -72,7 +76,7 @@ func requireSuperAdminMiddleware() gin.HandlerFunc {
 		_, _, role := currentUser(c)
 		if role != string(model.RoleSuperAdmin) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-				"error": "forbidden: only superadmin can manage accounts",
+				"error": "forbidden: superadmin only",
 			})
 			return
 		}
@@ -89,7 +93,7 @@ func requireSuperAdmin(c *gin.Context) (int64, string, bool) {
 	uid, username, role := currentUser(c)
 	if role != string(model.RoleSuperAdmin) {
 		c.JSON(http.StatusForbidden, gin.H{
-			"error": "forbidden: only superadmin can manage accounts",
+			"error": "forbidden: superadmin only",
 		})
 		return 0, "", false
 	}
