@@ -707,7 +707,7 @@ curl -s http://localhost:8080/api/v1/datasources -H "Authorization: Bearer $TOKE
 - 规划中的**行镜像**未实现：当前回滚是「单条语句命中行的前置快照 + 按主键还原」，
   不是整库镜像；DDL 只覆盖「新增」类（加列 / 加索引 / 加主键与唯一约束，回滚 `DROP COLUMN` / `DROP INDEX` / `DROP CONSTRAINT`；建表回滚 `DROP TABLE`；`CREATE INDEX` 回滚 `DROP INDEX`）这些能从语句本身推出回滚的形态，其余 DDL 在提交时就被拒
 - **MCP 服务**（见「后续计划」）还没有代码支撑。消息通知已实现（阶段三），
-  它只往外推消息、不改任何权限与状态机，关掉 `DINGTALK_WEBHOOK` 即完全不生效
+  它只往外推消息、不改任何权限与状态机，在「系统管理 → 消息通知」里关掉开关即完全不生效
 
 ### 账号删除是逻辑删除
 
@@ -779,6 +779,7 @@ dba 可以把自己提成 superadmin，角色分级就形同虚设。
 | `0016` | 子单回滚告警 |
 | `0017` | 工单变更说明 |
 | `0018` | 清理管理角色自己提交的存量授权申请（置为 `canceled`） |
+| `0019` | 通知配置表 `notify_settings`（单行：开关 / 钉钉凭据 / 对外地址） |
 
 写新迁移时沿用既有写法：脚本必须**幂等**（`IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`），
 因为 `db.Migrate` 没有版本表，每次启动都会把历史脚本重跑一遍。
@@ -815,10 +816,21 @@ dba 可以把自己提成 superadmin，角色分级就形同虚设。
 - **消息体内容收敛**：只有单据号、数据源名、目标库、条数、状态、受影响行数与链接。
   SQL 正文、变更说明、驳回理由、申请人姓名一律不进群消息——群消息会被转发截图，
   平台管不到；需要细节的人点链接回平台（那里每次查看都有审计）。
-- **配置只走 env**：`DINGTALK_WEBHOOK` / `DINGTALK_SECRET` / `NOTIFY_BASE_URL`，
-  不入库、不落日志（钉钉连接错误会把 URL 里的 `access_token` 打码后再记）。
-  两项地址都做 http(s) 校验，填错时**启动失败**而不是静默不生效。
-  不配 `DINGTALK_WEBHOOK` 就是不启用通知，其余功能不受影响。
+- **配置在页面上维护**：「系统管理 → 消息通知」（`/settings/notify`），**仅超级管理员**。
+  能改 webhook 的人等于能决定「待办消息发给谁」，这是「审批必须被看见」的一部分，
+  所以不给 dba。保存后**立即生效**（`notify.Hub` 热替换），不需要重启。
+- **凭据以明文存 `notify_settings` 表**（与 `datasource.password` 同一口径）：
+  平台要拿原值去签名，应用层加密挡不住拿到整机权限的人。保护责任落在
+  「元数据库访问控制 + 备份加密」上——**`notify_settings` 的 SELECT 权限要单独收紧**。
+  接口**永不回显**凭据，只回 `has_webhook` / `has_secret`；输入框留空表示「不修改」，
+  真要清空走独立的「清空凭据」动作。
+- **配置变更写审计**：`notify.config`（改了哪些项、凭据「有 / 无」，**不记值**）、
+  `notify.test`（测试消息是否成功）。谁把机器人换成了哪个群，事后能查。
+- **升级路径**：从 env 迁移过来的部署，启动时若库里配置还是空的，会把
+  `DINGTALK_WEBHOOK` / `DINGTALK_SECRET` / `NOTIFY_BASE_URL` 导入一次，
+  不会静默丢通知。判断依据是库里的值——管理员在页面上清空后，重启不会被 env 复活。
+- 地址做 http(s) 校验，填错时保存即报错（而不是「保存成功、发送时 310000」）；
+  钉钉连接错误会把 URL 里的 `access_token` 打码后再记日志。
 - **链接可回放**：`/changes/review?ticket=<id>`、`/changes/mine?ticket=<id>`、
   `/review?request=<id>`，前端按 query 自动打开详情（参数用过即从地址栏去掉）。
 

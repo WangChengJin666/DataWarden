@@ -86,7 +86,7 @@ docs/superpowers/         # plans / specs，内部设计资料
 | 日常查询 | 数据查询 / 申请授权（仅开发者） | `/query`、`/apply` |
 | 数据变更 | 工单审批（仅 DBA，置顶）/ 提交工单 / 我的工单 | `/changes/review`、`/changes/new`、`/changes/mine` |
 | 安全管控（仅 DBA） | 授权审批 / 授权管理 / 数据源管理 | `/review`、`/grants`、`/datasources` |
-| 系统管理（仅超管） | 用户管理 / 组管理 | `/users`、`/groups` |
+| 系统管理（仅超管） | 用户管理 / 组管理 / 消息通知 | `/users`、`/groups`、`/settings/notify` |
 
 - `AppLayout.tsx` 的 `groupOfPath` 决定「进入某页面时自动展开哪个一级分类」，加页面必须补一条。
 - 一级节点的 key 带 `group:` 前缀，与页面路径区分开。
@@ -402,9 +402,22 @@ docs/superpowers/         # plans / specs，内部设计资料
   新增事件时按这个口径写 `Lines`，不要图省事把整个对象塞进去。
 - **审计**：每次投递写一条 `notify.send`（`ok` 表明成败，失败带 `error`），
   object 对齐 `datasource:<id>`。**审计里不记消息体**。
-- **配置走 env**：`DINGTALK_WEBHOOK` / `DINGTALK_SECRET` / `NOTIFY_BASE_URL`，
-  不入库、不落日志；两项地址做 http(s) 校验，填错直接启动失败（静默不生效最难查）。
-  日志里出现钉钉错误时，`access_token` 已被 `redactURLErr` 去掉——**别改成直接打印 err**。
+- **配置在页面上维护**（`/settings/notify`，**仅 superadmin**，路由 + handler 双校验）：
+  存在单行表 `notify_settings`，`store.NotifySettingsStore` 读写，保存后
+  `notify.Hub.Install` 热替换，**不需要重启**。不给 dba：能改 webhook 的人
+  等于能决定「待办消息发给谁」，与「审批必须被看见」冲突。
+- **凭据明文入库**，与 `datasource.password` 同一口径（平台要拿原值签名）。
+  **接口永不回显凭据**，只回 `has_webhook` / `has_secret`；`model.NotifySettings`
+  的 `Webhook` / `Secret` 是 `json:"-"`，只有 `Mask()` 供 handler 用。
+  加字段时注意别把它们塞进响应结构体。
+- **空凭据 = 不修改**：页面上密钥框永远为空，把空当清空会让「改一下对外地址」
+  抹掉机器人凭据。清空走 `ClearCredentials`（并顺手关开关）。
+- **env 只用于首次导入**：`SeedIfEmpty` 在库里配置为空时导入
+  `DINGTALK_WEBHOOK` / `DINGTALK_SECRET` / `NOTIFY_BASE_URL`。判断依据是库里的值，
+  所以管理员清空后重启不会被 env 复活——**别改成「看 env 有没有配」**。
+- 日志里出现钉钉错误时，`access_token` 已被 `redactURLErr` 去掉——**别改成直接打印 err**。
+- `change.approve` 的通知发在 `runTicket` **之前**：即便执行失败，「审批通过」
+  这条消息描述的也是事实，结果另有事件；改成本事后发时记得 deferred 分支一起改。
 - **钉钉签名**是 `HMAC-SHA256(timestamp + "\n" + secret)` 的 base64，**不是对 body 签名**；
   成败看响应 `errcode`（大量失败是 HTTP 200 + errcode≠0），不能只看状态码。
 - 跳转链接：`/changes/review?ticket=<id>`、`/changes/mine?ticket=<id>`、`/review?request=<id>`，
