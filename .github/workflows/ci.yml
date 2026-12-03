@@ -1,9 +1,10 @@
 # ============================================================
 # DataWarden CI
 # ============================================================
-# 两个互相独立的 job：
+# 三个互相独立的 job：
 #   backend  —— go build / vet / 全量测试（含 PostgreSQL / Redis 集成测试）
 #   frontend —— tsc 类型检查 + 单测 + vite 构建
+#   docker   —— 构建两个镜像并用 compose 起容器跑冒烟（仅相关文件变更时）
 #
 # 刻意不做的事：
 #   * 不跑 gofmt 检查。**已实测**：仓库里 155 个 .go 文件全部以 CRLF 存进 git
@@ -16,6 +17,8 @@
 #     为它多起一个 service 容器的成本高于收益；需要时本地配一个空库单独验证
 #     （见 internal/changesvc/execute_mysql_integration_test.go 的注释）。
 #   * 不自动 push、不自动发版。tag 与 Release 由人决定。
+#   * docker job 不推镜像到任何 registry。只验证「能构建、能启动、能用」，
+#     发布由人决定。
 # ============================================================
 
 name: CI
@@ -135,3 +138,235 @@ jobs:
 
       - name: 构建
         run: npm run build
+
+  # ------------------------------------------------------------
+  # Docker：构建镜像 + 起容器跑冒烟
+  # ------------------------------------------------------------
+  # 为什么值得单独一个 job（而不是只在本地验证）：
+  #   Docker 相关的问题几乎全部只在运行时暴露，编译期看不出来。
+  #   本仓库上一轮自审就抓到三个这样的缺陷：
+  #     * 健康检查写成 test -d /proc/1 —— 恒为真，compose 的
+  #       depends_on: service_healthy 形同虚设
+  #     * seed 用 ON CONFLICT DO UPDATE —— 每次启动把用户改过的密码冲回弱口令
+  #     * nginx 用 upstream 块 —— backend 未就绪时 nginx 直接退出
+  #   这三个都不会让 go build 或 docker build 失败，只有真起容器才会现形。
+  #
+  # 为什么用 paths 过滤：
+  #   纯文档、纯 Go 业务代码的提交不需要花 3-5 分钟重复构建镜像。
+  #   但**只要碰到任何 Docker 相关文件就必须跑**，包括 web/ 下的源码
+  #   （前端镜像会 COPY 它）。
+  docker:
+    name: Docker (build + smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # 不在 job 级做 paths 过滤：那样「Docker 相关文件没变」时整个 job 不出现，
+    # 分支保护里如果勾了这个 check 会一直 pending。
+    # 改成 job 总是存在、内部步骤按需跳过——这样 check 永远有结论（skipped 也算通过）。
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # 判断变更文件需要完整历史（默认浅克隆只有 1 个 commit，
+          # git diff HEAD~1 会失败）
+          fetch-depth: 0
+
+      # Docker 相关文件是否变了。用 git diff 自己判断而不是引第三方 action：
+      # 少一个依赖，且出问题能直接在日志里看到到底 diff 出了什么。
+      - name: 判断是否需要验证 Docker
+        id: changed
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "手动触发，强制验证"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD_REF="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            HEAD_REF="${{ github.sha }}"
+          fi
+
+          # 首次推送 / 强推时 before 可能是全 0
+          case "$BASE" in
+            ""|0000000000000000000000000000000000000000)
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              echo "无可用基线（首次推送或强推），强制验证"
+              exit 0 ;;
+          esac
+
+          CHANGED="$(git diff --name-only "$BASE" "$HEAD_REF" 2>/dev/null || echo "")"
+          echo "变更文件："
+          echo "${CHANGED:-（无）}"
+
+          # 命中任何一条就验证。几个容易漏的：
+          #   * web/ 的源码：前端镜像会 COPY web/，改前端也可能让镜像构建失败
+          #   * go.mod / go.sum：后端镜像的 go mod download 依赖它们
+          #   * 本文件：改了冒烟脚本本身也要验证一遍（否则脚本写错了没人知道）
+          if echo "$CHANGED" | grep -qE '^(Dockerfile|docker-compose\.yml|\.dockerignore|\.env\.docker\.example|docker/|go\.(mod|sum)|\.github/workflows/ci\.yml|web/Dockerfile|web/package(-lock)?\.json|web/(src|public|index\.html|vite\.config|tsconfig))'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "→ 需要验证"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "→ Docker 相关文件未变，跳过构建与冒烟"
+          fi
+
+      - name: 构建镜像
+        if: steps.changed.outputs.run == 'true'
+        run: docker compose build
+
+      # ---------- 冒烟 ----------
+      # 验证三件事，每件都对应一个曾经出过的问题：
+      #   1. backend 能变 healthy      → 健康检查写对了没有
+      #   2. seed 真的插进了 3 个账号  → 迁移时序 + seed 逻辑对不对
+      #   3. 经 nginx 能打到后端接口   → proxy_pass 语义对不对
+      - name: 起容器
+        if: steps.changed.outputs.run == 'true'
+        env:
+          # compose 里这两个用了 :? 强制必填，不给就启动失败。
+          # CI 用一次性弱值即可——容器随 job 结束销毁，不涉及真实数据。
+          POSTGRES_PASSWORD: ci_smoke_only_not_real
+          JWT_SECRET: ci_smoke_only_jwt_secret_do_not_reuse_0123456789
+          # 与 compose 默认值一致；显式写出是为了让下面冒烟的 psql 有可引用的值
+          POSTGRES_USER: datawarden
+          POSTGRES_DB: datawarden
+          # 显式指定端口，避开 runner 上可能已占用的默认端口
+          FRONTEND_PORT: "18081"
+          BACKEND_PORT: "18080"
+          POSTGRES_PORT: "15432"
+        run: |
+          set -eu
+          # 不用 --wait：seed 是一次性服务（restart: "no"），它跑完就 exit，
+          # --wait 会一直等它「健康」而超时。
+          docker compose up -d
+
+          echo "等待 backend 变 healthy（最多 180 秒）…"
+          state=""
+          for i in $(seq 1 90); do
+            state="$(docker inspect -f '{{.State.Health.Status}}' datawarden-backend 2>/dev/null || echo missing)"
+            case "$state" in
+              healthy) echo "backend healthy（第 $i 次探测）"; break ;;
+              unhealthy)
+                echo "::error::backend 变成 unhealthy —— 健康检查本身可能是错的"
+                docker compose logs backend
+                exit 1 ;;
+            esac
+            sleep 2
+          done
+
+          if [ "$state" != "healthy" ]; then
+            echo "::error::backend 在 180 秒内未变 healthy（最后状态：$state）"
+            docker compose logs backend
+            exit 1
+          fi
+
+      - name: 冒烟验证
+        if: steps.changed.outputs.run == 'true'
+        env:
+          POSTGRES_PASSWORD: ci_smoke_only_not_real
+          JWT_SECRET: ci_smoke_only_jwt_secret_do_not_reuse_0123456789
+          # 显式声明，供 psql 命令引用；与 compose 的默认值一致
+          POSTGRES_USER: datawarden
+          POSTGRES_DB: datawarden
+          FRONTEND_PORT: "18081"
+          BACKEND_PORT: "18080"
+          POSTGRES_PORT: "15432"
+        run: |
+          set -eu
+          fail() { echo "::error::$1"; docker compose logs --tail=100; exit 1; }
+
+          # --- 1. seed 是否真的插了账号 ---
+          echo "== 校验 seed 结果 =="
+          for i in $(seq 1 30); do
+            running="$(docker inspect -f '{{.State.Running}}' datawarden-seed 2>/dev/null || echo unknown)"
+            [ "$running" = "false" ] && break
+            sleep 2
+          done
+          seed_code="$(docker inspect -f '{{.State.ExitCode}}' datawarden-seed 2>/dev/null || echo none)"
+          echo "seed 退出码：$seed_code"
+          [ "$seed_code" = "0" ] || { docker compose logs seed; fail "seed 未成功（退出码 $seed_code）"; }
+
+          # 用户/库名跟随 compose 的默认值，但用变量表达：
+          # 若以后改了 POSTGRES_USER 或 POSTGRES_DB，这里不用跟着改。
+          # -tA：只要值不要表头与对齐；tr 清掉空白（含 Windows/mac 换行差异）。
+          users="$(docker compose exec -T postgres psql \
+            -U "${POSTGRES_USER:-datawarden}" -d "${POSTGRES_DB:-datawarden}" -tAc \
+            "SELECT count(*) FROM app_user WHERE username IN ('admin','dba','dev')" \
+            | tr -d '[:space:]')"
+          echo "演示账号数：$users"
+          [ "$users" = "3" ] || fail "期望 3 个演示账号，实际 $users"
+
+          # --- 2. 经 nginx 能否打到后端 ---
+          # POST /api/v1/login 用不存在的用户，期望 401。
+          # 这一步同时验证：nginx 启动成功（没因 upstream DNS 解析失败退出）、
+          # proxy_pass 保留了 /api/v1 前缀（被替换成 / 会拿到 404）。
+          echo "== 校验 nginx → backend 转发 =="
+          code=""
+          for i in $(seq 1 30); do
+            # 注意不能写 `code=$(curl ... || echo 000)`：curl 连不上时
+            # `-w '%{http_code}'` 自己会输出 "000"，再 || echo 000 会拼成
+            # "000000"，导致后面 case 匹配不上、报错信息误导排查。
+            # 这里把 -w 的输出重定向到文件，先看退出码再取值。
+            if curl -s -o /dev/null -w '%{http_code}' -X POST \
+                 -H 'Content-Type: application/json' \
+                 -d '{"username":"nobody","password":"wrong"}' \
+                 "http://127.0.0.1:18081/api/v1/login" > /tmp/httpcode 2>/dev/null; then
+              code="$(cat /tmp/httpcode)"
+              [ -n "$code" ] && [ "$code" != "000" ] && break
+            fi
+            code="000"
+            sleep 2
+          done
+          echo "POST /api/v1/login → HTTP ${code:-none}"
+          case "$code" in
+            401) echo "OK：前缀保留正确，请求到达后端并被拒" ;;
+            404) fail "404 —— proxy_pass 把 /api/v1 吃掉了（变量形式写错了？）" ;;
+            502|503) fail "$code —— nginx 连不上 backend（resolver / 服务名）" ;;
+            *) fail "意外状态码 $code" ;;
+          esac
+
+          # --- 3. 前端 ---
+          echo "== 校验前端 =="
+          idx="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081/")"
+          echo "GET / → $idx"; [ "$idx" = "200" ] || fail "首页返回 $idx"
+
+          deep="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081/changes/mine")"
+          echo "GET /changes/mine → $deep"
+          [ "$deep" = "200" ] || fail "SPA 深链回退失效（$deep）"
+
+          # --- 4. 安全头（add_header 被 location 覆盖过的那个坑） ---
+          # nginx 规则：某 location 一旦有 add_header，server 级的不再继承。
+          # /assets/ 与 = /index.html 都自己加了 add_header，最容易漏掉安全头。
+          echo "== 校验安全头 =="
+          for path in / /changes/mine; do
+            curl -sI "http://127.0.0.1:18081$path" | grep -qi 'X-Content-Type-Options: nosniff' \
+              || fail "$path 缺少 X-Content-Type-Options"
+          done
+          echo "OK：/ 与深链的安全头齐全"
+
+          # /assets/ 下是带哈希的构建产物，名字不固定，从首页 HTML 里取一个真实路径。
+          # 取不到就跳过（不算失败）——只在前端产物确实存在时才断言。
+          asset="$(curl -s "http://127.0.0.1:18081/" \
+                   | grep -oE '/assets/[A-Za-z0-9._-]+\.js' | head -1 || true)"
+          if [ -n "$asset" ]; then
+            hdr="$(curl -sI "http://127.0.0.1:18081$asset")"
+            echo "$hdr" | grep -qi 'X-Content-Type-Options: nosniff' \
+              || fail "$asset 缺少 X-Content-Type-Options（location /assets/ 覆盖了安全头）"
+            echo "$hdr" | grep -qi 'Cache-Control:.*immutable' \
+              || fail "$asset 缺少 immutable 缓存策略"
+            echo "OK：$asset 的安全头与缓存策略齐全"
+          else
+            echo "（未在首页找到 /assets/*.js，跳过静态资源头检查）"
+          fi
+
+          echo "全部冒烟检查通过"
+
+      - name: 失败时输出日志
+        if: failure()
+        run: docker compose logs --tail=200 || true
+
+      - name: 清理
+        if: always()
+        run: docker compose down -v || true

@@ -788,6 +788,10 @@ curl -s http://localhost:8080/api/v1/datasources -H "Authorization: Bearer $TOKE
 
 > `.env.docker` 已被 `.gitignore` 忽略（`.env.*` 通配），不会被提交。
 
+CI 会在 Docker 相关文件变更时构建两个镜像并起容器跑冒烟（验证健康检查、seed、nginx 反代、SPA 回退、
+安全头）。纯文档或纯 Go 业务代码的提交不跑这一项，避免每次白等几分钟。
+冒烟脚本见 `.github/workflows/ci.yml` 的 `docker` job。
+
 ## 安全须知
 
 本项目会连接生产数据库，部署前请务必了解以下约束：
