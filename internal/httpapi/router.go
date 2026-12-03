@@ -34,6 +34,8 @@ type Deps struct {
 	Notifier notify.Notifier
 	// NotifyBaseURL 是平台对外地址，用于拼通知里的跳转链接，空则不带链接。
 	NotifyBaseURL string
+	// NotifyConfig 是通知配置的读写与热替换（仅 superadmin 可访问）。
+	NotifyConfig *NotifyConfigHandler
 }
 
 // NewRouter 注册全部路由。公开路由只有登录。
@@ -157,6 +159,18 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.DELETE("/users/:id", requireSuperAdminMiddleware(), d.User.Delete)
 			authed.POST("/users/:id/status", requireSuperAdminMiddleware(), d.User.SetStatus)
 			authed.POST("/users/:id/reset-password", requireSuperAdminMiddleware(), d.User.ResetPassword)
+		}
+
+		// 消息通知配置：只给 superadmin，与账号管理同口径。
+		//
+		// 能改 webhook 的人等于能决定「待办消息发给谁」——这是审批
+		// 必须被看见这条约束的一部分，所以不给 dba（见 NotifyConfigHandler 的注释）。
+		if d.NotifyConfig != nil {
+			authed.GET("/notify/config", requireSuperAdminMiddleware(), d.NotifyConfig.Get)
+			authed.PUT("/notify/config", requireSuperAdminMiddleware(), d.NotifyConfig.Update)
+			// 测试消息是同步路径（唯一一个），只给 superadmin 且限流靠人工自觉：
+			// 它每点一次就往群里发一条，没有业务价值，不值得为它做限流表。
+			authed.POST("/notify/test", requireSuperAdminMiddleware(), d.NotifyConfig.Test)
 		}
 
 		// 修改自己的密码：任何已登录角色都能用，**不要**挂角色中间件。

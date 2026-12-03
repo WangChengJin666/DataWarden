@@ -121,29 +121,49 @@ func main() {
 		}
 	}()
 
-	// 消息通知：没配 webhook 时 notify.New 返回 Noop，接口行为完全不变。
-	// 它内部包了 Async：投递到队列就返回，钉钉挂掉 / 限流不会拖慢审批。
-	// 进程退出（ctx.Done）时后台协程随之退出，队列里剩下的直接丢弃——
-	// 正在关闭的服务没有时间去等最后几条通知。
-	notifier := notify.New(ctx, notify.Settings{
-		DingTalk: notify.DingTalkConfig{
-			Webhook: cfg.DingTalkWebhook,
-			Secret:  cfg.DingTalkSecret,
-		},
-		BaseURL: cfg.NotifyBaseURL,
-	})
-	switch n := notifier.(type) {
-	case notify.Noop:
-		log.Println("notify: disabled (DINGTALK_WEBHOOK not set)")
-	default:
-		log.Printf("notify: enabled (%s)", n.Name())
+	// 消息通知：配置在库里的 notify_settings 表，由 superadmin 在页面上维护。
+	//
+	// 用 Hub 而不是直接构造一个 notifier：管理员保存配置后要立刻生效，
+	// 不能为了改一次机器人地址重启服务。Hub 内部恒有实现（未配置时是 Noop），
+	// 所以 httpapi 侧不需要判空。
+	notifier := notify.NewHub()
+	notifyStore := store.NewNotifySettingsStore(pool)
+	// 升级路径：阶段三把凭据放在 env，这里在「库里的配置还为空」时导入一次，
+	// 避免已经配好机器人的部署升级后通知静默消失。判断依据是库里的值，
+	// 所以管理员之后在页面上清空配置，重启不会被 env 复活。
+	if seeded, err := notifyStore.SeedIfEmpty(ctx, cfg.DingTalkWebhook, cfg.DingTalkSecret, cfg.NotifyBaseURL); err != nil {
+		log.Printf("seed notify settings from env: %v", err)
+	} else if seeded {
+		log.Println("notify: imported existing DINGTALK_* env config into notify_settings")
 	}
+	// 装配：坏配置（比如手工改库写了个非法 URL）只告警不阻断启动——
+	// 通知是旁路，不该让平台起不来。装配失败时 Hub 保持 Noop。
+	notifyCfg, err := notifyStore.Get(ctx)
+	if err != nil {
+		log.Printf("load notify settings: %v (notifications disabled)", err)
+	} else {
+		notifier.Install(notify.New(ctx, notify.Settings{
+			Enabled:  notifyCfg.Enabled && notifyCfg.Webhook != "",
+			DingTalk: notify.DingTalkConfig{Webhook: notifyCfg.Webhook, Secret: notifyCfg.Secret},
+			BaseURL:  notifyCfg.BaseURL,
+		}))
+		if notifyCfg.Enabled && notifyCfg.Webhook != "" {
+			log.Printf("notify: enabled (dingtalk, base_url=%q)", notifyCfg.BaseURL)
+		} else if notifyCfg.Enabled && notifyCfg.Webhook == "" {
+			log.Println("notify: enabled in settings but webhook is empty, nothing will be sent")
+		} else {
+			log.Println("notify: disabled by settings")
+		}
+		cfg.NotifyBaseURL = notifyCfg.BaseURL
+	}
+	defer notifier.Close()
 
 	router := httpapi.NewRouter(httpapi.Deps{
 		Issuer:        issuer,
 		Auditor:       auditLogger,
 		Notifier:      notifier,
 		NotifyBaseURL: cfg.NotifyBaseURL,
+		NotifyConfig:  &httpapi.NotifyConfigHandler{Store: notifyStore, Hub: notifier},
 		AuthHandler:   &httpapi.AuthHandler{Users: userStore, Issuer: issuer},
 		Datasource: &httpapi.DatasourceHandler{
 			Store:  dsStore,
