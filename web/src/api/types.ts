@@ -444,3 +444,21 @@ export interface UserFilter {
   group_id?: number | null
   ungrouped?: boolean
 }
+
+/**
+ * 消息通知配置（仅超管可读写）。
+ *
+ * **不含凭据值**：webhook 与加签密钥只在保存时提交，后端永不回显。
+ * 因此 has_webhook / has_secret 是「是否已配置」的标志，
+ * 页面上的输入框永远是空的，留空表示「不修改」。
+ */
+export interface NotifyConfig {
+  enabled: boolean
+  /** 平台对外地址，用于拼通知里的跳转链接。不是凭据，可以回显。 */
+  base_url: string
+  has_webhook: boolean
+  has_secret: boolean
+  /** 已启用且凭据齐全——此刻真的会发送。 */
+  active: boolean
+  updated_at?: string
+}

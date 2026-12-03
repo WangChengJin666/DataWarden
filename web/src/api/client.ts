@@ -12,6 +12,7 @@ import type {
   GrantRequest,
   GrantView,
   LoginResponse,
+  NotifyConfig,
   QueryResult,
   RedisKeyPreview,
   RedisQueryResult,
@@ -765,5 +766,41 @@ export async function skipItemRollback(
   note: string,
 ): Promise<{ ticket_id: number; seq: number; status: ChangeTicketStatus }> {
   const { data } = await http.post(`/change-tickets/${id}/items/${seq}/skip-rollback`, { comment: note })
+  return data
+}
+
+/** 通知配置（仅超管）。响应不含凭据值，只有「是否已配置」标志。 */
+export async function getNotifyConfig(): Promise<NotifyConfig> {
+  const { data } = await http.get<NotifyConfig>('/notify/config')
+  return data
+}
+
+/**
+ * 保存通知配置。
+ *
+ * webhook / secret **留空表示不修改**（与数据源密码同约定）：密钥不回显，
+ * 页面上永远是空的，把空当清空会让「只改一下对外地址」抹掉机器人凭据。
+ * 真的要清空走 clear: true。
+ */
+export async function saveNotifyConfig(input: {
+  enabled: boolean
+  webhook?: string
+  secret?: string
+  base_url?: string
+  clear?: boolean
+}): Promise<NotifyConfig> {
+  const { data } = await http.put<NotifyConfig>('/notify/config', input)
+  return data
+}
+
+/**
+ * 发一条测试消息。同步等结果：点按钮的人要的是「现在到底发不发得出去」，
+ * 而不是一个「已提交」。失败时后端把渠道原因（已脱敏）带在 error 里。
+ */
+export async function testNotifyConfig(input: {
+  webhook?: string
+  secret?: string
+}): Promise<{ ok: boolean }> {
+  const { data } = await http.post<{ ok: boolean }>('/notify/test', input)
   return data
 }

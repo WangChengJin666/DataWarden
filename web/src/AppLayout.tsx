@@ -8,6 +8,7 @@ import {
   FormOutlined,
   KeyOutlined,
   LogoutOutlined,
+  NotificationOutlined,
   SearchOutlined,
   UserOutlined,
   AuditOutlined,
@@ -43,6 +44,7 @@ const groupOfPath: Record<string, string> = {
   '/review': 'group:security',
   '/users': 'group:system',
   '/groups': 'group:system',
+  '/settings/notify': 'group:system',
 }
 
 export default function AppLayout() {
@@ -160,6 +162,11 @@ export default function AppLayout() {
         children: [
           { key: '/users', icon: <UsergroupAddOutlined />, label: <Link to="/users">用户管理</Link> },
           { key: '/groups', icon: <TeamOutlined />, label: <Link to="/groups">组管理</Link> },
+          {
+            key: '/settings/notify',
+            icon: <NotificationOutlined />,
+            label: <Link to="/settings/notify">消息通知</Link>,
+          },
         ],
       })
     }

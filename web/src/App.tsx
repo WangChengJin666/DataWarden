@@ -11,6 +11,7 @@ import ReviewPage from './pages/ReviewPage'
 import GrantsPage from './pages/GrantsPage'
 import GroupsPage from './pages/GroupsPage'
 import UsersPage from './pages/UsersPage'
+import NotifySettingsPage from './pages/NotifySettingsPage'
 import { getCurrentUser, getToken, isPrivilegedRole } from './api/client'
 
 // RequireAuth 同时要求 token 与本地身份都在。
@@ -157,6 +158,16 @@ export default function App() {
           element={
             <RequireSuperAdmin>
               <UsersPage />
+            </RequireSuperAdmin>
+          }
+        />
+        {/* 消息通知配置：能改 webhook 的人决定「待办消息发给谁」，
+            所以和账号管理同口径，仅超管。 */}
+        <Route
+          path="settings/notify"
+          element={
+            <RequireSuperAdmin>
+              <NotifySettingsPage />
             </RequireSuperAdmin>
           }
         />
