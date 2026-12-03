@@ -46,7 +46,7 @@ import {
   saveBlob,
 } from '@/api/client'
 import type { DatasourceBrief, QueryResult, RedisKeyValue, RedisQueryResult } from '@/api/types'
-import { buildSqlExtensions, type SchemaMap } from '@/sql/completion'
+import { buildSchemaMap, buildSqlExtensions, type SchemaMap } from '@/sql/completion'
 import { attachContextMenu, formatSql, pickStatement, sqlMenuItems } from '@/sql/menu'
 
 const { Text, Paragraph } = Typography
@@ -748,14 +748,7 @@ export default function QueryPage() {
     try {
       const items = await getSchema(id, db)
       if (seq !== schemaReqSeq.current) return
-      const map: SchemaMap = {}
-      for (const t of items) {
-        map[t.table] = t.columns
-        // PostgreSQL 的「库」是 schema，SQL 里常写 schema.table，
-        // 两套键都放一份，补全与时才能在两种写法下都命中
-        map[`${db}.${t.table}`] = t.columns
-      }
-      setSchemaMap(map)
+      setSchemaMap(buildSchemaMap(items, db))
     } catch {
       if (seq !== schemaReqSeq.current) return
       setSchemaMap({})
@@ -1717,7 +1710,7 @@ export default function QueryPage() {
             <Space size={4} wrap>
               <Text type="secondary" style={{ fontSize: 12 }}>
                 <Text code>别名.</Text> 或 <Text code>表名.</Text> 自动提示该表的字段
-                （仅限这句语句里 FROM / JOIN 过的表）；
+                （仅限这句语句里 FROM / JOIN 过的表，鼠标悬停在表名上可看字段清单）；
                 <Text code>Ctrl+Enter</Text> 执行光标所在语句，
                 <Text code>Shift+Alt+F</Text> 格式化。
                 表名可从上方「表清单」点选复制。

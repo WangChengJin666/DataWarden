@@ -9,6 +9,9 @@
  * 完整时才认得出别名，而用户敲到一半（`SELECT t. FROM app_user t` 还在写）
  * 正是最需要提示的时刻——那时 lang-sql 直接返回 null，什么也不提示。
  * 这里用 parse.ts 的容错扫描接管补全来源。
+ *
+ * 使用方：查询页（QueryPage）与提交工单页（changes/SubmitTab）共用，
+ * 各自负责把选中数据源 + 库的 schema 灌进来（buildSchemaMap）。
  */
 import {
   autocompletion,
@@ -34,6 +37,24 @@ import {
  * 因为用户在 SQL 里两种写法都会用，补全得都认。
  */
 export type SchemaMap = Record<string, string[]>
+
+/**
+ * 把「整库表结构」接口的返回整理成编辑器用的 SchemaMap。
+ *
+ * PostgreSQL 的「库」是 schema，SQL 里常写 `schema.table`，
+ * 因此同一张表放两份键（裸表名 + 库名.表名），两种写法都能命中补全。
+ *
+ * 查询页与提交工单页共用：两边各写一遍的话，改了其中一处就会出现
+ * 「查询页能提示、工单页提示不到」这种一半好一半坏的状态。
+ */
+export function buildSchemaMap(items: { table: string; columns: string[] }[], db: string): SchemaMap {
+  const map: SchemaMap = {}
+  for (const t of items) {
+    map[t.table] = t.columns
+    map[`${db}.${t.table}`] = t.columns
+  }
+  return map
+}
 
 /** 候选里最多列多少字段：几千条的下拉反而没法用。 */
 const MAX_COLUMN_OPTIONS = 300

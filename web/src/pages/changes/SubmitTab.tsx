@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Alert, AutoComplete, Button, Card, Form, Input, message, Select, Space, Tabs, Tag } from 'antd'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Alert, AutoComplete, Button, Card, Form, Input, message, Select, Space, Tabs, Tag, Typography } from 'antd'
+import { Compartment } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
-import { sql } from '@codemirror/lang-sql'
+import { MySQL, PostgreSQL, sql, type SQLDialect as CmSQLDialect } from '@codemirror/lang-sql'
 import CodeMirror from '@uiw/react-codemirror'
-import { createChangeTicket, listDatabasesWithMeta, listMyDatasources } from '@/api/client'
+import { createChangeTicket, getCurrentUser, getSchema, isPrivilegedRole, listDatabasesWithMeta, listMyDatasources } from '@/api/client'
 import type { DatasourceBrief, DatasourceType } from '@/api/types'
 import { splitStatements } from '@/sql/parse'
 import type { SqlDialect } from '@/sql/parse'
+import { buildSchemaMap, buildSqlExtensions, type SchemaMap } from '@/sql/completion'
 import { splitMongoCommands } from '@/sql/mongo'
 import {
   CHANGE_SUPPORTED,
@@ -20,6 +22,8 @@ import {
 } from './shared'
 import RedisValueEditor from './RedisValueEditor'
 import { renderCommands, tooManyCommands, type RedisChange } from './redisCommands'
+
+const { Text } = Typography
 
 interface SubmitProps {
   onSubmitted: () => void
@@ -56,6 +60,23 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   // Redis / MongoDB 的「语句」不是 SQL：不拆分、不做 SQL 词法校验，由后端按命令白名单校验。
   const isSQL = splittableSql(dsType)
   const dialect: SqlDialect | undefined = isSQL ? (dsType as SqlDialect) : undefined
+
+  // 编辑器里的字段提示（`别名.` → 该表字段、悬停看字段清单）。
+  // 与查询页共用 sql/completion.ts：两边各写一套的话，规则会慢慢分叉。
+  const [schemaMap, setSchemaMap] = useState<SchemaMap>({})
+  // 编辑器实例与可热替换的语言 compartment。补全来源每次按键都读 ref，
+  // 所以只有「换方言」需要 reconfigure，不重建编辑器（重建会丢光标与滚动位置）。
+  const editorView = useRef<EditorView | null>(null)
+  const langCompartment = useRef(new Compartment())
+  const schemaRef = useRef<SchemaMap>({})
+  schemaRef.current = schemaMap
+  // 工单的 SQL 可能是 MySQL 也可能是 PostgreSQL：`#` 是否算注释、标识符引号都不同，
+  // 方言没选对时补全与语法高亮都会认错，所以按所选数据源切换。
+  const dialectRef = useRef<CmSQLDialect>(PostgreSQL)
+  dialectRef.current = dsType === 'mysql' ? MySQL : PostgreSQL
+  // schema 请求序号：改库 / 改数据源时前一个库的响应可能后到，覆盖掉新的结构
+  // 会给出「看起来对但字段全错」的提示，比不提示糟得多。
+  const schemaReqSeq = useRef(0)
 
   // Redis 值编辑模式下提交的内容是拼出来的命令；命令模式走原来的整段文本。
   const formCommands = useMemo(
@@ -188,7 +209,79 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     }
   }
 
-  const editorExtensions = useMemo(() => [sql(), EditorView.lineWrapping], [])
+  /**
+   * 拉整库表结构，供编辑器提示字段。
+   *
+   * 失败静默：没有提示不影响提交，弹窗反而打断输入（与查询页同口径）。
+   */
+  const loadSchema = async (id: number, db: string) => {
+    const seq = ++schemaReqSeq.current
+    try {
+      const items = await getSchema(id, db)
+      if (seq !== schemaReqSeq.current) return
+      setSchemaMap(buildSchemaMap(items, db))
+    } catch {
+      if (seq !== schemaReqSeq.current) return
+      setSchemaMap({})
+    }
+  }
+
+  // 后端 /datasources/:id/schema 对「没有该库读取权限」直接回 403，
+  // 而 client.ts 对任何 403 都会 clearSession() 并跳登录页——申请人往往
+  // 还没拿到这个库的授权，一选数据源就会被踢出登录。另外字段名本身也是
+  // 信息泄露（有读权限的人才知道）。因此与查询页一致，只对管理角色取表结构。
+  const canLoadSchema = isPrivilegedRole(getCurrentUser()?.role)
+
+  // 数据源或目标库变化就重拉表结构：留着上一个库的 schema 会让编辑器
+  // 提示一堆根本不在当前库里的表，比没有提示更误导。
+  useEffect(() => {
+    if (!canLoadSchema || !isSQL || !datasourceId || !database?.trim()) {
+      // 序号自增让在途请求的结果被丢弃（否则切回来时会被旧响应覆盖）
+      schemaReqSeq.current += 1
+      setSchemaMap({})
+      return
+    }
+    void loadSchema(datasourceId, database.trim())
+    // loadSchema 是每次渲染重建的普通函数，依赖里只放真正决定请求的参数
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canLoadSchema, isSQL, datasourceId, database])
+
+  // 方言变化（改选 MySQL / PostgreSQL 数据源）时热替换语言支持。
+  // 放在这里而不是扩展数组里：扩展只构造一次，直接写进数组就永远停在首帧的方言上。
+  useEffect(() => {
+    const view = editorView.current
+    if (!view) return
+    view.dispatch({
+      effects: langCompartment.current.reconfigure(
+        sql({ dialect: dialectRef.current, upperCaseKeywords: true }),
+      ),
+    })
+  }, [dsType])
+
+  const editorExtensions = useMemo(
+    () => [
+      // 语言支持放在 Compartment 里由上面的 effect 热替换
+      langCompartment.current.of(sql({ dialect: dialectRef.current, upperCaseKeywords: true })),
+      // 字段补全 + 悬停提示：与查询页同一套来源（关键字补全由它内部串联）
+      ...buildSqlExtensions({
+        getSchema: () => schemaRef.current,
+        getDialect: () => dialectRef.current,
+      }),
+      EditorView.lineWrapping,
+    ],
+    [],
+  )
+
+  /** 编辑器基础配置。补全由 buildSqlExtensions 接管，这里必须关掉内置的那份，否则两套候选打架。 */
+  const basicSetup = {
+    lineNumbers: true,
+    foldGutter: false,
+    highlightActiveLine: true,
+    // 与查询页一致：补全只走自定义来源
+    autocompletion: false,
+    // Ctrl+F 搜索、Ctrl+Space 唤出补全（后者由补全扩展自带）
+    searchKeymap: true,
+  }
 
   return (
     <Form form={form} layout="vertical" style={{ maxWidth: 960 }} requiredMark="optional">
@@ -308,7 +401,15 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
                       : undefined
                   }
                 >
-                  <CodeMirror height="200px" theme="light" extensions={editorExtensions} basicSetup={{ lineNumbers: true }} />
+                  <CodeMirror
+                    height="200px"
+                    theme="light"
+                    extensions={editorExtensions}
+                    basicSetup={basicSetup}
+                    onCreateEditor={(view) => {
+                      editorView.current = view
+                    }}
+                  />
                 </Form.Item>
               ),
             },
@@ -321,9 +422,31 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
           extra={sqlInputHint(dsType)}
           rules={[{ required: true, whitespace: true, message: '请填写变更语句' }]}
         >
-          <CodeMirror height="200px" theme="light" extensions={editorExtensions} basicSetup={{ lineNumbers: true }} />
+          <CodeMirror
+            height="200px"
+            theme="light"
+            extensions={editorExtensions}
+            basicSetup={basicSetup}
+            onCreateEditor={(view) => {
+              editorView.current = view
+            }}
+          />
         </Form.Item>
       )}
+
+      {/* 字段提示的说明：与查询页同一套补全，但只有 SQL 有；不写清楚
+          「要先打 表名.」的话，用户看不出这里到底会不会提示。 */}
+      {isSQL ? (
+        <div style={{ marginTop: -12, marginBottom: 12, maxWidth: 960 }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            <Text code>别名.</Text> 或 <Text code>表名.</Text> 自动提示该表的字段（仅限这句语句里
+            FROM / JOIN 过的表，鼠标悬停在表名上可看字段清单）；
+            {canLoadSchema
+              ? '字段结构随所选数据源与目标库自动加载。'
+              : '当前账号没有该库的读取权限，字段提示不可用（不影响提交）。'}
+          </Text>
+        </div>
+      ) : null}
 
       <Alert
         type="info"
