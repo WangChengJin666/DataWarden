@@ -2,11 +2,15 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/gin-gonic/gin"
+	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/notify"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
 )
@@ -209,5 +213,84 @@ func TestNotify_NoBaseURLNoLink(t *testing.T) {
 	h := notifyTitle("change.submit")
 	if h == "" {
 		t.Fatal("标题不能为空")
+	}
+}
+
+// 授权申请提交 → grant.submit，链接 /review?request=<id>。
+//
+// 沿用工单侧那套 captureNotifier：通知是横切能力，两个来源的事件
+// 应该在同一份断言口径下验证（标题是人话、正文不含自由文本、链接可回放）。
+func TestNotify_GrantSubmit(t *testing.T) {
+	capn := &captureNotifier{}
+	installNotifier(t, capn, "https://dw.example.com")
+
+	store := &captureRequests{}
+	h := &GrantRequestHandler{
+		Requests: store,
+		Datasrc: &applyableStub{items: []model.Datasource{{
+			ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+			ApplyEnabled: true, MaxApplyDays: 7,
+		}}},
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"datasource_id": 1, "days": 3, "reason": "排查订单超时，涉及客户手机号", "can_export": true,
+	})
+	if w := doCreate(t, h, raw); w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201, body=%s", w.Code, w.Body.String())
+	}
+
+	ev := capn.findEvent("grant.submit")
+	if ev == nil {
+		t.Fatalf("没有发出 grant.submit，收到 %v", capn.events())
+	}
+	if !strings.Contains(ev.URL, "/review?request=1") {
+		t.Errorf("链接应指向授权审批页: %q", ev.URL)
+	}
+	body := strings.Join(ev.Lines, "\n")
+	// 申请理由是申请人自己写的自由文本，可能带业务背景甚至凭据，不能进群消息
+	if strings.Contains(body, "客户手机号") {
+		t.Fatalf("申请理由不能进消息体: %v", ev.Lines)
+	}
+	// 导出诉求必须让审批人看见——它决定数据能不能被带走
+	if !strings.Contains(body, "导出") {
+		t.Errorf("含导出诉求时应显式提示: %v", ev.Lines)
+	}
+	if !strings.Contains(body, "数据源：shop") {
+		t.Errorf("正文应带数据源名: %v", ev.Lines)
+	}
+}
+
+// 授权驳回 → grant.reject；审批意见不进消息体。
+func TestNotify_GrantReject(t *testing.T) {
+	capn := &captureNotifier{}
+	installNotifier(t, capn, "https://dw.example.com")
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(9))
+		c.Set(ctxUsername, "dba1")
+		c.Set(ctxRole, string(model.RoleDBA))
+		c.Next()
+	})
+	h := &GrantRequestHandler{Requests: &captureRequests{selfUser: 7}}
+	r.POST("/grant/requests/:id/reject", h.Reject)
+
+	req := httptest.NewRequest(http.MethodPost, "/grant/requests/1/reject",
+		strings.NewReader(`{"comment":"申请理由太模糊，说明用途再提"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("reject = %d %s", w.Code, w.Body.String())
+	}
+
+	ev := capn.findEvent("grant.reject")
+	if ev == nil {
+		t.Fatalf("没有发出 grant.reject，收到 %v", capn.events())
+	}
+	for _, l := range ev.Lines {
+		if strings.Contains(l, "太模糊") {
+			t.Fatalf("审批意见不能进消息体: %v", ev.Lines)
+		}
 	}
 }

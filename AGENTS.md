@@ -6,8 +6,9 @@
 Go + Gin 单体后端（`cmd/server`）+ React SPA 前端（`web/`），元数据库为 PostgreSQL。
 
 当前状态：阶段一（地基 + 只读查询 + Redis 通道）已交付；阶段二的数据更新工单（审批通过自动执行、
-回滚语句由平台按执行前快照自动生成、DBA 可回滚，四类数据源全覆盖）已交付。
-阶段三（授权申请 / 变更工单的钉钉等消息通知）与阶段四（MCP 服务）**尚未开始**，见文末「后续计划」。
+回滚语句由平台按执行前快照自动生成、DBA 可回滚，四类数据源全覆盖）已交付；
+阶段三（授权申请 / 变更工单的钉钉消息通知）已交付。
+阶段四（MCP 服务）**尚未开始**，见文末「后续计划」。
 
 不显然的依赖：
 
@@ -61,7 +62,7 @@ internal/
   adapter/                # 业务库连接层：mysql / postgres / mongo / probe，不含权限判定
   querysvc/               # 查询编排：鉴权 → 只读校验 → 限行 → 执行 → 脱敏 → 审计
   changesvc/              # 工单语句校验（一条语句、禁止 DROP TABLE 等）与变更语句的执行编排
-  notify/                 # 【阶段三待建】消息通知渠道抽象 + 钉钉实现，业务代码不 import 具体渠道
+  notify/                 # 消息通知：Event / Notifier / Multi / Async + 钉钉实现；业务代码只依赖接口
   mcp/                    # 【阶段四待建】MCP 工具注册（query / submit_change_ticket），复用 querysvc
   redisq/                 # Redis 查询与 SCAN 安全护栏
   audit/                  # 审计落库
@@ -388,17 +389,27 @@ docs/superpowers/         # plans / specs，内部设计资料
 阶段三、阶段四都是**对外集成**，不改现有权限模型与工单状态机。原「临时账号」方案已取消，
 不要再按它设计（旧设计文档里的相关章节已标注作废）。
 
-### 阶段三：申请与工单的钉钉等消息通知
+### 阶段三：申请与工单的钉钉消息通知（已实现）
 
-- **落位**：新建 `internal/notify/`（渠道抽象 + 钉钉实现），事件在 `httpapi` 的 handler 里发
-  （授权申请提交 / 审批、工单提交 / 审批执行 / 回滚），**不要塞进 `querysvc` / `changesvc`**——
-  那两个包只管正确性，不该知道「钉钉」的存在。
-- **失败不阻断业务**：异步发送，失败只记日志 + 审计。审批接口现在同步返回执行结果，
-  **绝不能因为机器人挂了让审批失败或变慢**。
-- **内容收敛**：消息体只放工单号 / 事件类型 / 跳转链接，不放 SQL 正文、不放人名手机号、
-  不放数据源 host 与账号。发送记录进审计（`notify.*`），与「谁批了什么」同一条链路可查。
-- **配置走 env**：webhook 地址与加签密钥只进 `.env`，不入库、不落日志、不进 `.env.example` 的真实值。
-- 跳转链接要能被前端识别并自动打开详情（`/changes/review?id=`、`/review?id=` 这类可回放形式）。
+- **落位**：`internal/notify/`（渠道抽象 + 钉钉实现），事件在 `httpapi` 的 handler 里发
+  （`notify_hook.go` 的 `notifyEvent`，工单侧经 `ChangeTicketHandler.notifyChange`），**不要塞进 `querysvc` / `changesvc`**——
+  那两个包只管正确性，不该知道「钉钉」的存在。**改通知逻辑不要动这两个包。**
+- **失败不阻断业务**：`notify.New` 恒把渠道包成 `Async`，投递到容量 256 的队列就返回，
+  队列满时丢弃并返回 `ErrQueueFull`。**不要**在 handler 里改成同步发送，
+  也**不要**让 `notifyEvent` 的错误冒泡到响应——审批不能因为机器人挂了而失败或变慢。
+- **内容收敛**：消息体只有单据号、数据源名、目标库、条数、状态、受影响行数与链接。
+  SQL 正文 / 变更说明 / 驳回理由 / 申请人姓名一律不进群消息（群消息会被转发截图）。
+  新增事件时按这个口径写 `Lines`，不要图省事把整个对象塞进去。
+- **审计**：每次投递写一条 `notify.send`（`ok` 表明成败，失败带 `error`），
+  object 对齐 `datasource:<id>`。**审计里不记消息体**。
+- **配置走 env**：`DINGTALK_WEBHOOK` / `DINGTALK_SECRET` / `NOTIFY_BASE_URL`，
+  不入库、不落日志；两项地址做 http(s) 校验，填错直接启动失败（静默不生效最难查）。
+  日志里出现钉钉错误时，`access_token` 已被 `redactURLErr` 去掉——**别改成直接打印 err**。
+- **钉钉签名**是 `HMAC-SHA256(timestamp + "\n" + secret)` 的 base64，**不是对 body 签名**；
+  成败看响应 `errcode`（大量失败是 HTTP 200 + errcode≠0），不能只看状态码。
+- 跳转链接：`/changes/review?ticket=<id>`、`/changes/mine?ticket=<id>`、`/review?request=<id>`，
+  由 `useTickets` / `ReviewPage` 按 query 自动打开详情（参数用过即从地址栏去掉）。
+  **工单页三个页面共用 `useTickets`，加新页面时链接逻辑不用再写一遍。**
 
 ### 阶段四：MCP 服务
 
