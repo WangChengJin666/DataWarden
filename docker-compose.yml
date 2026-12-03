@@ -1,0 +1,134 @@
+# ============================================================
+# DataWarden 本地试用环境
+# ============================================================
+# 用法：
+#   1. cp .env.docker.example .env.docker
+#   2. 改 .env.docker 里的 JWT_SECRET（用 openssl rand -base64 48 生成）
+#   3. docker compose --env-file .env.docker up -d --build
+#   4. 浏览 http://localhost:8081
+#   5. 用 admin / admin123 登录（演示账号，见 docker/seed-users.sql）
+#
+# ⚠ 这是**试用/演示**配置，不要直接用于生产：
+#   * 数据库密码写在 .env.docker 里（明文）
+#   * 初始账号密码是公开的弱口令
+#   * 没有 TLS
+#   生产部署请参考 SECURITY.md 的「部署前的检查清单」。
+#
+# 端口映射说明：
+#   8081:80    前端（避开后端可能占用的 8080）
+#   8080:8080  后端（调试接口时直连；日常只用 8081 即可）
+#   5432:5432  PostgreSQL（备用，方便用客户端连上看数据）
+# ============================================================
+
+services:
+  # ---------- 元数据库 ----------
+  postgres:
+    image: postgres:16-alpine
+    container_name: datawarden-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-datawarden}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 必须在 .env.docker 里设置}
+      POSTGRES_DB: ${POSTGRES_DB:-datawarden}
+      # 让容器内的排序规则与常见中文环境一致，避免建表后中文排序异常
+      LANG: C.UTF-8
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      # 用 pg_isready 而不是 psql：后者需要账号密码，且在初始化完成后才可用
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-datawarden} -d ${POSTGRES_DB:-datawarden}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - datawarden
+
+  # ---------- 后端 ----------
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: datawarden-backend
+    restart: unless-stopped
+    environment:
+      # 容器内连 postgres 用服务名，不是 localhost
+      DATABASE_URL: postgres://${POSTGRES_USER:-datawarden}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-datawarden}?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET 必须在 .env.docker 里设置（openssl rand -base64 48）}
+      HTTP_ADDR: ":8080"
+      # 其余项用二进制内的默认值；需要调整时在 .env.docker 里加
+      QUERY_TIMEOUT_SEC: ${QUERY_TIMEOUT_SEC:-30}
+      QUERY_ROW_LIMIT: ${QUERY_ROW_LIMIT:-500}
+      REDIS_SCAN_MAX_KEYS: ${REDIS_SCAN_MAX_KEYS:-200}
+      AUTHZ_REFRESH_SEC: ${AUTHZ_REFRESH_SEC:-60}
+      CHANGE_EXEC_TIMEOUT_SEC: ${CHANGE_EXEC_TIMEOUT_SEC:-300}
+      CHANGE_SNAPSHOT_MAX_ROWS: ${CHANGE_SNAPSHOT_MAX_ROWS:-50000}
+      # 通知默认关闭：不配 DINGTALK_* 就是不启用，其余功能不受影响
+      DINGTALK_WEBHOOK: ${DINGTALK_WEBHOOK:-}
+      DINGTALK_SECRET: ${DINGTALK_SECRET:-}
+      NOTIFY_BASE_URL: ${NOTIFY_BASE_URL:-}
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        # 必须等数据库真正可接受连接；只写 service_started 会在
+        # 启动瞬间报 "connection refused" 然后 log.Fatal 退出
+        condition: service_healthy
+    networks:
+      - datawarden
+
+  # ---------- 初始账号 ----------
+  # 为什么要单独一个服务：
+  #   app_user 表不存在于「数据库初始化」阶段——表结构由应用启动时的迁移创建。
+  #   所以不能像普通项目那样把 SQL 挂到 postgres 的 /docker-entrypoint-initdb.d，
+  #   那时表还不存在，脚本必然报错，而且报错后数据库会停在半初始化状态。
+  #   这里等 backend 健康（= 迁移已跑完）之后再插一次，然后退出。
+  #   restart: "no" 是刻意的：这是一次性任务，插完就该停，不能被 unless-stopped 反复重启。
+  seed:
+    image: postgres:16-alpine
+    container_name: datawarden-seed
+    restart: "no"
+    environment:
+      # 与 postgres 服务同一个密码。这里也写 :? 是刻意的：
+      # compose 会把整个文件里的 ${...} 一起做插值校验，
+      # 放在这里能让「忘填密码」在任何服务启动前就报错，而不是 seed 静默失败。
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 必须在 .env.docker 里设置}
+    volumes:
+      - ./docker/seed-users.sql:/seed.sql:ro
+    command: >
+      psql -h postgres -U ${POSTGRES_USER:-datawarden} -d ${POSTGRES_DB:-datawarden}
+      -v ON_ERROR_STOP=1 -f /seed.sql
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - datawarden
+
+  # ---------- 前端 ----------
+  frontend:
+    build:
+      # 上下文是仓库根：web/Dockerfile 里要 COPY docker/nginx.conf
+      context: .
+      dockerfile: web/Dockerfile
+    container_name: datawarden-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-8081}:80"
+    depends_on:
+      backend:
+        # 等后端健康（= 迁移跑完、进程在跑）再起前端。
+        # 只写 service_started 的话，用户打开页面时后端可能还在跑迁移，
+        # 表现为登录页能打开但一提交就 502。
+        condition: service_healthy
+    networks:
+      - datawarden
+
+volumes:
+  pgdata:
+    name: datawarden-pgdata
+
+networks:
+  datawarden:
+    name: datawarden-net

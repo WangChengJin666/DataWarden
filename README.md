@@ -573,13 +573,63 @@ Trino 依赖或实现，跨库查询目前只能靠用户自己在一条 SQL 里
 
 ## 快速开始
 
-### 前置要求
+### 方式一：Docker（最少配置，适合先跑起来看看）
+
+只需要 Docker 与 Docker Compose，不用装 Go / Node / PostgreSQL。
+
+```bash
+# 1. 复制环境变量模板
+cp .env.docker.example .env.docker
+
+# 2. 生成 JWT 密钥并填进 .env.docker
+openssl rand -base64 48        # 把输出填给 JWT_SECRET
+#    同时设置 POSTGRES_PASSWORD（随便一个强密码，别与真实库相同）
+
+# 3. 启动（首次会构建镜像，约 2-5 分钟）
+docker compose --env-file .env.docker up -d --build
+
+# 4. 看启动状态，等 backend 变成 healthy
+docker compose --env-file .env.docker ps
+```
+
+然后访问 **http://localhost:8081**，用演示账号登录：
+
+| 用户名 | 密码 | 角色 |
+|---|---|---|
+| `admin` | `admin123` | superadmin |
+| `dba` | `dba123` | dba |
+| `dev` | `dev123` | developer |
+
+> ⚠️ **这三个是公开的演示账号，仅用于本地试用。** 生产部署请按
+> [SECURITY.md](SECURITY.md) 的清单改掉密码、启用 TLS，并只给数据源配最小权限账号。
+
+常用命令：
+
+```bash
+docker compose --env-file .env.docker logs -f backend   # 看后端日志
+docker compose --env-file .env.docker down              # 停止（保留数据）
+docker compose --env-file .env.docker down -v           # 停止并删库（清空重来）
+```
+
+关于 compose 的结构，有两处不是「标准模板」写法，原因写在文件注释里：
+
+- **`seed` 是一次性服务**，不是 `postgres` 的 `initdb` 脚本。因为 `app_user` 表由
+  **应用启动时的迁移**创建，数据库初始化阶段表还不存在。所以它等 `backend` 健康后才插账号，插完退出。
+- **`backend` 的健康检查不是打 HTTP 接口**。项目目前没有 `/health` 端点，
+  用 `/proc/1` 判断进程存活——打任何现有接口都会因为需要鉴权或方法不对而误判。
+
+默认端口：前端 `8081`、后端 `8080`、PostgreSQL `5432`。本机已被占用时改 `.env.docker` 里的
+`FRONTEND_PORT` / `BACKEND_PORT` / `POSTGRES_PORT`。
+
+### 方式二：本地源码运行
+
+#### 前置要求
 
 - Go 1.27 或更高版本（`go.mod` 声明为 `go 1.27.4`；[下载](https://go.dev/dl/)，选 `.msi` 安装包）
 - PostgreSQL 16
 - Redis 7
 
-### 配置
+#### 配置
 
 ```bash
 # 1. 复制环境变量模板
@@ -601,7 +651,7 @@ createdb -h HOST -U USER datawarden_test
 > 填钉钉机器人地址，保存即生效。`.env.example` 里的 `DINGTALK_*` 只在
 > 「库里还没有配置」时被导入一次，属于从旧版本升级的兼容路径。
 
-### 运行后端
+#### 运行后端
 
 服务启动时会自动读取工作目录下的 `.env.local`（其次 `.env`），
 因此在 LiteIDE / VS Code 里直接点运行也能拿到配置，无需手动加载。
@@ -620,7 +670,7 @@ go test ./... -short
 
 服务启动后默认监听 `:8080`。
 
-### 运行前端
+#### 运行前端
 
 ```bash
 cd web
@@ -647,7 +697,7 @@ VALUES ('admin', 'admin@example.com', '<bcrypt-hash>', 'superadmin');
 
 拿到 superadmin 后，后续账号都可以在「用户管理」页面创建，不需要再碰 SQL。
 
-### 常用流程
+#### 常用流程
 
 1. **准备超级管理员**：按上节插入第一个 `superadmin` 账号（或用 `scripts/init.sql`）
 2. **管理员建组与账号**：用户管理 → 新建用户，选择角色与所属组；初始密码只展示一次
@@ -664,7 +714,7 @@ VALUES ('admin', 'admin@example.com', '<bcrypt-hash>', 'superadmin');
 cd web && npm run build   # 产物在 web/dist
 ```
 
-### 冒烟验证
+#### 冒烟验证
 
 ```bash
 # 1. 未带令牌应返回 401
@@ -686,6 +736,19 @@ curl -s http://localhost:8080/api/v1/datasources -H "Authorization: Bearer $TOKE
 
 可公开的说明以本 README、`CONTRIBUTING.md`（贡献流程）、`SECURITY.md`（安全策略与
 部署检查清单）为准。日后若需要独立的使用手册，会在仓库内新建目录承载。
+
+部署相关文件一览：
+
+| 文件 | 作用 |
+|---|---|
+| `docker-compose.yml` | 本地试用环境：PostgreSQL + 后端 + 前端 + 一次性种子 |
+| `Dockerfile` | 后端镜像（多阶段，`CGO_ENABLED=0` 静态二进制，非 root 运行） |
+| `web/Dockerfile` | 前端镜像（node 构建 → nginx 托管） |
+| `docker/nginx.conf` | SPA history 回退 + `/api` 反向代理 |
+| `docker/seed-users.sql` | 演示账号，**只插账号不建库**（与 `scripts/init.sql` 分工不同） |
+| `.env.docker.example` | 试用环境的变量模板，复制成 `.env.docker` 后填写 |
+
+> `.env.docker` 已被 `.gitignore` 忽略（`.env.*` 通配），不会被提交。
 
 ## 安全须知
 
