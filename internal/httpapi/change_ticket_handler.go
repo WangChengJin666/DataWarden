@@ -353,6 +353,13 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		"sql":         parent.Items[0].SQLText,
 		"sql_list":    sqlList,
 	})
+	// 通知 DBA 群：有新的待审批工单。正文只有单据号、目标库与条数，
+	// 不含变更说明与 SQL（见 notifyEvent 的注释）。
+	notifyEvent(c, "change", "change.submit",
+		changeNotifyLines(id, ds.Name, req.Database, n, model.TicketPending, 0),
+		"/changes/review", map[string]string{"ticket": itoaInt64(id)},
+		map[string]any{"ticket_id": id, "datasource_id": req.DatasourceID})
+
 	c.JSON(http.StatusCreated, gin.H{"id": id})
 }
 
@@ -524,13 +531,47 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 	// 自动执行。Service / Factory 未配置时停在 approved，由 DBA 手动执行。
 	// 与其它「已审批未执行」的分支同一形状（deferred），前端据此提示「通过成功但未执行」。
 	if h.Service == nil || h.Factory == nil {
+		// 没有自动执行时也要通知：工单停在「已通过待执行」，需要人去点执行。
+		h.notifyChange("change.approve", existing,
+			changeNotifyLines(existing.ID, existing.DatasourceName, existing.Database,
+				len(existing.Items), model.TicketApproved, 0))
 		c.JSON(http.StatusOK, gin.H{"ticket_id": id, "status": model.TicketApproved, "deferred": true,
 			"stopped": true,
 			"error":   "已审批通过，但平台没有启用自动执行，本次没有执行任何语句；稍后由 DBA 在工单里手动执行，不需要重新审批"})
 		return
 	}
 
+	h.notifyChange("change.approve", existing,
+		changeNotifyLines(existing.ID, existing.DatasourceName, existing.Database,
+			len(existing.Items), model.TicketApproved, 0))
+
 	h.respondTicket(c, h.runTicket(c, uid, username, existing, runAfterApprove))
+}
+
+// notifyChange 是工单类通知的统一入口：补上数据源名与「哪张单子」的跳转链接。
+//
+// 数据源名在 Create 之外的地方不一定已经填好（列表 / 详情来自 JOIN，审批时
+// 拿到的是 Get 的父单），所以这里按 Datasrc 再查一次；查不到就发空值——
+// notify 侧会过滤掉空行，消息仍然可读（还有单号）。
+func (h *ChangeTicketHandler) notifyChange(typ string, t *model.ChangeTicket, lines []string) {
+	dsName := t.DatasourceName
+	if dsName == "" && h.Datasrc != nil {
+		if ds, err := h.Datasrc.Get(context.Background(), t.DatasourceID); err == nil {
+			dsName = ds.Name
+		}
+	}
+	// 不改调用方传进来的行：它可能是 append 出来的切片，改元素会顺手改到别处。
+	// 只把「数据源：」那一行换成查到的名字（调用点可能只拿到了 id）。
+	fixed := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if strings.HasPrefix(l, "数据源：") {
+			l = "数据源：" + dsName
+		}
+		fixed = append(fixed, l)
+	}
+	notifyEvent(nil, "change", typ, fixed,
+		"/changes/review", map[string]string{"ticket": itoaInt64(t.ID)},
+		map[string]any{"ticket_id": t.ID, "datasource_id": t.DatasourceID})
 }
 
 // respondTicket 把工单级执行结果写回响应：请求级错误原样回，否则回结果体。
@@ -575,6 +616,10 @@ func (h *ChangeTicketHandler) Reject(c *gin.Context) {
 	auditEvent(c, uid, username, "change.reject", existing.DatasourceID, map[string]any{
 		"ticket_id": id,
 		"comment":   req.Comment,
+	})
+	// 驳回原因不进群消息（同授权驳回）。
+	h.notifyChange("change.reject", existing, []string{
+		"工单：#" + itoaInt64(id), "目标库：" + existing.Database, "状态：已驳回",
 	})
 	c.JSON(http.StatusOK, gin.H{"status": model.TicketRejected})
 }

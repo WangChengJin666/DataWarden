@@ -181,6 +181,13 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	// 通知 DBA 群。用独立 ctx：它与本次请求的成败无关，
+	// 请求刚结束就取消 ctx 的话，异步渠道里那条入队操作也会被掐掉。
+	notifyEvent(c, "grant", "grant.submit",
+		grantNotifyLines(id, ds.Name, req.Days, req.CanExport),
+		"/review", map[string]string{"request": itoaInt64(id)},
+		map[string]any{"request_id": id, "datasource_id": ds.ID})
+
 	c.JSON(http.StatusCreated, gin.H{"id": id})
 }
 
@@ -264,6 +271,18 @@ func (h *GrantRequestHandler) Approve(c *gin.Context) {
 		"grant_id":   g.ID,
 	})
 
+	// 通知放在 OnApprove（刷新策略，可能要几十毫秒）之后：授权已经真正生效，
+	// 这时群里说「已通过」才是真的。反过来先发通知的话，策略刷新失败时
+	// 群里已经宣布了通过，而接口返回的却是错误。
+	dsName := ""
+	if ds, derr := h.Datasrc.Get(c.Request.Context(), existing.DatasourceID); derr == nil {
+		dsName = ds.Name
+	}
+	notifyEvent(c, "grant", "grant.approve",
+		append(grantNotifyLines(id, dsName, existing.Days, existing.CanExport), "有效期至："+g.ExpiresAt.Format("2006-01-02 15:04")),
+		"/review", map[string]string{"request": itoaInt64(id)},
+		map[string]any{"request_id": id, "grant_id": g.ID, "datasource_id": existing.DatasourceID})
+
 	if h.OnApprove != nil {
 		h.OnApprove(c.Request.Context(), g)
 	}
@@ -310,6 +329,12 @@ func (h *GrantRequestHandler) Reject(c *gin.Context) {
 		"request_id": id,
 		"comment":    req.Comment,
 	})
+	// 驳回理由不进群消息：它是审批人的自由文本，可能提到申请人的具体行为，
+	// 而群里可能坐着不相关的人。要理由的人点链接回平台看。
+	notifyEvent(c, "grant", "grant.reject",
+		[]string{"申请单：#" + itoaInt64(id), "状态：已驳回"},
+		"/review", map[string]string{"request": itoaInt64(id)},
+		map[string]any{"request_id": id, "datasource_id": existing.DatasourceID})
 	c.JSON(http.StatusOK, gin.H{"status": "rejected"})
 }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/db"
 	"github.com/opensourceprj/datawarden/internal/httpapi"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/notify"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
 	"github.com/opensourceprj/datawarden/internal/redisq"
 	"github.com/opensourceprj/datawarden/internal/store"
@@ -120,10 +121,30 @@ func main() {
 		}
 	}()
 
+	// 消息通知：没配 webhook 时 notify.New 返回 Noop，接口行为完全不变。
+	// 它内部包了 Async：投递到队列就返回，钉钉挂掉 / 限流不会拖慢审批。
+	// 进程退出（ctx.Done）时后台协程随之退出，队列里剩下的直接丢弃——
+	// 正在关闭的服务没有时间去等最后几条通知。
+	notifier := notify.New(ctx, notify.Settings{
+		DingTalk: notify.DingTalkConfig{
+			Webhook: cfg.DingTalkWebhook,
+			Secret:  cfg.DingTalkSecret,
+		},
+		BaseURL: cfg.NotifyBaseURL,
+	})
+	switch n := notifier.(type) {
+	case notify.Noop:
+		log.Println("notify: disabled (DINGTALK_WEBHOOK not set)")
+	default:
+		log.Printf("notify: enabled (%s)", n.Name())
+	}
+
 	router := httpapi.NewRouter(httpapi.Deps{
-		Issuer:      issuer,
-		Auditor:     auditLogger,
-		AuthHandler: &httpapi.AuthHandler{Users: userStore, Issuer: issuer},
+		Issuer:        issuer,
+		Auditor:       auditLogger,
+		Notifier:      notifier,
+		NotifyBaseURL: cfg.NotifyBaseURL,
+		AuthHandler:   &httpapi.AuthHandler{Users: userStore, Issuer: issuer},
 		Datasource: &httpapi.DatasourceHandler{
 			Store:  dsStore,
 			Tester: adapterProbe{},
@@ -166,7 +187,7 @@ func main() {
 				Timeout:         time.Duration(cfg.ChangeExecTimeoutSec) * time.Second,
 				MaxSnapshotRows: cfg.ChangeSnapshotMaxRows,
 			},
-			Enforcer:     enforcer,
+			Enforcer: enforcer,
 			// 审批人在请求里等执行结果；上限略大于语句超时，给落库留余量
 			ExecTimeout: time.Duration(cfg.ChangeExecTimeoutSec)*time.Second + 30*time.Second,
 		},

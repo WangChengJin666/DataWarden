@@ -1,0 +1,213 @@
+package httpapi
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/opensourceprj/datawarden/internal/notify"
+	"github.com/opensourceprj/datawarden/internal/querysvc"
+)
+
+// captureNotifier 记录收到的通知，可注入失败。
+type captureNotifier struct {
+	mu   sync.Mutex
+	got  []notify.Event
+	fail bool
+}
+
+func (c *captureNotifier) Name() string { return "capture" }
+
+func (c *captureNotifier) Notify(_ context.Context, e notify.Event) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.got = append(c.got, e)
+	if c.fail {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *captureNotifier) events() []notify.Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]notify.Event, len(c.got))
+	copy(out, c.got)
+	return out
+}
+
+// findEvent 按事件名取第一条，没有就返回 nil。
+func (c *captureNotifier) findEvent(typ string) *notify.Event {
+	for _, e := range c.events() {
+		if e.Type == typ {
+			cp := e
+			return &cp
+		}
+	}
+	return nil
+}
+
+// installNotifier 注入通知器与平台地址，测试结束还原。
+func installNotifier(t *testing.T, n notify.Notifier, baseURL string) {
+	t.Helper()
+	SetNotifier(n, baseURL)
+	t.Cleanup(func() { SetNotifier(nil, "") })
+}
+
+// 提交工单 → 发 change.submit，链接指向 /changes/review?ticket=<id>。
+func TestNotify_ChangeSubmit(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+	// 关闭审计无关依赖（auditDeps 为 nil 时只记日志），只验证通知。
+	id := seed(f, t, "UPDATE a SET x = 1")
+
+	ev := cap.findEvent("change.submit")
+	if ev == nil {
+		t.Fatalf("没有发出 change.submit，收到 %v", cap.events())
+	}
+	if !strings.Contains(ev.URL, "/changes/review?ticket=") {
+		t.Errorf("链接不对: %q", ev.URL)
+	}
+	if !strings.Contains(ev.URL, itoaInt64(id)) {
+		t.Errorf("链接里没有工单号 %d: %q", id, ev.URL)
+	}
+	if ev.Source != "change" {
+		t.Errorf("source = %q, want change", ev.Source)
+	}
+}
+
+// 审批通过 → 发 change.approve + 执行结果事件。
+func TestNotify_ChangeApproveAndResult(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+	id := seed(f, t, "UPDATE a SET x = 1")
+	bob := bobToken(f, t)
+
+	code, resp := f.do(t, bob, http.MethodPost, "/api/v1/change-tickets/"+itoaInt64(id)+"/approve", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("approve = %d %v", code, resp)
+	}
+	if cap.findEvent("change.approve") == nil {
+		t.Fatalf("没有发出 change.approve，收到 %v", cap.events())
+	}
+	// 执行成功 → 有结论，必须有结果通知（群里要看到「做完了」）
+	if cap.findEvent("change.executed") == nil {
+		t.Fatalf("没有发出 change.executed，收到 %v", cap.events())
+	}
+}
+
+// 驳回工单 → change.reject；理由不进消息体。
+func TestNotify_ChangeReject(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+	id := seed(f, t, "UPDATE a SET x = 1")
+	bob := bobToken(f, t)
+
+	code, resp := f.do(t, bob, http.MethodPost, "/api/v1/change-tickets/"+itoaInt64(id)+"/reject",
+		`{"comment":"影响面太大，先分批"}`)
+	if code != http.StatusOK {
+		t.Fatalf("reject = %d %v", code, resp)
+	}
+	ev := cap.findEvent("change.reject")
+	if ev == nil {
+		t.Fatalf("没有发出 change.reject，收到 %v", cap.events())
+	}
+	// 驳回原因是审批人的自由文本，可能提到具体的人与行为，不能进群消息
+	for _, l := range ev.Lines {
+		if strings.Contains(l, "影响面太大") {
+			t.Fatalf("驳回理由不应进消息体: %v", ev.Lines)
+		}
+	}
+}
+
+// 通知失败照样写 notify.send 审计（ok=false），且不影响接口返回。
+func TestNotify_FailureStillAudited(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	cap := &captureNotifier{fail: true}
+	installNotifier(t, cap, "https://dw.example.com")
+	rec := &ctxCheckAuditor{}
+	SetAuditor(rec)
+	t.Cleanup(func() { SetAuditor(nil) })
+
+	// 提交要连数据源做快照，用 seed 的完整路径
+	id := seed(f, t, "UPDATE a SET x = 1")
+	if id == 0 {
+		t.Fatal("seed 应返回工单 id")
+	}
+
+	var seen *querysvc.AuditEvent
+	for i := range rec.events {
+		if rec.events[i].Action == "notify.send" {
+			seen = &rec.events[i]
+			break
+		}
+	}
+	if seen == nil {
+		t.Fatalf("没有 notify.send 审计，收到 %+v", rec.events)
+	}
+	if seen.Detail["ok"] != false {
+		t.Errorf("ok 应为 false，得到 %v", seen.Detail["ok"])
+	}
+	if seen.Detail["event"] != "change.submit" {
+		t.Errorf("event = %v, want change.submit", seen.Detail["event"])
+	}
+	if seen.Detail["error"] == nil {
+		t.Error("失败时应记录 error 字段，便于排障")
+	}
+}
+
+// 没配渠道（nil）时一条通知都不发，也不能 panic。
+func TestNotify_DisabledByDefault(t *testing.T) {
+	SetNotifier(nil, "")
+	t.Cleanup(func() { SetNotifier(nil, "") })
+	f := newChangeFixture(t, "developer", false)
+	if id := seed(f, t, "UPDATE a SET x = 1"); id == 0 {
+		t.Fatal("未配置通知不应影响提交")
+	}
+}
+
+// 正文只由事件给的行组成：不含 SQL 文本，也不含变更说明。
+func TestNotify_ContentStaysMinimal(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+	seed(f, t, "UPDATE secret_table SET token = 'abc'")
+
+	ev := cap.findEvent("change.submit")
+	if ev == nil {
+		t.Fatal("没有发出 change.submit")
+	}
+	for _, l := range ev.Lines {
+		if strings.Contains(l, "secret_table") || strings.Contains(l, "UPDATE") {
+			t.Fatalf("SQL 正文不能进消息体: %v", ev.Lines)
+		}
+	}
+	if !strings.Contains(ev.Title, "数据变更") {
+		t.Errorf("标题应是人话: %q", ev.Title)
+	}
+}
+
+// 没有 NOTIFY_BASE_URL 时不带链接（不能发出本机地址）。
+func TestNotify_NoBaseURLNoLink(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "")
+	seed(f, t, "UPDATE a SET x = 1")
+
+	ev := cap.findEvent("change.submit")
+	if ev == nil {
+		t.Fatal("没有发出 change.submit")
+	}
+	if ev.URL != "" {
+		t.Fatalf("未配置地址时不应带链接，得到 %q", ev.URL)
+	}
+	h := notifyTitle("change.submit")
+	if h == "" {
+		t.Fatal("标题不能为空")
+	}
+}

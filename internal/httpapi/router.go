@@ -3,6 +3,7 @@ package httpapi
 import (
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/auth"
+	"github.com/opensourceprj/datawarden/internal/notify"
 )
 
 // Deps 汇总路由所需依赖。
@@ -12,14 +13,14 @@ type Deps struct {
 	Datasource  *DatasourceHandler
 	// Query 负责 SQL / Mongo / Redis 查询；Export 负责把结果导出成 Excel，
 	// 两者共用同一个 querysvc.Service（导出多一道权限闸门）。
-	Query  *QueryHandler
-	Export *ExportHandler
-	GrantReq    *GrantRequestHandler
-	Grant       *GrantHandler
+	Query    *QueryHandler
+	Export   *ExportHandler
+	GrantReq *GrantRequestHandler
+	Grant    *GrantHandler
 	// Change 处理数据更新工单：提交、审批（通过即自动执行）、回滚
-	Change      *ChangeTicketHandler
-	Metadata    *MetadataHandler
-	Redis       *RedisHandler
+	Change   *ChangeTicketHandler
+	Metadata *MetadataHandler
+	Redis    *RedisHandler
 	// Group / User 是账号管理（组与用户），仅 superadmin 可用
 	Group *GroupHandler
 	User  *UserHandler
@@ -27,6 +28,12 @@ type Deps struct {
 	SelfPassword *SelfPasswordHandler
 	// Auditor 用于记录数据源管理与审批动作，可为 nil
 	Auditor EventRecorder
+	// Notifier 是消息通知渠道（授权申请 / 工单的关键事件），可为 nil。
+	// 装配时已经包成异步实现：httpapi 这一层只负责「投递 + 记审计」，
+	// 渠道是谁、发不发得出去都与请求无关。
+	Notifier notify.Notifier
+	// NotifyBaseURL 是平台对外地址，用于拼通知里的跳转链接，空则不带链接。
+	NotifyBaseURL string
 }
 
 // NewRouter 注册全部路由。公开路由只有登录。
@@ -34,6 +41,11 @@ func NewRouter(d Deps) *gin.Engine {
 	if d.Auditor != nil {
 		SetAuditor(d.Auditor)
 	}
+	// 包级变量只在装配时赋值、运行期只读，与 auditDeps 同一形态：
+	// 通知是横切关注点，放进 Deps 会让每个 handler 多一个字段、每处调用多一次判空。
+	// 注意这里**不接受** Deps.Notifier 为 nil 以外的特判——nil 就是不通知，
+	// SetNotifier 内部也是这么处理的。
+	SetNotifier(d.Notifier, d.NotifyBaseURL)
 
 	r := gin.New()
 	r.Use(gin.Recovery())

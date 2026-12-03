@@ -513,8 +513,42 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 	}
 	if fin, gerr := h.freshGet(t.ID); gerr == nil {
 		body["status"] = fin.Status
+		// 通知 DBA 群的**最终结果**：执行是危险动作，做完了必须有人说一句。
+		// 放在 freshGet 之后：只有真正落定的状态才值得通知，「落定失败」那条
+		// 已经在 stoppedMsg 里让人去页面看，群里发一个「状态未知」只是噪音。
+		h.notifyRunResult(fin, total)
 	}
 	return ticketOutcome{body: body}
+}
+
+// notifyChangeTypeFor 把父单的最终状态映射成通知事件名。
+//
+// 只通知「有结论」的状态：executing（途中）、approved（等执行）不发——
+// 前者在 execute 结束时会有结束事件，后者已由审批事件覆盖。
+func notifyChangeTypeFor(s model.ChangeTicketStatus) (string, bool) {
+	switch s {
+	case model.TicketExecuted:
+		return "change.executed", true
+	case model.TicketPartialFailed:
+		return "change.partial_failed", true
+	case model.TicketFailed:
+		return "change.failed", true
+	case model.TicketRolledBack:
+		return "change.rolled_back", true
+	case model.TicketRollbackFailed:
+		return "change.rollback_failed", true
+	}
+	return "", false
+}
+
+// notifyRunResult 是执行 / 回滚结束后的通知。total 是本次影响行数之和。
+func (h *ChangeTicketHandler) notifyRunResult(t *model.ChangeTicket, total int64) {
+	typ, ok := notifyChangeTypeFor(t.Status)
+	if !ok {
+		return
+	}
+	h.notifyChange(typ, t,
+		changeNotifyLines(t.ID, t.DatasourceName, t.Database, len(t.Items), t.Status, total))
 }
 
 // itemRow / itemErr / itemResultRow 把子单与结果拼成响应里的一行。
