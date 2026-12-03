@@ -87,6 +87,11 @@ type SQLRequest struct {
 	RowLimit  int
 	IP        string
 	UserAgent string
+	// Source 标注这次查询来自哪条入口："web"（网页）或 "mcp"（AI 客户端）。
+	//
+	// 它**只进审计**，不参与任何鉴权判定：两条入口的权限判决必须完全相同。
+	// 空值按 "web" 处理——存量调用方不必改，行为与加这个字段之前一致。
+	Source string
 }
 
 // Service 编排查询流程：鉴权 → 只读校验 → 限行 → 执行 → 脱敏 → 审计。
@@ -224,6 +229,12 @@ func (s *Service) audit(ctx context.Context, req SQLRequest, action string, deta
 	detail["datasource_id"] = req.DatasourceID
 	detail["database"] = req.Database
 	detail["tables"] = req.Tables
+	// 来源只用于事后区分「人点的」与「AI 调的」，不参与任何判定
+	source := req.Source
+	if source == "" {
+		source = "web"
+	}
+	detail["source"] = source
 
 	err := s.Auditor.Record(ctx, AuditEvent{
 		ActorID:    req.ActorID,

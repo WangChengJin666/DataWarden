@@ -57,6 +57,15 @@ type Config struct {
 	// 也不要发出一个 http://localhost:5173/... 这种只有本机点得开的地址。
 	// 同样只用于首次导入，之后以页面上的设置为准。
 	NotifyBaseURL string
+
+	// MCPEnabled 控制 /api/v1/mcp 是否注册。关闭时路由直接返回 404，
+	// 不是 403：MCP 客户端遇到 403 会当成「配置错了」反复重试，
+	// 404 才会让它停下来报告「地址不存在」。
+	MCPEnabled bool
+	// MCPMaxRows 是 MCP 查询工具返回行数的硬上限。
+	// 与网页的 QUERY_ROW_LIMIT 分开：模型不需要 500 行，行数越多越贵，
+	// 也越容易把敏感数据带进对话。
+	MCPMaxRows int
 }
 
 // DefaultChangeSnapshotMaxRows 是 CHANGE_SNAPSHOT_MAX_ROWS 缺省时的值，
@@ -78,6 +87,8 @@ func Load(getenv func(string) string) (*Config, error) {
 		DingTalkWebhook:       strings.TrimSpace(getenv("DINGTALK_WEBHOOK")),
 		DingTalkSecret:        strings.TrimSpace(getenv("DINGTALK_SECRET")),
 		NotifyBaseURL:         strings.TrimRight(strings.TrimSpace(getenv("NOTIFY_BASE_URL")), "/"),
+		MCPEnabled:            orDefaultBool(getenv("MCP_ENABLED"), true),
+		MCPMaxRows:            orDefaultInt(getenv("MCP_MAX_ROWS"), 200),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -239,4 +250,17 @@ func orDefaultInt(v string, def int) int {
 		return def
 	}
 	return n
+}
+
+// orDefaultBool 解析布尔型环境变量。只认 true/1/yes/on 与 false/0/no/off
+// （大小写不敏感），其余一律取默认值并**不报错**——
+// 这是开关类配置，写错一个词让整个服务起不来不值得。
+func orDefaultBool(v string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "1", "yes", "on":
+		return true
+	case "false", "0", "no", "off":
+		return false
+	}
+	return def
 }

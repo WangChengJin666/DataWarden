@@ -160,6 +160,60 @@ func main() {
 	}
 	defer notifier.Close()
 
+	// 以下三个 handler 既挂在路由上，又被 MCP 工具复用（见 httpapi.NewMCPServer）。
+	// 必须先构造成变量：内联在 NewRouter 的 []Deps 里的话，MCP 那侧拿不到它们的指针，
+	// 结果是「网页能查、AI 查不到」，或者更糟——有人为了省事在 mcp 包重写一份。
+	queryHandler := &httpapi.QueryHandler{
+		Service: querySvc,
+		Factory: makeAdapterFactory(ctx, dsStore),
+	}
+	redisHandler := &httpapi.RedisHandler{
+		Enforcer: enforcer,
+		Factory:  makeRedisTargetFactory(ctx, dsStore, cfg),
+	}
+	metadataHandler := &httpapi.MetadataHandler{
+		// 元数据接口同时需要「数据源配置」和「授权 scope」，
+		// 用 grantStore 实现 scopeLister，交给类型断言即可。
+		Store:    metadataStore{ds: dsStore, grants: grantStore},
+		Factory:  makeAdapterFactory(ctx, dsStore),
+		Enforcer: enforcer,
+		// Redis 不走 Adapter：列 db 号要直接连实例跑 INFO / CONFIG
+		RedisFactory: makeRedisTargetFactory(ctx, dsStore, cfg),
+	}
+	changeHandler := &httpapi.ChangeTicketHandler{
+		Tickets: ticketStore,
+		Datasrc: dsStore,
+		Factory: makeAdapterFactory(ctx, dsStore),
+		// Redis 不走 adapter.New：它的「连接」是缓存复用的客户端，
+		// 变更链路拿同一个客户端建写执行器（见 httpapi/change_backend.go）。
+		RedisFactory: makeRedisTargetFactory(ctx, dsStore, cfg),
+		Service: &changesvc.Service{
+			Timeout:         time.Duration(cfg.ChangeExecTimeoutSec) * time.Second,
+			MaxSnapshotRows: cfg.ChangeSnapshotMaxRows,
+		},
+		Enforcer: enforcer,
+		// 审批人在请求里等执行结果；上限略大于语句超时，给落库留余量
+		ExecTimeout: time.Duration(cfg.ChangeExecTimeoutSec)*time.Second + 30*time.Second,
+	}
+
+	// 个人访问令牌：鉴权（验令）与令牌管理（签发 / 撤销）共用同一个 store。
+	tokenStore := store.NewAccessTokenStore(pool)
+	tokenAuth := &auth.TokenAuthenticator{
+		Lookup: tokenLookupAdapter{s: tokenStore},
+		// 一分钟内只写一次 last_used_at：一次对话可能连发十几个工具调用，
+		// 每次都写会把这张表写成热点，而它只用来回答「这令牌还在用吗」。
+		TouchMinAge: time.Minute,
+	}
+	// MCP：装配缺失时 mountMCP 什么都不挂（端点静默不存在），
+	// 所以 MCPDeps 的每个字段都必须真的给上。
+	mcpServer := httpapi.NewMCPServer(&httpapi.MCPDeps{
+		Grants:   grantStore,
+		Metadata: metadataHandler,
+		Query:    queryHandler,
+		Redis:    redisHandler,
+		Change:   changeHandler,
+	}, cfg.MCPMaxRows)
+
 	router := httpapi.NewRouter(httpapi.Deps{
 		Issuer:        issuer,
 		Auditor:       auditLogger,
@@ -174,10 +228,7 @@ func main() {
 			Store:  dsStore,
 			Tester: adapterProbe{},
 		},
-		Query: &httpapi.QueryHandler{
-			Service: querySvc,
-			Factory: makeAdapterFactory(ctx, dsStore),
-		},
+		Query: queryHandler,
 		Export: &httpapi.ExportHandler{
 			Service: querySvc,
 			Factory: makeAdapterFactory(ctx, dsStore),
@@ -190,10 +241,7 @@ func main() {
 			// Redis 导出复用查询的同一套连接与 db 号解析。
 			RedisFactory: makeRedisTargetFactory(ctx, dsStore, cfg),
 		},
-		Redis: &httpapi.RedisHandler{
-			Enforcer: enforcer,
-			Factory:  makeRedisTargetFactory(ctx, dsStore, cfg),
-		},
+		Redis: redisHandler,
 		GrantReq: &httpapi.GrantRequestHandler{
 			Requests: grantReqStore,
 			Datasrc:  dsStore,
@@ -201,21 +249,7 @@ func main() {
 				refreshAuthz(ctx)
 			},
 		},
-		Change: &httpapi.ChangeTicketHandler{
-			Tickets: ticketStore,
-			Datasrc: dsStore,
-			Factory: makeAdapterFactory(ctx, dsStore),
-			// Redis 不走 adapter.New：它的「连接」是缓存复用的客户端，
-			// 变更链路拿同一个客户端建写执行器（见 httpapi/change_backend.go）。
-			RedisFactory: makeRedisTargetFactory(ctx, dsStore, cfg),
-			Service: &changesvc.Service{
-				Timeout:         time.Duration(cfg.ChangeExecTimeoutSec) * time.Second,
-				MaxSnapshotRows: cfg.ChangeSnapshotMaxRows,
-			},
-			Enforcer: enforcer,
-			// 审批人在请求里等执行结果；上限略大于语句超时，给落库留余量
-			ExecTimeout: time.Duration(cfg.ChangeExecTimeoutSec)*time.Second + 30*time.Second,
-		},
+		Change: changeHandler,
 		Grant: &httpapi.GrantHandler{
 			Store: grantStore,
 			// 吊销后立即重建策略：收回权限是应急动作，不能等定时刷新。
@@ -223,19 +257,15 @@ func main() {
 				refreshAuthz(ctx)
 			},
 		},
-		Metadata: &httpapi.MetadataHandler{
-			// 元数据接口同时需要「数据源配置」和「授权 scope」，
-			// 用 grantStore 实现 scopeLister，交给类型断言即可。
-			Store:    metadataStore{ds: dsStore, grants: grantStore},
-			Factory:  makeAdapterFactory(ctx, dsStore),
-			Enforcer: enforcer,
-			// Redis 不走 Adapter：列 db 号要直接连实例跑 INFO / CONFIG
-			RedisFactory: makeRedisTargetFactory(ctx, dsStore, cfg),
-		},
-		Group: &httpapi.GroupHandler{Store: groupStore},
+		Metadata: metadataHandler,
+		Group:    &httpapi.GroupHandler{Store: groupStore},
 		// 「修改自己的密码」对所有角色开放。不传 OnPasswordChange：
 		// 当前没有 token 吊销机制，改密后已签发的 token 仍会用满有效期
 		// （与停用账号的口径一致）。将来做密码版本号时在这里接上即可。
+		TokenAuth:    tokenAuth,
+		Token:        &httpapi.TokenHandler{Store: tokenStore, Users: userStore, TTLDays: 90},
+		MCP:          &httpapi.MCPHandler{Server: mcpServer},
+		MCPDisabled:  !cfg.MCPEnabled,
 		SelfPassword: &httpapi.SelfPasswordHandler{Users: userStore},
 		User: &httpapi.UserHandler{
 			Store: userStore,
@@ -462,4 +492,28 @@ func (adapterProbe) Test(ctx context.Context, cfg httpapi.TestConnConfig) (*http
 		Message:   res.Message,
 		ElapsedMs: res.ElapsedMs,
 	}, nil
+}
+
+// tokenLookupAdapter 把 *store.AccessTokenStore 适配成 auth.TokenLookup。
+//
+// 走适配器而不是让 store 直接实现接口：那会把 store.FindActiveByHash 的
+// 返回值退化成四个标量，而完整的令牌元数据（id / name / last_used_at）
+// 对其它调用方（比如「按令牌查审计」）是有用的。
+type tokenLookupAdapter struct{ s *store.AccessTokenStore }
+
+// FindActiveByHash 返回可用的令牌与其归属人。不匹配时全部返回零值 + nil。
+func (a tokenLookupAdapter) FindActiveByHash(ctx context.Context, hash string) (int64, int64, string, string, error) {
+	t, username, role, err := a.s.FindActiveByHash(ctx, hash)
+	if err != nil {
+		return 0, 0, "", "", err
+	}
+	if t == nil {
+		return 0, 0, "", "", nil
+	}
+	return t.ID, t.UserID, username, role, nil
+}
+
+// TouchLastUsed 更新最近使用时间（节流由 store 内部的 SQL 条件完成）。
+func (a tokenLookupAdapter) TouchLastUsed(ctx context.Context, id int64, minAge time.Duration) error {
+	return a.s.TouchLastUsed(ctx, id, minAge)
 }

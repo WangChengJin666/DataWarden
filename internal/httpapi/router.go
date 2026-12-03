@@ -24,6 +24,10 @@ type Deps struct {
 	// Group / User 是账号管理（组与用户），仅 superadmin 可用
 	Group *GroupHandler
 	User  *UserHandler
+	// MCP 是 AI 客户端端点（POST /api/v1/mcp）。MCPDisabled 为 true 时挂一个
+	// 404 占位，让「这个功能不在这台机器上」落在路由表里，而不是变成空响应。
+	MCP         *MCPHandler
+	MCPDisabled bool
 	// SelfPassword 是「修改自己的密码」，所有已登录角色都可用，不挂角色中间件
 	SelfPassword *SelfPasswordHandler
 	// Token 是个人访问令牌管理；TokenAuth 是 MCP 端点的令牌鉴权。
@@ -50,6 +54,9 @@ type Deps struct {
 func NewRouter(d Deps) *gin.Engine {
 	if d.Auditor != nil {
 		SetAuditor(d.Auditor)
+		// MCP 的审计走独立路径（标准 context，没有 gin.Context），
+		// 但写入的是同一个审计表与同一套 action 语义。
+		setMCPRecorder(d.Auditor)
 	}
 	// 包级变量只在装配时赋值、运行期只读，与 auditDeps 同一形态：
 	// 通知是横切关注点，放进 Deps 会让每个 handler 多一个字段、每处调用多一次判空。
@@ -63,6 +70,11 @@ func NewRouter(d Deps) *gin.Engine {
 
 	v1 := r.Group("/api/v1")
 	v1.POST("/login", d.AuthHandler.Login)
+
+	// MCP 端点：独立的鉴权方式（个人访问令牌），所以不放进 authed 组。
+	// 它自己挂 TokenAuthMiddleware，不依赖 JWT——两条入口共用同一组
+	// context key，因此所有 handler 的 currentUser(c) 对两者都成立。
+	mountMCP(v1, d)
 
 	authed := v1.Group("")
 	authed.Use(AuthMiddleware(d.Issuer))

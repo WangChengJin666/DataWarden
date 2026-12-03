@@ -1,0 +1,138 @@
+package httpapi
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/opensourceprj/datawarden/internal/auth"
+	appmcp "github.com/opensourceprj/datawarden/internal/mcp"
+	"github.com/opensourceprj/datawarden/internal/model"
+)
+
+// buildRouterWithMCP 构造带 MCP 端点的路由。
+//
+// TokenAuth 用真实的 TokenAuthenticator + 替身 lookup，走真实 NewRouter：
+// 只有这样才测得出「router.go 里漏注册 / mountMCP 提前 return」这类问题
+// （阶段三踩过「测试自己 gin.New() 挂路由，漏注册也测不出」）。
+func buildRouterWithMCP(t *testing.T, disabled bool) (*gin.Engine, *fakeTokenLookup) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	lookup := &fakeTokenLookup{}
+	users := &memUsers{passwords: map[string]string{"alice": "correct"}}
+	return NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: users, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Token:       &TokenHandler{Store: newMemTokens(), Users: users},
+		TokenAuth:   &auth.TokenAuthenticator{Lookup: lookup},
+		MCP:         &MCPHandler{Server: appmcp.New(appmcp.Deps{}, 0)},
+		MCPDisabled: disabled,
+	}), lookup
+}
+
+// fakeTokenLookup 模拟一条可用令牌。
+type fakeTokenLookup struct {
+	valid bool
+	user  int64
+	err   error
+}
+
+func (f *fakeTokenLookup) FindActiveByHash(_ context.Context, _ string) (int64, int64, string, string, error) {
+	if f.err != nil {
+		return 0, 0, "", "", f.err
+	}
+	if !f.valid {
+		return 0, 0, "", "", nil
+	}
+	return 1, f.user, "alice", string(model.RoleDeveloper), nil
+}
+
+func (f *fakeTokenLookup) TouchLastUsed(_ context.Context, _ int64, _ time.Duration) error {
+	return nil
+}
+
+const testToken = "dw_abcdefgh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func mcpRequest(t *testing.T, r *gin.Engine, body string, withToken bool) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	// SDK 要求同时接受 json 与 SSE
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if withToken {
+		req.Header.Set("Authorization", "Bearer "+testToken)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestMCP_RequiresToken(t *testing.T) {
+	r, _ := buildRouterWithMCP(t, false)
+	w := mcpRequest(t, r, `{}`, false)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+}
+
+func TestMCP_RejectsBadToken(t *testing.T) {
+	r, lk := buildRouterWithMCP(t, false)
+	lk.valid = false
+	w := mcpRequest(t, r, `{}`, true)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+}
+
+func TestMCP_ServiceUnavailableWhenLookupFails(t *testing.T) {
+	r, lk := buildRouterWithMCP(t, false)
+	// 存储故障不能伪装成「令牌无效」，否则用户会反复去检查自己的配置
+	lk.valid = false
+	lk.err = context.DeadlineExceeded
+	w := mcpRequest(t, r, `{}`, true)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", w.Code)
+	}
+}
+
+func TestMCP_DisabledReturns404(t *testing.T) {
+	r, _ := buildRouterWithMCP(t, true)
+	w := mcpRequest(t, r, `{}`, true)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+}
+
+// TestMCP_ToolsList 是最关键的端到端用例：真的建立一次 MCP 会话，
+// 真的列一次工具，断言 8 个工具名都在。
+func TestMCP_ToolsList(t *testing.T) {
+	r, lk := buildRouterWithMCP(t, false)
+	lk.valid = true
+	lk.user = 1
+
+	init := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
+	if w := mcpRequest(t, r, init, true); w.Code != http.StatusOK {
+		t.Fatalf("initialize status = %d, body=%s", w.Code, w.Body.String())
+	}
+
+	w := mcpRequest(t, r, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("tools/list status = %d, body=%s", w.Code, w.Body.String())
+	}
+	out := w.Body.String()
+	for _, name := range []string{
+		"list_datasources", "list_databases", "list_tables", "describe_table",
+		"query_sql", "query_mongo", "query_redis", "submit_change_ticket",
+	} {
+		if !strings.Contains(out, name) {
+			t.Errorf("tools/list missing %q", name)
+		}
+	}
+}

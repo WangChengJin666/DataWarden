@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
 	"github.com/opensourceprj/datawarden/internal/redisq"
 )
@@ -146,6 +147,71 @@ func (h *RedisHandler) Query(c *gin.Context) {
 		"truncated": res.Truncated,
 	})
 	c.JSON(http.StatusOK, res)
+}
+
+// RedisToolArgs 是 MCP 侧调用 Redis 查询的入参。
+//
+// 用独立结构而不是复用 redisQueryReq：那个是 HTTP 绑定用的（带 json tag
+// 与 binding），直接传给工具层会让「参数从哪来」变得含糊。
+type RedisToolArgs struct {
+	UserID       int64
+	Role         model.Role
+	DatasourceID int64
+	DB           int
+	Key          string
+	Pattern      string
+	RowLimit     int
+}
+
+// queryRedisForTool 是 MCP 侧的 Redis 查询入口，与 Query 走**同一套**
+// key 级鉴权与同一个 Queryer。返回 rows 是每条 key 的文本行（与查询页
+// 展示的 Items 同源），便于模型直接读。
+//
+// 为什么不复用 Query：它的入参出参都是 gin/HTTP 形状（绑定、auditEvent）。
+// 但鉴权与执行必须完全一致，所以这里调的是同样两个下层能力
+// （EnforceKey 与 target.Query.Query），不重写判定。
+func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) ([][]any, bool, error) {
+	if h.Factory == nil || h.Enforcer == nil {
+		return nil, false, &toolInputError{"Redis 查询未配置"}
+	}
+	subject := querysvc.RedisSubject(a.Key, a.Pattern)
+	if subject == "" {
+		return nil, false, &toolInputError{"key 与 pattern 至少给一个"}
+	}
+	if a.DB < 0 {
+		return nil, false, &toolInputError{"redis db 号不能为负数"}
+	}
+	// 先鉴权、后建连接，与 Query 同序同因。
+	if !h.EnforceKey(SubjectOf(a.UserID), a.DatasourceID, a.DB, subject) {
+		return nil, false, &toolInputError{"你对这个 key（或匹配模式）没有权限"}
+	}
+	target, err := h.Factory(ctx, a.DatasourceID, a.DB)
+	if err != nil {
+		return nil, false, &toolInputError{"无法连接该数据源"}
+	}
+	// 鉴权按 a.DB 判，真正连上的必须也是它；不一致宁可报错也不能继续读别的库。
+	if target.Database != a.DB {
+		return nil, false, fmt.Errorf("redis target db mismatch")
+	}
+	res, err := target.Query.Query(ctx, redisq.QueryRequest{
+		Key:      a.Key,
+		Pattern:  a.Pattern,
+		RowLimit: a.RowLimit,
+	})
+	if err != nil {
+		if errors.Is(err, redisq.ErrPatternTooBroad) {
+			return nil, false, &toolInputError{err.Error()}
+		}
+		return nil, false, err
+	}
+	if res == nil {
+		return nil, false, fmt.Errorf("redis query returned no result")
+	}
+	rows := make([][]any, 0, len(res.Items))
+	for _, it := range res.Items {
+		rows = append(rows, []any{it})
+	}
+	return rows, res.Truncated, nil
 }
 
 // redisPreviewReq 是工单「界面编辑值」的取值请求。

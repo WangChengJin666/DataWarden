@@ -636,3 +636,62 @@ func (h *MetadataHandler) allowed(uid int64, dsID int64, db, table string) bool 
 type scopeLister interface {
 	GrantScopes(ctx context.Context, userID, datasourceID int64) ([]string, error)
 }
+
+// databasesForTool / tablesForTool / columnsForTool 是 MCP 侧的元数据入口。
+//
+// 它们**不复制逻辑**，而是调 ListDatabases / ListTables / Columns 用的同一批
+// 私有方法（databasesFor / redisDatabasesFor / tablesFor / allowed + columnsFor）。
+// 两处各写一份的话，Redis 的「不按授权过滤」这类有意为之的特例迟早只在
+// 一边实现，表现为「网页看得到、AI 看不到」（或反过来）。
+func (h *MetadataHandler) databasesForTool(ctx context.Context, uid, datasourceID int64) (
+	names, nonEmpty []string, scanMaxKeys int, isRedis bool, err error) {
+	if h.Factory == nil {
+		return nil, nil, 0, false, &toolInputError{"元数据服务未配置"}
+	}
+	ds, gerr := h.Store.Get(ctx, datasourceID)
+	if gerr != nil {
+		return nil, nil, 0, false, &toolInputError{"数据源不存在"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
+	if ds.Type == model.TypeRedis {
+		names, nonEmpty, scanMaxKeys, err = h.redisDatabasesFor(ctx, ds)
+		return names, nonEmpty, scanMaxKeys, true, err
+	}
+	names, err = h.databasesFor(ctx, ds, uid)
+	return names, nil, 0, false, err
+}
+
+func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID int64, database string) ([]string, error) {
+	if h.Factory == nil {
+		return nil, &toolInputError{"元数据服务未配置"}
+	}
+	ds, err := h.Store.Get(ctx, datasourceID)
+	if err != nil {
+		return nil, &toolInputError{"数据源不存在"}
+	}
+	// Redis 没有表：给空列表而不是报错，模型据此知道该改用 query_redis
+	if ds.Type == model.TypeRedis {
+		return []string{}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
+	return h.tablesFor(ctx, ds, uid, database)
+}
+
+func (h *MetadataHandler) columnsForTool(ctx context.Context, uid, datasourceID int64, database, table string) ([]string, error) {
+	if h.Factory == nil {
+		return nil, &toolInputError{"元数据服务未配置"}
+	}
+	ds, err := h.Store.Get(ctx, datasourceID)
+	if err != nil {
+		return nil, &toolInputError{"数据源不存在"}
+	}
+	// 表级鉴权与 /columns 完全一致：没读过这张表的人不需要知道它的列名
+	if !h.allowed(uid, ds.ID, database, table) {
+		return nil, &toolInputError{"你对这张表没有查询授权"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
+	return h.columnsFor(ctx, ds, database, table)
+}
