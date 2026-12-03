@@ -489,3 +489,43 @@ var (
 	// store 只负责取哈希，密码学上的判定属于 auth/handler 层。
 	ErrWrongPassword = errors.New("wrong password")
 )
+
+// NotifySettings 是消息通知的全局配置（单行表 notify_settings，id 恒为 1）。
+//
+// 它是「平台的对外发声通道」而不是业务数据：开关、钉钉机器人凭据、对外地址
+// 一起决定「有没有通知、往哪发、链接指向哪」，所以整体保存、整体生效，
+// 不拆成 key-value（拆开后「开关已开、凭据还是旧的」这种中间态没法避免）。
+//
+// 凭据以明文存放，理由见迁移 0019 的注释：平台需要原值去签名，
+// 应用层加密挡不住拿到整机权限的人，只是多一个会丢的密钥。
+// 因此**本结构永不带凭据值出接口**：接口只回 HasWebhook / HasSecret，
+// 明文只在保存时进入、签名时读取。
+type NotifySettings struct {
+	// Enabled 是总开关。关闭时即便凭据齐全也不发送——运维要能一键止血。
+	Enabled bool `json:"enabled"`
+	// Webhook 是钉钉群机器人地址（含 access_token）。json:"-"，永不出接口。
+	Webhook string `json:"-"`
+	// Secret 是加签密钥，空表示该机器人未开启加签。json:"-"，永不出接口。
+	Secret string `json:"-"`
+	// BaseURL 是平台对外地址，用于拼通知里的跳转链接，空则不带链接。
+	BaseURL string `json:"base_url"`
+	// 下面两个是给页面看的「是否已设置」标志，不落库。
+	HasWebhook bool `json:"has_webhook"`
+	HasSecret  bool `json:"has_secret"`
+	// UpdatedAt / UpdatedBy 是最后一次修改的留痕（页面上显示「谁在什么时候改的」）。
+	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedBy *int64    `json:"updated_by,omitempty"`
+}
+
+// Mask 返回只含「是否已配置」的展示形态：凭据值一律不出接口。
+//
+// 与加载路径区分开而不是在 Get 里直接丢掉：存储层要拿明文去签名，
+// handler 要只用掩码版本。两个方法各有各的调用点，谁误用一眼能看出来。
+func (s NotifySettings) Mask() NotifySettings {
+	out := s
+	out.HasWebhook = s.Webhook != ""
+	out.HasSecret = s.Secret != ""
+	out.Webhook = ""
+	out.Secret = ""
+	return out
+}
