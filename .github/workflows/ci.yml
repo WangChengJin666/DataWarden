@@ -79,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           # 用 go.mod 里声明的版本，避免两处改不同步
           go-version-file: go.mod
