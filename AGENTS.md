@@ -131,6 +131,10 @@ docs/superpowers/         # plans / specs，内部设计资料
   吊销与审批走即时刷新路径。改动鉴权时别把定时刷新删掉。
 - **角色判定统一走 `model.Role.IsPrivileged()`**，不要在别处重复写 `role == "dba" || role == "superadmin"`。
 - **权限判定必须在 `querysvc` / handler 层，不能在 `adapter` 层**——adapter 只管连库。
+- **跨切面调用（通知 `notifyEvent` / 审计 `auditEvent*`）必须自己吞掉错误与 panic**：
+  它们都发生在「业务已落库、语句可能已执行」之后，任何冒泡出去的 500 都会让
+  操作人以为没成功而重试——对回滚类工单重试是让语句再跑一遍。通知侧已由
+  `httpapi.Safe` 统一包住，审计侧在 `audit_helper.go` 里各自 `recover`。
 - **路由注册顺序**：`/datasources/test` 必须写在 `/datasources/:id` 之前，否则 `test` 会被当成 id。
 - **开发者与 DBA 的数据源接口是两套**：`GET /datasources` 仅 DBA（返回 host/port/username），
   开发者用 `GET /grants/mine` 拿自己可查的数据源。
