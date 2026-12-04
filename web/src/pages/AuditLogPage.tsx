@@ -154,6 +154,7 @@ const detailLabels: Record<string, string> = {
   sql_list: '语句清单',
   statements: '语句条数',
   description: '变更说明',
+  source: '来源入口',
   comment: '审批意见',
   scope: '授权范围',
   days: '有效天数',
@@ -395,6 +396,13 @@ function friendlyValue(key: string, raw: unknown, extraUnits?: Record<string, st
   // datasource_id 几乎不会单独成段（模板里都写在「针对 {x}」里），
   // 所以固定带「数据源 #」，避免出现「针对 14」。
   if (key === 'datasource_id') return `数据源 #${s}`
+  // source 是「从哪个入口来的」，两个取值是代码里的字符串：
+  // 原样显示成「来源入口 mcp」读不出意思，翻成人话。
+  if (key === 'source') {
+    if (s === 'mcp') return 'AI 客户端'
+    if (s === 'web') return '网页'
+    return s
+  }
   if (key === 'has_webhook') return truthy ? '已配置' : '未配置'
   if (key === 'has_secret') return truthy ? '已配置' : '未配置'
   if (key === 'enabled') return truthy ? '已启用' : '未启用'
