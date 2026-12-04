@@ -16,7 +16,7 @@ import {
   Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
-import { KeyOutlined } from '@ant-design/icons'
+import { CopyOutlined, KeyOutlined } from '@ant-design/icons'
 import {
   createToken,
   getCurrentUser,
@@ -25,6 +25,7 @@ import {
   revokeToken,
 } from '@/api/client'
 import type { AccessToken, CreatedAccessToken } from '@/api/types'
+import McpUsageCard, { CONFIG_PRE_STYLE, buildMcpConfig, mcpEndpoint } from './McpUsageCard'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -191,10 +192,12 @@ export default function TokensPage() {
           pagination={false}
           size="small"
           locale={{
-            emptyText: '还没有令牌。新建一个之后，把它填进 MCP 客户端的 Authorization 头。',
+            emptyText: '还没有令牌。新建一个之后，下面的「怎么用」里有可直接复制的客户端配置。',
           }}
         />
       </Card>
+
+      <McpUsageCard />
 
       {isSuperAdmin && (
         <Card
@@ -294,6 +297,30 @@ export default function TokensPage() {
           </Descriptions.Item>
           <Descriptions.Item label="过期时间">{fmtTime(created?.expires_at ?? null)}</Descriptions.Item>
         </Descriptions>
+
+        {/* 这是**唯一**能拿到明文的时刻，所以顺手把可用的配置片段给出来：
+            否则用户得先复制令牌、再回列表找「怎么用」、再手工拼 JSON，
+            中间任何一步出错都会变成「令牌没错但连不上」。 */}
+        <Paragraph strong style={{ margin: '16px 0 8px' }}>
+          直接可用的配置（已填好令牌）
+        </Paragraph>
+        {/* 表达式**必须跟 <pre> 写在同一行**：JSX 会把子节点前后的换行与缩进
+            算进文本节点，用户全选复制时会把 '\n          ' 一起带走，
+            粘进 .json 文件开头就是空白与坏缩进。实测过才改的。 */}
+        <pre style={CONFIG_PRE_STYLE}>{created ? buildMcpConfig(mcpEndpoint(), created.token) : ''}</pre>
+        <Button
+          style={{ marginTop: 8 }}
+          icon={<CopyOutlined />}
+          onClick={() => {
+            if (!created) return
+            void navigator.clipboard
+              .writeText(buildMcpConfig(mcpEndpoint(), created.token))
+              .then(() => message.success('配置已复制'))
+              .catch(() => message.error('浏览器拒绝了剪贴板访问，请手动选中复制'))
+          }}
+        >
+          复制配置
+        </Button>
       </Modal>
     </Space>
   )
