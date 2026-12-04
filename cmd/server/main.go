@@ -55,6 +55,10 @@ func main() {
 	// 依赖装配
 	userStore := store.NewUserStore(pool)
 	dsStore := store.NewDatasourceStore(pool)
+	// 环境与实例组是数据源的两个分类维度：环境决定「这是哪套」，实例组表达
+	// 「同一个应用库的多个环境」。两者都只用于展示与配对，不承载权限。
+	envStore := store.NewEnvStore(pool)
+	dsGroupStore := store.NewDSGroupStore(pool)
 	grantStore := store.NewGrantStore(pool)
 	grantReqStore := store.NewGrantRequestStore(pool)
 	groupStore := store.NewGroupStore(pool)
@@ -231,7 +235,10 @@ func main() {
 			Store:  dsStore,
 			Tester: adapterProbe{},
 		},
-		Query: queryHandler,
+		// 环境与实例组：数据源的两个分类维度，仅 DBA 维护。
+		DatasourceEnv: &httpapi.DatasourceEnvHandler{Store: envStore},
+		DSGroup:       &httpapi.DSGroupHandler{Store: dsGroupStore},
+		Query:         queryHandler,
 		Export: &httpapi.ExportHandler{
 			Service: querySvc,
 			Factory: makeAdapterFactory(ctx, dsStore),

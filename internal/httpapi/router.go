@@ -11,6 +11,10 @@ type Deps struct {
 	Issuer      *auth.TokenIssuer
 	AuthHandler *AuthHandler
 	Datasource  *DatasourceHandler
+	// DatasourceEnv / DSGroup 是数据源的环境与实例组配置，仅 DBA 可维护。
+	// 两者都是「数据源的分类维度」，与 Datasource 同权限档。
+	DatasourceEnv *DatasourceEnvHandler
+	DSGroup       *DSGroupHandler
 	// Query 负责 SQL / Mongo / Redis 查询；Export 负责把结果导出成 Excel，
 	// 两者共用同一个 querysvc.Service（导出多一道权限闸门）。
 	Query    *QueryHandler
@@ -94,6 +98,24 @@ func NewRouter(d Deps) *gin.Engine {
 		authed.POST("/datasources", requireDBAMiddleware(), d.Datasource.Create)
 		authed.PUT("/datasources/:id", requireDBAMiddleware(), d.Datasource.Update)
 		authed.DELETE("/datasources/:id", requireDBAMiddleware(), d.Datasource.Delete)
+
+		// 环境与实例组：数据源的两个分类维度，仅 DBA 维护。
+		//
+		// 读接口也限 DBA：环境清单本身不含凭据，但「平台上登记了哪些环境」
+		// 属于内网拓扑的一部分（能从环境名与实例组推断出有几套生产集群），
+		// 开发者用不到——他只需要数据源下拉里那一个环境名（已随数据源列表带出）。
+		if d.DatasourceEnv != nil {
+			authed.GET("/datasource-envs", requireDBAMiddleware(), d.DatasourceEnv.List)
+			authed.POST("/datasource-envs", requireDBAMiddleware(), d.DatasourceEnv.Create)
+			authed.PUT("/datasource-envs/:id", requireDBAMiddleware(), d.DatasourceEnv.Update)
+			authed.DELETE("/datasource-envs/:id", requireDBAMiddleware(), d.DatasourceEnv.Delete)
+		}
+		if d.DSGroup != nil {
+			authed.GET("/ds-groups", requireDBAMiddleware(), d.DSGroup.List)
+			authed.POST("/ds-groups", requireDBAMiddleware(), d.DSGroup.Create)
+			authed.PUT("/ds-groups/:id", requireDBAMiddleware(), d.DSGroup.Update)
+			authed.DELETE("/ds-groups/:id", requireDBAMiddleware(), d.DSGroup.Delete)
+		}
 
 		// 查询
 		authed.POST("/query/sql", d.Query.ExecuteSQL)

@@ -108,6 +108,19 @@ func auditObjectFor(datasourceID int64, detail map[string]any) (object, objectTy
 	if tid := detailInt64(detail, "ticket_id"); tid > 0 {
 		objectType, objectID = "ticket", tid
 	}
+	// 环境与实例组是「配置类对象」，不带数据源 id。它们**不能**借用
+	// datasourceID 这个参数传：那会落成 `datasource:5`，而 5 号数据源
+	// 是另一条记录——审计页按对象查会串到完全无关的数据源上，
+	// 而且这种错误是静默的（审计从不报错）。
+	//
+	// 判定顺序放在 ticket 之后、与 datasource 并列：一个动作只会是其中一类，
+	// 真的同时出现（理论上不该有）也以更具体的业务主体为准。
+	if eid := detailInt64(detail, "env_id"); eid > 0 {
+		object, objectType, objectID = "datasource_env:"+itoaInt64(eid), "datasource_env", eid
+	}
+	if gid := detailInt64(detail, "group_id"); gid > 0 {
+		object, objectType, objectID = "ds_group:"+itoaInt64(gid), "ds_group", gid
+	}
 	return object, objectType, objectID
 }
 
