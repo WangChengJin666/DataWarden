@@ -169,7 +169,10 @@ func (s *Service) ExecuteSQL(ctx context.Context, req SQLRequest, ad adapter.Ada
 
 	// 2. 只读校验
 	if !adapter.IsReadOnlySQL(req.SQL) {
-		s.audit(ctx, req, "query.denied", map[string]any{"reason": "not read-only"})
+		s.audit(ctx, req, "query.denied", map[string]any{
+			"reason":   "not read-only",
+			"database": req.Database,
+		})
 		return nil, ErrNotReadOnly
 	}
 
@@ -188,6 +191,7 @@ func (s *Service) ExecuteSQL(ctx context.Context, req SQLRequest, ad adapter.Ada
 	if err != nil {
 		s.audit(ctx, req, "query.failed", map[string]any{
 			"error":      err.Error(),
+			"database":   req.Database,
 			"elapsed_ms": time.Since(start).Milliseconds(),
 		})
 		return nil, fmt.Errorf("execute query: %w", err)

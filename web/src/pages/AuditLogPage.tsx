@@ -146,6 +146,7 @@ const detailLabels: Record<string, string> = {
   item_id: '子单编号',
   seq: '第几条语句',
   database: '目标库',
+  authz_database: '鉴权判定的库',
   collection: '集合',
   tables: '涉及表',
   op: '操作',
@@ -521,7 +522,7 @@ function renderSummary(
  */
 const detailOrder = [
   'ticket_id', 'request_id', 'grant_id', 'item_id', 'seq',
-  'database', 'collection', 'tables', 'op', 'scope',
+  'database', 'authz_database', 'collection', 'tables', 'op', 'scope',
   'target_user', 'user_id', 'username', 'name', 'type', 'host', 'role', 'status',
   'days', 'can_export', 'password_reset', 'apply_enabled', 'max_apply_days',
   'enabled', 'before_enabled', 'active', 'base_url', 'has_webhook', 'has_secret',
@@ -546,6 +547,61 @@ const REVERSED_UNITS: Record<string, Record<string, string>> = {
 }
 
 type DetailRow = { key: string; label: string; text: string; mono: boolean }
+
+/**
+ * 页面上「正在编辑」的筛选条件。
+ *
+ * 时间用 Dayjs 而不是字符串：RangePicker 直接吃它，提交时才转 ISO。
+ * 其余字段与 AuditLogFilter 同名同义，提交时逐个 trim 后传。
+ */
+type DraftFilter = {
+  action?: string
+  actor?: string
+  object?: string
+  source?: 'web' | 'mcp'
+  result?: 'success' | 'failed' | 'denied'
+  keyword?: string
+  ip?: string
+  range: [Dayjs, Dayjs] | null
+}
+
+/** 空白条件。抽出来是为了 reset 与初始渲染共用一份，避免漂移。 */
+const emptyFilter = (): DraftFilter => ({ range: null })
+
+/**
+ * 结果维度的选项。
+ *
+ * 由前端给固定的三项，而不是让用户在下拉里逐个挑 `*.failed`：
+ * 动作名是全站新增最频繁的东西，每加一个就要多挑一次；而
+ * 「只看成功的 / 只看失败的 / 只看被拒的」这三个诉求是稳定的。
+ * 判定在后端（按动作名后缀），前端不重复实现这套规则。
+ */
+const resultOptions = [
+  { value: 'success', label: '成功' },
+  { value: 'failed', label: '执行失败' },
+  { value: 'denied', label: '被拒绝' },
+] as const
+
+/** 来源入口。label 与 friendlyValue 里 source 的翻译保持一致。 */
+const sourceOptions = [
+  { value: 'web', label: '网页' },
+  { value: 'mcp', label: 'AI 客户端' },
+] as const
+
+/** 两个条件是否一致（只看会影响查询的字段，不含 range 的引用比较）。 */
+function sameFilter(a: DraftFilter, b: DraftFilter): boolean {
+  return (
+    (a.action ?? '') === (b.action ?? '') &&
+    (a.actor ?? '').trim() === (b.actor ?? '').trim() &&
+    (a.object ?? '').trim() === (b.object ?? '').trim() &&
+    (a.source ?? '') === (b.source ?? '') &&
+    (a.result ?? '') === (b.result ?? '') &&
+    (a.keyword ?? '').trim() === (b.keyword ?? '').trim() &&
+    (a.ip ?? '').trim() === (b.ip ?? '').trim() &&
+    (a.range?.[0]?.valueOf() ?? 0) === (b.range?.[0]?.valueOf() ?? 0) &&
+    (a.range?.[1]?.valueOf() ?? 0) === (b.range?.[1]?.valueOf() ?? 0)
+  )
+}
 
 function detailRows(detail: Record<string, unknown>): DetailRow[] {
   if (!detail || typeof detail !== 'object') return []
@@ -630,16 +686,14 @@ export default function AuditLogPage() {
 
   // 表单里「正在编辑」的条件与「已提交」的条件分开：
   // 输入框里打字时不该每敲一个字就发一次请求，也不该让列表反复闪动。
-  const [draft, setDraft] = useState<{
-    action?: string
-    actor?: string
-    object?: string
-    keyword?: string
-    range: [Dayjs, Dayjs] | null
-  }>({ range: null })
-  const [applied, setApplied] = useState<typeof draft>({ range: null })
+  //
+  // 代价是「改了条件但没点查询」时列表仍是旧结果。这个状态必须**看得见**
+  // （见下方的 dirty 提示），否则用户改了「操作类型」下拉、看到列表没变，
+  // 会以为筛选坏了——它其实是「还没提交」。
+  const [draft, setDraft] = useState<DraftFilter>(emptyFilter)
+  const [applied, setApplied] = useState<DraftFilter>(emptyFilter)
 
-  const load = useCallback(async (f: typeof draft, p: number) => {
+  const load = useCallback(async (f: DraftFilter, p: number) => {
     setLoading(true)
     try {
       // 时间区间按**整天**解释：用户选 12-01 ~ 12-03 时期望包含 12-03 全天，
@@ -650,7 +704,10 @@ export default function AuditLogPage() {
         action: f.action || undefined,
         actor: f.actor?.trim() || undefined,
         object: f.object?.trim() || undefined,
+        source: f.source || undefined,
+        result: f.result || undefined,
         keyword: f.keyword?.trim() || undefined,
+        ip: f.ip?.trim() || undefined,
         since,
         until,
         limit: PAGE_SIZE,
@@ -659,7 +716,16 @@ export default function AuditLogPage() {
       setItems(res.items)
       setTotal(res.total)
       setNames(res.datasource_names ?? {})
+      // 服务端在 offset 越界时会回退到第一页（total > 0 而这一页是空的）。
+      // 分页器必须跟着回到第 1 页，否则显示「第 20 页」实际是第 1 页的内容。
+      if (res.offset !== (p - 1) * PAGE_SIZE) {
+        setPage(res.offset / PAGE_SIZE + 1)
+      }
     } catch (e) {
+      // 失败时**清空列表**。留着上一次的结果，用户会把它当成新条件的结果
+      // （时间填反时后端回 400，表格却还显示着全量记录 —— 最糟的误导）。
+      setItems([])
+      setTotal(0)
       message.error((e as Error).message)
     } finally {
       setLoading(false)
@@ -667,7 +733,8 @@ export default function AuditLogPage() {
   }, [])
 
   useEffect(() => {
-    void load({ range: null }, 1)
+    const init = emptyFilter()
+    void load(init, 1)
     // 动作清单取一次即可：它只随「后端新增动作」变化，
     // 跟着翻页重拉没有意义，失败也不该挡住列表。
     listAuditActions()
@@ -682,12 +749,15 @@ export default function AuditLogPage() {
   }
 
   const reset = () => {
-    const empty = { range: null }
+    const empty = emptyFilter()
     setDraft(empty)
     setApplied(empty)
     setPage(1)
     void load(empty, 1)
   }
+
+  /** 有未提交的修改。用于在筛选区给一句提示，见下方 dirtyHint。 */
+  const dirty = !sameFilter(draft, applied)
 
   const columns: ColumnsType<AuditLogEntry> = useMemo(
     () => [
@@ -806,8 +876,16 @@ export default function AuditLogPage() {
     [names],
   )
 
+  // 判断用的是 applied 而不是 draft：空结果的文案必须与「这一屏是怎么查出来的」一致。
   const hasFilter =
-    !!applied.action || !!applied.actor || !!applied.object || !!applied.keyword || !!applied.range
+    !!applied.action ||
+    !!applied.actor ||
+    !!applied.object ||
+    !!applied.source ||
+    !!applied.result ||
+    !!applied.keyword ||
+    !!applied.ip ||
+    !!applied.range
 
   return (
     <Card
@@ -823,8 +901,11 @@ export default function AuditLogPage() {
         </Space>
       }
     >
-      {/* 筛选区：全部可选。回车即查询，避免每次都要挪鼠标点按钮。 */}
-      <Space wrap style={{ marginBottom: 16 }}>
+      {/* 筛选区：全部可选。回车即查询，避免每次都要挪鼠标点按钮。
+          Select 只在 onChange 里改 draft，**不直接触发查询**——下拉一改就发
+          请求会让「想同时改两个条件」变成两次请求、列表跳两次。代价是要给
+          一个「条件已修改，点查询生效」的可见提示（见下方 dirtyHint）。 */}
+      <Space wrap style={{ marginBottom: dirty ? 8 : 16 }}>
         <RangePicker
           value={draft.range}
           onChange={(v) => setDraft((d) => ({ ...d, range: v as [Dayjs, Dayjs] | null }))}
@@ -834,7 +915,7 @@ export default function AuditLogPage() {
           allowClear
           showSearch
           placeholder="操作类型"
-          style={{ width: 200 }}
+          style={{ width: 180 }}
           value={draft.action}
           onChange={(v) => setDraft((d) => ({ ...d, action: v }))}
           // 下拉显示中文名，搜索也按中文匹配
@@ -844,22 +925,50 @@ export default function AuditLogPage() {
             label: actionMeta[a] ? actionMeta[a].label : a,
           }))}
         />
+        <Select
+          allowClear
+          placeholder="结果"
+          style={{ width: 120 }}
+          value={draft.result}
+          onChange={(v) => setDraft((d) => ({ ...d, result: v }))}
+          options={resultOptions.map((o) => ({ value: o.value, label: o.label }))}
+        />
+        <Select
+          allowClear
+          placeholder="来源入口"
+          style={{ width: 130 }}
+          value={draft.source}
+          onChange={(v) => setDraft((d) => ({ ...d, source: v }))}
+          options={sourceOptions.map((o) => ({ value: o.value, label: o.label }))}
+        />
         <Input
           placeholder="操作人（用户名或 ID）"
-          style={{ width: 180 }}
+          style={{ width: 170 }}
           value={draft.actor}
           onChange={(e) => setDraft((d) => ({ ...d, actor: e.target.value }))}
           onPressEnter={search}
         />
+        <Tooltip title="datasource:14 精确查某个对象；datasource: 查该类全部；直接填数据源名（如 订单库）按名称查">
+          <Input
+            placeholder="对象：datasource:14 / 名字"
+            style={{ width: 190 }}
+            value={draft.object}
+            onChange={(e) => setDraft((d) => ({ ...d, object: e.target.value }))}
+            onPressEnter={search}
+          />
+        </Tooltip>
         <Input
-          placeholder="对象，如 datasource:14"
-          style={{ width: 180 }}
-          value={draft.object}
-          onChange={(e) => setDraft((d) => ({ ...d, object: e.target.value }))}
+          placeholder="来源 IP（支持前缀）"
+          style={{ width: 160 }}
+          value={draft.ip}
+          onChange={(e) => setDraft((d) => ({ ...d, ip: e.target.value }))}
           onPressEnter={search}
         />
         <Input
-          placeholder="关键字（库名 / 工单号 / SQL 片段）"
+          // 文案要与后端实际搜的地方一致：detail 全文 + 对象标识。
+          // 早先写「库名 / 工单号 / SQL 片段」是过度承诺——query.denied
+          // 这类记录的 detail 里根本没有库名，搜库名不该被暗示一定能中。
+          placeholder="关键字（工单号 / SQL 片段 / 详情内容）"
           style={{ width: 240 }}
           value={draft.keyword}
           onChange={(e) => setDraft((d) => ({ ...d, keyword: e.target.value }))}
@@ -870,6 +979,13 @@ export default function AuditLogPage() {
         </Button>
         <Button onClick={reset}>重置</Button>
       </Space>
+      {dirty && (
+        <div style={{ marginBottom: 12 }}>
+          <Text type="warning" style={{ fontSize: 12 }}>
+            条件已修改，点「查询」才生效（下方仍是上次查询的结果）
+          </Text>
+        </div>
+      )}
 
       <Table<AuditLogEntry>
         rowKey="id"

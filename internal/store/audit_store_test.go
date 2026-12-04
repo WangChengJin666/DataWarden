@@ -226,3 +226,168 @@ func TestAuditStore_ObjectExactMatch(t *testing.T) {
 		t.Fatalf("want 3 rows for datasource: prefix, got %d", totalAll)
 	}
 }
+
+// TestAuditStore_ObjectByName 守住「按名字查对象」。
+//
+// 用户知道的是数据源叫什么（「订单库」），不是它编到几号。只支持
+// "datasource:14" 的写法等于要求使用者先自己去查一遍 id。
+//
+// 三条路径都要能命中，否则「按名字搜」会时灵时不灵：
+//   subject  —— 写入时的名字快照（迁移 0021 之后）
+//   detail   —— 历史记录 subject 为空，名字只在 detail 里
+//   object   —— 原串前缀（输入 "datasource" 这种不带冒号的类型名时）
+func TestAuditStore_ObjectByName(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewAuditStore(pool)
+
+	uniq := "test.objname_" + time.Now().Format("150405.000000000")
+	actor := "audit-objname-" + time.Now().Format("150405.000")
+	name := "订单库" + time.Now().Format("150405")
+
+	// 1) 新形态：subject 有名字快照
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO audit_log (actor_id, actor_name, action, object, object_type, object_id, subject, detail, ip, user_agent)
+		 VALUES (995, $1, $2, 'datasource:21', 'datasource', 21, $3, '{}'::jsonb, '', '')`,
+		actor, uniq, name); err != nil {
+		t.Fatalf("insert subject row: %v", err)
+	}
+	// 2) 历史形态：subject 为空，名字只在 detail 里
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO audit_log (actor_id, actor_name, action, object, detail, ip, user_agent)
+		 VALUES (995, $1, $2, 'datasource:22', jsonb_build_object('name', $3::text), '', '')`,
+		actor, uniq, name); err != nil {
+		t.Fatalf("insert detail row: %v", err)
+	}
+	// 3) 不相干的记录，不能被名字匹配带出来
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO audit_log (actor_id, actor_name, action, object, subject, detail, ip, user_agent)
+		 VALUES (995, $1, $2, 'datasource:23', '别的库', '{}'::jsonb, '', '')`,
+		actor, uniq); err != nil {
+		t.Fatalf("insert other row: %v", err)
+	}
+
+	got, total, err := s.List(ctx, AuditFilter{Action: uniq, Actor: actor, Object: name})
+	if err != nil {
+		t.Fatalf("list by name: %v", err)
+	}
+	if total != 2 || len(got) != 2 {
+		t.Fatalf("want 2 rows by name, got total=%d len=%d (%+v)", total, len(got), got)
+	}
+	for _, r := range got {
+		if r.Object == "datasource:23" {
+			t.Fatalf("name search leaked an unrelated row: %+v", r)
+		}
+	}
+
+	// 名字里的 % 必须是字面量，不能变成通配（同 Keyword 的口径）。
+	if _, n, err := s.List(ctx, AuditFilter{Action: uniq, Actor: actor, Object: "%"}); err != nil {
+		t.Fatalf("list by percent: %v", err)
+	} else if n != 0 {
+		t.Fatalf("percent treated as wildcard: got %d rows", n)
+	}
+}
+
+// TestAuditStore_SourceAndResult 覆盖来源入口与结果维度两个筛选。
+//
+// result 的判定是**动作名后缀**（_failed / _denied），不是查 detail：
+// 这是全站约定，且新增动作不需要维护一张白名单。三条断言分别守住
+// 「成功不把失败算进来」「失败不把被拒算进来」「被拒只挑 denied」。
+func TestAuditStore_SourceAndResult(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewAuditStore(pool)
+
+	uniq := "test.res_" + time.Now().Format("150405.000000000")
+	actor := "audit-res-" + time.Now().Format("150405.000")
+
+	ins := `INSERT INTO audit_log (actor_id, actor_name, action, object, detail, ip, user_agent)
+	        VALUES (994, $1, $2, 'system', jsonb_build_object('source', $3::text), '', '')`
+	for _, row := range []struct {
+		action string
+		source string
+	}{
+		{uniq + "_ok", "web"},
+		{uniq + "_failed", "web"},
+		{uniq + "_denied", "mcp"},
+	} {
+		if _, err := pool.Exec(ctx, ins, actor, row.action, row.source); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+
+	// 用 Actor 把范围收进本用例（audit_log 不能清表，动作名带纳秒只是更保险）。
+	bySource, n, err := s.List(ctx, AuditFilter{Actor: actor, Source: "web"})
+	if err != nil {
+		t.Fatalf("list source: %v", err)
+	}
+	if n != 2 || len(bySource) != 2 {
+		t.Fatalf("source=web: want 2, got total=%d len=%d", n, len(bySource))
+	}
+	byMCP, n, err := s.List(ctx, AuditFilter{Actor: actor, Source: "mcp"})
+	if err != nil {
+		t.Fatalf("list source mcp: %v", err)
+	}
+	if n != 1 || len(byMCP) != 1 || byMCP[0].Action != uniq+"_denied" {
+		t.Fatalf("source=mcp should be the denied row only: %+v", byMCP)
+	}
+
+	byDenied, n, err := s.List(ctx, AuditFilter{Actor: actor, Result: "denied"})
+	if err != nil {
+		t.Fatalf("list denied: %v", err)
+	}
+	if n != 1 || byDenied[0].Action != uniq+"_denied" {
+		t.Fatalf("result=denied: %+v", byDenied)
+	}
+	byFailed, n, err := s.List(ctx, AuditFilter{Actor: actor, Result: "failed"})
+	if err != nil {
+		t.Fatalf("list failed: %v", err)
+	}
+	if n != 1 || byFailed[0].Action != uniq+"_failed" {
+		t.Fatalf("result=failed: %+v", byFailed)
+	}
+	byOK, n, err := s.List(ctx, AuditFilter{Actor: actor, Result: "success"})
+	if err != nil {
+		t.Fatalf("list success: %v", err)
+	}
+	if n != 1 || byOK[0].Action != uniq+"_ok" {
+		t.Fatalf("result=success: %+v", byOK)
+	}
+}
+
+// TestAuditStore_IPPrefix 守住 IP 筛选按前缀匹配。
+//
+// 排查「某台机器做过什么」时，用户手里往往只有 10.0.0. 这样的前缀。
+// 同时必须验证它是**独立列**匹配：把 IP 塞进 Keyword 会连 detail 里
+// 出现同一串数字的记录一起捞出来。
+func TestAuditStore_IPPrefix(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewAuditStore(pool)
+
+	uniq := "test.ip_" + time.Now().Format("150405.000000000")
+	actor := "audit-ip-" + time.Now().Format("150405.000")
+
+	ins := `INSERT INTO audit_log (actor_id, actor_name, action, object, detail, ip, user_agent)
+	        VALUES (993, $1, $2, 'system', $3::jsonb, $4, '')`
+	for _, row := range []struct {
+		detail string
+		ip     string
+	}{
+		{`{"note":"10.0.0.5"}`, "192.168.1.5"}, // IP 只在 detail 里出现，不该被 IP 条件命中
+		{`{}`, "10.0.0.5"},
+		{`{}`, "10.0.1.9"},
+	} {
+		if _, err := pool.Exec(ctx, ins, actor, uniq, row.detail, row.ip); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+
+	got, n, err := s.List(ctx, AuditFilter{Action: uniq, Actor: actor, IP: "10.0.0."})
+	if err != nil {
+		t.Fatalf("list by ip: %v", err)
+	}
+	if n != 1 || len(got) != 1 || got[0].IP != "10.0.0.5" {
+		t.Fatalf("ip prefix: want only 10.0.0.5, got total=%d %+v", n, got)
+	}
+}

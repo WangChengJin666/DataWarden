@@ -223,3 +223,122 @@ func TestAuditLogActions_OnlySuperAdmin(t *testing.T) {
 		t.Fatalf("superadmin: want 200, got %d", rec.Code)
 	}
 }
+
+// TestAuditLogList_SourceAndResult 覆盖两个新增筛选的解析与校验。
+//
+// 重点在**非法值要 400 而不是忽略**：忽略的话用户会拿到全量列表，
+// 而界面上条件明明选着——症状和「筛选不生效」完全一样，看不出是参数写错了。
+func TestAuditLogList_SourceAndResult(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	ok := &fakeAuditStore{items: []model.AuditLog{{ID: 1}}, total: 1}
+	h := &AuditLogHandler{Store: ok}
+	c, rec := auditAdminCtx(model.RoleSuperAdmin)
+	c.Request = httptest.NewRequest(http.MethodGet,
+		"/api/v1/audit-logs?source=mcp&result=denied&ip=10.0.0.&object=%E8%AE%A2%E5%8D%95%E5%BA%93", nil)
+	h.List(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ok.got.Source != "mcp" || ok.got.Result != "denied" || ok.got.IP != "10.0.0." {
+		t.Fatalf("source/result/ip not passed through: %+v", ok.got)
+	}
+	// 中文对象名（URL 编码的「订单库」）必须原样传到 store，由它去匹配 subject。
+	if ok.got.Object != "订单库" {
+		t.Fatalf("object name not passed through: %q", ok.got.Object)
+	}
+
+	for _, q := range []string{
+		"source=cli",
+		"result=partial",
+	} {
+		bad := &fakeAuditStore{}
+		bh := &AuditLogHandler{Store: bad}
+		c, rec := auditAdminCtx(model.RoleSuperAdmin)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/audit-logs?"+q, nil)
+		bh.List(c)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: want 400, got %d", q, rec.Code)
+		}
+		if bad.called != 0 {
+			t.Fatalf("%s: invalid enum must not reach the store", q)
+		}
+	}
+}
+
+// TestAuditLogList_OffsetBeyondTotalFallsBack 守住 offset 越界时回退第一页。
+//
+// 场景：翻到第 20 页后改了条件（只剩 2 条），或从收藏的 URL 进来。
+// 回一页空白看起来像「没有记录」，实际数据在、只是页码错了。
+func TestAuditLogList_OffsetBeyondTotalFallsBack(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sw := &pagedAuditStore{total: 3, rows: []model.AuditLog{{ID: 9}, {ID: 8}, {ID: 7}}}
+	h := &AuditLogHandler{Store: sw}
+	c, rec := auditAdminCtx(model.RoleSuperAdmin)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/audit-logs?offset=1000", nil)
+	h.List(c)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp auditLogResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Offset != 0 || len(resp.Items) != 3 {
+		t.Fatalf("offset not clamped to first page: %+v", resp)
+	}
+	if sw.called != 2 {
+		t.Fatalf("want 2 store calls (retry on first page), got %d", sw.called)
+	}
+}
+
+// TestAuditLogList_OffsetBeyondTotalKeepsEmptyWhenNoData 守住回退不滥用。
+//
+// total=0 时不该再查一次：那会多一次毫无意义的查询，而且「真的没有记录」
+// 是正常结果，不该被当成页码错误。
+func TestAuditLogList_OffsetBeyondTotalKeepsEmptyWhenNoData(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sw := &pagedAuditStore{total: 0}
+	h := &AuditLogHandler{Store: sw}
+	c, rec := auditAdminCtx(model.RoleSuperAdmin)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/audit-logs?offset=40", nil)
+	h.List(c)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rec.Code)
+	}
+	if sw.called != 1 {
+		t.Fatalf("must not retry when total=0, got %d calls", sw.called)
+	}
+}
+
+// pagedAuditStore 是一个按 offset 真正切片的替身，用于验证越界回退。
+type pagedAuditStore struct {
+	rows   []model.AuditLog
+	total  int
+	called int
+}
+
+func (p *pagedAuditStore) List(_ context.Context, f store.AuditFilter) ([]model.AuditLog, int, error) {
+	p.called++
+	if f.Offset >= len(p.rows) {
+		return nil, p.total, nil
+	}
+	off := f.Offset
+	if off < 0 {
+		off = 0
+	}
+	limit := f.Limit
+	if limit <= 0 || off+limit > len(p.rows) {
+		limit = len(p.rows) - off
+	}
+	return p.rows[off : off+limit], p.total, nil
+}
+
+func (p *pagedAuditStore) Actions(_ context.Context) ([]string, error) { return nil, nil }
+
+func (p *pagedAuditStore) DatasourceNames(_ context.Context) (map[int64]string, error) {
+	return nil, nil
+}
+

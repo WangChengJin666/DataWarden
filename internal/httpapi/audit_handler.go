@@ -64,7 +64,8 @@ type auditLogResp struct {
 
 // List 分页查询审计日志。
 //
-// 查询参数全部可选：action / actor / object / keyword / since / until / limit / offset。
+// 查询参数全部可选：action / actor / object / source / result / keyword / ip /
+// since / until / limit / offset。
 // 时间格式只认 RFC3339（`2026-12-03T00:00:00+08:00`）或日期（`2026-12-03`，按本地时区解释），
 // 后者方便手工拼 URL 排查（`until=2026-12-04` 即「到 12-04 零点，含整个 12-03」）。
 func (h *AuditLogHandler) List(c *gin.Context) {
@@ -80,7 +81,23 @@ func (h *AuditLogHandler) List(c *gin.Context) {
 		Action:  strings.TrimSpace(c.Query("action")),
 		Actor:   strings.TrimSpace(c.Query("actor")),
 		Object:  strings.TrimSpace(c.Query("object")),
+		Source:  strings.TrimSpace(c.Query("source")),
 		Keyword: strings.TrimSpace(c.Query("keyword")),
+		IP:      strings.TrimSpace(c.Query("ip")),
+	}
+	// source / result 是枚举，非法值直接拒绝而不是忽略：忽略的话用户以为
+	// 条件生效了，实际拿到的是全量列表——和「筛选不生效」长得一模一样。
+	if f.Source != "" && f.Source != "web" && f.Source != "mcp" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "source 只能是 web 或 mcp"})
+		return
+	}
+	switch v := strings.TrimSpace(c.Query("result")); v {
+	case "":
+	case "success", "failed", "denied":
+		f.Result = v
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "result 只能是 success / failed / denied"})
+		return
 	}
 	if raw := c.Query("limit"); raw != "" {
 		n, ok := parseNonNegative(c, "limit", raw)
@@ -125,6 +142,20 @@ func (h *AuditLogHandler) List(c *gin.Context) {
 		// 但这条接口是只读排查工具，给一句固定的中文即可。
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取审计日志失败"})
 		return
+	}
+	// offset 越界时回退到第一页。
+	//
+	// 典型场景：翻到第 20 页后再改条件（结果只剩 2 条），或者从收藏的 URL
+	// 进来。回一页空白看起来像「没有记录」，而实际上数据在，只是页码错了。
+	// 这里只在**确实有记录**时才回退——否则「真的没有」也会被当成页码错，
+	// 来回重查一次（total=0 时回退也拿不到东西，多一次查询毫无意义）。
+	if len(items) == 0 && total > 0 && f.Offset > 0 {
+		f.Offset = 0
+		items, _, err = h.Store.List(c.Request.Context(), f)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "读取审计日志失败"})
+			return
+		}
 	}
 	// 名称对照表取失败**不影响列表**：这一列的用途是「更好读」，
 	// 而不是判定依据。前端拿不到就退回显示原始 object。

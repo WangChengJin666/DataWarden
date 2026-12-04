@@ -44,11 +44,35 @@ type AuditFilter struct {
 	// 精确匹配走 object_type/object_id 两列（迁移 0021），而不是 LIKE 原串：
 	// "datasource:1%" 会同时命中 1 和 14，而用户输入 "datasource:14" 时
 	// 他要的显然只有 14。
+	//
+	// 不含冒号的输入（如「订单库」）按**主体名**匹配 subject 与 detail：
+	// 用户知道的是数据源叫什么，而不是它编到几号。subject 是写入时的名字快照
+	// （迁移 0021），所以改名不会让历史记录搜不到；历史记录 subject 为空，
+	// 再兜一层 detail 文本，保证旧记录也能被名字捞出来。
 	Object string
+	// Source 按来源入口过滤（web / mcp）。取 detail->>'source'，
+	// 不是独立列：这个值是 querysvc 自己写在 detail 里的，没有别的来源。
+	// 用 jsonb 的 ->> 而不是 detail::text LIKE：后者会把 "source": "web"
+	// 里的 web 也算命中，而这里要的是「这个字段等于 web」。
+	Source string
+	// Result 按「结果维度」过滤，取值 success / failed / denied：
+	//   denied  → *_denied（鉴权拒绝）
+	//   failed  → *_failed（执行出错）
+	//   success → 其余全部（动作名不带这两种后缀的成功记录）
+	//
+	// 放在后端而不是让前端在下拉里逐个挑 *.failed：动作名是新增最频繁的东西，
+	// 每加一个动作前端就要多一条前缀逻辑，而「只看失败的」这个诉求是稳定的。
+	Result string
 	// Keyword 在 detail（JSONB 文本）与 object 里做不区分大小写的包含匹配。
 	// 用 ILIKE 而不是全文检索：审计量在生产上不大，而 ILIKE 能直接命中
 	// 用户在工单号 / 库名 / 对象 ID 上的随手搜索。
 	Keyword string
+	// IP 按来源 IP 匹配：含冒号（IPv6）或含点（IPv4）时整体前缀匹配，
+	// 便于按网段 / 内网前缀批量看；也接受完整值精确命中。
+	//
+	// IP 是独立列而不是塞进 Keyword：排查「某台机器做过什么」时，
+	// 关键字搜 ip 会连 detail 里出现同一串数字的记录一起捞出来（误报）。
+	IP string
 	// Since / Until 是左闭右开的时间区间，零值表示不限。
 	Since time.Time
 	Until time.Time
@@ -60,6 +84,16 @@ type AuditFilter struct {
 // auditPageLimit 是单页上限。审计详情里有 SQL 片段与工单内容，
 // 一页取太多既拖慢响应，也让浏览器渲染成一张没法看的表。
 const auditPageLimit = 200
+
+// 结果维度的取值。与 AuditFilter.Result 的注释一一对应。
+//
+// 这三个常量是 HTTP 查询参数的契约，前端 AuditLogPage 的下拉值必须一致；
+// 改了这里要同步改 web/src/pages/AuditLogPage.tsx。
+const (
+	auditResultSuccess = "success"
+	auditResultFailed  = "failed"
+	auditResultDenied  = "denied"
+)
 
 // List 按条件分页查询审计日志，同时返回符合条件的总数（用于分页器）。
 //
@@ -108,9 +142,43 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 				"((object_type = $%d AND object_id = $%d::bigint) OR object = $%d)",
 				len(args)-2, len(args)-1, len(args)))
 		} else {
+			// 两种写法走不同的列：
+			//   "datasource:" / "user:" 这种以冒号结尾的类型标识 —— 原 object
+			//     的**前缀**，语义是「这个类型的所有对象」。注意不能顺手让它
+			//     也去 LIKE subject：类型串不是名字，匹配不到任何东西，
+			//     但代价是这条最简单、最常用的查询多走一条 OR 分支。
+			//   其它（含「订单库」这种名字）—— subject 与 detail 文本包含匹配，
+			//     让用户可以按「叫什么」查，而不是必须知道它编到几号。
 			args = append(args, escapeLike(o)+"%")
-			where = append(where, fmt.Sprintf("object LIKE $%d ESCAPE '\\'", len(args)))
+			n := len(args)
+			if strings.HasSuffix(o, ":") {
+				where = append(where, fmt.Sprintf("object LIKE $%d ESCAPE '\\'", n))
+			} else {
+				kw := "%" + escapeLike(o) + "%"
+				args = append(args, kw)
+				where = append(where, fmt.Sprintf(
+					"(object LIKE $%d ESCAPE '\\' OR subject ILIKE $%d ESCAPE '\\' OR detail::text ILIKE $%d ESCAPE '\\')",
+					n, len(args), len(args)))
+			}
 		}
+	}
+	if src := strings.TrimSpace(f.Source); src != "" {
+		args = append(args, src)
+		where = append(where, fmt.Sprintf("(detail->>'source') = $%d", len(args)))
+	}
+	switch strings.TrimSpace(f.Result) {
+	case auditResultDenied:
+		where = append(where, `action LIKE '%\_denied' ESCAPE '\'`)
+	case auditResultFailed:
+		where = append(where, `action LIKE '%\_failed' ESCAPE '\'`)
+	case auditResultSuccess:
+		// 「成功」= 既不是 denied 也不是 failed。用 NOT LIKE 而不是枚举动作名：
+		// 动作名会一直增加，而这两个后缀是全站统一的约定。
+		where = append(where, `action NOT LIKE '%\_denied' ESCAPE '\' AND action NOT LIKE '%\_failed' ESCAPE '\'`)
+	}
+	if ip := strings.TrimSpace(f.IP); ip != "" {
+		args = append(args, escapeLike(ip)+"%")
+		where = append(where, fmt.Sprintf("ip LIKE $%d ESCAPE '\\'", len(args)))
 	}
 	if k := strings.TrimSpace(f.Keyword); k != "" {
 		pat := "%" + escapeLike(k) + "%"

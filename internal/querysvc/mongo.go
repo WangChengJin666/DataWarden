@@ -67,15 +67,21 @@ func (s *Service) ExecuteMongo(ctx context.Context, req MongoRequest, ad adapter
 		return nil, ErrNoCollection
 	}
 	if authzDB == "" {
+		// database 由 auditMongo 统一填（req.Database），这里不用重复给。
 		s.auditMongo(ctx, req, "mongo.denied", map[string]any{"reason": "no database declared"})
 		return nil, ErrNoDatabase
 	}
 	obj := fmt.Sprintf("ds:%d:%s:*", req.DatasourceID, authzDB)
 	if !s.Enforcer.Enforce(req.Subject, obj, "read") {
+		// database 由 auditMongo 统一填；这里额外给「实际参与鉴权的库」
+		// ——集合名带库前缀（"shop.users"）时 authzDB 与 req.Database 不同，
+		// 被拒的判定依据是 authzDB，不记下来就查不清「拒的是哪个库」。
+		// 键名用 authz_database 而不是 db：Redis 的 db 是**数字编号**，
+		// 同一个键名在两类记录上语义不同，审计页的字段标签会直接误导人。
 		s.auditMongo(ctx, req, "mongo.denied", map[string]any{
-			"reason":     "no grant",
-			"collection": req.Collection,
-			"db":         authzDB,
+			"reason":         "no grant",
+			"collection":     req.Collection,
+			"authz_database": authzDB,
 		})
 		return nil, ErrForbidden
 	}

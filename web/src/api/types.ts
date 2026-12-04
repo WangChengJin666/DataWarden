@@ -517,8 +517,20 @@ export interface AuditLogPage {
 export interface AuditLogFilter {
   action?: string
   actor?: string
+  /**
+   * 对象条件，三种写法：
+   * - `datasource:14` —— 精确到编号
+   * - `datasource:`    —— 该类型下全部对象（前缀）
+   * - `订单库`         —— 按主体名 / detail 文本包含匹配
+   */
   object?: string
+  /** 来源入口：web（网页）/ mcp（AI 客户端）。取 detail.source，精确匹配。 */
+  source?: 'web' | 'mcp'
+  /** 结果维度：success / failed / denied（按动作名后缀归类，服务端判定）。 */
+  result?: 'success' | 'failed' | 'denied'
   keyword?: string
+  /** 来源 IP 前缀匹配（IPv6 含冒号、IPv4 含点均可，也接受完整值）。 */
+  ip?: string
   /** RFC3339，含端点 */
   since?: string
   /** RFC3339，不含端点 */
