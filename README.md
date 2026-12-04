@@ -22,6 +22,7 @@
 |---|---|
 | 四类数据源只读查询 | SQL（MySQL / PostgreSQL）、MongoDB、Redis。白名单语句、强制限行、超时中断、结果脱敏 |
 | 数据更新工单 | 提交 → DBA 审批 → 自动执行；平台按执行前快照生成回滚语句，失败自动逆序回滚 |
+| 跨环境流转 | 已执行成功的工单可一键转到同实例组的另一个环境（如测试 → 生产），生成待审批新单 |
 | 授权申请与审批 | 申请粒度为数据源，审批时确定有效期与导出权限；授权即时生效、到期自动回收 |
 | 导出 Excel | 按「单条授权 + 单个数据源」审批，未批的数据源只能在线查看 |
 | 消息通知 | 授权申请与工单关键事件推送到钉钉群，配置仅超管可改 |
@@ -43,6 +44,8 @@
 | 安全管控 | 授权审批 | `/review` | DBA / 超管 |
 | 安全管控 | 授权管理 | `/grants` | DBA / 超管 |
 | 安全管控 | 数据源管理 | `/datasources` | DBA / 超管 |
+| 安全管控 | 环境管理 | `/envs` | DBA / 超管 |
+| 安全管控 | 实例组管理 | `/ds-groups` | DBA / 超管 |
 | 系统管理 | 访问令牌 | `/tokens` | 全部 |
 | 系统管理 | 用户管理 | `/users` | 超管 |
 | 系统管理 | 组管理 | `/groups` | 超管 |
@@ -169,6 +172,31 @@ Casbin 策略在内存里，靠两条路径维护：
 | 到期 | 后台定时按 `grant_record` 全量重建（`AUTHZ_REFRESH_SEC`，默认 60 秒） | ≤ 1 分钟 |
 | 立即收回 | 授权管理页点「收回」 | 立即 |
 
+### 环境标识与跨环境流转
+
+数据源带一个**环境标签**（`datasource_env`，值由 DBA 自定义，如 测试 / 预发 / 生产）。
+标签上的 `sort` **只决定下拉与列表的显示顺序，不参与任何校验**——平台不判断
+「哪个环境更该先上」，流转目标由操作人自选。
+
+「同一个数据源的不同环境」用**实例组**（`ds_group`）表达：把 shop 的测试库与生产库
+放进同一个组。两条约束：
+
+- **一组一类型**：组内数据源必须是同一种数据库类型（都 mysql 或都 postgresql）。
+  把 MySQL 的变更语句流转到 PostgreSQL 目标库，语法与回滚形态都不同，必然失败。
+  保存数据源时校验（`store.CheckGroupType`），流转时再判一次。
+- **只在组内流转**：判定只看 `group_id` 相等，**不用环境名或库名推断**。
+  一个环境里有两个同名库是常态，按名字配对会把 A 团队的测试单流转到 B 团队的生产库。
+
+流转的规则：
+
+| 项 | 规则 |
+|---|---|
+| 前置 | 原单已执行成功（或部分成功）、没有任何子单回滚过、还没流转过 |
+| 产物 | 目标环境上一张**待审批**的新工单，不立即执行 |
+| 回滚语句 | 在目标库上**重新采集生成**，不照搬原单的快照（那是另一台机器） |
+| 重复流转 | 禁止。`change_ticket_promotion.source_ticket_id` 的唯一约束是唯一事实 |
+| 说明 | 平台追加「由工单 #N 从「测试」流转到「生产」」一行，不接受前端传入 |
+
 ### 导出权限跟着单条授权走
 
 不是跟着人走：同一个人在 A 数据源批了导出、B 没批，查 B 时按钮直接消失，
@@ -261,6 +289,8 @@ Casbin 策略在内存里，靠两条路径维护：
 | GET | `/datasources/:id` | DBA / 超管 | 数据源详情（含明文 `password`，供编辑回显） |
 | POST / PUT / DELETE | `/datasources`、`/datasources/:id` | DBA / 超管 | 新增 / 修改 / 删除数据源 |
 | POST | `/datasources/test` | DBA / 超管 | 测试连接（不写库） |
+| GET / POST / PUT / DELETE | `/datasource-envs`、`/datasource-envs/:id` | DBA / 超管 | 环境标签（测试 / 预发 / 生产…） |
+| GET / POST / PUT / DELETE | `/ds-groups`、`/ds-groups/:id` | DBA / 超管 | 实例组（同一个应用库的多个环境） |
 | GET | `/datasources/:id/databases` | 已登录 | 列出可见的库 |
 | GET | `/datasources/:id/tables?db=` | 已登录 | 列出库下可见的表 |
 | GET | `/datasources/:id/columns?db=&table=` | 已登录 | 列出表的字段（编辑器补全） |
@@ -280,6 +310,7 @@ Casbin 策略在内存里，靠两条路径维护：
 | GET | `/change-tickets/mine`、`/change-tickets?status=` | 已登录 / DBA | 我的工单 / 全部工单 |
 | GET | `/change-tickets/:id` | 申请人或 DBA | 工单详情（其他人 404） |
 | POST | `/change-tickets/:id/approve`、`/reject`、`/cancel` | 见路由权限 | 审批通过并执行 / 驳回 / 撤销 |
+| POST | `/change-tickets/:id/promote` | 申请人或 DBA | 流转到同实例组的另一个环境，生成待审批新单 |
 | POST | `/change-tickets/:id/execute` | DBA / 超管 | 首跑或失败后继续执行 |
 | POST | `/change-tickets/:id/rollback` | DBA / 超管 | 整单逆序回滚（不走审批，仅一次） |
 | POST | `/change-tickets/:id/items/:seq/recover` | DBA / 超管 | 把停在「执行中」的语句放回待执行 |

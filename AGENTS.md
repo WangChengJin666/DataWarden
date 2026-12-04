@@ -57,6 +57,8 @@ internal/
   db/                     # pgxpool + migrations/*.sql（编号递增，只增不改）
   model/                  # 领域模型；Role.IsPrivileged() 是角色判定唯一入口
   store/                  # 元数据库读写：user / datasource / grant / grant_request / change_ticket
+  store/env_store.go      # 数据源环境标签；内置「未分类」不可删改
+  store/ds_group_store.go # 实例组；组内数据源类型必须一致（CheckGroupType）
   auth/                   # JWT 签发
   authz/                  # Casbin 封装、内置策略、授权 scope 解析
   adapter/                # 业务库连接层：mysql / postgres / mongo / probe，不含权限判定
@@ -67,11 +69,14 @@ internal/
   redisq/                 # Redis 查询与 SCAN 安全护栏
   audit/                  # 审计落库
   httpapi/                # Gin handler + middleware + router，每类 handler 配同名 _test.go
+  httpapi/env_handler.go  # 环境管理接口（仅 DBA）
+  httpapi/ds_group_handler.go # 实例组接口（仅 DBA）
+  httpapi/promote.go      # 跨环境工单流转（复用 createTicket）
   testutil/
 web/src/
   api/client.ts           # axios 实例、token 存取、全部接口封装
   pages/                  # Login / Query / Apply / Changes(我的工单) / ChangesNew / ChangeReview /
-                          # Review / Datasource / Grants / Groups / Users
+                          # Review / Datasource / Env / DSGroup / Grants / Groups / Users
   pages/changes/          # 工单页的共用件：useTickets.ts（列表+操作+弹窗状态）、
                           # ActionModals.tsx（详情/审批/回滚/无需回滚弹窗）、SubmitTab.tsx、shared.tsx
   AppLayout.tsx           # 侧边栏，菜单按角色渲染（一级分类 + 二级页面）
@@ -85,7 +90,7 @@ docs/superpowers/         # plans / specs，内部设计资料
 |---|---|---|
 | 日常查询 | 数据查询 / 申请授权（仅开发者） | `/query`、`/apply` |
 | 数据变更 | 工单审批（仅 DBA，置顶）/ 提交工单 / 我的工单 | `/changes/review`、`/changes/new`、`/changes/mine` |
-| 安全管控（仅 DBA） | 授权审批 / 授权管理 / 数据源管理 | `/review`、`/grants`、`/datasources` |
+| 安全管控（仅 DBA） | 授权审批 / 授权管理 / 数据源管理 / 环境管理 / 实例组管理 | `/review`、`/grants`、`/datasources`、`/envs`、`/ds-groups` |
 | 系统管理（分组对所有角色可见，组内按角色过滤） | 访问令牌 / 用户管理 / 组管理 / 消息通知 / 审计日志 | `/tokens`、`/users`、`/groups`、`/settings/notify`、`/audit-logs` |
 
 - `AppLayout.tsx` 的 `groupOfPath` 决定「进入某页面时自动展开哪个一级分类」，加页面必须补一条。
@@ -145,6 +150,21 @@ docs/superpowers/         # plans / specs，内部设计资料
   逐表 `ListTableSchema`（`listGrantedSchema`），不把无权表名读进进程；一张都没授到才 403。
   前端调用它时带 `skipAuthRedirect: true`（见 `client.ts` 的模块声明），
   否则拦截器照样清会话。**别再把这里的 403 当成身份问题处理。**
+- **跨环境流转的前提是「实例组 + 同类型」**：判定只看 `datasource.group_id` 相等
+  且 `type` 相同，**不用环境名、库名或任何名称推断**。一个环境里有两个同名库是常态，
+  按名字配对会把 A 团队的测试单流转到 B 团队的生产库。组内类型一致性在
+  `store.CheckGroupType`（写数据源时）与 `promoteTicket`（流转时）各判一次：
+  前者是约束，后者是「这一条流转实际要做的事」，不依赖别处的不变量。
+- **流转记录的唯一约束是防重复流转的唯一事实**：`change_ticket_promotion.source_ticket_id`
+  UNIQUE。不要在 handler 里用「先查再插」代替它——两个人同时点（或双击）时，
+  两次都会查到「没流转过」。冲突翻译成 409，不暴露唯一约束名。
+  建单**之后**才写记录：反过来会在中途失败时留下一张永远无法重建的挡板，
+  把原单永久锁死。极端情况下回 **201** + `promotion_recorded:false`，前端用
+  warning 弹窗（不是 success）——当成功报的话人会再点一次，那就是第二张生产单。
+- **`GET /datasource-envs` / `GET /ds-groups` 只对 DBA 开放**（环境清单能推断出
+  有几套生产集群），而前端拦截器对 403 一律 `clearSession()`。工单列表页要给
+  环境标签配色，所以 `listDatasourceEnvs()` 带 `skipAuthRedirect: true`，且
+  **只在 DBA 身份下发请求**：否则开发者打开「我的工单」会因为一个配色请求被踢下线。
 - **数据源密码以明文存 `datasource` 表**，没有应用层加密（`DATAWARDEN_MASTER_KEY` 已废弃）。
   平台元数据库权限与备份加密必须按此约束设计。
 - **查询鉴权粒度是「数据源 + 库」**：Casbin object 形如 `ds:<id>:<库>:*`，对该库有 read 权限即可查库下所有表。
