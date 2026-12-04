@@ -361,9 +361,12 @@ export default function DatasourcePage() {
       // 用 types.includes 而不是「组里第一个类型」：组里若已是脏数据
       // （历史遗留多类型），只要目标类型不在其中就拦——那是必然失败的流转。
       const chosenGroup = groups.find((g) => g.id === values.group_id)
-      if (chosenGroup && chosenGroup.types.length > 0 && !chosenGroup.types.includes(values.type)) {
+      // types 兜空数组：后端固定返回 [] 而不是 null，但这一步抛错会被下面的
+      // catch 当作「提交失败」吞成一条无意义的 toast，用户只会看到按钮没反应。
+      const chosenTypes = chosenGroup?.types ?? []
+      if (chosenGroup && chosenTypes.length > 0 && !chosenTypes.includes(values.type)) {
         message.error(
-          `实例组「${chosenGroup.name}」里已经是 ${chosenGroup.types.join('/')}，不能再放 ${values.type} 的数据源。请换一个组，或先解除那个数据源的归属。`,
+          `实例组「${chosenGroup.name}」里已经是 ${chosenTypes.join('/')}，不能再放 ${values.type} 的数据源。请换一个组，或先解除那个数据源的归属。`,
         )
         return
       }

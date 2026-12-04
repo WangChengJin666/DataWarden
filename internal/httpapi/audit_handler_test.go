@@ -342,3 +342,60 @@ func (p *pagedAuditStore) DatasourceNames(_ context.Context) (map[int64]string, 
 	return nil, nil
 }
 
+// auditObjectFor 的对象推导：环境 / 实例组只在「不针对某个数据源」时才接管。
+//
+// 这条守的是一个真实的回归：datasource.create / update 的明细里本来就带
+// env_id / group_id（「这条数据源被设成了哪个环境/组」），若环境分支不看
+// datasourceID，`datasource.update` 的 object 会被改写成 `datasource_env:3`——
+// 审计页按数据源查历史静默少一条，按环境查又多出一条「设置环境」。
+// 这种错误没有登录会报错，只能靠用例挡住。
+func TestAuditObjectFor(t *testing.T) {
+	cases := []struct {
+		name       string
+		datasource int64
+		detail     map[string]any
+		wantObject string
+		wantType   string
+		wantID     int64
+	}{
+		{
+			name:       "datasource update keeps the datasource object",
+			datasource: 5,
+			detail:     map[string]any{"env_id": int64(3), "group_id": int64(7)},
+			wantObject: "datasource:5", wantType: "datasource", wantID: 5,
+		},
+		{
+			name:       "env action owns the object",
+			datasource: 0,
+			detail:     map[string]any{"env_id": int64(3)},
+			wantObject: "datasource_env:3", wantType: "datasource_env", wantID: 3,
+		},
+		{
+			name:       "group action owns the object",
+			datasource: 0,
+			detail:     map[string]any{"group_id": int64(7)},
+			wantObject: "ds_group:7", wantType: "ds_group", wantID: 7,
+		},
+		{
+			name:       "ticket beats datasource on the object type",
+			datasource: 5,
+			detail:     map[string]any{"ticket_id": int64(42)},
+			wantObject: "datasource:5", wantType: "ticket", wantID: 42,
+		},
+		{
+			name:       "nothing to identify",
+			datasource: 0,
+			detail:     nil,
+			wantObject: "system", wantType: "system", wantID: 0,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			object, typ, id := auditObjectFor(c.datasource, c.detail)
+			if object != c.wantObject || typ != c.wantType || id != c.wantID {
+				t.Errorf("auditObjectFor = (%q, %q, %d), want (%q, %q, %d)",
+					object, typ, id, c.wantObject, c.wantType, c.wantID)
+			}
+		})
+	}
+}

@@ -367,7 +367,14 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
   // 但每次渲染都重置会让下拉自己弹回去。
   const openId = promoteTarget?.id
   useEffect(() => {
-    if (!openId || !promoteTarget) return
+    if (!openId || !promoteTarget) {
+      // 关闭时清空已选目标与库名。不清的话「打开 A → 改库名 → 关掉 → 再打开 A」
+      // 会保留上次输入：openId 没变，上面的初始化不会跑，
+      // 而用户以为看到的是原单的库名——点下去就改了目标库。
+      setTargetDS(undefined)
+      setDatabase('')
+      return
+    }
     setTargetDS(undefined)
     setDatabase(promoteTarget.database)
     setLoadingSources(true)
@@ -438,6 +445,19 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
             当前：{srcDS?.env_name || '—'} · {promoteTarget.datasource_name} /{' '}
             <Text code>{promoteTarget.database}</Text>
           </Text>
+          {!loadingSources && !srcDS ? (
+            // 源数据源读不到（被删掉，或当前账号对它的授权已收回——
+            // listMyDatasources 只返回有授权的数据源）。不单独说明的话，
+            // 用户会看到「同实例组里没有可选的数据源」而去改实例组配置，
+            // 而真正的原因是权限/数据源本身没了。
+            <Alert
+              type="warning"
+              showIcon
+              style={{ margin: '12px 0' }}
+              message="看不到原单的数据源，无法选择同组的目标环境。"
+              description="它可能已被删除，或者你对它的授权已被收回。请刷新重试；仍不行请联系 DBA。"
+            />
+          ) : null}
           {!loadingSources && srcDS && !srcDS.group_id ? (
             <Alert
               type="warning"

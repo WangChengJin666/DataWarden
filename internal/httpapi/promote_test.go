@@ -118,6 +118,125 @@ func TestPromote_HappyPath(t *testing.T) {
 	}
 }
 
+// partial_failed 一律不许流转：它的定义是「至少一条生效、且有语句未成功」，
+// 而流转会把**全部**子单语句照搬到目标环境——包括在源环境已经失败的那一条，
+// 甚至包括结果未定（exec_unknown）的那条。审批人拿到的新单看不出哪条失败过。
+//
+// 这条用例守的是 promote.go 里那个 `src.Status != model.TicketExecuted` 判断：
+// 早先它同时放行了 partial_failed（「把成功的那部分带过去」），是错的。
+func TestPromote_RejectsPartialFailed(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seed(f, t, "UPDATE users SET name = 'x' WHERE id = 1", "UPDATE users SET age = 1 WHERE id = 2")
+
+	// 直接改替身：一条成功、一条失败 → 父单派生为 partial_failed。
+	// 不走 HTTP 是因为 stub 恒成功，构造不出「部分失败」。
+	f.tickets.mu.Lock()
+	f.tickets.items[id].Items[0].Status = model.TicketExecuted
+	f.tickets.items[id].Items[1].Status = model.TicketFailed
+	f.tickets.items[id].Status = model.TicketPartialFailed
+	f.tickets.mu.Unlock()
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3}`)
+	if code != 409 {
+		t.Fatalf("code = %d body = %v, want 409", code, body)
+	}
+	if msg, _ := body["error"].(string); !strings.Contains(msg, "未成功") {
+		t.Errorf("error = %q, want it to explain that some statements did not succeed", msg)
+	}
+	// 拒绝就不能留下任何东西：没有新单、没有流转记录
+	f.tickets.mu.Lock()
+	promotedTo := f.tickets.items[id].PromotedToTicketID
+	_, hasRecord := f.tickets.promotions[id]
+	f.tickets.mu.Unlock()
+	if promotedTo != nil {
+		t.Errorf("source marked as promoted to %v, want nil", *promotedTo)
+	}
+	if hasRecord {
+		t.Error("promotion record must not exist when the source ticket is rejected")
+	}
+}
+
+// 说明恰好写满上限时也要能流转：promoteDescription 会给来源行预留长度，
+// 否则「平台自己生成了一条超过自己上限的说明」。
+//
+// 网页建单入口按 maxDescriptionRunes 校验，createTicket 内部不校验，
+// 所以这里用 seedDirect 直接造一条满长度的单子，绕开入口校验——
+// 复现的正是「历史数据/别的入口留下的长说明」。
+func TestPromote_LongDescriptionStaysWithinLimit(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+
+	long := strings.Repeat("改", maxDescriptionRunes)
+	id := seedDirect(t, f.tickets, 1, [2]string{"UPDATE users SET name = 'x' WHERE id = 1", "UPDATE users SET name = 'y' WHERE id = 1"})
+	f.tickets.mu.Lock()
+	f.tickets.items[id].Description = long
+	f.tickets.items[id].Status = model.TicketExecuted
+	for i := range f.tickets.items[id].Items {
+		f.tickets.items[id].Items[i].Status = model.TicketExecuted
+	}
+	f.tickets.mu.Unlock()
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+	if code != 201 {
+		t.Fatalf("promote: code = %d body = %v", code, body)
+	}
+	newID := int64(body["id"].(float64))
+	nt, err := f.tickets.Get(context.Background(), newID)
+	if err != nil {
+		t.Fatalf("get new ticket: %v", err)
+	}
+	if n := len([]rune(nt.Description)); n > maxDescriptionRunes {
+		t.Fatalf("new description is %d runes, exceeds limit %d", n, maxDescriptionRunes)
+	}
+	// 来源行必须还在：截断只该吃掉原说明的尾巴
+	if !strings.Contains(nt.Description, "#"+itoaInt64(id)) {
+		t.Errorf("description must still carry the source line: %q", nt.Description)
+	}
+}
+
+// 并发流转：另一路已经写进了流转记录。
+//
+// 本次建出来的那张单必须被撤销并按 409 返回——「409 + 留一张没人知道的生产待审批单」
+// 比两者都糟：操作人以为什么都没发生，列表里却躺着两张来源相同的单。
+func TestPromote_ConcurrentConflictCancelsDuplicate(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seedExecuted(t, f, token)
+
+	// 模拟另一处已经成功流转：记录先占位（UNIQUE 从此拒第二路），
+	// 但原单的 promoted_to 反查保持空——这正是并发窗口里真实存在的形态，
+	// 也正好绕过 promoteTicket 前面那两个「查得到记录就拒」的便宜判断。
+	f.tickets.mu.Lock()
+	f.tickets.promotions[id] = &model.ChangeTicketPromotion{SourceTicketID: id, TargetTicketID: 999}
+	f.tickets.mu.Unlock()
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3}`)
+	if code != 409 {
+		t.Fatalf("code = %d body = %v, want 409", code, body)
+	}
+	msg, _ := body["error"].(string)
+	if !strings.Contains(msg, "流转") {
+		t.Errorf("error = %q, want it to describe the conflict", msg)
+	}
+
+	// 本次误建的工单必须已经撤销：错误文案里那句「已自动撤销」不能是空话
+	f.tickets.mu.Lock()
+	defer f.tickets.mu.Unlock()
+	var leftovers []*model.ChangeTicket
+	for _, tk := range f.tickets.items {
+		if tk.Status == model.TicketPending && tk.PromotedFromTicketID != nil {
+			leftovers = append(leftovers, tk)
+		}
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("duplicate ticket left pending: %d (%+v)", len(leftovers), leftovers[0].ID)
+	}
+}
+
 // 六条拒绝路径。全部必须是 409（业务拒绝），只有「不存在」是 404。
 func TestPromote_Rejects(t *testing.T) {
 	cases := []struct {

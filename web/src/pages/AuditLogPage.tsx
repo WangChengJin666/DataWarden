@@ -334,6 +334,13 @@ function kindLabel(kind: string): string {
       return '用户组'
     case 'notify':
       return '通知配置'
+    // 环境与实例组是配置类对象（审计里独立成 datasource_env / ds_group 两种，
+    // 不与 datasource 混用，见后端 auditObjectFor）。不映射会直接显示英文
+    // 「datasource_env #3」，与这一列其他中文标签并排看着像没做完。
+    case 'datasource_env':
+      return '环境'
+    case 'ds_group':
+      return '实例组'
     default:
       return kind
   }

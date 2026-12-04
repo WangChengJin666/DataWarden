@@ -47,6 +47,9 @@ type PromoteResult struct {
 	// Recorded 为 false 表示新单建成了，但流转记录没写进去。
 	// 这是有意接受的残留：见 promoteTicket 末尾的说明。
 	Recorded bool
+	// Warning 非空时要随 201 一起下发给前端（前端用 warning 弹窗，
+	// 不是 success —— 当成功报的话人会再点一次，那就是第二张生产单）。
+	Warning string
 }
 
 // ticketResult 把流转结果转成通知 / 审计共用的 BuildTicketResult。
@@ -114,10 +117,16 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 		"promotion_recorded": res.Recorded,
 	})
 
+	// 通知明细走 changeTicketSubmitDetail（与网页建单同一份：ticket_id + datasource_id）。
+	// datasource_id 是 notify.send 审计的 object 依据（datasourceIDOf），
+	// 缺了它这条通知审计会落到 system 上，事后按数据源查不到这次流转。
+	// 原单号单独补进去，让审计里「通知」与「流转」两条能互相串起来。
+	notifyDetail := changeTicketSubmitDetail(res.ticketResult())
+	notifyDetail["source_ticket_id"] = id
 	notifyEvent(c, "change", "change.submit",
 		changeTicketSubmitLines(res.ticketResult()),
 		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
-		changeTicketSubmitDetail(res.ticketResult()))
+		notifyDetail)
 
 	out := gin.H{
 		"id":            res.TicketID,
@@ -128,9 +137,13 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 	if !res.Recorded {
 		// 仍然回 201：新单**已经建成**，回 500 会让人以为没成功再点一次，
 		// 那才是真正的危害（第二张生产单）。用 warning 说清残留。
+		warning := res.Warning
+		if warning == "" {
+			warning = "新工单已创建，但流转记录没有写入。请到「我的工单」确认；" +
+				"若原工单仍显示可流转，请勿重复操作并联系管理员。"
+		}
 		out["promotion_recorded"] = false
-		out["warning"] = "新工单已创建，但流转记录没有写入。请到「我的工单」确认；" +
-			"若原工单仍显示可流转，请勿重复操作并联系管理员。"
+		out["warning"] = warning
 	}
 	c.JSON(http.StatusCreated, out)
 }
@@ -170,8 +183,17 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 			return nil, &inputError{"这张工单已经回滚过，不能流转（请重新提交）"}
 		}
 	}
-	if src.Status != model.TicketExecuted && src.Status != model.TicketPartialFailed {
-		return nil, &inputError{"只有执行成功的工单才能流转到其他环境"}
+	// 只放行「全部语句都执行成功」的单子。
+	//
+	// partial_failed 必须拒：它的定义是「至少一条语句生效、且有语句未成功」
+	// （model.go 的 ChangeTicketStatus 注释）。若照流转，statementsOf 会把
+	// **全部**子单语句搬到生产——包括在测试环境已经失败的那一条，
+	// 而新单是按「一整张待审批单」进入审批的，审批人从说明里看不出哪条失败过。
+	// 更糟的是 partial_failed 里还可能有 exec_unknown（结果未定）的子单：
+	// 它在测试环境到底做了什么没人知道，把它再往生产发一遍是纯赌博。
+	if src.Status != model.TicketExecuted {
+		return nil, &inputError{"只有全部语句执行成功的工单才能流转到其他环境；" +
+			"这张工单有未成功的语句，请先处理（继续执行或回滚）后再流转"}
 	}
 	if src.PromotedToTicketID != nil {
 		return nil, &inputError{fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", *src.PromotedToTicketID)}
@@ -269,18 +291,37 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 		PromotedBy: actor.UserID,
 	}
 	if perr := h.Tickets.CreatePromotion(pctx, p); perr != nil {
-		// 写失败不能把「建单成功」变成失败：新单已经在目标库采过快照、落了库，
+		// 并发：另一路已经流转过同一张原单（UNIQUE 拒了本次记录）。
+		//
+		// 此时本次刚建的那张单必须撤掉再报 409 ——「409 + 留一张没人知道的
+		// 生产待审批单」比两种错误都糟：操作人看到「不能重复流转」以为什么都没发生，
+		// 而列表里实际躺着两张来源相同的单，DBA 分不清该批哪张。
+		// 撤单要连记录一起回滚式处理：Cancel 只改状态，记录本来也没写进去。
+		if errors.Is(perr, store.ErrTicketPromoted) {
+			log.Printf("change ticket %d promote: concurrent promotion, canceling duplicate ticket %d",
+				src.ID, res.TicketID)
+			cctx, ccancel := context.WithTimeout(context.Background(), changePersistTimeout)
+			defer ccancel()
+			if cerr := h.Tickets.Cancel(cctx, res.TicketID, actor.UserID); cerr != nil {
+				// 撤不掉就只能如实返回 201：那张单确实存在，不能说「没成功」，
+				// 否则操作人会以为可以再点一次。
+				log.Printf("change ticket %d promote: cancel duplicate ticket %d failed: %v",
+					res.TicketID, res.TicketID, cerr)
+				out.Recorded = false
+				out.Warning = fmt.Sprintf("这张工单刚刚已被其他人流转过；本次误建的工单 #%d 未能自动撤销，请到工单列表手动取消。",
+					res.TicketID)
+				return out, nil
+			}
+			return nil, &inputError{fmt.Sprintf(
+				"这张工单刚刚已被（另一处操作）流转过，本次未重复流转；误建的工单 #%d 已自动撤销",
+				res.TicketID)}
+		}
+		// 其它写失败不能把「建单成功」变成失败：新单已经在目标库采过快照、落了库，
 		// 回 500 会让人再点一次 → 第二张生产单。降级成 warning 返回。
 		//
 		// 代价是：原单看起来仍可流转（反查不到记录），残留是一张「没有记录的
 		// 待审批单」——它无害，最坏是被 DBA 拒掉，不会造成重复执行。
-		if errors.Is(perr, store.ErrTicketPromoted) {
-			// 并发：另一路已经流转成功（那张单也建好了）。明说，避免他以为
-			// 这两张单都是自己的。
-			log.Printf("change ticket %d promote: concurrent promotion detected", src.ID)
-		} else {
-			log.Printf("change ticket %d promote record: %v", res.TicketID, perr)
-		}
+		log.Printf("change ticket %d promote record: %v", res.TicketID, perr)
 		out.Recorded = false
 	}
 	return out, nil
@@ -288,7 +329,8 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 
 // statementsOf 取原单的全部语句（按子单顺序）。
 //
-// 已回滚的单子在 promoteTicket 里就拒掉了，所以这里不必再筛。
+// 已回滚的单子、以及「有语句未成功」的单子在 promoteTicket 里就拒掉了，
+// 所以到这里 Items 必定全部是 executed，不必再筛。
 func statementsOf(t *model.ChangeTicket) []string {
 	out := make([]string, 0, len(t.Items))
 	for _, it := range t.Items {
@@ -302,22 +344,40 @@ func statementsOf(t *model.ChangeTicket) []string {
 // 追加而不是替换：审批人在生产单上看到的说明必须包含申请人原来写的「为什么改」。
 // 来源行是**平台生成**的，不接受前端传入——否则人可以在流转时把说明改成别的，
 // 而原单上那段审批过的描述与生产单上的对不上，审批记录也就失去意义了。
+//
+// 长度必须收敛在 maxDescriptionRunes 以内：网页建单入口按这个上限校验，
+// 但 createTicket 内部不校验，而这里会给原说明再追加一段来源行。
+// 不截断的话，一张说明恰好写满 2000 字的原单流转出来的新单会静默超限——
+// 「平台自己生成了一条违反自己规则的说明」。
 func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor Actor) string {
-	var b strings.Builder
-	b.WriteString(strings.TrimSpace(src.Description))
-	b.WriteString("\n\n—— 由工单 #")
-	b.WriteString(itoaInt64(src.ID))
-	b.WriteString(" 从「")
-	b.WriteString(srcDS.EnvName)
-	b.WriteString("」流转而来（原目标：")
-	b.WriteString(srcDS.Name)
-	b.WriteString(" / ")
-	b.WriteString(src.Database)
-	b.WriteString("），")
-	b.WriteString(time.Now().Format("2006-01-02 15:04"))
-	b.WriteString(" by ")
-	b.WriteString(actor.Username)
-	return b.String()
+	var tail strings.Builder
+	tail.WriteString("\n\n—— 由工单 #")
+	tail.WriteString(itoaInt64(src.ID))
+	tail.WriteString(" 从「")
+	tail.WriteString(srcDS.EnvName)
+	tail.WriteString("」流转而来（原目标：")
+	tail.WriteString(srcDS.Name)
+	tail.WriteString(" / ")
+	tail.WriteString(src.Database)
+	tail.WriteString("），")
+	tail.WriteString(time.Now().Format("2006-01-02 15:04"))
+	tail.WriteString(" by ")
+	tail.WriteString(actor.Username)
+
+	head := strings.TrimSpace(src.Description)
+	// 预算 = 上限 - 来源行。来源行长度基本恒定（约 60 字符），
+	// 但这里按实际值算，改名/换用户名都不影响。
+	if budget := maxDescriptionRunes - tail.Len(); budget < 0 {
+		// 理论上到不了（来源行最长也就几十字符）；真到了就只留来源行，
+		// 说明被截空也强过整条请求被下游拒掉或落一个超长值。
+		return strings.TrimPrefix(tail.String(), "\n\n")
+	} else if r := []rune(head); len(r) > budget {
+		head = string(r[:budget])
+	}
+	if head == "" {
+		return strings.TrimPrefix(tail.String(), "\n\n")
+	}
+	return head + tail.String()
 }
 
 // writePromoteError 把流转编排的错误映射成状态码。
