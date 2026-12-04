@@ -1425,3 +1425,108 @@ func TestListByUser_CarriesDatasourceType(t *testing.T) {
 		}
 	}
 }
+
+// ---------- 跨环境流转 ----------
+
+// 流转记录：一张单只能流转一次。靠 source_ticket_id 上的 UNIQUE 保证——
+// 先查再插有竞态窗口，两个人同时点会建出两张相同的生产单。
+func TestCreatePromotion_UniqueSource(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewChangeTicketStore(pool)
+
+	src := seedTicket(t, pool, s, 21, "UPDATE t SET a = 1 WHERE id = 1")
+	dst1 := seedTicket(t, pool, s, 22, "UPDATE t SET a = 2 WHERE id = 2")
+	dst2 := seedTicket(t, pool, s, 23, "UPDATE t SET a = 3 WHERE id = 3")
+
+	// promoted_by 有外键指向 app_user，用原单的申请人即可。
+	srcTicket := mustGet(t, s, src)
+	by := srcTicket.UserID
+
+	p := &model.ChangeTicketPromotion{
+		SourceTicketID: src, TargetTicketID: dst1,
+		FromEnvName: "测试", ToEnvName: "生产", PromotedBy: by,
+	}
+	if err := s.CreatePromotion(ctx, p); err != nil {
+		t.Fatalf("first create promotion: %v", err)
+	}
+	if p.ID == 0 {
+		t.Fatal("promotion id not back-filled")
+	}
+
+	// 第二次：同一原单再流转 → 被唯一约束拒
+	again := &model.ChangeTicketPromotion{SourceTicketID: src, TargetTicketID: dst2, PromotedBy: by}
+	if err := s.CreatePromotion(ctx, again); !errors.Is(err, ErrTicketPromoted) {
+		t.Fatalf("second promotion: err = %v, want ErrTicketPromoted", err)
+	}
+}
+
+// promoted_to_ticket_id 必须在 List 与 Get 两处都填上：
+// 只填 List 的话，详情弹窗里已流转的工单还显示「流转」按钮，点下去才吃 409。
+func TestPromotedTo_FilledInListAndGet(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewChangeTicketStore(pool)
+
+	src := seedTicket(t, pool, s, 31, "UPDATE t SET a = 1 WHERE id = 1")
+	dst := seedTicket(t, pool, s, 32, "UPDATE t SET a = 2 WHERE id = 2")
+
+	by := mustGet(t, s, src).UserID
+	if err := s.CreatePromotion(ctx, &model.ChangeTicketPromotion{
+		SourceTicketID: src, TargetTicketID: dst, PromotedBy: by,
+	}); err != nil {
+		t.Fatalf("create promotion: %v", err)
+	}
+
+	// 用 ListByStatus 拿全量列表（status 传空），不依赖某个人名下的工单集合：
+	// seedTicket 每次建独立用户，原单与新单的申请人不是同一个。
+	list, err := s.ListByStatus(ctx, "")
+	if err != nil {
+		t.Fatalf("ListByStatus: %v", err)
+	}
+	var srcRow, dstRow *model.ChangeTicket
+	for i := range list {
+		switch list[i].ID {
+		case src:
+			srcRow = &list[i]
+		case dst:
+			dstRow = &list[i]
+		}
+	}
+	if srcRow == nil || dstRow == nil {
+		t.Fatalf("both tickets should be listed (src=%d dst=%d)", src, dst)
+	}
+	if srcRow.PromotedToTicketID == nil || *srcRow.PromotedToTicketID != dst {
+		t.Errorf("list: source promoted_to = %v, want %d", srcRow.PromotedToTicketID, dst)
+	}
+	// 这里**不**断言 target 的 promoted_from：它是 createTicket 写入的表字段
+	// （见「createTicket 支持来自哪张单」那一环），本测试直接调 CreatePromotion，
+	// 没有走建单路径，所以它必然是 nil。真正保证「流转来的单能显示来源」的
+	// 是那一环的用例，断言写在这里只会得到一个与实现无关的假失败。
+
+	got := mustGet(t, s, src)
+	if got.PromotedToTicketID == nil || *got.PromotedToTicketID != dst {
+		t.Errorf("get: promoted_to = %v, want %d", got.PromotedToTicketID, dst)
+	}
+	// Get 走的是另一个入口（scan + fillPromotedTo 各一份），必须单独验证，
+	// 否则「列表对了、详情没填」这种典型漏改会漏过去。
+	if gotRow := mustGet(t, s, src); gotRow.PromotedToTicketID == nil {
+		t.Error("get: source promoted_to should be filled")
+	}
+}
+
+// GetPromotionBySource：没有记录时返回 (nil, nil)，不是哨兵错误。
+func TestGetPromotionBySource_NotFoundReturnsNil(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewChangeTicketStore(pool)
+
+	id := seedTicket(t, pool, s, 41, "UPDATE t SET a = 1 WHERE id = 1")
+	p, err := s.GetPromotionBySource(ctx, id)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if p != nil {
+		t.Fatalf("want nil promotion, got %+v", p)
+	}
+}

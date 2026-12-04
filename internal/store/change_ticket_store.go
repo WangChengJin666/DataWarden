@@ -19,6 +19,8 @@ var (
 	ErrTicketNotFound = errors.New("change ticket not found")
 	// ErrTicketState 表示工单当前状态不允许该操作（含并发下被别人抢先）。
 	ErrTicketState = errors.New("change ticket is not in a state that allows this operation")
+	// ErrTicketPromoted 表示这张工单已经流转出去过了（或被别的请求抢先）。
+	ErrTicketPromoted = errors.New("change ticket already promoted")
 )
 
 // ChangeTicketStore 读写工单父单（change_ticket）与子单（change_ticket_item）。
@@ -61,10 +63,11 @@ const changeTicketSelect = `
 	       t.description, t.sql_text, t.status,
 	       t.reviewer_id, t.review_comment, t.reviewed_at,
 	       t.rollback_at, t.rollback_by, COALESCE(t.rollback_affected_rows, 0), t.rollback_error,
-	       t.created_at
+	       t.created_at, t.promoted_from_ticket_id, COALESCE(e.name, '')
 	FROM change_ticket t
 	JOIN app_user u ON u.id = t.user_id
-	JOIN datasource d ON d.id = t.datasource_id`
+	JOIN datasource d ON d.id = t.datasource_id
+	LEFT JOIN datasource_env e ON e.id = d.env_id`
 
 // 数值列用 COALESCE 兜成 0：执行 / 回滚之前它们是 NULL，而模型里是 int64，
 // 扫描 NULL 会直接报错。snapshot 同理转成空串。
@@ -82,7 +85,7 @@ func scanChangeTicket(row interface{ Scan(dest ...any) error }) (*model.ChangeTi
 		&t.Description, &t.SQLText, &t.Status,
 		&t.ReviewerID, &t.ReviewComment, &t.ReviewedAt,
 		&t.RollbackAt, &t.RollbackBy, &t.RollbackAffectedRows, &t.RollbackError,
-		&t.CreatedAt,
+		&t.CreatedAt, &t.PromotedFromTicketID, &t.EnvName,
 	)
 	if err != nil {
 		return nil, err
@@ -176,6 +179,13 @@ func (s *ChangeTicketStore) Get(ctx context.Context, id int64) (*model.ChangeTic
 		return nil, err
 	}
 	t.Items = items
+	// 详情也要填 promoted_to：只填 List 的话，详情弹窗里已流转的工单
+	// 还显示「流转」按钮，点下去才吃 409——而那时人已经在弹窗里填完表单了。
+	one := []model.ChangeTicket{*t}
+	if err := s.fillPromotedTo(ctx, one); err != nil {
+		return nil, err
+	}
+	t.PromotedToTicketID = one[0].PromotedToTicketID
 	return t, nil
 }
 
@@ -241,6 +251,11 @@ func (s *ChangeTicketStore) list(ctx context.Context, where string, args ...any)
 		if out[i].Items == nil {
 			out[i].Items = []model.ChangeTicketItem{}
 		}
+	}
+	// 流转反查放在子单归位之后：两者互不依赖，但都在返回前必须完成，
+	// 顺序上贴近「最后补齐所有派生字段」的习惯，加新字段时不容易漏。
+	if err := s.fillPromotedTo(ctx, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -1109,4 +1124,91 @@ func (s *ChangeTicketStore) stateErrItem(ctx context.Context, id int64) error {
 		return fmt.Errorf("query change ticket item: %w", err)
 	}
 	return ErrTicketState
+}
+
+// CreatePromotion 写入一条跨环境流转记录，并回填 p.ID。
+//
+// source_ticket_id / target_ticket_id 上各有 UNIQUE：前者是「一张单只能流转一次」
+// 的最终防线（先查再插有竞态窗口），后者防止同一张新单被两条记录指向。
+// 冲突统一翻译成 ErrTicketPromoted，**不把数据库原文透出去**——
+// 那是唯一约束的名字，用户在界面上看不懂。
+func (s *ChangeTicketStore) CreatePromotion(ctx context.Context, p *model.ChangeTicketPromotion) error {
+	err := s.pool.QueryRow(ctx,
+		`INSERT INTO change_ticket_promotion
+			(source_ticket_id, target_ticket_id, from_env_id, to_env_id,
+			 from_env_name, to_env_name, promoted_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		p.SourceTicketID, p.TargetTicketID, p.FromEnvID, p.ToEnvID,
+		p.FromEnvName, p.ToEnvName, p.PromotedBy,
+	).Scan(&p.ID)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrTicketPromoted
+		}
+		return fmt.Errorf("insert change ticket promotion: %w", err)
+	}
+	return nil
+}
+
+// GetPromotionBySource 查一张工单的流转记录。没有记录时返回 (nil, nil)。
+//
+// 用「nil, nil 表示不存在」而不是一个 ErrNotFound 哨兵：调用方只有一处
+// （promoteTicket 的前置检查），它要把「没有记录」当正常分支处理。
+// 若返回哨兵，每个调用点都得写一次 errors.Is，反而容易漏。
+func (s *ChangeTicketStore) GetPromotionBySource(ctx context.Context, sourceTicketID int64) (*model.ChangeTicketPromotion, error) {
+	var p model.ChangeTicketPromotion
+	err := s.pool.QueryRow(ctx,
+		`SELECT p.id, p.source_ticket_id, p.target_ticket_id, p.from_env_id, p.to_env_id,
+		        p.from_env_name, p.to_env_name, p.promoted_by, COALESCE(u.username, ''), p.created_at
+		   FROM change_ticket_promotion p
+		   LEFT JOIN app_user u ON u.id = p.promoted_by
+		  WHERE p.source_ticket_id = $1`, sourceTicketID,
+	).Scan(&p.ID, &p.SourceTicketID, &p.TargetTicketID, &p.FromEnvID, &p.ToEnvID,
+		&p.FromEnvName, &p.ToEnvName, &p.PromotedBy, &p.PromotedByName, &p.CreatedAt)
+	if err != nil {
+		if isNoRows(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("query change ticket promotion: %w", err)
+	}
+	return &p, nil
+}
+
+// fillPromotedTo 给一批工单填上 promoted_to_ticket_id（一次查询，不做 N+1）。
+//
+// List 与 Get 都要调它：只填 List 的话，详情弹窗里已流转的工单还显示
+// 「流转」按钮，点下去才吃 409——而那时人已经在弹窗里填完表单了。
+func (s *ChangeTicketStore) fillPromotedTo(ctx context.Context, tickets []model.ChangeTicket) error {
+	if len(tickets) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(tickets))
+	for _, t := range tickets {
+		ids = append(ids, t.ID)
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT source_ticket_id, target_ticket_id
+		   FROM change_ticket_promotion WHERE source_ticket_id = ANY($1)`, ids)
+	if err != nil {
+		return fmt.Errorf("query promotions: %w", err)
+	}
+	defer rows.Close()
+	m := map[int64]int64{}
+	for rows.Next() {
+		var src, dst int64
+		if err := rows.Scan(&src, &dst); err != nil {
+			return fmt.Errorf("scan promotion: %w", err)
+		}
+		m[src] = dst
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range tickets {
+		if dst, ok := m[tickets[i].ID]; ok {
+			d := dst
+			tickets[i].PromotedToTicketID = &d
+		}
+	}
+	return nil
 }
