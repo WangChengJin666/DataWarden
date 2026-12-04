@@ -119,6 +119,47 @@ export function statusTag(status: ChangeTicketStatus, unknown?: boolean) {
   return <Tag color={meta.color}>{meta.label}</Tag>
 }
 
+/**
+ * 环境标签：按该环境在排序里的**位置占比**取色，不硬编码「生产=红」。
+ *
+ * 为什么不按名字判断：环境值是 DBA 自定义的，`if (name === '生产')` 在有人
+ * 把它叫 PROD / prod / 线上 时立刻失效，而且这类判断会散落到每个页面。
+ * 按位置取色的语义是「越靠后的环境越危险」，与 sort 的实际用法一致
+ * （sort 只排序，不参与校验，见 EnvPage）。
+ *
+ * 环境清单没加载到、或这个环境已被删除时给中性色——**不猜**。
+ */
+export function envTag(envName: string | undefined | null, envs: { name: string; sort: number }[]) {
+  if (!envName) return null
+  const sorted = [...envs].sort((a, b) => a.sort - b.sort)
+  const idx = sorted.findIndex((e) => e.name === envName)
+  if (idx < 0 || sorted.length === 0) return <Tag>{envName}</Tag>
+  // 只有一个环境时谈不上位置，给中性色（否则 0/0 = NaN，落到最后一个分支）
+  const ratio = sorted.length === 1 ? 0 : idx / (sorted.length - 1)
+  const color = ratio >= 2 / 3 ? 'red' : ratio >= 1 / 3 ? 'gold' : 'blue'
+  return <Tag color={color}>{envName}</Tag>
+}
+
+/**
+ * 可以流转到其他环境：执行成功（或部分成功）、没有任何子单回滚过、
+ * 且这张单还没流转出去。
+ *
+ * 与后端 promoteTicket 的前置校验一一对应，但**前端不参与判定**：
+ * 这里只决定按钮显不显示，少让人点到一个必然 409 的按钮。
+ * 任何一条不满足后端仍会拒绝——所以这段逻辑放宽了也只是多一次报错，
+ * 收紧了的后果更严重：按钮不显示，人就以为这个功能不存在。
+ *
+ * partial_failed 也放开：部分成功的单子往往正是要「把成功的那部分
+ * 带到下一个环境」的场景，而下游审批人看得到执行明细。
+ */
+export function canPromote(t: ChangeTicket) {
+  if (t.status !== 'executed' && t.status !== 'partial_failed') return false
+  if (t.promoted_to_ticket_id) return false
+  // 有任何一条已回滚就不允许：此时原单的数据已经被撤回，
+  // 把变更带到生产环境等于绕过了这次回滚。
+  return !t.items.some((i) => i.rollback_at)
+}
+
 /** 状态筛选项（「全部工单」页）。 */
 export const statusOptions: { value: string; label: string }[] = [
   { value: 'pending', label: '待审批' },

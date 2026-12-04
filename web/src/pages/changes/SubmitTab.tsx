@@ -356,7 +356,8 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
             placeholder="选择数据源"
             options={datasources.map((d) => ({
               value: d.id,
-              label: `${d.name}（${d.type}）`,
+              // 带出环境名：测试库和生产库往往同名同类型，只靠 name 选错一次的代价很大
+              label: `${d.name}（${d.type}）${d.env_name ? ` · ${d.env_name}` : ''}`,
             }))}
             onChange={(v) => void loadDatabases(v)}
           />

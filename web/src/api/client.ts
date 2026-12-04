@@ -197,7 +197,16 @@ export async function deleteDatasource(id: number): Promise<void> {
 
 /** 环境列表（按 sort 升序）。含内置的「未分类」。 */
 export async function listDatasourceEnvs(): Promise<DatasourceEnv[]> {
-  const { data } = await http.get<{ items: DatasourceEnv[] }>('/datasource-envs')
+  // 这条接口只对 DBA 开放（见后端路由注释：环境清单能推断出有几套生产集群）。
+  // 开发者调它会拿到 403，而拦截器对 403 一律 clearSession() 跳登录——
+  // 结果是「开发者打开我的工单页，因为一个配色用的请求被踢下线」。
+  //
+  // 所以标 skipAuthRedirect：拿不到就由调用方静默降级成中性色。
+  // 注意这只改「403 要不要清会话」，不改后端授权——会话仍然有效，
+  // 下一个真实的管理接口照样会被拒。
+  const { data } = await http.get<{ items: DatasourceEnv[] }>('/datasource-envs', {
+    skipAuthRedirect: true,
+  })
   return data.items ?? []
 }
 

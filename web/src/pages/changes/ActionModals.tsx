@@ -1,9 +1,20 @@
-import { Alert, Collapse, Input, Modal, Table, Typography } from 'antd'
+import { useEffect, useMemo, useState } from 'react'
+import { Alert, Button, Collapse, Form, Input, Modal, Select, Table, Typography } from 'antd'
 import dayjs from 'dayjs'
-import type { ChangeTicketItem } from '@/api/types'
+import { listMyDatasources } from '@/api/client'
+import type { ChangeTicketItem, DatasourceBrief } from '@/api/types'
 import { affectedSum, executedCount } from './useTickets'
 import type { TicketOps } from './useTickets'
-import { hasTrouble, issueAlerts, itemColumns, localIssues, rollbackText, rollbackTitle, SqlBlock } from './shared'
+import {
+  canPromote,
+  hasTrouble,
+  issueAlerts,
+  itemColumns,
+  localIssues,
+  rollbackText,
+  rollbackTitle,
+  SqlBlock,
+} from './shared'
 
 const { Text } = Typography
 
@@ -85,6 +96,39 @@ export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
               }
             />
           )}
+
+          {/* 流转入口在详情里也放一份：列表里的按钮在「操作」列，而人看详情
+              确认完执行结果之后往往就想直接往下走，不该被要求关掉弹窗再点一次。 */}
+          {canPromote(ticket) ? (
+            <Button
+              style={{ marginTop: 12 }}
+              onClick={() => {
+                ops.setDetail(null)
+                ops.setPromoteError('')
+                ops.setPromoteTarget(ticket)
+              }}
+            >
+              流转到其他环境
+            </Button>
+          ) : null}
+          {ticket.promoted_from_ticket_id ? (
+            <Alert
+              style={{ marginTop: 8 }}
+              type="info"
+              showIcon
+              message={`这张单由工单 #${ticket.promoted_from_ticket_id} 流转而来`}
+              description="语句与说明照搬自原单；回滚语句已在本环境重新采集生成。原单的审批与执行记录在它自己那张单上。"
+            />
+          ) : null}
+          {ticket.promoted_to_ticket_id ? (
+            <Alert
+              style={{ marginTop: 8 }}
+              type="success"
+              showIcon
+              message={`这张单已流转到工单 #${ticket.promoted_to_ticket_id}`}
+              description="一张工单只能流转一次。要再往下一个环境走，请到新单上操作。"
+            />
+          ) : null}
 
           {/* 全部成功时默认收起；有失败 / 结果未定 / 卡在执行中时默认展开。
               key 绑定工单 id：切换工单时重新按它的状态决定展开与否 */}
@@ -294,6 +338,172 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
           </>
         )}
       </Modal>
+
+      <PromoteModal ops={ops} />
     </>
+  )
+}
+
+/**
+ * 流转到其他环境的确认弹窗。
+ *
+ * 目标候选只来自「**同一实例组**里的其他数据源」：这是「同一个应用库的不同环境」
+ * 的唯一依据。不用环境名相似、也不用库名相同去推断——一个环境里有两个同名库
+ * 是常态，按名字配对会把 order 库的测试单流转到另一个团队的 order 生产库。
+ *
+ * 候选取自 `listMyDatasources()`（开发者看得见的那些），而不是
+ * `listDatasources()`（仅 DBA）：发起流转的人**必须是能看见目标环境的人**，
+ * 否则他无从判断要往哪走；后端也会独立校验目标库的查询授权。
+ * DBA 在这条接口上拿到全量，所以两种角色共用一套代码。
+ */
+export function PromoteModal({ ops }: { ops: TicketOps }) {
+  const { promoteTarget, busy } = ops
+  const [sources, setSources] = useState<DatasourceBrief[]>([])
+  const [targetDS, setTargetDS] = useState<number | undefined>(undefined)
+  const [database, setDatabase] = useState('')
+  const [loadingSources, setLoadingSources] = useState(false)
+
+  // 只在「打开的那张单」变化时重置：上一次选的目标不该带到下一条工单上，
+  // 但每次渲染都重置会让下拉自己弹回去。
+  const openId = promoteTarget?.id
+  useEffect(() => {
+    if (!openId || !promoteTarget) return
+    setTargetDS(undefined)
+    setDatabase(promoteTarget.database)
+    setLoadingSources(true)
+    void listMyDatasources()
+      .then(setSources)
+      .catch(() => setSources([]))
+      .finally(() => setLoadingSources(false))
+    // promoteTarget.database 只用于初始化输入框，不随每次渲染重跑
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openId])
+
+  const srcDS = useMemo(
+    () => sources.find((d) => d.id === promoteTarget?.datasource_id),
+    [sources, promoteTarget],
+  )
+
+  const candidates = useMemo(() => {
+    const gid = srcDS?.group_id
+    if (!gid || !promoteTarget) return []
+    // 同组 + 不同类型也一并列出来，但看得到、选不了：
+    // 直接过滤掉的话，人会以为「这个组里没有别的数据源」，而真相是
+    // 「有，但类型不对」——后者要去找谁改，是完全不同的下一步。
+    return sources.filter((d) => d.group_id === gid && d.id !== promoteTarget.datasource_id)
+  }, [sources, srcDS, promoteTarget])
+
+  const picked = candidates.find((d) => d.id === targetDS)
+  const typeMismatch = !!picked && !!srcDS && picked.type !== srcDS.type
+
+  const submit = () => {
+    if (!targetDS) {
+      ops.setPromoteError('请选择目标数据源')
+      return
+    }
+    if (typeMismatch) {
+      ops.setPromoteError('目标数据源与原单的数据源类型不同，不能流转')
+      return
+    }
+    void ops.doPromote({
+      target_datasource_id: targetDS,
+      target_database: database.trim() || undefined,
+    })
+  }
+
+  return (
+    <Modal
+      title={`流转工单 #${promoteTarget?.id ?? ''} 到其他环境`}
+      open={!!promoteTarget}
+      onCancel={() => ops.setPromoteTarget(null)}
+      confirmLoading={busy}
+      onOk={submit}
+      okText="创建目标环境的工单"
+      okButtonProps={{ disabled: !targetDS || typeMismatch }}
+      width={760}
+      // 点遮罩就关会丢掉已填的目标库；这张单建出来后是不可撤销的待审批单，
+      // 值得多一次确认动作。
+      maskClosable={false}
+    >
+      {promoteTarget && (
+        <>
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="这会在目标环境创建一张「待审批」工单，不会立即执行。"
+            description="语句与变更说明（含来源行）会照搬到新单上；回滚语句会在目标库上重新采集生成。目标环境仍需审批通过才会执行。"
+          />
+          <Text type="secondary">
+            当前：{srcDS?.env_name || '—'} · {promoteTarget.datasource_name} /{' '}
+            <Text code>{promoteTarget.database}</Text>
+          </Text>
+          {!loadingSources && srcDS && !srcDS.group_id ? (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ margin: '12px 0' }}
+              message="这个数据源还没有归入实例组，无法流转。"
+              description="请先到「数据源管理」把它和它的其他环境放进同一个实例组（组内必须同一种数据库类型）。"
+            />
+          ) : null}
+          {!loadingSources && srcDS?.group_id && candidates.length === 0 ? (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ margin: '12px 0' }}
+              message="这个实例组里还没有别的环境的数据源，或者你没有它们的权限。"
+              description="需要 DBA 把另一个环境的数据源也放进同一个实例组；如果你没有那个数据源的授权，同样看不到它。"
+            />
+          ) : null}
+          <Form layout="vertical" style={{ marginTop: 12 }}>
+            <Form.Item label="目标数据源" required>
+              <Select
+                placeholder="选择目标环境的数据源"
+                value={targetDS}
+                loading={loadingSources}
+                onChange={(v) => {
+                  setTargetDS(v)
+                  ops.setPromoteError('')
+                }}
+                options={candidates.map((d) => ({
+                  value: d.id,
+                  label: `${d.env_name || '未设置环境'} · ${d.name}（${d.type}）`,
+                  disabled: !!srcDS && d.type !== srcDS.type,
+                }))}
+                notFoundContent={loadingSources ? '加载中…' : '同实例组里没有可选的数据源'}
+              />
+            </Form.Item>
+            {typeMismatch ? (
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message={`目标数据源是 ${picked?.type}，原单是 ${srcDS?.type}：跨类型流转的语法与回滚形态都不同，不能执行。`}
+              />
+            ) : null}
+            <Form.Item
+              label="目标库"
+              extra="默认继承原单的库名；测试与生产库名不同时在这里改。"
+            >
+              <Input
+                value={database}
+                onChange={(e) => setDatabase(e.target.value)}
+                placeholder="例如 shop"
+              />
+            </Form.Item>
+          </Form>
+          {picked && !typeMismatch ? (
+            <Text type="secondary">
+              将创建：{picked.env_name || '未设置环境'} · {picked.name} /{' '}
+              <Text code>{database.trim() || '（未填）'}</Text>
+            </Text>
+          ) : null}
+          {ops.promoteError ? (
+            <Alert type="error" showIcon style={{ marginTop: 12 }} message={ops.promoteError} />
+          ) : null}
+        </>
+      )}
+    </Modal>
   )
 }

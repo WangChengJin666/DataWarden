@@ -1,11 +1,12 @@
+import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Popconfirm, Space, Table, Tag, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
-import { CHANGE_LIST_LIMIT } from '@/api/client'
+import { CHANGE_LIST_LIMIT, getCurrentUser, isPrivilegedRole, listDatasourceEnvs } from '@/api/client'
 import type { ChangeTicket, ChangeTicketStatus } from '@/api/types'
 import { affectedSum, useTickets } from './changes/useTickets'
 import { ChangeActionModals, ChangeDetailModal } from './changes/ActionModals'
-import { PAGE_SIZE, statusTag } from './changes/shared'
+import { canPromote, envTag, PAGE_SIZE, statusTag } from './changes/shared'
 
 const { Text } = Typography
 
@@ -15,7 +16,20 @@ const { Text } = Typography
  */
 export default function ChangesPage() {
   const ops = useTickets()
-  const { mine, loading, setDetail, doCancel } = ops
+  const { mine, loading, setDetail, doCancel, setPromoteTarget, setPromoteError } = ops
+
+  // 环境清单只用来给标签配色（按 sort 位置决定颜色深浅）。
+  //
+  // 只有 DBA 会去拿：这条接口对开发者是 403，而这一页开发者最常来。
+  // 拿不到时一律显示中性色标签——环境**名**随工单一起返回，配色丢了不影响
+  // 「这张单在哪个环境执行」这件事本身。
+  const [envs, setEnvs] = useState<{ name: string; sort: number }[]>([])
+  useEffect(() => {
+    if (!isPrivilegedRole(getCurrentUser()?.role)) return
+    void listDatasourceEnvs()
+      .then((items) => setEnvs(items.map((e) => ({ name: e.name, sort: e.sort }))))
+      .catch(() => setEnvs([]))
+  }, [])
 
   const columns: ColumnsType<ChangeTicket> = [
     { title: 'ID', dataIndex: 'id', width: 60 },
@@ -24,9 +38,24 @@ export default function ChangesPage() {
       // 列里只放一行：说明可能很长，完整内容在详情弹窗里
       dataIndex: 'description',
       width: 240,
-      ellipsis: true,
+      render: (v: string, r) => (
+        <Space direction="vertical" size={2} style={{ display: 'flex' }}>
+          <Typography.Text ellipsis={{ tooltip: v }}>{v}</Typography.Text>
+          {/* 流转来的单子必须一眼能看出来源：审批人看到的 SQL 是从别处搬来的，
+              而它在本环境的执行结果、回滚语句都是重新生成的 */}
+          {r.promoted_from_ticket_id ? (
+            <Tag color="geekblue">↑ 来自 #{r.promoted_from_ticket_id}</Tag>
+          ) : null}
+        </Space>
+      ),
     },
     { title: '数据源', dataIndex: 'datasource_name', width: 120 },
+    {
+      title: '环境',
+      dataIndex: 'env_name',
+      width: 100,
+      render: (v: string) => envTag(v, envs) ?? <Text type="secondary">—</Text>,
+    },
     { title: '目标库', dataIndex: 'database', width: 110, render: (v: string) => <Text code>{v}</Text> },
     {
       title: '语句',
@@ -53,7 +82,7 @@ export default function ChangesPage() {
     },
     {
       title: '操作',
-      width: 150,
+      width: 220,
       fixed: 'right',
       render: (_, r) => (
         <Space size={4} wrap>
@@ -68,6 +97,22 @@ export default function ChangesPage() {
             >
               <Button size="small">撤销</Button>
             </Popconfirm>
+          )}
+          {canPromote(r) && (
+            <Button
+              size="small"
+              onClick={() => {
+                setPromoteError('')
+                setPromoteTarget(r)
+              }}
+            >
+              流转到其他环境
+            </Button>
+          )}
+          {r.promoted_to_ticket_id && (
+            <Button size="small" type="link" disabled>
+              已流转到 #{r.promoted_to_ticket_id}
+            </Button>
           )}
         </Space>
       ),
@@ -90,7 +135,8 @@ export default function ChangesPage() {
         dataSource={mine}
         pagination={{ pageSize: PAGE_SIZE }}
         loading={loading}
-        scroll={{ x: 1100 }}
+        // 加了「环境」列与「流转」按钮，横向宽度跟上
+        scroll={{ x: 1400 }}
       />
       <ChangeDetailModal ops={ops} />
       <ChangeActionModals ops={ops} />

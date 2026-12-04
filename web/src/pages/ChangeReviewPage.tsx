@@ -1,11 +1,21 @@
+import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Popconfirm, Select, Space, Table, Tag, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
-import { CHANGE_LIST_LIMIT } from '@/api/client'
+import { CHANGE_LIST_LIMIT, listDatasourceEnvs } from '@/api/client'
 import type { ChangeTicket, ChangeTicketStatus } from '@/api/types'
 import { affectedSum, useTickets } from './changes/useTickets'
 import { ChangeActionModals, ChangeDetailModal } from './changes/ActionModals'
-import { canResume, canRollback, PAGE_SIZE, resumeFrom, statusOptions, statusTag } from './changes/shared'
+import {
+  canPromote,
+  canResume,
+  canRollback,
+  envTag,
+  PAGE_SIZE,
+  resumeFrom,
+  statusOptions,
+  statusTag,
+} from './changes/shared'
 
 const { Text } = Typography
 
@@ -18,13 +28,54 @@ const { Text } = Typography
  */
 export default function ChangeReviewPage() {
   const ops = useTickets({ withAll: true })
-  const { all, allStatus, setAllStatus, loading, setDetail, setReview, setComment, setRollbackTarget, doExecute, busy } =
-    ops
+  const {
+    all,
+    allStatus,
+    setAllStatus,
+    loading,
+    setDetail,
+    setReview,
+    setComment,
+    setRollbackTarget,
+    setPromoteTarget,
+    setPromoteError,
+    doExecute,
+    busy,
+  } = ops
+
+  // 环境清单只用来给标签配色（按 sort 位置取色，不硬编码「生产=红」）。
+  // 这一页本来就是 DBA 专属，所以这个接口一定拿得到；失败时退化成中性色。
+  const [envs, setEnvs] = useState<{ name: string; sort: number }[]>([])
+  useEffect(() => {
+    void listDatasourceEnvs()
+      .then((items) => setEnvs(items.map((e) => ({ name: e.name, sort: e.sort }))))
+      .catch(() => setEnvs([]))
+  }, [])
 
   const columns: ColumnsType<ChangeTicket> = [
     { title: 'ID', dataIndex: 'id', width: 60 },
-    { title: '变更说明', dataIndex: 'description', width: 240, ellipsis: true },
+    {
+      title: '变更说明',
+      dataIndex: 'description',
+      width: 240,
+      render: (v: string, r) => (
+        <Space direction="vertical" size={2} style={{ display: 'flex' }}>
+          <Typography.Text ellipsis={{ tooltip: v }}>{v}</Typography.Text>
+          {/* 流转来的单子要标出来源：审批人据此知道这条变更已在别处执行过一遍，
+              而且它的 SQL 不是本环境的人写的 */}
+          {r.promoted_from_ticket_id ? (
+            <Tag color="geekblue">↑ 来自 #{r.promoted_from_ticket_id}</Tag>
+          ) : null}
+        </Space>
+      ),
+    },
     { title: '数据源', dataIndex: 'datasource_name', width: 120 },
+    {
+      title: '环境',
+      dataIndex: 'env_name',
+      width: 100,
+      render: (v: string) => envTag(v, envs) ?? <Text type="secondary">—</Text>,
+    },
     { title: '目标库', dataIndex: 'database', width: 110, render: (v: string) => <Text code>{v}</Text> },
     { title: '申请人', dataIndex: 'username', width: 90 },
     {
@@ -51,7 +102,7 @@ export default function ChangeReviewPage() {
     },
     {
       title: '操作',
-      width: 250,
+      width: 300,
       fixed: 'right',
       render: (_, r) => (
         <Space size={4} wrap>
@@ -113,6 +164,25 @@ export default function ChangeReviewPage() {
               {r.status === 'rollback_failed' ? '重试回滚' : '回滚'}
             </Button>
           )}
+          {/* 流转对 DBA 也可用：他自己的工单要往下走时不必换到「我的工单」页。
+              别人提的单子他同样能流转——后端只校验「是不是本人或 DBA」与
+              目标库的授权，不要求是申请人本人。 */}
+          {canPromote(r) && (
+            <Button
+              size="small"
+              onClick={() => {
+                setPromoteError('')
+                setPromoteTarget(r)
+              }}
+            >
+              流转到其他环境
+            </Button>
+          )}
+          {r.promoted_to_ticket_id && (
+            <Button size="small" type="link" disabled>
+              已流转到 #{r.promoted_to_ticket_id}
+            </Button>
+          )}
         </Space>
       ),
     },
@@ -137,7 +207,7 @@ export default function ChangeReviewPage() {
         columns={columns}
         dataSource={all}
         loading={loading}
-        scroll={{ x: 1200 }}
+        scroll={{ x: 1450 }}
         pagination={{ pageSize: PAGE_SIZE }}
       />
       <ChangeDetailModal ops={ops} />

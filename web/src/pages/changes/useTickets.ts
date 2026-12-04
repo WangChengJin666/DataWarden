@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { message } from 'antd'
+import { Modal, message } from 'antd'
 import {
   approveChangeTicket,
   cancelChangeTicket,
@@ -10,6 +10,7 @@ import {
   isPrivilegedRole,
   listChangeTickets,
   listMyChangeTickets,
+  promoteChangeTicket,
   recoverChangeItem,
   rejectChangeTicket,
   rollbackChangeTicket,
@@ -46,6 +47,9 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
   const [skipTarget, setSkipTarget] = useState<{ ticket: ChangeTicket; item: ChangeTicketItem } | null>(null)
   const [skipNote, setSkipNote] = useState('')
   const [skipError, setSkipError] = useState('')
+  // 流转弹窗：目标工单 + 提交中的错误（409 要留在弹窗里说明）
+  const [promoteTarget, setPromoteTarget] = useState<ChangeTicket | null>(null)
+  const [promoteError, setPromoteError] = useState('')
   const [busy, setBusy] = useState(false)
 
   // 列表请求的序号：切换筛选后先发的请求可能后到，过期响应直接丢弃
@@ -206,6 +210,49 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
     void load()
   }
 
+  /**
+   * 流转到其他环境：在目标数据源上建一张**待审批**的新单。
+   *
+   * 不复用 runAction：那条路径的收尾语义是「执行类请求」——超时要提醒
+   * 「可能已执行」，失败了要刷新列表。流转只是建单，目标库一个字节都没改，
+   * 超时最多建出两张待审批单（DBA 看得见、可以驳回），不需要那套告警。
+   *
+   * `promotion_recorded === false` 必须用 warning 而不是 success：新单**已经建成**
+   * 了，但流转记录没写上，原单还显示「可流转」。当成功报的话，人会再点一次
+   * ——那就是在生产上多出一张单。
+   */
+  const doPromote = async (payload: { target_datasource_id: number; target_database?: string }) => {
+    if (!promoteTarget) return
+    const src = promoteTarget
+    setBusy(true)
+    try {
+      const res = await promoteChangeTicket(src.id, payload)
+      if (res.promotion_recorded === false) {
+        Modal.warning({
+          title: `已创建工单 #${res.id}，但流转记录没有写入`,
+          content:
+            res.warning ??
+            '请到「我的工单」确认这张新单；如果原工单仍显示可以流转，请不要重复操作，并联系管理员。',
+        })
+      } else {
+        message.success(
+          `已创建工单 #${res.id}（目标环境：${res.env_name || '未知'}），等待审批`,
+        )
+      }
+      setPromoteTarget(null)
+      setPromoteError('')
+      void load()
+    } catch (e) {
+      // 409（不在同组 / 已流转 / 已回滚 / 类型不符）要留在弹窗里说明：
+      // 只闪一条 toast 的话，人还得重新打开弹窗才知道该换哪个目标。
+      setPromoteError((e as Error).message)
+      // 状态已被别人改过时列表还是旧快照，顺手刷新
+      void load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
   /** 把一条停在「执行中」的语句放回待执行：仅用于「语句跑完了、结果没记上」且没人在执行的情况。 */
   const doRecover = async (t: ChangeTicket, it: ChangeTicketItem) => {
     setBusy(true)
@@ -265,11 +312,16 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
     setSkipNote,
     skipError,
     setSkipError,
+    promoteTarget,
+    setPromoteTarget,
+    promoteError,
+    setPromoteError,
     busy,
     doReview,
     doExecute,
     doRollback,
     doCancel,
+    doPromote,
     doRecover,
     doSkipRollback,
   }
