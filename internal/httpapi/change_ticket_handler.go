@@ -222,8 +222,11 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		// （网页 / MCP）在审计里必须是同一个值，否则「按说明检索」会漏单。
 		"description": res.Description,
 		"statements":  res.StatementCount,
-		"sql":         res.SQLList[0],
+		"sql":         firstSQL(res),
 		"sql_list":    res.SQLList,
+		// 与 MCP 那条对齐：按 detail->>'source' 过滤时能覆盖全部记录，
+		// 否则只有脚本提的单子带来源，网页提的这条查不出来。
+		"source": "web",
 	})
 	// 通知 DBA 群：有新的待审批工单。正文只有单据号、目标库与条数，
 	// 不含变更说明与 SQL（见 notifyEvent 的注释）。

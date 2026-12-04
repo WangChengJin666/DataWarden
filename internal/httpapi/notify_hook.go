@@ -318,6 +318,18 @@ func changeTicketSubmitLines(res *BuildTicketResult) []string {
 		res.StatementCount, model.TicketPending, 0)
 }
 
+// firstSQL 取首条语句，供审计 detail 的 "sql" 字段使用。
+//
+// 用函数而不是 res.SQLList[0]：createTicket 成功返回时 SQLList 必非空，
+// 但「必非空」是靠调用链的对称性推出来的，一个裸下标让这条不变量
+// 以 panic 的形式失效（而 panic 在审计路径上会被 recover 吞成一行日志）。
+func firstSQL(res *BuildTicketResult) string {
+	if res == nil || len(res.SQLList) == 0 {
+		return ""
+	}
+	return res.SQLList[0]
+}
+
 // changeTicketSubmitDetail 是 notify.send 审计的明细，两条入口同样共用。
 func changeTicketSubmitDetail(res *BuildTicketResult) map[string]any {
 	if res == nil {

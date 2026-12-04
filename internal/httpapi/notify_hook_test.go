@@ -158,6 +158,10 @@ func TestNotify_ChangeSubmitAuditUsesTrimmedDescription(t *testing.T) {
 	if got := recs[0].Detail["description"]; got != "上线" {
 		t.Errorf("detail.description = %q, want 上线（落库值，已 trim）", got)
 	}
+	// 网页那条也带 source，按来源过滤时才不会只剩脚本提的单子
+	if got := recs[0].Detail["source"]; got != "web" {
+		t.Errorf("detail.source = %v, want web", got)
+	}
 }
 
 // 通知失败照样写 notify.send 审计（ok=false），且不影响接口返回。

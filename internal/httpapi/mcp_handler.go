@@ -385,8 +385,10 @@ func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, res 
 		"sql_list":    res.SQLList,
 		"source":      "mcp",
 	}
-	if len(res.SQLList) > 0 {
-		detail["sql"] = res.SQLList[0]
+	// sql 与网页那条同名同义：都取首条。空列表时不写这个键
+	// （firstSQL 返回空串也不写，避免审计页显示成一条空语句）。
+	if sql := firstSQL(res); sql != "" {
+		detail["sql"] = sql
 	}
 	// 对象三元组用与网页同一条推导函数，不在这里手工拼：
 	// 手工拼的那一份不会跟着规则改，分叉后只表现为「审计页按对象查少几条」。
