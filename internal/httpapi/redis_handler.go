@@ -170,28 +170,28 @@ type RedisToolArgs struct {
 // 为什么不复用 Query：它的入参出参都是 gin/HTTP 形状（绑定、auditEvent）。
 // 但鉴权与执行必须完全一致，所以这里调的是同样两个下层能力
 // （EnforceKey 与 target.Query.Query），不重写判定。
-func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) ([][]any, bool, error) {
+func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) ([][]any, []string, bool, error) {
 	if h.Factory == nil || h.Enforcer == nil {
-		return nil, false, &toolInputError{"Redis 查询未配置"}
+		return nil, nil, false, &toolInputError{"Redis 查询未配置"}
 	}
 	subject := querysvc.RedisSubject(a.Key, a.Pattern)
 	if subject == "" {
-		return nil, false, &toolInputError{"key 与 pattern 至少给一个"}
+		return nil, nil, false, &toolInputError{"key 与 pattern 至少给一个"}
 	}
 	if a.DB < 0 {
-		return nil, false, &toolInputError{"redis db 号不能为负数"}
+		return nil, nil, false, &toolInputError{"redis db 号不能为负数"}
 	}
 	// 先鉴权、后建连接，与 Query 同序同因。
 	if !h.EnforceKey(SubjectOf(a.UserID), a.DatasourceID, a.DB, subject) {
-		return nil, false, &toolInputError{"你对这个 key（或匹配模式）没有权限"}
+		return nil, nil, false, &toolInputError{"你对这个 key（或匹配模式）没有权限"}
 	}
 	target, err := h.Factory(ctx, a.DatasourceID, a.DB)
 	if err != nil {
-		return nil, false, &toolInputError{"无法连接该数据源"}
+		return nil, nil, false, &toolInputError{"无法连接该数据源"}
 	}
 	// 鉴权按 a.DB 判，真正连上的必须也是它；不一致宁可报错也不能继续读别的库。
 	if target.Database != a.DB {
-		return nil, false, fmt.Errorf("redis target db mismatch")
+		return nil, nil, false, fmt.Errorf("redis target db mismatch")
 	}
 	res, err := target.Query.Query(ctx, redisq.QueryRequest{
 		Key:      a.Key,
@@ -200,18 +200,42 @@ func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) (
 	})
 	if err != nil {
 		if errors.Is(err, redisq.ErrPatternTooBroad) {
-			return nil, false, &toolInputError{err.Error()}
+			return nil, nil, false, &toolInputError{err.Error()}
 		}
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if res == nil {
-		return nil, false, fmt.Errorf("redis query returned no result")
+		return nil, nil, false, fmt.Errorf("redis query returned no result")
 	}
+	// res.Items 是 []*KeyValue，**不是** key 字符串列表：直接塞进 rows 会把整个
+	// 结构体序列化给模型（含 value / fields / hex），既超量又可能泄露不该给的值。
+	// 展开成 (key, type, value) 三列：string 给 value，hash 给字段数，
+	// 集合类给元素数——与查询页展示的信息量对齐。
+	cols := []string{"key", "type", "value"}
 	rows := make([][]any, 0, len(res.Items))
-	for _, it := range res.Items {
-		rows = append(rows, []any{it})
+	for _, kv := range res.Items {
+		if kv == nil {
+			continue
+		}
+		rows = append(rows, []any{kv.Key, kv.Type, redisValueSummary(kv)})
 	}
-	return rows, res.Truncated, nil
+	return rows, cols, res.Truncated, nil
+}
+
+// redisValueSummary 把一条 Redis 值压成一行可读摘要。
+//
+// 不做完整的值展开：MCP 的场景是「先看一眼这个 key 是什么、大概长什么样」，
+// 要看具体值应改用精确 key 查询（Exact 模式下 items 只有一条）。
+func redisValueSummary(kv *redisq.KeyValue) string {
+	switch {
+	case kv.Value != "":
+		return kv.Value
+	case kv.Fields != nil:
+		return fmt.Sprintf("hash，%d 个字段", len(kv.Fields))
+	case kv.Items != nil:
+		return fmt.Sprintf("%s，%d 个元素", kv.Type, len(kv.Items))
+	}
+	return ""
 }
 
 // redisPreviewReq 是工单「界面编辑值」的取值请求。

@@ -649,3 +649,60 @@ func TestRedisPreview_UnknownTypeIsServerError(t *testing.T) {
 		t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
 	}
 }
+
+// TestRedisTool_FlattensKeyValue 守住一个「只在 MCP 侧才暴露」的坑：
+//
+// redisq.QueryResponse.Items 是 []*KeyValue，不是 []string。曾经的实现直接把它
+// 当成 rows 塞进结果，模型收到的是整个 KeyValue 结构体（含 value / fields / hex），
+// 既超量，也可能把不该展开的值带进对话。这里断言输出被压成
+// (key, type, value) 三列，并且 value 只出现在第三列。
+func TestRedisTool_FlattensKeyValue(t *testing.T) {
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{
+		Exact: true,
+		Items: []*redisq.KeyValue{
+			{Key: "user:1:name", Type: "string", Value: "alice"},
+			{Key: "user:1:h", Type: "hash", Fields: map[string]string{"a": "1", "b": "2"}},
+			{Key: "user:1:l", Type: "list", Items: []string{"x", "y", "z"}},
+		},
+	}}
+	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: stubRedisFactory(q)}
+
+	rows, cols, truncated, err := h.queryRedisForTool(context.Background(), RedisToolArgs{
+		UserID: 1, DatasourceID: 5, DB: 0, Key: "user:1:*", RowLimit: 10,
+	})
+	if err != nil {
+		t.Fatalf("queryRedisForTool: %v", err)
+	}
+	if truncated {
+		t.Error("truncated should be false")
+	}
+	if len(cols) != 3 || cols[0] != "key" || cols[1] != "type" || cols[2] != "value" {
+		t.Fatalf("columns = %v, want [key type value]", cols)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want 3", len(rows))
+	}
+	for i, row := range rows {
+		if len(row) != 3 {
+			t.Fatalf("row %d has %d cells, want 3: %v", i, len(row), row)
+		}
+		// 每一格都必须是标量；出现 map/slice 说明又把结构体摊进来了
+		for j, cell := range row {
+			switch cell.(type) {
+			case string, nil:
+			default:
+				t.Errorf("row %d cell %d is %T, want string", i, j, cell)
+			}
+		}
+	}
+	if rows[0][0] != "user:1:name" || rows[0][2] != "alice" {
+		t.Errorf("string key row = %v", rows[0])
+	}
+	// hash / list 只给摘要，不把整个 map / slice 交给模型
+	if s, _ := rows[1][2].(string); !strings.Contains(s, "2 个字段") {
+		t.Errorf("hash summary = %v, want 含 2 个字段", rows[1][2])
+	}
+	if s, _ := rows[2][2].(string); !strings.Contains(s, "3 个元素") {
+		t.Errorf("list summary = %v, want 含 3 个元素", rows[2][2])
+	}
+}

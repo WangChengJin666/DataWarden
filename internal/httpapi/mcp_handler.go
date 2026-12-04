@@ -227,7 +227,7 @@ func (d *MCPDeps) queryRedis(ctx context.Context, id appmcp.Identity, in appmcp.
 	if d.Redis == nil {
 		return nil, fmt.Errorf("redis query not configured")
 	}
-	items, truncated, err := d.Redis.queryRedisForTool(ctx, RedisToolArgs{
+	rows, cols, truncated, err := d.Redis.queryRedisForTool(ctx, RedisToolArgs{
 		UserID:       id.UserID,
 		Role:         id.Role,
 		DatasourceID: in.DatasourceID,
@@ -240,9 +240,9 @@ func (d *MCPDeps) queryRedis(ctx context.Context, id appmcp.Identity, in appmcp.
 		return nil, err
 	}
 	return &appmcp.QueryOutput{
-		Columns:   []string{"key"},
-		Rows:      items,
-		RowCount:  len(items),
+		Columns:   cols,
+		Rows:      rows,
+		RowCount:  len(rows),
 		Truncated: truncated,
 	}, nil
 }
