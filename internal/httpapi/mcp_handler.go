@@ -154,6 +154,21 @@ func (d *MCPDeps) listColumns(ctx context.Context, id appmcp.Identity, dsID int6
 	return d.Metadata.columnsForTool(ctx, id.UserID, dsID, database, table)
 }
 
+// ensureVisible 是**所有** MCP 工具统一的前置判定：这个身份到底能不能碰这个数据源。
+//
+// 为什么查询工具也必须过它：原来只有 metadata 三件套走 datasourceForTool，
+// 查询工具直接进 querysvc 的库级鉴权。两条路径对「数据源存在性」的答复不同
+// （「数据源不存在或无权限」vs「你对目标库没有查询授权」），模型据此能区分
+// 「存在但没授权」与「不存在」——那正是 datasourceForTool 想堵的枚举口子。
+// 同一批工具对同一件事必须只有一种说法。
+func (d *MCPDeps) ensureVisible(ctx context.Context, uid, datasourceID int64) error {
+	if d.Metadata == nil {
+		return &toolInputError{"元数据服务未配置"}
+	}
+	_, err := d.Metadata.datasourceForTool(ctx, uid, datasourceID)
+	return err
+}
+
 // handlerFor 取一个按数据源构造的连接。
 func (d *MCPDeps) handlerFor(datasourceID int64) (adapter.Adapter, error) {
 	if d.Query == nil || d.Query.Service == nil || d.Query.Factory == nil {
@@ -168,6 +183,9 @@ func (d *MCPDeps) handlerFor(datasourceID int64) (adapter.Adapter, error) {
 }
 
 func (d *MCPDeps) querySQL(ctx context.Context, id appmcp.Identity, in appmcp.SQLQuery) (*appmcp.QueryOutput, error) {
+	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
+		return nil, err
+	}
 	ad, err := d.handlerFor(in.DatasourceID)
 	if err != nil {
 		return nil, err
@@ -192,6 +210,9 @@ func (d *MCPDeps) querySQL(ctx context.Context, id appmcp.Identity, in appmcp.SQ
 }
 
 func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.MongoQuery) (*appmcp.QueryOutput, error) {
+	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
+		return nil, err
+	}
 	col, op, args, err := querysvc.NormalizeMongoInput(in.Collection, in.Filter, "")
 	if err != nil {
 		return nil, &toolInputError{err.Error()}
@@ -221,6 +242,9 @@ func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.
 }
 
 func (d *MCPDeps) queryRedis(ctx context.Context, id appmcp.Identity, in appmcp.RedisQuery) (*appmcp.QueryOutput, error) {
+	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
+		return nil, err
+	}
 	// Redis 的查询逻辑写在 handler 上（要 key 级鉴权 + 连接工厂）。
 	// 这里直接调它的共享实现，不重写一份——理由同 Mongo：
 	// 两条入口的判定必须同源。
@@ -248,6 +272,10 @@ func (d *MCPDeps) queryRedis(ctx context.Context, id appmcp.Identity, in appmcp.
 }
 
 func (d *MCPDeps) submitChange(ctx context.Context, id appmcp.Identity, in appmcp.CreateTicketInput) (*appmcp.TicketResult, error) {
+	// 同一口径：不存在与无权限给同一句，别让「提工单」成为枚举数据源的探针。
+	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
+		return nil, err
+	}
 	if d.Change == nil {
 		return nil, fmt.Errorf("change service not configured")
 	}

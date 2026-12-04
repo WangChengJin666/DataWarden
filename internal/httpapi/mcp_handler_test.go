@@ -189,3 +189,50 @@ func TestMCP_ToolsCall(t *testing.T) {
 		t.Errorf("tool saw userID = %d, want 42 (identity must come from the token)", gotUID)
 	}
 }
+
+// TestMCPDeps_AllToolsShareOneExistenceMessage 守住「同一批工具只有一种说法」：
+//
+// 三个 metadata 工具 + 三个查询工具 + 提工单，遇到「数据源不存在」与
+// 「存在但没授权」必须给出**完全相同**的文案。否则模型能据此区分两者，
+// 而 datasource_id 是它可以自动遍历的整数。
+func TestMCPDeps_AllToolsShareOneExistenceMessage(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{
+		{ID: 1, Name: "shop", Type: model.TypeMySQL, Database: "shop"},
+	}}
+	// 存在但零授权
+	h := &MetadataHandler{
+		Store:    &grantStorer{memDatasources: ds, scopes: []string{}},
+		Enforcer: &recordingEnforcer{allowed: false},
+	}
+	d := &MCPDeps{Metadata: h, Query: &QueryHandler{}, Redis: &RedisHandler{}, Change: &ChangeTicketHandler{}}
+	ctx := context.Background()
+	id := appmcp.Identity{UserID: 7, Role: model.RoleDeveloper}
+
+	// 对「存在但零授权」与「根本不存在」各调一遍，收集文案
+	for _, tool := range []string{"sql", "mongo", "redis", "submit"} {
+		var errExist, errMissing error
+		for i, dsID := range []int64{1, 999} {
+			switch tool {
+			case "sql":
+				_, e := d.querySQL(ctx, id, appmcp.SQLQuery{DatasourceID: dsID, Database: "shop", SQL: "SELECT 1"})
+				if i == 0 { errExist = e } else { errMissing = e }
+			case "mongo":
+				_, e := d.queryMongo(ctx, id, appmcp.MongoQuery{DatasourceID: dsID, Database: "shop", Collection: "c"})
+				if i == 0 { errExist = e } else { errMissing = e }
+			case "redis":
+				_, e := d.queryRedis(ctx, id, appmcp.RedisQuery{DatasourceID: dsID, Key: "k"})
+				if i == 0 { errExist = e } else { errMissing = e }
+			case "submit":
+				_, e := d.submitChange(ctx, id, appmcp.CreateTicketInput{DatasourceID: dsID, Database: "shop"})
+				if i == 0 { errExist = e } else { errMissing = e }
+			}
+		}
+		if errExist == nil || errMissing == nil {
+			t.Fatalf("%s: 两种情况的错误都应非空（存在=%v 不存在=%v）", tool, errExist, errMissing)
+		}
+		if errExist.Error() != errMissing.Error() {
+			t.Errorf("%s: 「存在但无权」与「不存在」文案不同，构成存在性 Oracle：\n  无权 = %q\n  不存在 = %q",
+				tool, errExist.Error(), errMissing.Error())
+		}
+	}
+}

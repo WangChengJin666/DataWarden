@@ -49,7 +49,7 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.B
 	switch ds.Type {
 	case model.TypeRedis:
 		if f.Redis == nil {
-			return b, nil, fmt.Errorf("redis 变更未配置")
+			return b, nil, ErrChangeBackendNotConfigured
 		}
 		// db 号来自工单。执行路径在 runItem 里已经过 checkTicketRedisDB 核过，
 		// 走到这里的一定是规范十进制；这里仍要处理解析失败——回滚路径不拦
@@ -79,7 +79,7 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.B
 
 	case model.TypeMongoDB:
 		if f.SQL == nil {
-			return b, nil, fmt.Errorf("mongodb 变更未配置")
+			return b, nil, ErrChangeBackendNotConfigured
 		}
 		ad, err := f.SQL(ds.ID)
 		if err != nil {

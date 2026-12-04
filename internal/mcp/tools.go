@@ -276,7 +276,9 @@ func queryResult(out *QueryOutput, err error) (*sdkmcp.CallToolResult, queryOut,
 		return failureOf(err), queryOut{}, err
 	}
 	if out == nil {
-		return nil, queryOut{}, nil
+		// 给一句 note：否则模型收到的是 {"columns":null,"rows":null,...}，
+		// 看起来像「查询成功但一条列都没有」，而不是「这次没有结果」。
+		return nil, queryOut{Note: "查询没有返回结果"}, nil
 	}
 	q := queryOut{
 		Columns:   out.Columns,

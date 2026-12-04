@@ -663,11 +663,21 @@ func (h *MetadataHandler) datasourceForTool(ctx context.Context, uid, datasource
 	// 后者会被「整源授权」的普通开发者命中，于是「零授权」判定失效，
 	// 一个还没拿到任何授权的开发者就能列出该数据源的全部库名。
 	if h.Enforcer != nil && !h.Enforcer.Enforce(SubjectOf(uid), authz.BuiltinPolicyObject, "read") {
-		if st, ok := h.Store.(scopeLister); ok {
-			scopes, serr := st.GrantScopes(ctx, uid, datasourceID)
-			if serr == nil && len(scopes) == 0 {
-				return nil, &toolInputError{"数据源不存在或无权限"}
-			}
+		st, ok := h.Store.(scopeLister)
+		if !ok {
+			// 断言失败 = 装配缺失。必须 fail-closed：放行的话，
+			// 「store 不支持 scope 查询」会静默退化成「任何数据源都能列」，
+			// 与 tablesFor / grantedTables 里对同一件事的处理口径相反。
+			return nil, &toolInputError{"元数据服务未配置"}
+		}
+		scopes, serr := st.GrantScopes(ctx, uid, datasourceID)
+		if serr != nil {
+			// 授权查询失败同样拒绝：把故障当成「有授权」是越权，
+			// 而且失败方向必须与 Casbin 的 fail-closed 一致。
+			return nil, &toolInputError{"无法确认数据源权限，请稍后重试"}
+		}
+		if len(scopes) == 0 {
+			return nil, &toolInputError{"数据源不存在或无权限"}
 		}
 	}
 	return ds, nil
