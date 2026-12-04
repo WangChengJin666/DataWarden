@@ -337,3 +337,60 @@ func TestGrantStore_CanExportDatabaseIsPerDatabase(t *testing.T) {
 		t.Error("库名为空时不能放行")
 	}
 }
+
+// 开发者的数据源列表要带出环境与实例组：流转弹窗靠 group_id 筛「同组」的候选，
+// 缺了它，开发者点流转时下拉是空的——而接口会接受，表现为「按钮点了没得选」。
+//
+// 两条 SQL 都要验：开发者走 MyDatasources，DBA 走 AllDatasources，
+// 只补一条的后果是「另一类角色点流转时弹窗里没有候选」，
+// 从界面上完全看不出是后端还是前端的问题。
+func TestMyDatasources_CarriesEnvAndGroup(t *testing.T) {
+	pool, uid, dsID := newGrantFixture(t, "dev-env", "shop-qa")
+	ctx := context.Background()
+	gs := NewDSGroupStore(pool)
+	envs := NewEnvStore(pool)
+	grants := NewGrantStore(pool)
+	cleanupEnvsAndGroups(t, pool)
+
+	envID, err := envs.Create(ctx, &model.DatasourceEnv{Name: "测试", Sort: 10})
+	if err != nil {
+		t.Fatalf("create env: %v", err)
+	}
+	gid, err := gs.Create(ctx, &model.DSGroup{Name: "shop-env"})
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	// newGrantFixture 建数据源时还不支持 env/group 参数（那是数据源接口那一环的
+	// 职责），这里直接 UPDATE 挂上，本用例只关心列表能不能读出来。
+	if _, err := pool.Exec(ctx,
+		`UPDATE datasource SET env_id = $1, group_id = $2 WHERE id = $3`, envID, gid, dsID); err != nil {
+		t.Fatalf("attach env/group: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO grant_record (user_id, datasource_id, scope, action, can_export, expires_at)
+		 VALUES ($1, $2, '*', 'read', false, now() + interval '1 day')`, uid, dsID); err != nil {
+		t.Fatalf("insert grant: %v", err)
+	}
+
+	items, err := grants.MyDatasources(ctx, uid)
+	if err != nil {
+		t.Fatalf("MyDatasources: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items = %+v, want 1", items)
+	}
+	if items[0].EnvName != "测试" || items[0].EnvID == nil || *items[0].EnvID != envID {
+		t.Errorf("env not carried: %+v", items[0])
+	}
+	if items[0].GroupID == nil || *items[0].GroupID != gid {
+		t.Errorf("group not carried: %+v", items[0])
+	}
+
+	all, err := grants.AllDatasources(ctx)
+	if err != nil {
+		t.Fatalf("AllDatasources: %v", err)
+	}
+	if len(all) != 1 || all[0].EnvName != "测试" || all[0].GroupID == nil {
+		t.Errorf("AllDatasources env/group not carried: %+v", all)
+	}
+}

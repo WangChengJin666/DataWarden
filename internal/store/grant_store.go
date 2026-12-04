@@ -151,16 +151,18 @@ func (s *GrantStore) ListActive(ctx context.Context, limit int) ([]model.GrantVi
 func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.DatasourceBrief, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT d.id, d.name, d.type, d.description, d.db_name,
+		        d.env_id, COALESCE(e.name, ''), d.group_id,
 		        array_agg(g.scope ORDER BY g.scope) AS scopes,
 		        bool_or(g.can_export) AS can_export
 		 FROM grant_record g
 		 JOIN datasource d ON d.id = g.datasource_id
+		 LEFT JOIN datasource_env e ON e.id = d.env_id
 		 JOIN app_user u   ON u.id = g.user_id
 		 WHERE g.user_id = $1
 		   AND g.revoked_at IS NULL
 		   AND g.expires_at > now()
 		   AND u.status <> $2
-		 GROUP BY d.id, d.name, d.type, d.description, d.db_name
+		 GROUP BY d.id, d.name, d.type, d.description, d.db_name, d.env_id, e.name, d.group_id
 		 ORDER BY d.name`, userID, string(model.StatusDeleted))
 	if err != nil {
 		return nil, fmt.Errorf("query my datasources: %w", err)
@@ -173,7 +175,7 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 		var typ string
 		var rawScopes []string
 		if err := rows.Scan(&b.ID, &b.Name, &typ, &b.Description,
-			&b.Database, &rawScopes, &b.CanExport); err != nil {
+			&b.Database, &b.EnvID, &b.EnvName, &b.GroupID, &rawScopes, &b.CanExport); err != nil {
 			return nil, fmt.Errorf("scan my datasource: %w", err)
 		}
 		b.Type = model.DatasourceType(typ)
@@ -199,9 +201,11 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 // 而他们的取值来自 grant_record.can_export。
 func (s *GrantStore) AllDatasources(ctx context.Context) ([]model.DatasourceBrief, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, name, type, description, db_name
-		 FROM datasource
-		 ORDER BY name`)
+		`SELECT d.id, d.name, d.type, d.description, d.db_name,
+		        d.env_id, COALESCE(e.name, ''), d.group_id
+		 FROM datasource d
+		 LEFT JOIN datasource_env e ON e.id = d.env_id
+		 ORDER BY d.name`)
 	if err != nil {
 		return nil, fmt.Errorf("query all datasources: %w", err)
 	}
@@ -213,7 +217,8 @@ func (s *GrantStore) AllDatasources(ctx context.Context) ([]model.DatasourceBrie
 			b   model.DatasourceBrief
 			typ string
 		)
-		if err := rows.Scan(&b.ID, &b.Name, &typ, &b.Description, &b.Database); err != nil {
+		if err := rows.Scan(&b.ID, &b.Name, &typ, &b.Description, &b.Database,
+			&b.EnvID, &b.EnvName, &b.GroupID); err != nil {
 			return nil, fmt.Errorf("scan datasource brief: %w", err)
 		}
 		b.Type = model.DatasourceType(typ)
