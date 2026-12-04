@@ -225,11 +225,14 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	})
 	// 通知 DBA 群：有新的待审批工单。正文只有单据号、目标库与条数，
 	// 不含变更说明与 SQL（见 notifyEvent 的注释）。
+	//
+	// 直接走 notifyEvent 而不是 deliverChangeSubmitted：只有这里拿得到
+	// 真实的 gin 上下文（审计要记 IP 与 User-Agent）。正文与链接在
+	// deliverChangeSubmitted 里也是同一份，两条入口不会各说一套。
 	notifyEvent(c, "change", "change.submit",
-		changeNotifyLines(res.TicketID, res.DatasourceName, res.Database,
-			res.StatementCount, model.TicketPending, 0),
+		changeTicketSubmitLines(res),
 		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
-		map[string]any{"ticket_id": res.TicketID, "datasource_id": res.DatasourceID})
+		changeTicketSubmitDetail(res))
 
 	c.JSON(http.StatusCreated, gin.H{"id": res.TicketID})
 }

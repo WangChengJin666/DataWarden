@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -92,6 +93,13 @@ type MCPDeps struct {
 	// （key 级鉴权 + 连接工厂都在那里），MCP 侧只能复用它，不能重写。
 	Redis  *RedisHandler
 	Change *ChangeTicketHandler
+	// Audit 与网页共用同一个审计写入器。
+	//
+	// 必须显式装进来，不能让 submitChange 内部去读包级 auditDeps：
+	// 后者是 NewRouter 时才赋值的，而这个 Deps 在 main 里更早构造，
+	// 测试里也常常绕开 NewRouter 直接拼。装配漏了不会有编译错，
+	// 只会让「MCP 提的工单在审计里查不到」——最难发现的那类缺失。
+	Audit EventRecorder
 }
 
 // GrantLister 是「我能查哪些数据源」的来源（与 GET /grants/mine 同源）。
@@ -299,10 +307,94 @@ func (d *MCPDeps) submitChange(ctx context.Context, id appmcp.Identity, in appmc
 		// 它实现了 appmcp.UserInputError，mcp 包据此决定是否原样给模型。
 		return nil, err
 	}
+
+	// 建单成功之后的两件跨切面动作：审计与通知。
+	//
+	// 网页那条路径（ChangeTicketHandler.Create）一直有这两步，MCP 这条一直没有——
+	// 结果就是「通过 MCP 提的单子，DBA 群里收不到任何消息」。工单落库了却没人知道，
+	// 只能等审批人自己想起来去刷页面，这是功能缺失，不是配置问题。
+	//
+	// 放在这里而不是塞进 createTicket 里：createTicket 的语义是「建单编排」，
+	// 它不该知道「怎么通知人」；而且两条入口对失败的反应不同——网页能把 500 回给
+	// 用户，MCP 只能把错误交给模型。审计与通知在两边都是「落库之后，吞掉错误」。
+	//
+	// IP / UA 用令牌调用方的真实来源（identityBridge 已经从请求里取出来了），
+	// 这样审计里能看出「这次是网页点的还是脚本提的」。
+	d.afterTicketCreated(id, in, res)
 	return &appmcp.TicketResult{
 		TicketID:       res.TicketID,
 		StatementCount: res.StatementCount,
 	}, nil
+}
+
+// afterTicketCreated 给 MCP 建出来的工单补上审计与通知。
+//
+// 这两件事在网页那条路径（ChangeTicketHandler.Create）里一直是有的，
+// MCP 这条一直缺：工单落库了，DBA 群里收不到任何消息，只能等审批人
+// 自己想起来去刷页面。功能缺失，不是配置问题。
+//
+// 任何一个环节失败都只写日志：工单已经落库，此时让工具调用返回错误，
+// 模型会以为没建成而重试——重试就是第二张一模一样的工单。
+func (d *MCPDeps) afterTicketCreated(id appmcp.Identity, in appmcp.CreateTicketInput, res *BuildTicketResult) {
+	if res == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("mcp submit_change_ticket: recover from audit/notify (ignored): %v", r)
+		}
+	}()
+
+	// 独立 ctx：令牌调用方经常在拿到响应后立刻断开，
+	// 请求 ctx 一取消，这两条本该留痕的记录就都写不进去了。
+	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
+	defer acancel()
+	d.writeTicketAudit(actx, id, in, res)
+
+	// 通知 DBA 群。正文口径与网页完全一致：单据号、数据源、目标库、条数，
+	// 不含变更说明与 SQL（群消息会被转发、截图，平台管不到）。
+	deliverChangeSubmitted(-1, res)
+}
+
+// writeTicketAudit 落一条 change.submit。
+//
+// detail 的字段名与网页那条（ChangeTicketHandler.Create）逐一对齐：
+// 审计页按 ticket_id 归集、按 sql 渲染首条语句，字段名不一致就会显示成空白。
+// 额外加 source=mcp，用来回答「这张单子是网页点的还是脚本提的」。
+func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, in appmcp.CreateTicketInput, res *BuildTicketResult) {
+	if d.Audit == nil {
+		log.Printf("mcp submit_change_ticket: Audit not configured, ticket %d has no audit record", res.TicketID)
+		return
+	}
+	detail := map[string]any{
+		"ticket_id":   res.TicketID,
+		"database":    res.Database,
+		"description": in.Description,
+		"statements":  res.StatementCount,
+		"sql_list":    res.SQLList,
+		"source":      "mcp",
+	}
+	if len(res.SQLList) > 0 {
+		detail["sql"] = res.SQLList[0]
+	}
+	// object 与网页那条同口径：数据源 + 工单。auditEventCtx 会依据
+	// detail 里的 ticket_id 把业务主体提成 ticket，这里手工拼一份等价的对象串。
+	err := d.Audit.Record(ctx, querysvc.AuditEvent{
+		ActorID:    id.UserID,
+		ActorName:  id.Username,
+		ActorRole:  string(id.Role),
+		Action:     "change.submit",
+		Object:     "datasource:" + itoaInt64(res.DatasourceID),
+		ObjectType: "ticket",
+		ObjectID:   res.TicketID,
+		Detail:     detail,
+		IP:         id.IP,
+		UserAgent:  id.UA,
+	})
+	if err != nil {
+		// 吞掉：工单已经建好了，审计失败不该让模型以为没建成。
+		log.Printf("mcp submit_change_ticket: audit ticket %d: %v", res.TicketID, err)
+	}
 }
 
 // toQueryOutput 把 adapter.QueryResult 转成 mcp 包的结果形态。

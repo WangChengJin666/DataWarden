@@ -95,6 +95,20 @@ func (s safeNotifier) Notify(ctx context.Context, e notify.Event) (err error) {
 // 用独立 ctx：调用点大多在审批 / 执行落库之后，请求 ctx 可能已经取消，
 // 而「审批成功但没通知到」正是最需要留痕的情况。
 func notifyEvent(c *gin.Context, source, typ string, lines []string, path string, query map[string]string, detail map[string]any) {
+	notifyEventAs(c, actorIDOf(c), actorNameOf(c), nil, source, typ, lines, path, query, detail)
+}
+
+// notifyEventAs 是 notifyEvent 的「自己给操作人」版本。
+//
+// 为什么需要它：MCP 那条入口没有 *gin.Context（工具只拿得到 context.Context
+// 里的 Identity），而 audit 的 actor 又是必填的。把 actor 与 ctx 挪成显式参数，
+// 两条入口就能共用同一段投递 + 审计逻辑，而不是在 mcp_handler 里另抄一份——
+// 抄一份的后果是「网页发的消息有链接、MCP 发的没有」这类不对称，很难被发现。
+//
+// c 允许为 nil（MCP 入口没有 gin 上下文）：此时 ip / ua 落空串，
+// auditEventCtx 对 nil 的 c 已经是安全的。
+func notifyEventAs(c *gin.Context, actorID int64, actorName string, extra map[string]any,
+	source, typ string, lines []string, path string, query map[string]string, detail map[string]any) {
 	dep := notifyDeps.Load()
 	n := dep.notifier
 	if n == nil {
@@ -132,7 +146,10 @@ func notifyEvent(c *gin.Context, source, typ string, lines []string, path string
 	}
 	actx, acancel := auditCtx()
 	defer acancel()
-	auditEventCtx(actx, c, actorIDOf(c), actorNameOf(c), "notify.send", datasourceIDOf(detail), rec)
+	for k, v := range extra {
+		rec[k] = v
+	}
+	auditEventCtx(actx, c, actorID, actorName, "notify.send", datasourceIDOf(detail), rec)
 }
 
 // auditCtx 给 notify.send 审计单独开一个 ctx。
@@ -263,4 +280,44 @@ func grantNotifyLines(requestID int64, dsName string, days int, canExport bool) 
 		lines = append(lines, "诉求：含**导出**权限")
 	}
 	return lines
+}
+
+// deliverChangeSubmitted 在「没有 gin.Context」的入口上投递「有新工单待审批」。
+//
+// 目前只有 MCP 的 submit_change_ticket 走这里（工具拿不到 gin.Context）。
+// 抽出来的原因不是复用代码量，而是**口径一致**：消息正文、跳转链接、
+// 审计动作三者必须与网页那一份逐字相同。若在 MCP 侧另拼一遍，
+// 「网页发的带链接、MCP 发的不带」这类差异没有任何测试会报出来。
+//
+// actorID ≤ 0 表示不知道是谁触发的通知（此时审计仍会写，actor 为空）——
+// 通知本身不能因为拿不到 actor 就发不出去，那才是这个 bug 的原始形态。
+func deliverChangeSubmitted(actorID int64, res *BuildTicketResult) {
+	if res == nil {
+		return
+	}
+	notifyEventAs(nil, actorID, "", map[string]any{"source": "mcp"},
+		"change", "change.submit",
+		changeTicketSubmitLines(res),
+		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
+		changeTicketSubmitDetail(res))
+}
+
+// changeTicketSubmitLines 是「新工单待审批」消息的正文。
+//
+// 网页与 MCP 两条入口共用一份：这两处各写一遍时，改了一处忘了另一处，
+// 群里就会出现两种格式的消息，而没有任何测试会报出来。
+func changeTicketSubmitLines(res *BuildTicketResult) []string {
+	if res == nil {
+		return nil
+	}
+	return changeNotifyLines(res.TicketID, res.DatasourceName, res.Database,
+		res.StatementCount, model.TicketPending, 0)
+}
+
+// changeTicketSubmitDetail 是 notify.send 审计的明细，两条入口同样共用。
+func changeTicketSubmitDetail(res *BuildTicketResult) map[string]any {
+	if res == nil {
+		return map[string]any{}
+	}
+	return map[string]any{"ticket_id": res.TicketID, "datasource_id": res.DatasourceID}
 }

@@ -212,6 +212,9 @@ func main() {
 		Query:    queryHandler,
 		Redis:    redisHandler,
 		Change:   changeHandler,
+		// 审计：MCP 提的工单也必须有 change.submit 记录。
+		// 不靠 NewRouter 里的包级变量——那个赋值得更晚，且测试里常绕开。
+		Audit: auditLogger,
 	}, cfg.MCPMaxRows)
 
 	router := httpapi.NewRouter(httpapi.Deps{
