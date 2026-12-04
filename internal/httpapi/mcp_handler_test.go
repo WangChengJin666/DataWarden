@@ -230,9 +230,17 @@ func TestMCPDeps_AllToolsShareOneExistenceMessage(t *testing.T) {
 		if errExist == nil || errMissing == nil {
 			t.Fatalf("%s: 两种情况的错误都应非空（存在=%v 不存在=%v）", tool, errExist, errMissing)
 		}
-		if errExist.Error() != errMissing.Error() {
-			t.Errorf("%s: 「存在但无权」与「不存在」文案不同，构成存在性 Oracle：\n  无权 = %q\n  不存在 = %q",
-				tool, errExist.Error(), errMissing.Error())
+		// 必须断言**具体文案**，不能只断言两条错误彼此相等。
+		//
+		// 只比较「相等」是假绿：如果某个入口漏掉了 ensureVisible，它会退到
+		// 「query service not configured」这类装配错误——而另一个入口（不存在的数据源）
+		// 也走同一条路径得到同一句，两边相等，测试照样通过。
+		const want = "数据源不存在或无权限"
+		for label, e := range map[string]error{"存在但无权": errExist, "不存在": errMissing} {
+			if e.Error() != want {
+				t.Errorf("%s/%s: 文案 = %q, want %q（漏了 ensureVisible 或文案被改）",
+					tool, label, e.Error(), want)
+			}
 		}
 	}
 }

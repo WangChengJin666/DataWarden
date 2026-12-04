@@ -146,6 +146,13 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 	// 打开一次变更连接：写权限探测、前置状态采集、自动回滚生成都在它上面做。
 	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, database)
 	if err != nil {
+		// 「后端没装配」也是部署缺陷，不能包成 inputError：
+		// 否则网页回 400「无法连接数据源：变更执行未配置」，把配置问题说成用户的问题。
+		// 这条与下面 probeBackend 的判断是**两个来源**，两处都要有——
+		// 只补一处等于把病灶挪了个位置。
+		if errors.Is(err, ErrChangeBackendNotConfigured) {
+			return nil, ErrAuthzNotConfigured
+		}
 		return nil, &inputError{"无法连接数据源：" + err.Error()}
 	}
 	defer closeBackend()
