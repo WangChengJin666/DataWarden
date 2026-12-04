@@ -234,6 +234,9 @@ func main() {
 		Datasource: &httpapi.DatasourceHandler{
 			Store:  dsStore,
 			Tester: adapterProbe{},
+			// 组内类型一致性校验：handler 在装配缺失时会静默放行，
+			// 而这条约束是跨环境流转的前提——所以这里必须显式接上。
+			GroupTypeCheck: dsStore.CheckGroupType,
 		},
 		// 环境与实例组：数据源的两个分类维度，仅 DBA 维护。
 		DatasourceEnv: &httpapi.DatasourceEnvHandler{Store: envStore},

@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // Redis 数据源不绑定 db：database 一律存空，db 号在查询 / 导出 / 工单时指定。
@@ -106,4 +108,85 @@ func TestCheckTicketRedisDB(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 数据源要能带上环境与实例组。
+func TestDatasourceReq_ToModel_CarriesEnvAndGroup(t *testing.T) {
+	envID, gid := int64(3), int64(7)
+	r := datasourceReq{Type: string(model.TypeMySQL), Name: "n", Host: "h", Port: 3306,
+		EnvID: &envID, GroupID: &gid}
+	ds := r.toModel()
+	if ds.EnvID == nil || *ds.EnvID != envID {
+		t.Errorf("env_id = %v, want %d", ds.EnvID, envID)
+	}
+	if ds.GroupID == nil || *ds.GroupID != gid {
+		t.Errorf("group_id = %v, want %d", ds.GroupID, gid)
+	}
+}
+
+// 不带 env/group 时保持 nil：Redis 之类不参与配对的库不必进组，
+// 也不能被悄悄塞一个 0（那会指向不存在的环境，落库直接外键失败）。
+func TestDatasourceReq_ToModel_KeepsNilEnvAndGroup(t *testing.T) {
+	r := datasourceReq{Type: string(model.TypeMySQL), Name: "n", Host: "h", Port: 3306}
+	ds := r.toModel()
+	if ds.EnvID != nil {
+		t.Errorf("env_id = %v, want nil", ds.EnvID)
+	}
+	if ds.GroupID != nil {
+		t.Errorf("group_id = %v, want nil", ds.GroupID)
+	}
+}
+
+// 组内类型冲突：handler 必须把它翻译成 409 + 中文提示，
+// 而不是 500（暴露 SQL 错误）或 400（说成「参数不合法」）。
+func TestDatasourceCreate_GroupTypeConflictIs409(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{}, groupTypeErr: store.ErrDSGroupType}
+	_, do := newAdminFixture(t, string(model.RoleDBA), Deps{
+		Datasource: &DatasourceHandler{
+			Store: ds,
+			// 真实实现是 store.CheckGroupType；替身只模拟它的结果，
+			// 不在这里重写「组内类型必须一致」的判定逻辑。
+			GroupTypeCheck: func(context.Context, *int64, model.DatasourceType, int64) error {
+				return ds.groupTypeErr
+			},
+		},
+	})
+
+	envID, gid := 1, 7
+	body := `{"name":"shop-qa","type":"postgresql","host":"h","port":5432,` +
+		`"database":"shop","env_id":` + itoa(envID) + `,"group_id":` + itoa(gid) + `}`
+	code, resp := do("POST", "/api/v1/datasources", body)
+	if code != 409 {
+		t.Fatalf("code = %d body = %v, want 409", code, resp)
+	}
+	if msg, _ := resp["error"].(string); !strings.Contains(msg, "类型") {
+		t.Errorf("error = %q, want it to mention 类型", msg)
+	}
+}
+
+// 未装配钩子时放行：这是测试替身的便利，不是生产能力。
+// 写出来是为了把「这里的放行是有意的」钉在测试里——某天有人把它删掉，
+// 这条用例会红，而不是让人在线上发现「mysql 和 pg 混进同一个组」。
+func TestDatasourceCreate_NoGroupTypeHookPasses(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{}}
+	_, do := newAdminFixture(t, string(model.RoleDBA), Deps{
+		Datasource: &DatasourceHandler{Store: ds},
+	})
+	body := `{"name":"n1","type":"mysql","host":"h","port":3306,"database":"shop"}`
+	code, resp := do("POST", "/api/v1/datasources", body)
+	if code != 201 {
+		t.Fatalf("code = %d body = %v, want 201 (hook not installed = pass)", code, resp)
+	}
+}
+
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf []byte
+	for v > 0 {
+		buf = append([]byte{byte('0' + v%10)}, buf...)
+		v /= 10
+	}
+	return string(buf)
 }
