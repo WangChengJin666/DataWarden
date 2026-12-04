@@ -343,7 +343,7 @@ db 号在查询 / 导出 / 工单时选择，连接按「数据源 + db」缓存
 }
 ```
 
-暴露 7 个工具：`list_datasources`、`list_databases`、`list_tables`、`describe_table`、
+暴露 8 个工具：`list_datasources`、`list_databases`、`list_tables`、`describe_table`、
 `query_sql`、`query_mongo`、`query_redis`、`submit_change_ticket`。
 
 边界：
@@ -351,7 +351,8 @@ db 号在查询 / 导出 / 工单时选择，连接按「数据源 + db」缓存
 - **鉴权沿用人本人**，走与网页完全同一条代码，没有「MCP 专用」放行分支，也没有平台级令牌
 - **只读通道约束一条不少**：白名单、限行、超时、脱敏、审计
 - **写能力只到「提工单」**：不提供审批 / 执行 / 回滚
-- **令牌即时生效**：撤销、停用账号、删除账号都是每次调用查一次库，不像 JWT 要等 12 小时
+- **令牌即时生效**：本人删除、超管禁用或删除、停用账号、删除账号都是每次调用查一次库，
+  不像 JWT 要等 12 小时
 - 行数上限 `MCP_MAX_ROWS`（默认 200）；`MCP_ENABLED=false` 可整体关闭端点
 
 ## 技术栈

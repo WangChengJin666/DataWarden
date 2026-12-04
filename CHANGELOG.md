@@ -10,35 +10,63 @@
 
 ## [Unreleased]
 
+---
+
+## [v0.3.0] - 2026-12-04
+
+对外集成：AI 客户端可以通过 **MCP 服务**按**个人访问令牌**接入平台，查看授权范围内的数据、
+提交变更工单。写能力只到「提工单」，审批与执行仍在网页，审批闸门不动。
+这一版的核心不是「多了一个协议入口」，而是**同一套权限与审计对两个入口都成立**：
+MCP 不是新的执行路径，只是 querysvc 与建单编排的另一个调用方。
+
 ### 新增
 
-- **MCP 服务**：`POST /api/v1/mcp`（MCP Streamable HTTP，无状态），7 个工具 ——
+- **MCP 服务**：`POST /api/v1/mcp`（MCP Streamable HTTP，无状态），8 个工具 ——
   `list_datasources` / `list_databases` / `list_tables` / `describe_table` /
   `query_sql` / `query_mongo` / `query_redis` / `submit_change_ticket`。
-  写能力只到「提工单」，审批与执行仍在网页。
-- **个人访问令牌**：`access_token` 表（迁移 **0023**）+ 「系统管理 → 访问令牌」页面。
-  只存 SHA-256 哈希，明文仅在创建时显示一次；撤销 / 停用 / 删除**即时生效**。
-- 审计新增 `token.create` / `token.revoke` / `mcp.call`；查询与建单审计新增
-  `source` 字段（`web` / `mcp`）。
+  写能力只到「提工单」，审批与执行仍在网页。不需要的部署可设 `MCP_ENABLED=false` 整体关闭。
+- **个人访问令牌**：`access_token` 表（迁移 **0023**、**0024**）+「系统管理 → 访问令牌」页面。
+  只存 SHA-256 哈希，明文仅在创建时显示一次。
+- 审计新增 `token.create` / `token.disable` / `token.enable` / `token.delete` / `mcp.call`；
+  查询与建单审计新增 `source` 字段（`web` / `mcp`），审计页把来源显示成中文入口名。
 - 新增配置项 `MCP_ENABLED`（默认 `true`）与 `MCP_MAX_ROWS`（默认 `200`）。
+- 令牌页顶部提供可直接复制的 MCP 客户端配置片段。
 
 ### 变更
 
+- **令牌生命周期与 `v0.2.0` 不同**：原设计只有「本人撤销」，现在拆成三种语义 ——
+  本人 **删除**（物理删除）、超管 **禁用**（保留行、可再启用）、超管 **删除**任何人的令牌。
+  `revoked_at` 列保留兼容，读取侧统一当作「已删除」。
+  **可用判定从「`revoked_at` 为空」扩成「三个时间戳全为空」**（迁移 0024 一并放宽了部分索引谓词）。
 - **「系统管理」菜单对所有角色可见**（组内新增「访问令牌」，其余四项仍仅超管）。
   在此之前该分组整体只对超管渲染。
 - 建单编排从 `ChangeTicketHandler.Create` 抽出为共享函数 `createTicket`，
   网页与 MCP 共用一份；`Create` 变为 HTTP 薄壳（行为不变）。
+  **通过 MCP 提交的工单同样会写 `change.submit` 审计并发钉钉通知**，两个入口口径一致。
 - Mongo / Redis 的参数归一抽到 `querysvc`（`NormalizeMongoInput` / `RedisSubject`），
   网页与 MCP 共用同一份判定。
 
 ### 升级注意
 
-- 新增迁移 0023（`access_token` 表），启动时自动执行，幂等。
+- **新增迁移 0023 与 0024**，启动时自动执行，均幂等（`db.Migrate` 无版本表，每次启动重跑，
+  脚本已按此写成 `IF NOT EXISTS` 形态）。升级前请照常备份元数据库。
 - 不配置任何新环境变量也能用：`MCP_ENABLED` 缺省为开，
   但**没有任何令牌时 MCP 端点一律 401**，等于没人能用。
   不需要 MCP 的部署建议显式设 `MCP_ENABLED=false`（端点回 404）。
 - 结果脱敏仍按**列名关键字**匹配（`SELECT phone AS p` 不脱敏）。
   MCP 会把结果交给第三方模型，敏感表请从**目标库账号权限**层面收窄，详见 `SECURITY.md`。
+
+### 修复
+
+- **`notify.send` 审计曾整条静默丢失**：审计辅助函数在 MCP 路径上拿到的是 `nil` 的 gin 上下文，
+  取客户端 IP 直接 panic，又被自身的 `recover` 吞掉——表现为「通知发了，但审计一条没落」，
+  任何日志都看不出。现在显式判空并补齐两条入口的审计口径。
+- **通过 MCP 提交的工单没有钉钉通知、没有 `change.submit` 审计**：两个入口的「登记与通知」
+  此前是各自补的，MCP 侧漏了。已补在 `afterTicketCreated`，并在 main 显式装配 `MCPDeps.Audit`。
+- **Redis 查询结果被整个 KeyValue 结构序列化后交给模型**，模型读到的是内部包装而非值，已改为只回值。
+- **MCP 工具的数据源可见性存在 fail-open**：所有工具统一走同一口径判定，缺参数一律拒。
+- 网页入口的 `change.submit` 审计改用落库后的说明，与 MCP 入口对齐。
+- 探写权限失败的中文提示在一次重构中退化，已补回并加端到端令牌用例。
 
 ---
 
@@ -135,6 +163,7 @@
 
 ---
 
-[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.1.0...v0.2.0
 [v0.1.0]: https://github.com/WangChengJin666/DataWarden/releases/tag/v0.1.0

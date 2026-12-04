@@ -63,7 +63,7 @@ internal/
   querysvc/               # 查询编排：鉴权 → 只读校验 → 限行 → 执行 → 脱敏 → 审计
   changesvc/              # 工单语句校验（一条语句、禁止 DROP TABLE 等）与变更语句的执行编排
   notify/                 # 消息通知：Event / Notifier / Multi / Async + 钉钉实现；业务代码只依赖接口
-  mcp/                    # MCP 工具注册（7 个工具），只做参数搬运与错误翻译，权限判定全在 querysvc / createTicket
+  mcp/                    # MCP 工具注册（8 个工具），只做参数搬运与错误翻译，权限判定全在 querysvc / createTicket
   redisq/                 # Redis 查询与 SCAN 安全护栏
   audit/                  # 审计落库
   httpapi/                # Gin handler + middleware + router，每类 handler 配同名 _test.go
