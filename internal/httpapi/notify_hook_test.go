@@ -53,11 +53,16 @@ func (c *captureNotifier) findEvent(typ string) *notify.Event {
 	return nil
 }
 
-// installNotifier 注入通知器与平台地址，测试结束还原。
+// installNotifier 注入通知器与平台地址，测试结束**还原成装之前的那一份**。
+//
+// 早先这里固定还原成 nil。串行跑看不出问题，但那是靠「用例顺序恰好合适」
+// 撑着：某个用例若没调它，读到的就是上一个用例留下的状态。还原成旧值之后，
+// 每个用例看到的都是「自己装了什么」，不再依赖执行顺序。
 func installNotifier(t *testing.T, n notify.Notifier, baseURL string) {
 	t.Helper()
+	prev := notifyDeps.Load()
 	SetNotifier(n, baseURL)
-	t.Cleanup(func() { SetNotifier(nil, "") })
+	t.Cleanup(func() { notifyDeps.Store(prev) })
 }
 
 // 提交工单 → 发 change.submit，链接指向 /changes/review?ticket=<id>。

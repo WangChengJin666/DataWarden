@@ -95,7 +95,7 @@ func (s safeNotifier) Notify(ctx context.Context, e notify.Event) (err error) {
 // 用独立 ctx：调用点大多在审批 / 执行落库之后，请求 ctx 可能已经取消，
 // 而「审批成功但没通知到」正是最需要留痕的情况。
 func notifyEvent(c *gin.Context, source, typ string, lines []string, path string, query map[string]string, detail map[string]any) {
-	notifyEventAs(c, actorIDOf(c), actorNameOf(c), nil, source, typ, lines, path, query, detail)
+	notifyEventAs(c, actorIDOf(c), actorNameOf(c), source, typ, lines, path, query, detail)
 }
 
 // notifyEventAs 是 notifyEvent 的「自己给操作人」版本。
@@ -105,9 +105,10 @@ func notifyEvent(c *gin.Context, source, typ string, lines []string, path string
 // 两条入口就能共用同一段投递 + 审计逻辑，而不是在 mcp_handler 里另抄一份——
 // 抄一份的后果是「网页发的消息有链接、MCP 发的没有」这类不对称，很难被发现。
 //
-// c 允许为 nil（MCP 入口没有 gin 上下文）：此时 ip / ua 落空串，
-// auditEventCtx 对 nil 的 c 已经是安全的。
-func notifyEventAs(c *gin.Context, actorID int64, actorName string, extra map[string]any,
+// c 允许为 nil（MCP 入口没有 gin 上下文）：此时 ip / ua / role 落空串。
+// 这个「允许 nil」在 auditEventCtx 里必须真的判空，否则 panic 会被它的
+// recover 吞成一行日志，表现为审计静默丢失。
+func notifyEventAs(c *gin.Context, actorID int64, actorName string,
 	source, typ string, lines []string, path string, query map[string]string, detail map[string]any) {
 	dep := notifyDeps.Load()
 	n := dep.notifier
@@ -146,9 +147,6 @@ func notifyEventAs(c *gin.Context, actorID int64, actorName string, extra map[st
 	}
 	actx, acancel := auditCtx()
 	defer acancel()
-	for k, v := range extra {
-		rec[k] = v
-	}
 	auditEventCtx(actx, c, actorID, actorName, "notify.send", datasourceIDOf(detail), rec)
 }
 
@@ -289,17 +287,23 @@ func grantNotifyLines(requestID int64, dsName string, days int, canExport bool) 
 // 审计动作三者必须与网页那一份逐字相同。若在 MCP 侧另拼一遍，
 // 「网页发的带链接、MCP 发的不带」这类差异没有任何测试会报出来。
 //
-// actorID ≤ 0 表示不知道是谁触发的通知（此时审计仍会写，actor 为空）——
-// 通知本身不能因为拿不到 actor 就发不出去，那才是这个 bug 的原始形态。
-func deliverChangeSubmitted(actorID int64, res *BuildTicketResult) {
+// actorID / actorName 必须是**真实的提交人**，不能图省事传 0 或空串：
+// notify.send 审计靠它与同一张单子的 change.submit 对上人。早先这里写死
+// -1，审计页上那条通知记录挂在「系统」名下，按人根本查不出是谁触发的。
+func deliverChangeSubmitted(actorID int64, actorName string, res *BuildTicketResult) {
 	if res == nil {
 		return
 	}
-	notifyEventAs(nil, actorID, "", map[string]any{"source": "mcp"},
+	// detail 里带 source=mcp：审计里要能区分「这条通知是网页提的单触发的
+	// 还是脚本提的单触发的」。放进 detail 而不是另加一个参数——多一个
+	// 与 detail 并列的 map 只会让 10 个参数的函数更容易错位。
+	detail := changeTicketSubmitDetail(res)
+	detail["source"] = "mcp"
+	notifyEventAs(nil, actorID, actorName,
 		"change", "change.submit",
 		changeTicketSubmitLines(res),
 		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
-		changeTicketSubmitDetail(res))
+		detail)
 }
 
 // changeTicketSubmitLines 是「新工单待审批」消息的正文。

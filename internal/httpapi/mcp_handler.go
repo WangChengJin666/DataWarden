@@ -113,6 +113,14 @@ type GrantLister interface {
 // maxRows 来自 config.MCPMaxRows。做成一个显式构造函数而不是让 main.go
 // 自己拼 Deps：装配字段漏一个不会报错，只会让某个工具静默不可用。
 func NewMCPServer(d *MCPDeps, maxRows int) *appmcp.Server {
+	// 装配自检：漏装一律在这里喊一声。写成日志而不是返回 error，
+	// 是因为这些字段缺了只影响「某个能力不可用」，不该让整个服务起不来；
+	// 但也不能静默——静默的装配缺陷要等第一次用到才暴露，那时已经在生产上。
+	if d.Audit == nil {
+		// 唯一允许为 nil 的依赖：工单落库后审计失败不能反过来让工具报错。
+		// 但 nil 意味着「MCP 提的单子在审计里完全查不到」，必须让人看见。
+		log.Printf("mcp: Audit not configured — tickets submitted via MCP will have NO audit record")
+	}
 	return appmcp.New(appmcp.Deps{
 		ListDatasources: d.listDatasources,
 		ListDatabases:   d.listDatabases,
@@ -320,7 +328,7 @@ func (d *MCPDeps) submitChange(ctx context.Context, id appmcp.Identity, in appmc
 	//
 	// IP / UA 用令牌调用方的真实来源（identityBridge 已经从请求里取出来了），
 	// 这样审计里能看出「这次是网页点的还是脚本提的」。
-	d.afterTicketCreated(id, in, res)
+	d.afterTicketCreated(id, res)
 	return &appmcp.TicketResult{
 		TicketID:       res.TicketID,
 		StatementCount: res.StatementCount,
@@ -335,7 +343,7 @@ func (d *MCPDeps) submitChange(ctx context.Context, id appmcp.Identity, in appmc
 //
 // 任何一个环节失败都只写日志：工单已经落库，此时让工具调用返回错误，
 // 模型会以为没建成而重试——重试就是第二张一模一样的工单。
-func (d *MCPDeps) afterTicketCreated(id appmcp.Identity, in appmcp.CreateTicketInput, res *BuildTicketResult) {
+func (d *MCPDeps) afterTicketCreated(id appmcp.Identity, res *BuildTicketResult) {
 	if res == nil {
 		return
 	}
@@ -349,11 +357,12 @@ func (d *MCPDeps) afterTicketCreated(id appmcp.Identity, in appmcp.CreateTicketI
 	// 请求 ctx 一取消，这两条本该留痕的记录就都写不进去了。
 	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
 	defer acancel()
-	d.writeTicketAudit(actx, id, in, res)
+	d.writeTicketAudit(actx, id, res)
 
 	// 通知 DBA 群。正文口径与网页完全一致：单据号、数据源、目标库、条数，
 	// 不含变更说明与 SQL（群消息会被转发、截图，平台管不到）。
-	deliverChangeSubmitted(-1, res)
+	// actor 用真实提交人：notify.send 审计靠它与 change.submit 对上人。
+	deliverChangeSubmitted(id.UserID, id.Username, res)
 }
 
 // writeTicketAudit 落一条 change.submit。
@@ -361,7 +370,7 @@ func (d *MCPDeps) afterTicketCreated(id appmcp.Identity, in appmcp.CreateTicketI
 // detail 的字段名与网页那条（ChangeTicketHandler.Create）逐一对齐：
 // 审计页按 ticket_id 归集、按 sql 渲染首条语句，字段名不一致就会显示成空白。
 // 额外加 source=mcp，用来回答「这张单子是网页点的还是脚本提的」。
-func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, in appmcp.CreateTicketInput, res *BuildTicketResult) {
+func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, res *BuildTicketResult) {
 	if d.Audit == nil {
 		log.Printf("mcp submit_change_ticket: Audit not configured, ticket %d has no audit record", res.TicketID)
 		return
@@ -369,7 +378,9 @@ func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, in a
 	detail := map[string]any{
 		"ticket_id":   res.TicketID,
 		"database":    res.Database,
-		"description": in.Description,
+		// 用 res.Description（已 trim 的落库值），不是入参原文：
+		// 网页入口记的就是落库值，两边不一致会让「按说明检索」漏掉 MCP 的单子。
+		"description": res.Description,
 		"statements":  res.StatementCount,
 		"sql_list":    res.SQLList,
 		"source":      "mcp",
@@ -377,16 +388,17 @@ func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, in a
 	if len(res.SQLList) > 0 {
 		detail["sql"] = res.SQLList[0]
 	}
-	// object 与网页那条同口径：数据源 + 工单。auditEventCtx 会依据
-	// detail 里的 ticket_id 把业务主体提成 ticket，这里手工拼一份等价的对象串。
+	// 对象三元组用与网页同一条推导函数，不在这里手工拼：
+	// 手工拼的那一份不会跟着规则改，分叉后只表现为「审计页按对象查少几条」。
+	object, objectType, objectID := auditObjectFor(res.DatasourceID, detail)
 	err := d.Audit.Record(ctx, querysvc.AuditEvent{
 		ActorID:    id.UserID,
 		ActorName:  id.Username,
 		ActorRole:  string(id.Role),
 		Action:     "change.submit",
-		Object:     "datasource:" + itoaInt64(res.DatasourceID),
-		ObjectType: "ticket",
-		ObjectID:   res.TicketID,
+		Object:     object,
+		ObjectType: objectType,
+		ObjectID:   objectID,
 		Detail:     detail,
 		IP:         id.IP,
 		UserAgent:  id.UA,

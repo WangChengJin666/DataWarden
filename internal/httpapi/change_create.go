@@ -40,6 +40,11 @@ type BuildTicketResult struct {
 	DatasourceID   int64
 	Database       string
 	DatasourceName string
+	// Description 是**实际落库**的变更说明（已 trim）。
+	// 调用方写审计时必须用这个，不要用入参里的原文：
+	// 网页入口在 binding 后 trim 过一次、createTicket 内部又 trim 一次，
+	// MCP 入口只 trim 在内部——用入参会让两条入口的审计值不一致。
+	Description    string
 	StatementCount int
 	SQLList        []string
 	// Items 是落库后的子单（含平台生成的回滚语句），供需要时回显。
@@ -244,6 +249,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		DatasourceID:   in.DatasourceID,
 		Database:       database,
 		DatasourceName: ds.Name,
+		Description:    strings.TrimSpace(in.Description),
 		StatementCount: len(stmts),
 		SQLList:        stmts,
 		Items:          parent.Items,

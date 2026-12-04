@@ -55,31 +55,52 @@ func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName
 			log.Printf("audit %s: recovered panic (ignored): %v", action, r)
 		}
 	}()
-	object := "system"
-	objectType := "system"
-	var objectID int64
-	if datasourceID > 0 {
-		object = "datasource:" + itoaInt64(datasourceID)
-		objectType, objectID = "datasource", datasourceID
-	}
-	// 工单类动作：object 仍然是数据源（动的确实是那个库），
-	// 但业务主体是工单本身。把 ticket_id 提成 object_type/object_id，
-	// 这样「按对象查」才能精确找到某张工单的全部记录。
-	if tid := detailInt64(detail, "ticket_id"); tid > 0 {
-		objectType, objectID = "ticket", tid
+	object, objectType, objectID := auditObjectFor(datasourceID, detail)
+	// c 允许为 nil：MCP 入口（令牌调用方）没有 gin 上下文，只有
+	// context 里的 Identity。此处**必须显式判空**——早先这里直接
+	// c.ClientIP()/roleOf(c)，nil 时会 panic，而 panic 被上面的 recover
+	// 吞成一行日志，表现为「MCP 提的单子通知发了，但 notify.send 审计
+	// 一条都没落」。用 recover 兜 nil 不是边界，是掩盖。
+	role, ip, ua := "", "", ""
+	if c != nil {
+		role = roleOf(c)
+		ip = c.ClientIP()
+		ua = c.Request.UserAgent()
 	}
 	_ = auditDeps.Record(ctx, querysvc.AuditEvent{
 		ActorID:    actorID,
 		ActorName:  actorName,
-		ActorRole:  roleOf(c),
+		ActorRole:  role,
 		Action:     action,
 		Object:     object,
 		ObjectType: objectType,
 		ObjectID:   objectID,
 		Detail:     detail,
-		IP:         c.ClientIP(),
-		UserAgent:  c.Request.UserAgent(),
+		IP:         ip,
+		UserAgent:  ua,
 	})
+}
+
+// auditObjectFor 推导一条审计的 object / object_type / object_id。
+//
+// 抽成函数是因为**不止一处需要这个规则**：auditEventCtx 用它，MCP 的
+// 建单审计（没有 gin 上下文，只能自己组 AuditEvent）也要用它。
+// 早先 MCP 那边是照着抄一遍，抄的东西不会跟着改——哪天「工单类动作
+// 再提一级」或「object 原串也换成 ticket:x」，两条入口就悄悄分叉了，
+// 而审计是不报错的，分叉只会表现为「审计页上按对象查少了几条」。
+//
+// 规则：object 原串记数据源（动的确实是那个库），但业务主体
+// 若带 ticket_id 则提成 ticket ——「按对象查」才能精确找到某张工单的全部记录。
+func auditObjectFor(datasourceID int64, detail map[string]any) (object, objectType string, objectID int64) {
+	object, objectType = "system", "system"
+	if datasourceID > 0 {
+		object = "datasource:" + itoaInt64(datasourceID)
+		objectType, objectID = "datasource", datasourceID
+	}
+	if tid := detailInt64(detail, "ticket_id"); tid > 0 {
+		objectType, objectID = "ticket", tid
+	}
+	return object, objectType, objectID
 }
 
 // roleOf 取当前请求的操作人角色。
@@ -89,6 +110,9 @@ func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName
 // 一条三个月前由开发者提交的申请，会在提权后显示成"DBA 提交的"。
 // 审计要回答的是"当时以什么身份做的"。
 func roleOf(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
 	if v, ok := c.Get(ctxRole); ok {
 		if s, ok := v.(string); ok {
 			return s
