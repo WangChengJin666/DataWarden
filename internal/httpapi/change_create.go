@@ -8,6 +8,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/model"
 )
@@ -149,6 +150,16 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 	}
 	defer closeBackend()
 	if perr := probeBackend(ctx, backend); perr != nil {
+		// 探写权限的三类失败各有明确的中文提示。**不能**直接透传 perr.Error()：
+		// 那是英文（"datasource account has no write privilege"），用户看不懂，
+		// 也不知道下一步该找谁。这里与 writeChangeError 的文案保持一致。
+		switch {
+		case errors.Is(perr, adapter.ErrReadOnlyAccount):
+			return nil, &inputError{"该数据源账号只有查询权限，无法提交更新工单。请联系 DBA 为该数据源配置具备写权限的账号"}
+		case errors.Is(perr, adapter.ErrWriteUnsupported):
+			return nil, &inputError{"该数据源类型不支持数据更新工单"}
+		}
+		// 其余是探测/连接类错误：保留原文——那是用户排错所需，且只含目标库的报错信息。
 		return nil, &inputError{perr.Error()}
 	}
 

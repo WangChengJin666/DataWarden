@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/auth"
+	appmcp "github.com/opensourceprj/datawarden/internal/mcp"
 	appmodel "github.com/opensourceprj/datawarden/internal/model"
 )
 
@@ -137,4 +139,120 @@ func TestToken_ListAllRequiresSuperAdmin(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", w.Code)
 	}
+}
+
+// TestToken_EndToEnd_IssuedTokenAuthenticates 是最该有的那条用例，原来却没有：
+// 建一条令牌 → 拿它的明文去调受令牌保护的端点，必须成功。
+//
+// 为什么重要：令牌的「生成」与「解析」是两个函数，只要它们有一处不对称
+// （曾经就是因为 base64url 的 `_` 被当成分隔符，约 1/4 的令牌自己验不过），
+// 单看生成测试和存储测试都会绿——只有真的拿新令牌打一次接口才会暴露。
+func TestToken_EndToEnd_IssuedTokenAuthenticates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	users := &memUsers{passwords: map[string]string{"alice": "correct"}}
+	tokenStore := newMemTokens()
+
+	// 用一个「按哈希查库」的替身，它认识 memTokens 里存的哈希
+	lookup := &hashAwareLookup{store: tokenStore}
+
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: users, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Token:       &TokenHandler{Store: tokenStore, Users: users},
+		TokenAuth:   &auth.TokenAuthenticator{Lookup: lookup},
+		MCP:         &MCPHandler{Server: appmcp.New(appmcp.Deps{}, 0)},
+	})
+
+	// 1) 登录拿 JWT
+	body := bytes.NewBufferString(`{"username":"alice","password":"correct"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login status = %d", w.Code)
+	}
+	var lr struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &lr)
+
+	// 2) 用 JWT 建一条访问令牌
+	body = bytes.NewBufferString(`{"name":"e2e","password":"correct"}`)
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tokens", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+lr.Token)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create token status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID    int64  `json:"id"`
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+
+	// 3) 拿明文令牌打 MCP：必须过鉴权（不是 401）
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+created.Token)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code == http.StatusUnauthorized {
+		t.Fatalf("freshly issued token was rejected by the MCP endpoint: %s", w.Body.String())
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("mcp status = %d, body=%s", w.Code, w.Body.String())
+	}
+
+	// 4) 撤销后再打一次，必须 401（撤销即时生效）
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tokens/"+itoaInt64(created.ID)+"/revoke", nil)
+	req.Header.Set("Authorization", "Bearer "+lr.Token)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("revoke status = %d", w.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+created.Token)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked token still works: status = %d", w.Code)
+	}
+}
+
+// hashAwareLookup 按哈希在 memTokens 里查令牌，行为对齐 store.FindActiveByHash
+// 的三个条件（未撤销 / 未过期 / 用户 active —— 测试里用户恒 active）。
+type hashAwareLookup struct {
+	store *memTokens
+}
+
+func (h *hashAwareLookup) FindActiveByHash(_ context.Context, hash string) (int64, int64, string, string, error) {
+	now := time.Now()
+	for id, stored := range h.store.hash {
+		if stored != hash {
+			continue
+		}
+		tok := h.store.rows[id]
+		if tok == nil || !tok.Active(now) {
+			return 0, 0, "", "", nil
+		}
+		return tok.ID, tok.UserID, "alice", string(appmodel.RoleDeveloper), nil
+	}
+	return 0, 0, "", "", nil
+}
+
+func (h *hashAwareLookup) TouchLastUsed(_ context.Context, _ int64, _ time.Duration) error {
+	return nil
 }
