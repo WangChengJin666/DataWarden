@@ -11,8 +11,10 @@ import type {
   CreatedAccessToken,
   Datasource,
   DatasourceBrief,
+  DatasourceEnv,
   DatasourceInput,
   DatasourceType,
+  DSGroup,
   GrantRequest,
   GrantView,
   LoginResponse,
@@ -186,6 +188,66 @@ export async function updateDatasource(id: number, input: DatasourceInput): Prom
 
 export async function deleteDatasource(id: number): Promise<void> {
   await http.delete(`/datasources/${id}`)
+}
+
+// ---------- 环境标签与实例组（仅 DBA） ----------
+//
+// 这两组配置决定了「哪些数据源之间可以跨环境流转」，改错就是一次生产事故：
+// 路由全部挂 requireDBAMiddleware，非管理角色连读都读不到。
+
+/** 环境列表（按 sort 升序）。含内置的「未分类」。 */
+export async function listDatasourceEnvs(): Promise<DatasourceEnv[]> {
+  const { data } = await http.get<{ items: DatasourceEnv[] }>('/datasource-envs')
+  return data.items ?? []
+}
+
+export async function createDatasourceEnv(payload: { name: string; sort: number }): Promise<number> {
+  const { data } = await http.post<{ id: number }>('/datasource-envs', payload)
+  return data.id
+}
+
+/**
+ * 改环境名或排序。
+ *
+ * 内置「未分类」只接受改排序：后端对改名返回 409。前端也把输入框置灰，
+ * 但那只是少一次报错——真正的闸门在后端。
+ */
+export async function updateDatasourceEnv(
+  id: number,
+  payload: { name: string; sort: number },
+): Promise<void> {
+  await http.put(`/datasource-envs/${id}`, payload)
+}
+
+/**
+ * 删除环境。内置「未分类」与「还有数据源在用」的都会以 409 拒绝，
+ * 错误文案里带在用数量，直接展示给用户即可。
+ */
+export async function deleteDatasourceEnv(id: number): Promise<void> {
+  await http.delete(`/datasource-envs/${id}`)
+}
+
+/** 实例组列表（带组内类型与数据源个数）。 */
+export async function listDSGroups(): Promise<DSGroup[]> {
+  const { data } = await http.get<{ items: DSGroup[] }>('/ds-groups')
+  return data.items ?? []
+}
+
+export async function createDSGroup(payload: { name: string; description: string }): Promise<number> {
+  const { data } = await http.post<{ id: number }>('/ds-groups', payload)
+  return data.id
+}
+
+export async function updateDSGroup(
+  id: number,
+  payload: { name: string; description: string },
+): Promise<void> {
+  await http.put(`/ds-groups/${id}`, payload)
+}
+
+/** 删除实例组。组里还有数据源时后端返回 409。 */
+export async function deleteDSGroup(id: number): Promise<void> {
+  await http.delete(`/ds-groups/${id}`)
 }
 
 // ---------- 授权申请 ----------
@@ -917,4 +979,45 @@ export async function setTokenDisabled(id: number, disabled: boolean): Promise<v
 /** 超管删除任意令牌（物理删除，不可恢复）。 */
 export async function adminDeleteToken(id: number): Promise<void> {
   await http.delete(`/admin/tokens/${id}`)
+}
+
+// ---------- 跨环境工单流转 ----------
+
+/** 流转接口的返回。 */
+export interface PromoteTicketResult {
+  /** 新工单的 id（已进入待审批）。 */
+  id: number
+  /** 原单 id。 */
+  promoted_from: number
+  /** 目标数据源的环境名，用于提示「已流转到生产」。 */
+  env_name: string
+  /** 目标数据源名字。 */
+  datasource: string
+  /**
+   * false 表示**新单建成了、但流转记录没写上**。
+   *
+   * 必须按 warning 提示而不是当成功报：原单此时仍显示「可流转」，
+   * 再点一次就是在生产上多建一张单。后端刻意回 201 而不是 500——
+   * 回 500 会让人以为没成功而重试，那才是真正的危害。
+   */
+  promotion_recorded?: boolean
+  warning?: string
+}
+
+/**
+ * 把一张**已执行成功且未被回滚**的工单流转到同一实例组的另一个环境。
+ *
+ * 生成的是普通的待审批工单：快照、回滚语句、探写权限都由后端重做一遍
+ * （目标库是另一台机器，原单的快照在那边毫无意义）。
+ *
+ * target_database 留空则继承原单的库名。目标数据源必须与原单同实例组、
+ * 同类型；不同组、不同源、已流转过、未执行、已回滚都会以 409 拒绝，
+ * 工单不存在或不属于你则以 404（不区分「没有」与「不是你的」）。
+ */
+export async function promoteChangeTicket(
+  id: number,
+  payload: { target_datasource_id: number; target_database?: string },
+): Promise<PromoteTicketResult> {
+  const { data } = await http.post<PromoteTicketResult>(`/change-tickets/${id}/promote`, payload)
+  return data
 }
