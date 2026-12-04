@@ -409,7 +409,11 @@ docs/superpowers/         # plans / specs，内部设计资料
 - **`mcp.call` 审计走 `recordMCPCall`**（标准 context + 自己 recover），
   工具拿不到 `gin.Context`，**不要**伪造一个去调 `auditEventCtx`（`ClientIP()` 会是空且掩盖问题）。
 - **行数上限由 `mcp.New(deps, maxRows)` 注入**，不是包级常量——否则 `MCP_MAX_ROWS` 改了不生效且不报错。
-- **令牌只存 SHA-256 哈希**；撤销 / 停用 / 删除都靠每次调用查库即时生效。
+- **令牌只存 SHA-256 哈希**；禁用 / 删除都靠每次调用查库即时生效。
+  本人只有「删除」（`DELETE /tokens/:id`，**物理删除**）；「禁用」是超管的动作
+  （`POST /admin/tokens/:id/disable`，保留行、可再启用），超管也能删任何人的令牌。
+  `FindActiveByHash` 那条 SQL 必须同时判 `revoked_at/disabled_at/deleted_at` 全空——
+  漏一个就是「管理员点了禁用，客户端照常查生产库」。
   创建令牌要校验当前密码（长期凭证不能只凭会话签发）。
 - **`ParseAccessToken` 必须按固定位置解析**，不能用 `strings.Split(raw, "_")`：
   base64url 的字母表含 `_`，约 1/4 的令牌体里出现下划线会被切成 4 段而判非法。

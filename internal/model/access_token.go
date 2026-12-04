@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
 
 // AccessToken 是个人访问令牌的元数据。**不含明文，也不含完整哈希**：
 // 哈希只活在 store 与鉴权链路里，任何接口都不应该把它带出去。
@@ -13,16 +16,32 @@ type AccessToken struct {
 	CreatedAt  time.Time  `json:"created_at"`
 	LastUsedAt *time.Time `json:"last_used_at"`
 	ExpiresAt  time.Time  `json:"expires_at"`
-	RevokedAt  *time.Time `json:"revoked_at"`
+	// DisabledAt 非空表示被**管理员**禁用（不是本人撤销）。
+	// 与 DeletedAt 分开记：禁用是管理员临时掐断，删除是本人不要了。
+	DisabledAt *time.Time `json:"disabled_at"`
+	DeletedAt  *time.Time `json:"deleted_at"`
+	// RevokedAt 是旧版的「撤销」列，保留只为兼容存量数据与旧的查询口径。
+	// 界面上它与 DeletedAt 一并显示为「已删除」——撤销这个动作已经没有了，
+	// 本人现在做的是「删除」。
+	RevokedAt *time.Time `json:"revoked_at"`
 }
 
-// Active 判断令牌此刻是否可用。撤销优先于过期——两者都发生时，
-// 界面要显示「已撤销」而不是「已过期」（撤销是人主动做的动作）。
+// Active 判断令牌此刻是否可用。禁用/撤销/删除优先于过期——都是人主动做的动作，
+// 界面要显示「已禁用」「已删除」而不是笼统的「已过期」。
 func (t *AccessToken) Active(now time.Time) bool {
-	if t.RevokedAt != nil {
+	if t.DisabledAt != nil || t.DeletedAt != nil || t.RevokedAt != nil {
 		return false
 	}
 	return t.ExpiresAt.After(now)
+}
+
+// MaskName 返回写入历史记录时的名字，带 id 后缀。
+//
+// 用在「删除令牌」上：删除是物理删除，行没了，但我方仍要留一条历史，
+// 记下「谁在什么时候删掉了一条叫什么名字的令牌」。名字里带 id，
+// 是因为删完之后列表里再也查不到这条记录，光有名字无法对上是哪一条。
+func (t *AccessToken) MaskName() string {
+	return t.Name + "#token#" + strconv.FormatInt(t.ID, 10)
 }
 
 // ValidTokenName 校验令牌名称：必填、去空白后不空、不超过 64 个字符。

@@ -214,11 +214,16 @@ func NewRouter(d Deps) *gin.Engine {
 		if d.Token != nil {
 			authed.GET("/tokens/mine", d.Token.ListMine)
 			authed.POST("/tokens", d.Token.Create)
-			authed.POST("/tokens/:id/revoke", d.Token.Revoke)
-			// 全平台令牌只读列表：排查「谁签了几个令牌」用。
-			// 不给 DBA 的理由与审计日志一致：能看到别人的长期凭证存在，
-			// 就等于知道谁在用自动化访问生产库。
+			// 删除是物理删除、即时生效。接口方法用 DELETE：
+			// 「删除」这个动作在 URL 上就该说清楚，POST /revoke 那种写法
+			// 会让人以为还能恢复（这里不能）。
+			authed.DELETE("/tokens/:id", d.Token.DeleteMine)
+			// 全平台令牌：排查「谁签了几个令牌」用。超管可以禁用 / 删除
+			// **任何人的**令牌——这是「有人把令牌贴到聊天群里」时的止血动作。
+			// 路由中间件与 handler 内 requireSuperAdmin 两层都在。
 			authed.GET("/admin/tokens", requireSuperAdminMiddleware(), d.Token.ListAll)
+			authed.POST("/admin/tokens/:id/disable", requireSuperAdminMiddleware(), d.Token.AdminDisable)
+			authed.DELETE("/admin/tokens/:id", requireSuperAdminMiddleware(), d.Token.AdminDelete)
 		}
 		if d.SelfPassword != nil {
 			authed.POST("/me/password", d.SelfPassword.ChangeOwnPassword)

@@ -14,6 +14,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/auth"
 	appmcp "github.com/opensourceprj/datawarden/internal/mcp"
 	appmodel "github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // buildRouterWithTokens 构造带令牌接口的路由。
@@ -108,7 +109,7 @@ func TestToken_CreateReturnsPlaintextOnce(t *testing.T) {
 	}
 }
 
-func TestToken_RevokeOthersIs404(t *testing.T) {
+func TestToken_DeleteOthersIs404(t *testing.T) {
 	r, tokens := buildRouterWithTokens(t)
 	jwt := loginAsAlice(t, r)
 	// 造一条属于别人（user 99）的令牌
@@ -120,7 +121,7 @@ func TestToken_RevokeOthersIs404(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/tokens/"+itoaInt64(id)+"/revoke", nil)
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/tokens/"+itoaInt64(id), nil)
 	req.Header.Set("Authorization", "Bearer "+jwt)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -211,13 +212,13 @@ func TestToken_EndToEnd_IssuedTokenAuthenticates(t *testing.T) {
 		t.Fatalf("mcp status = %d, body=%s", w.Code, w.Body.String())
 	}
 
-	// 4) 撤销后再打一次，必须 401（撤销即时生效）
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/tokens/"+itoaInt64(created.ID)+"/revoke", nil)
+	// 4) 删除后再打一次，必须 401（删除即时生效）
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/tokens/"+itoaInt64(created.ID), nil)
 	req.Header.Set("Authorization", "Bearer "+lr.Token)
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusNoContent {
-		t.Fatalf("revoke status = %d", w.Code)
+		t.Fatalf("delete status = %d, body=%s", w.Code, w.Body.String())
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
@@ -228,12 +229,239 @@ func TestToken_EndToEnd_IssuedTokenAuthenticates(t *testing.T) {
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("revoked token still works: status = %d", w.Code)
+		t.Fatalf("deleted token still works: status = %d", w.Code)
+	}
+}
+
+// buildRouterAsSuperAdmin 构造一个「当前登录人是超管」的路由。
+//
+// 与 buildRouterWithTokens 的区别只在 memUsers.role：超管中间件与 handler 内的
+// requireSuperAdmin 都读 JWT 里的 role，所以只要签发时是 superadmin 即可。
+func buildRouterAsSuperAdmin(t *testing.T) (*gin.Engine, *memTokens) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	tokens := newMemTokens()
+	users := &memUsers{
+		passwords: map[string]string{"root": "correct"},
+		role:      string(appmodel.RoleSuperAdmin),
+	}
+	return NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: users, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Token:       &TokenHandler{Store: tokens, Users: users},
+	}), tokens
+}
+
+func loginAs(t *testing.T, r *gin.Engine, username string) string {
+	t.Helper()
+	body := bytes.NewBufferString(`{"username":"` + username + `","password":"correct"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login %s status = %d, body=%s", username, w.Code, w.Body.String())
+	}
+	var resp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	return resp.Token
+}
+
+// TestToken_AdminDisableBlocksAuthentication 是「禁用」这个功能的核心用例：
+// 禁用之后拿原令牌打受保护的端点必须 401。
+//
+// 只测「接口返回 200」是不够的——setDisabled 写错列、或 FindActiveByHash
+// 漏判 disabled_at，接口都会 happily 回 200，而客户端照样能查生产库。
+func TestToken_AdminDisableBlocksAuthentication(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	users := &memUsers{passwords: map[string]string{"root": "correct"},
+		role: string(appmodel.RoleSuperAdmin)}
+	tokenStore := newMemTokens()
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: users, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Token:       &TokenHandler{Store: tokenStore, Users: users},
+		TokenAuth:   &auth.TokenAuthenticator{Lookup: &hashAwareLookup{store: tokenStore}},
+		MCP:         &MCPHandler{Server: appmcp.New(appmcp.Deps{}, 0)},
+	})
+	jwt := loginAs(t, r, "root")
+
+	// 超管自己没有密码校验之外的限制，直接建一条
+	body := bytes.NewBufferString(`{"name":"外挂脚本","password":"correct"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tokens", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID    int64  `json:"id"`
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+
+	mcpCall := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+created.Token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
+	if code := mcpCall(); code != http.StatusOK {
+		t.Fatalf("baseline mcp status = %d", code)
+	}
+
+	// 禁用
+	body = bytes.NewBufferString(`{"disabled":true}`)
+	req = httptest.NewRequest(http.MethodPost,
+		"/api/v1/admin/tokens/"+itoaInt64(created.ID)+"/disable", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("disable status = %d, body=%s", w.Code, w.Body.String())
+	}
+	if code := mcpCall(); code != http.StatusUnauthorized {
+		t.Fatalf("disabled token still works: status = %d", code)
+	}
+
+	// 列表里必须能看到「被禁用了」，否则本人会以为是配置坏了
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/tokens/mine", nil)
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if !bytes.Contains(w.Body.Bytes(), []byte(`"disabled_at":"`)) {
+		t.Errorf("list does not expose disabled_at: %s", w.Body.String())
+	}
+
+	// 再启用，令牌恢复可用
+	body = bytes.NewBufferString(`{"disabled":false}`)
+	req = httptest.NewRequest(http.MethodPost,
+		"/api/v1/admin/tokens/"+itoaInt64(created.ID)+"/disable", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable status = %d", w.Code)
+	}
+	if code := mcpCall(); code != http.StatusOK {
+		t.Fatalf("re-enabled token rejected: status = %d", code)
+	}
+}
+
+// TestToken_AdminDisableRequiresExplicitFlag 守住「缺字段被当成启用」这个坑：
+// 一次误发的 {} 不能把管理员刚做的禁用悄悄解除。
+func TestToken_AdminDisableRequiresExplicitFlag(t *testing.T) {
+	r, tokens := buildRouterAsSuperAdmin(t)
+	jwt := loginAs(t, r, "root")
+	id, err := tokens.Create(context.Background(), &appmodel.AccessToken{
+		UserID: 7, Name: "别人的", Prefix: "abcdefgh", ExpiresAt: time.Now().Add(time.Hour),
+	}, "h")
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := tokens.SetDisabled(context.Background(), id, true); err != nil {
+		t.Fatalf("seed disable: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/v1/admin/tokens/"+itoaInt64(id)+"/disable", bytes.NewBufferString(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (missing disabled must not mean enable)", w.Code)
+	}
+	if tok, _ := tokens.Get(context.Background(), id, 0); tok == nil || tok.DisabledAt == nil {
+		t.Error("token was silently re-enabled by a malformed request")
+	}
+}
+
+// TestToken_AdminCanDeleteAnyToken 覆盖「管理员删除别人的令牌」。
+func TestToken_AdminCanDeleteAnyToken(t *testing.T) {
+	r, tokens := buildRouterAsSuperAdmin(t)
+	jwt := loginAs(t, r, "root")
+	id, err := tokens.Create(context.Background(), &appmodel.AccessToken{
+		UserID: 7, Name: "别人的", Prefix: "abcdefgh", ExpiresAt: time.Now().Add(time.Hour),
+	}, "h")
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/tokens/"+itoaInt64(id), nil)
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	if _, err := tokens.Get(context.Background(), id, 0); err != store.ErrTokenNotFound {
+		t.Fatalf("token still exists after admin delete: %v", err)
+	}
+	// 行真的没了，再删一次只能 404
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("re-delete status = %d, want 404", w.Code)
+	}
+}
+
+// TestToken_AdminEndpointsRequireSuperAdmin 守住新增的两个管理接口的鉴权：
+// 开发者拿到别人的 token id 也不能禁用或删除。
+func TestToken_AdminEndpointsRequireSuperAdmin(t *testing.T) {
+	r, tokens := buildRouterWithTokens(t)
+	jwt := loginAsAlice(t, r) // alice 是 developer
+	id, err := tokens.Create(context.Background(), &appmodel.AccessToken{
+		UserID: 99, Name: "别人的", Prefix: "abcdefgh", ExpiresAt: time.Now().Add(time.Hour),
+	}, "h")
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name, method, path, body string
+	}{
+		{"disable", http.MethodPost, "/api/v1/admin/tokens/" + itoaInt64(id) + "/disable", `{"disabled":true}`},
+		{"delete", http.MethodDelete, "/api/v1/admin/tokens/" + itoaInt64(id), ""},
+	} {
+		var rd *strings.Reader
+		if tc.body != "" {
+			rd = strings.NewReader(tc.body)
+		} else {
+			rd = strings.NewReader("")
+		}
+		req := httptest.NewRequest(tc.method, tc.path, rd)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("%s: status = %d, want 403", tc.name, w.Code)
+		}
+	}
+	if tok, _ := tokens.Get(context.Background(), id, 0); tok == nil || tok.DisabledAt != nil {
+		t.Error("developer managed to modify someone else's token")
 	}
 }
 
 // hashAwareLookup 按哈希在 memTokens 里查令牌，行为对齐 store.FindActiveByHash
-// 的三个条件（未撤销 / 未过期 / 用户 active —— 测试里用户恒 active）。
+// 的三个条件（未撤销/未禁用 / 未过期 / 用户 active —— 测试里用户恒 active）。
 type hashAwareLookup struct {
 	store *memTokens
 }

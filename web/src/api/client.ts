@@ -868,7 +868,7 @@ export async function listAuditLogs(filter: AuditLogFilter = {}): Promise<AuditL
 export async function listAuditActions(): Promise<string[]> {
   const { data } = await http.get<{ items: string[] }>('/audit-logs/actions')
   return data.items ?? []
-}
+}
 
 // ---------- 个人访问令牌 ----------
 
@@ -893,12 +893,28 @@ export async function createToken(input: {
   return data
 }
 
-export async function revokeToken(id: number): Promise<void> {
-  await http.post(`/tokens/${id}/revoke`)
+/**
+ * 删除自己的令牌。**物理删除、即时生效**，删掉之后无法恢复，也无法再查看。
+ *
+ * 别人的 id 一律 404（不是 403）：后端刻意不区分「不存在」与「不是你的」，
+ * 而 403 还会被拦截器当成掉线清会话。
+ */
+export async function deleteToken(id: number): Promise<void> {
+  await http.delete(`/tokens/${id}`)
 }
 
-/** 全平台令牌（仅超管），用于排查。 */
+/** 全平台令牌（仅超管），用于排查与止血。 */
 export async function listAllTokens(): Promise<AccessToken[]> {
   const { data } = await http.get<{ items: AccessToken[] }>('/admin/tokens')
   return data.items ?? []
+}
+
+/** 超管禁用 / 启用任意令牌。禁用后客户端立刻失效，但行保留、可再启用。 */
+export async function setTokenDisabled(id: number, disabled: boolean): Promise<void> {
+  await http.post(`/admin/tokens/${id}/disable`, { disabled })
+}
+
+/** 超管删除任意令牌（物理删除，不可恢复）。 */
+export async function adminDeleteToken(id: number): Promise<void> {
+  await http.delete(`/admin/tokens/${id}`)
 }

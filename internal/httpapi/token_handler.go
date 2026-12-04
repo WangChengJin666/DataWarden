@@ -20,7 +20,12 @@ type TokenStore interface {
 	Create(ctx context.Context, t *model.AccessToken, hash string) (int64, error)
 	ListByUser(ctx context.Context, userID int64) ([]model.AccessToken, error)
 	ListAll(ctx context.Context, limit int) ([]model.AccessToken, map[int64]string, error)
-	Revoke(ctx context.Context, id, userID int64) error
+	// Get 取一条未删除的令牌；userID=0 表示不校验归属（超管用）。
+	Get(ctx context.Context, id, userID int64) (*model.AccessToken, error)
+	// Delete 物理删除一条令牌。userID=0 表示不校验归属（超管代删）。
+	Delete(ctx context.Context, id, userID int64) error
+	// SetDisabled 禁用 / 启用一条令牌，仅超管路径调用。
+	SetDisabled(ctx context.Context, id int64, disabled bool) error
 }
 
 // TokenUserLookup 是令牌接口需要的用户查询（创建令牌要验当前密码）。
@@ -34,10 +39,13 @@ type TokenUserLookup interface {
 // 而令牌是**每个人管理自己的**。放进去的话，要么超管之外的人用不了，
 // 要么有人给它开一个不加中间件的口子——两种都容易在后续改动里出错。
 //
-// 权限口径：
+// 权限口径（两层：路由中间件 + handler 内再判一次）：
 //   - /tokens/mine 系列：只能碰自己的令牌，别人的 id 一律 404（不是 403，
 //     前端拦截器会把 403 当掉线并清会话）；
-//   - /admin/tokens：仅 superadmin，只读，用于排查「谁签了几个令牌」。
+//   - /admin/tokens 系列：仅 superadmin，可以禁用/启用、删除**任何人的**令牌。
+//
+// 注意超管那张表**不能**复用 /tokens/:id 的语义：那条路径把 userID 绑死在
+// 当前登录人身上，超管点别人的令牌只会得到 404。
 type TokenHandler struct {
 	Store TokenStore
 	Users TokenUserLookup
@@ -110,7 +118,7 @@ func (h *TokenHandler) Create(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, store.ErrTokenLimitReached) {
 			// 409 而不是 403：这是业务性拒绝（数量到上限），不是身份问题。
-			c.JSON(http.StatusConflict, gin.H{"error": "未撤销的令牌已达 10 个，请先撤销不用的"})
+			c.JSON(http.StatusConflict, gin.H{"error": "可用的令牌已达 10 个，请先删除不用的"})
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
@@ -133,7 +141,10 @@ func (h *TokenHandler) Create(c *gin.Context) {
 	})
 }
 
-// ListMine 返回自己的令牌（含已撤销），按「未撤销在前、新在前」排序。
+// ListMine 返回自己的令牌，按「可用在前、新在前」排序。
+//
+// 已删除的不在列表里（行已经删掉了），已禁用的在——本人需要看到
+// 「这条被管理员停了」，否则会以为是自己配置坏了。
 func (h *TokenHandler) ListMine(c *gin.Context) {
 	uid, _, _ := currentUser(c)
 	items, err := h.Store.ListByUser(c.Request.Context(), uid)
@@ -141,39 +152,124 @@ func (h *TokenHandler) ListMine(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
-	// store 已经按 revoked_at NULLS FIRST 排过，这里只做展示稳定化：
-	// 已撤销的按撤销时间倒序，未撤销的按 id 倒序。
+	// store 已经按 disabled_at / revoked_at NULLS FIRST 排过，这里只做展示稳定化：
+	// 可用的按 id 倒序，失效的（禁用/撤销）按 id 倒序排在后面。
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
-		if (a.RevokedAt == nil) != (b.RevokedAt == nil) {
-			return a.RevokedAt == nil
-		}
-		if a.RevokedAt != nil && b.RevokedAt != nil {
-			return a.RevokedAt.After(*b.RevokedAt)
+		ai, bi := !a.Active(time.Now()), !b.Active(time.Now())
+		if ai != bi {
+			return !ai
 		}
 		return a.ID > b.ID
 	})
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
 
-// Revoke 撤销自己的令牌。别人的 id 返回 404。
-func (h *TokenHandler) Revoke(c *gin.Context) {
+// DeleteMine 删除自己的令牌（物理删除）。别人的 id 返回 404。
+//
+// 删除前先 Get 一次：DELETE 不返回被删的行，而审计需要记下
+// 「删掉的是哪一条（名字、前缀）」。查不到就是 404，也顺带完成归属校验。
+func (h *TokenHandler) DeleteMine(c *gin.Context) {
 	uid, username, _ := currentUser(c)
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil || id <= 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+	id, ok := parseTokenID(c)
+	if !ok {
 		return
 	}
-	if err := h.Store.Revoke(c.Request.Context(), id, uid); err != nil {
-		if errors.Is(err, store.ErrTokenNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "令牌不存在"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+	tok, err := h.Store.Get(c.Request.Context(), id, uid)
+	if err != nil {
+		writeTokenStoreError(c, err)
 		return
 	}
-	auditEvent(c, uid, username, "token.revoke", 0, map[string]any{"token_id": id})
+	if err := h.Store.Delete(c.Request.Context(), id, uid); err != nil {
+		writeTokenStoreError(c, err)
+		return
+	}
+	auditEvent(c, uid, username, "token.delete", 0, map[string]any{
+		"token_id": id,
+		"name":     tok.Name,
+		"prefix":   tok.Prefix,
+	})
 	c.Status(http.StatusNoContent)
+}
+
+// AdminDelete 超管删除任意令牌。不存在返回 404，重复删除也返回 404
+// （行真的没了，与「已删除」的状态无从区分，这是物理删除的必然结果）。
+func (h *TokenHandler) AdminDelete(c *gin.Context) {
+	_, actor, ok := requireSuperAdmin(c)
+	if !ok {
+		return
+	}
+	id, ok := parseTokenID(c)
+	if !ok {
+		return
+	}
+	tok, err := h.Store.Get(c.Request.Context(), id, 0)
+	if err != nil {
+		writeTokenStoreError(c, err)
+		return
+	}
+	if err := h.Store.Delete(c.Request.Context(), id, 0); err != nil {
+		writeTokenStoreError(c, err)
+		return
+	}
+	// 记下**归属人**：超管代删别人的令牌是敏感动作，
+	// 只记「删了 token 7」无法回答「停了谁的外挂」。
+	auditAccountEvent(c, tok.UserID, actor, "token.delete",
+		"user:"+itoaInt64(tok.UserID), map[string]any{
+			"token_id": tok.ID,
+			"name":     tok.Name,
+			"prefix":   tok.Prefix,
+			"by_admin": true,
+		})
+	c.Status(http.StatusNoContent)
+}
+
+// AdminDisable 超管禁用 / 启用任意令牌。body: {"disabled": true|false}
+//
+// 为什么不给本人开放「启用」：本人看到被禁用就该知道要换一个令牌，
+// 允许他一点又点回来，等于把管理员的处置架空。
+func (h *TokenHandler) AdminDisable(c *gin.Context) {
+	_, actor, ok := requireSuperAdmin(c)
+	if !ok {
+		return
+	}
+	id, ok := parseTokenID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Disabled *bool `json:"disabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBindError(c, err)
+		return
+	}
+	// 用指针：字段缺失与显式 false 是两件事，前者是调用方写错了，
+	// 静默当成「启用」会让一次误发的请求把禁用悄悄解除。
+	if req.Disabled == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "disabled 字段必填"})
+		return
+	}
+	tok, err := h.Store.Get(c.Request.Context(), id, 0)
+	if err != nil {
+		writeTokenStoreError(c, err)
+		return
+	}
+	if err := h.Store.SetDisabled(c.Request.Context(), id, *req.Disabled); err != nil {
+		writeTokenStoreError(c, err)
+		return
+	}
+	action := "token.enable"
+	if *req.Disabled {
+		action = "token.disable"
+	}
+	auditAccountEvent(c, tok.UserID, actor, action,
+		"user:"+itoaInt64(tok.UserID), map[string]any{
+			"token_id": tok.ID,
+			"name":     tok.Name,
+			"prefix":   tok.Prefix,
+		})
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
 // ListAll 列出全平台令牌，仅 superadmin（路由与 handler 双校验）。
@@ -188,4 +284,26 @@ func (h *TokenHandler) ListAll(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "usernames": names})
+}
+
+// parseTokenID 解析路径里的令牌 id，失败时已写好 400。
+func parseTokenID(c *gin.Context) (int64, bool) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return 0, false
+	}
+	return id, true
+}
+
+// writeTokenStoreError 把令牌存储错误翻成 HTTP 响应。
+//
+// 一律 404 而不是 403：别人的令牌与不存在的令牌必须给同一个答案，
+// 否则「这个 id 存在但不是你的」本身就是一条情报。
+func writeTokenStoreError(c *gin.Context, err error) {
+	if errors.Is(err, store.ErrTokenNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "令牌不存在"})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 }

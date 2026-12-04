@@ -71,29 +71,33 @@ func TestAccessTokenStore_CreateAndFind(t *testing.T) {
 	}
 }
 
-func TestAccessTokenStore_RevokedAndExpiredNotFound(t *testing.T) {
+func TestAccessTokenStore_DeletedAndExpiredNotFound(t *testing.T) {
 	pool := setupPool(t)
 	users := NewUserStore(pool)
 	s := NewAccessTokenStore(pool)
-	uid := tokenTestUser(t, users, "revoke")
+	uid := tokenTestUser(t, users, "delete")
 
-	// 已撤销
+	// 已删除
 	raw1, prefix1, hash1, _ := auth.GenerateAccessToken()
 	id1, err := s.Create(context.Background(), &model.AccessToken{
-		UserID: uid, Name: "撤销我", Prefix: prefix1, ExpiresAt: time.Now().Add(time.Hour),
+		UserID: uid, Name: "删掉我", Prefix: prefix1, ExpiresAt: time.Now().Add(time.Hour),
 	}, hash1)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if err := s.Revoke(context.Background(), id1, uid); err != nil {
-		t.Fatalf("revoke: %v", err)
+	if err := s.Delete(context.Background(), id1, uid); err != nil {
+		t.Fatalf("delete: %v", err)
 	}
 	if tok, _, _, _ := s.FindActiveByHash(context.Background(), auth.HashAccessToken(raw1)); tok != nil {
-		t.Error("revoked token still authenticates")
+		t.Error("deleted token still authenticates")
 	}
-	// 重复撤销必须幂等成功
-	if err := s.Revoke(context.Background(), id1, uid); err != nil {
-		t.Errorf("second revoke: %v, want nil", err)
+	// 物理删除：行真的没了，再删一次只能是 NotFound
+	if err := s.Delete(context.Background(), id1, uid); !errors.Is(err, ErrTokenNotFound) {
+		t.Errorf("second delete err = %v, want ErrTokenNotFound", err)
+	}
+	// 行没了也要能查到「不存在」而不是 500
+	if _, err := s.Get(context.Background(), id1, uid); !errors.Is(err, ErrTokenNotFound) {
+		t.Errorf("get deleted err = %v, want ErrTokenNotFound", err)
 	}
 
 	// 已过期
@@ -107,10 +111,79 @@ func TestAccessTokenStore_RevokedAndExpiredNotFound(t *testing.T) {
 		t.Error("expired token still authenticates")
 	}
 
-	// 别人的 id 撤销不到
+	// 别人的 id 删不到
 	other := tokenTestUser(t, users, "other")
-	if err := s.Revoke(context.Background(), id1, other); !errors.Is(err, ErrTokenNotFound) {
-		t.Errorf("cross-user revoke err = %v, want ErrTokenNotFound", err)
+	_, prefix3, hash3, _ := auth.GenerateAccessToken()
+	id3, _ := s.Create(context.Background(), &model.AccessToken{
+		UserID: uid, Name: "别人的", Prefix: prefix3, ExpiresAt: time.Now().Add(time.Hour),
+	}, hash3)
+	if err := s.Delete(context.Background(), id3, other); !errors.Is(err, ErrTokenNotFound) {
+		t.Errorf("cross-user delete err = %v, want ErrTokenNotFound", err)
+	}
+	if tok, _ := s.Get(context.Background(), id3, 0); tok == nil {
+		t.Error("cross-user delete removed someone else's token")
+	}
+	// 超管代删（userID=0）能删掉别人的
+	if err := s.Delete(context.Background(), id3, 0); err != nil {
+		t.Errorf("admin delete: %v", err)
+	}
+}
+
+// TestAccessTokenStore_DisabledRejected 是「管理员禁用」在存储层的闭环：
+// 禁用后令牌不再可用；启用后恢复；重复禁用幂等。
+func TestAccessTokenStore_DisabledRejected(t *testing.T) {
+	pool := setupPool(t)
+	users := NewUserStore(pool)
+	s := NewAccessTokenStore(pool)
+	uid := tokenTestUser(t, users, "disable")
+
+	raw, prefix, hash, _ := auth.GenerateAccessToken()
+	id, err := s.Create(context.Background(), &model.AccessToken{
+		UserID: uid, Name: "禁用我", Prefix: prefix, ExpiresAt: time.Now().Add(time.Hour),
+	}, hash)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	ctx := context.Background()
+	h := auth.HashAccessToken(raw)
+
+	if err := s.SetDisabled(ctx, id, true); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if tok, _, _, _ := s.FindActiveByHash(ctx, h); tok != nil {
+		t.Error("disabled token still authenticates")
+	}
+	// 幂等：重复禁用不该报错
+	if err := s.SetDisabled(ctx, id, true); err != nil {
+		t.Errorf("second disable: %v, want nil", err)
+	}
+	// 行还在（禁用不等于删除），列表能查到并带 disabled_at
+	tok, err := s.Get(ctx, id, uid)
+	if err != nil {
+		t.Fatalf("get after disable: %v", err)
+	}
+	if tok.DisabledAt == nil {
+		t.Error("disabled_at is nil after disable")
+	}
+	// 被禁用的不占「可用令牌」配额
+	_, prefix2, hash2, _ := auth.GenerateAccessToken()
+	if _, err := s.Create(ctx, &model.AccessToken{
+		UserID: uid, Name: "补位", Prefix: prefix2, ExpiresAt: time.Now().Add(time.Hour),
+	}, hash2); err != nil {
+		t.Fatalf("create while one is disabled: %v", err)
+	}
+
+	// 启用后恢复
+	if err := s.SetDisabled(ctx, id, false); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if tok, _, _, _ := s.FindActiveByHash(ctx, h); tok == nil {
+		t.Error("re-enabled token still rejected")
+	}
+
+	// 不存在的 id 明确报 NotFound，不能静默成功
+	if err := s.SetDisabled(ctx, 1<<40, true); !errors.Is(err, ErrTokenNotFound) {
+		t.Errorf("disable missing token err = %v, want ErrTokenNotFound", err)
 	}
 }
 

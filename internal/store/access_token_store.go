@@ -11,8 +11,8 @@ import (
 	"github.com/opensourceprj/datawarden/internal/model"
 )
 
-// ErrTokenNotFound 表示令牌不存在、不属于该用户、或已被撤销。
-// 三种情况**不区分**：区分它们等于告诉调用方「这个 id 存在但不是你的」。
+// ErrTokenNotFound 表示令牌不存在、或不属于该用户。
+// 两种情况**不区分**：区分它们等于告诉调用方「这个 id 存在但不是你的」。
 var ErrTokenNotFound = errors.New("access token not found")
 
 // ErrTokenLimitReached 表示未撤销令牌数量已达上限。
@@ -50,8 +50,12 @@ func (s *AccessTokenStore) Create(ctx context.Context, t *model.AccessToken, has
 		return 0, fmt.Errorf("lock user: %w", err)
 	}
 	var n int
+	// 只数「能用」的：被管理员禁用的那条仍然占着行，但它已经不能用了，
+	// 也应当可以由本人直接删掉（禁用不等于要保留名额）。
 	if err := tx.QueryRow(ctx,
-		`SELECT count(*) FROM access_token WHERE user_id = $1 AND revoked_at IS NULL`,
+		`SELECT count(*) FROM access_token
+		  WHERE user_id = $1
+		    AND revoked_at IS NULL AND disabled_at IS NULL AND deleted_at IS NULL`,
 		t.UserID).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count tokens: %w", err)
 	}
@@ -72,25 +76,44 @@ func (s *AccessTokenStore) Create(ctx context.Context, t *model.AccessToken, has
 	return id, nil
 }
 
-const accessTokenCols = `id, user_id, name, prefix, created_at, last_used_at, expires_at, revoked_at`
+const accessTokenCols = `id, user_id, name, prefix, created_at, last_used_at, expires_at,
+	disabled_at, deleted_at, revoked_at`
 
-// ListByUser 返回某用户的全部令牌（含已撤销的，界面要靠它显示历史）。
+// scanToken 按 accessTokenCols 的列序读一行。
+//
+// 抽出来是因为有三处查询要读同一组列，逐处手写 Scan 参数最容易
+// 在加列时漏改一处——那会表现为「某个接口返回的 disabled_at 永远是 null」。
+func scanToken(row pgx.Row, extra ...any) (*model.AccessToken, error) {
+	var t model.AccessToken
+	dest := []any{&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.CreatedAt,
+		&t.LastUsedAt, &t.ExpiresAt, &t.DisabledAt, &t.DeletedAt, &t.RevokedAt}
+	dest = append(dest, extra...)
+	if err := row.Scan(dest...); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// ListByUser 返回某用户的全部令牌（含已禁用的，界面要靠它显示历史）。
+//
+// 已删除的不返回：删除是物理删除，行本身就不在了。这里仍带上 deleted_at 条件，
+// 是为了将来若改成逻辑删除时不至于把「删掉的」又显示出来。
 func (s *AccessTokenStore) ListByUser(ctx context.Context, userID int64) ([]model.AccessToken, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT `+accessTokenCols+` FROM access_token
-		 WHERE user_id = $1 ORDER BY revoked_at NULLS FIRST, id DESC`, userID)
+		 WHERE user_id = $1 AND deleted_at IS NULL
+		 ORDER BY disabled_at NULLS FIRST, revoked_at NULLS FIRST, id DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list tokens: %w", err)
 	}
 	defer rows.Close()
 	out := []model.AccessToken{}
 	for rows.Next() {
-		var t model.AccessToken
-		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.Prefix,
-			&t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt); err != nil {
+		t, err := scanToken(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan token: %w", err)
 		}
-		out = append(out, t)
+		out = append(out, *t)
 	}
 	return out, rows.Err()
 }
@@ -102,9 +125,10 @@ func (s *AccessTokenStore) ListAll(ctx context.Context, limit int) ([]model.Acce
 	}
 	rows, err := s.pool.Query(ctx,
 		`SELECT t.id, t.user_id, t.name, t.prefix, t.created_at, t.last_used_at,
-		        t.expires_at, t.revoked_at, u.username
+		        t.expires_at, t.disabled_at, t.deleted_at, t.revoked_at, u.username
 		 FROM access_token t
 		 JOIN app_user u ON u.id = t.user_id
+		 WHERE t.deleted_at IS NULL
 		 ORDER BY t.id DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list all tokens: %w", err)
@@ -113,25 +137,46 @@ func (s *AccessTokenStore) ListAll(ctx context.Context, limit int) ([]model.Acce
 	out := []model.AccessToken{}
 	names := map[int64]string{}
 	for rows.Next() {
-		var t model.AccessToken
 		var username string
-		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.CreatedAt,
-			&t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt, &username); err != nil {
+		t, err := scanToken(rows, &username)
+		if err != nil {
 			return nil, nil, fmt.Errorf("scan token: %w", err)
 		}
-		out = append(out, t)
+		out = append(out, *t)
 		names[t.UserID] = username
 	}
 	return out, names, rows.Err()
 }
 
-// Revoke 撤销一条令牌。userID 传 0 表示不校验归属（超管代撤）。
+// Get 取一条**未删除**的令牌。userID 传 0 表示不校验归属（超管操作）。
 //
-// 返回 ErrTokenNotFound 的三种情况见其注释。**已撤销的重复调用返回 nil**：
-// 重复点击撤销应当成功（幂等），而不是第二次突然报错。
-func (s *AccessTokenStore) Revoke(ctx context.Context, id, userID int64) error {
-	sql := `UPDATE access_token SET revoked_at = now()
-	        WHERE id = $1 AND revoked_at IS NULL`
+// 删除接口要有这条查询：删除后要审计「删掉的是哪一条（名字、前缀）」，
+// 而 DELETE 不会返回被删的行。查不到统一返回 ErrTokenNotFound。
+func (s *AccessTokenStore) Get(ctx context.Context, id, userID int64) (*model.AccessToken, error) {
+	row := s.pool.QueryRow(ctx,
+		`SELECT `+accessTokenCols+` FROM access_token
+		 WHERE id = $1 AND deleted_at IS NULL AND ($2 = 0 OR user_id = $2)`, id, userID)
+	t, err := scanToken(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTokenNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get token: %w", err)
+	}
+	return t, nil
+}
+
+// Delete 物理删除一条令牌。userID 传 0 表示不校验归属（超管代删）。
+//
+// 为什么令牌可以物理删、而授权记录只能逻辑删：授权记录是「谁在什么时候
+// 拿到过什么权限」的事实，删掉等于篡改审计口径；而一条令牌删掉之后
+// **本来就不该再能用来鉴权**，留一行只为了看历史反而多一个「这里还存着
+// 一个已失效凭证哈希」的负担。删掉之前的名字与前缀已写进审计日志，
+// 需要追溯时从审计里找。
+//
+// 返回 ErrTokenNotFound 的情况：不存在、或不是这个用户的。
+func (s *AccessTokenStore) Delete(ctx context.Context, id, userID int64) error {
+	sql := `DELETE FROM access_token WHERE id = $1`
 	args := []any{id}
 	if userID > 0 {
 		sql += ` AND user_id = $2`
@@ -139,44 +184,69 @@ func (s *AccessTokenStore) Revoke(ctx context.Context, id, userID int64) error {
 	}
 	tag, err := s.pool.Exec(ctx, sql, args...)
 	if err != nil {
-		return fmt.Errorf("revoke token: %w", err)
+		return fmt.Errorf("delete token: %w", err)
 	}
-	if tag.RowsAffected() > 0 {
-		return nil
+	if tag.RowsAffected() == 0 {
+		return ErrTokenNotFound
 	}
-	// 0 行：要么不存在 / 不是他的，要么已经撤销过。后者应当幂等成功。
-	var exists bool
-	if err := s.pool.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM access_token WHERE id = $1
-		   AND ($2 = 0 OR user_id = $2) AND revoked_at IS NOT NULL)`,
-		id, userID).Scan(&exists); err != nil {
-		return fmt.Errorf("check token: %w", err)
+	return nil
+}
+
+// SetDisabled 禁用 / 启用一条令牌，仅超管调用（handler 双重校验）。
+//
+// 与 Delete 分开：禁用是**保留行**的临时掐断，可以再启用；删除是本人不要了。
+// 已被管理员删除的令牌当然也不存在，所以这里不额外判 deleted_at——
+// 行已经不在了，UPDATE 自然命中 0 行。
+func (s *AccessTokenStore) SetDisabled(ctx context.Context, id int64, disabled bool) error {
+	sql := `UPDATE access_token SET disabled_at = now(), deleted_at = NULL
+	        WHERE id = $1 AND deleted_at IS NULL`
+	if !disabled {
+		sql = `UPDATE access_token SET disabled_at = NULL
+		       WHERE id = $1 AND deleted_at IS NULL`
 	}
-	if exists {
-		return nil
+	tag, err := s.pool.Exec(ctx, sql, id)
+	if err != nil {
+		return fmt.Errorf("set token disabled: %w", err)
 	}
-	return ErrTokenNotFound
+	if tag.RowsAffected() == 0 {
+		// 0 行有两种：不存在，或本来就是目标状态（disabled_at 已经是要写的值）。
+		// 后者应当幂等成功——重复点击「禁用」不该报错。
+		var exists bool
+		if err := s.pool.QueryRow(ctx,
+			`SELECT EXISTS(SELECT 1 FROM access_token WHERE id = $1 AND deleted_at IS NULL)`,
+			id).Scan(&exists); err != nil {
+			return fmt.Errorf("check token: %w", err)
+		}
+		if !exists {
+			return ErrTokenNotFound
+		}
+	}
+	return nil
 }
 
 // FindActiveByHash 按哈希取一条**可用**令牌并返回其归属人信息。
 //
-// 这里把「未撤销 / 未过期 / 用户 active」三个条件**写在同一条 SQL 里**，
-// 而不是查出来再在 Go 里判断：写在 SQL 里意味着任何调用方都不可能漏判某一项。
+// 这里把「未撤销 / 未删除 / 未被管理员禁用 / 未过期 / 用户 active」全部
+// **写在同一条 SQL 里**，而不是查出来再在 Go 里判断：写在 SQL 里意味着
+// 任何调用方都不可能漏判某一项。少判 disabled_at 的后果很直接——
+// 管理员点了「禁用」，客户端却照常能查生产库。
 // 失败返回 (nil, "", "", nil) 表示「不匹配」，由调用方统一转成 401——
 // 区分「过期」与「不存在」等于给攻击者一个枚举 Oracle。
 func (s *AccessTokenStore) FindActiveByHash(ctx context.Context, hash string) (tok *model.AccessToken, username, role string, err error) {
-	var t model.AccessToken
-	err = s.pool.QueryRow(ctx,
+	row := s.pool.QueryRow(ctx,
 		`SELECT t.id, t.user_id, t.name, t.prefix, t.created_at, t.last_used_at,
-		        t.expires_at, t.revoked_at, u.username, u.role
+		        t.expires_at, t.disabled_at, t.deleted_at, t.revoked_at, u.username, u.role
 		 FROM access_token t
 		 JOIN app_user u ON u.id = t.user_id
 		 WHERE t.token_hash = $1
 		   AND t.revoked_at IS NULL
+		   AND t.disabled_at IS NULL
+		   AND t.deleted_at IS NULL
 		   AND t.expires_at > now()
-		   AND u.status = 'active'`, hash).
-		Scan(&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.CreatedAt, &t.LastUsedAt,
-			&t.ExpiresAt, &t.RevokedAt, &username, &role)
+		   AND u.status = 'active'`, hash)
+	var t model.AccessToken
+	err = row.Scan(&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.CreatedAt, &t.LastUsedAt,
+		&t.ExpiresAt, &t.DisabledAt, &t.DeletedAt, &t.RevokedAt, &username, &role)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, "", "", nil
 	}

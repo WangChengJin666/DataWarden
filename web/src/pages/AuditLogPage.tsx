@@ -123,7 +123,11 @@ const actionMeta: Record<string, ActionMeta> = {
 
   // ---- AI 客户端（MCP）与访问令牌 ----
   'token.create': { label: '创建访问令牌', color: 'geekblue', summary: '{name} · {prefix} · {ttl_days}' },
-  'token.revoke': { label: '撤销访问令牌', color: 'red', summary: '令牌 {token_id}' },
+  'token.delete': { label: '删除访问令牌', color: 'red', summary: '{name} · {prefix}' },
+  'token.disable': { label: '禁用访问令牌', color: 'volcano', summary: '{name} · {prefix}' },
+  'token.enable': { label: '启用访问令牌', color: 'cyan', summary: '{name} · {prefix}' },
+  // 旧版本只有「撤销」，存量审计记录仍是这个动作名，保留一条映射让历史可读。
+  'token.revoke': { label: '撤销访问令牌（旧）', color: 'default', summary: '令牌 {token_id}' },
   // mcp.call 的 tool 字段是英文工具名，直接显示原值（翻译成中文反而认不出是哪个工具）
   'mcp.call': { label: 'AI 客户端调用', color: 'purple', summary: '{tool} · {ok} · {elapsed_ms}' },
 }

@@ -252,8 +252,10 @@ var summaryTemplates = map[string]string{
 	// 个人访问令牌与 AI 客户端（MCP）调用。
 	// mcp.call 的摘要不含 SQL：SQL body 由 querysvc 自己在 query.execute 里记，
 	// 这里只回答「哪个令牌调了哪个工具、成没成、多快」。
-	"token.create": "「{name}」· {prefix} · {ttl_days}",
-	"token.revoke": "令牌 {token_id}",
+	"token.create":  "「{name}」· {prefix} · {ttl_days}",
+	"token.delete":  "「{name}」· {prefix}",
+	"token.disable": "「{name}」· {prefix}",
+	"token.enable":  "「{name}」· {prefix}",
 	"mcp.call":     "{tool} · {ok} · 耗时 {elapsed_ms}",
 }
 

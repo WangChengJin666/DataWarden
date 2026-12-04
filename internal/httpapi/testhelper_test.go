@@ -137,9 +137,10 @@ func (r *recordingEnforcer) Enforce(subject, object, action string) bool {
 // memTokens 是内存令牌存储，供 HTTP 层测试使用。
 //
 // 语义必须与 store.AccessTokenStore 对齐（否则测试绿了、线上红）：
-//   - Create 在未撤销数量达上限时返回 store.ErrTokenLimitReached；
-//   - Revoke 对「已撤销」幂等成功，对「别人的」返回 store.ErrTokenNotFound；
-//   - ListByUser 含已撤销项。
+//   - Create 在**可用**令牌数量达上限时返回 store.ErrTokenLimitReached；
+//   - Delete 是物理删除，删不存在 / 别人的返回 store.ErrTokenNotFound；
+//   - SetDisabled 重复设置幂等，行不存在返回 store.ErrTokenNotFound；
+//   - ListByUser 含已禁用的项，不含已删除的（行已经没了）。
 type memTokens struct {
 	mu   sync.Mutex
 	next int64
@@ -193,16 +194,47 @@ func (m *memTokens) ListAll(_ context.Context, _ int) ([]model.AccessToken, map[
 	return out, map[int64]string{}, nil
 }
 
-func (m *memTokens) Revoke(_ context.Context, id, userID int64) error {
+// Get 取一条未删除的令牌；userID=0 表示不校验归属。
+func (m *memTokens) Get(_ context.Context, id, userID int64) (*model.AccessToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.rows[id]
+	if !ok || (userID > 0 && r.UserID != userID) {
+		return nil, store.ErrTokenNotFound
+	}
+	cp := *r
+	return &cp, nil
+}
+
+// Delete 物理删除，与 store.AccessTokenStore.Delete 同语义：
+// 删不存在的 / 不是他的，一律 ErrTokenNotFound。
+func (m *memTokens) Delete(_ context.Context, id, userID int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.rows[id]
 	if !ok || (userID > 0 && r.UserID != userID) {
 		return store.ErrTokenNotFound
 	}
-	if r.RevokedAt == nil {
-		now := time.Now()
-		r.RevokedAt = &now
+	delete(m.rows, id)
+	delete(m.hash, id)
+	return nil
+}
+
+// SetDisabled 禁用 / 启用。重复设置成同一状态是幂等的（与真实 store 一致）。
+func (m *memTokens) SetDisabled(_ context.Context, id int64, disabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.rows[id]
+	if !ok {
+		return store.ErrTokenNotFound
+	}
+	if disabled {
+		if r.DisabledAt == nil {
+			now := time.Now()
+			r.DisabledAt = &now
+		}
+	} else {
+		r.DisabledAt = nil
 	}
 	return nil
 }

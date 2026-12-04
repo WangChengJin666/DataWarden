@@ -18,22 +18,37 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import { CopyOutlined, KeyOutlined } from '@ant-design/icons'
 import {
+  adminDeleteToken,
   createToken,
+  deleteToken,
   getCurrentUser,
   listAllTokens,
   listMyTokens,
-  revokeToken,
+  setTokenDisabled,
 } from '@/api/client'
 import type { AccessToken, CreatedAccessToken } from '@/api/types'
 import McpConfigSnippet, { CONFIG_PRE_STYLE, buildMcpConfig, mcpEndpoint } from './McpConfigSnippet'
 
 const { Title, Paragraph, Text } = Typography
 
-/** 令牌状态的展示口径：撤销优先于过期（撤销是人主动做的动作，更该被看到）。 */
+/**
+ * 令牌状态的展示口径，按「谁让它失效的」排序：
+ * 管理员禁用 > 过期 > 有效。
+ *
+ * 禁用排第一：本人看到「已禁用」才会去找管理员，看到「已过期」只会
+ * 以为是时间到了、自己重建一个——而重建出来的会再一次被停用。
+ * 旧的 revoked_at 只在存量数据里出现，一律显示成「已删除」。
+ */
 function statusOf(t: AccessToken): { text: string; color: string } {
-  if (t.revoked_at) return { text: '已撤销', color: 'default' }
+  if (t.disabled_at) return { text: '已禁用', color: 'red' }
+  if (t.deleted_at || t.revoked_at) return { text: '已删除', color: 'default' }
   if (new Date(t.expires_at).getTime() <= Date.now()) return { text: '已过期', color: 'orange' }
   return { text: '有效', color: 'green' }
+}
+
+/** 是否已经不能用了（禁用 / 过期 / 已删除）。失效的令牌只保留「删除」动作。 */
+function isUsable(t: AccessToken): boolean {
+  return statusOf(t).text === '有效'
 }
 
 function fmtTime(v: string | null): string {
@@ -44,14 +59,17 @@ function fmtTime(v: string | null): string {
 /**
  * 访问令牌（/tokens，所有角色可见）。
  *
- * 三条约束，改动前先看：
+ * 四条约束，改动前先看：
  *
  * 1. **明文只显示一次**。创建成功用 Modal 展示，关闭即不可再取，
  *    也不提供「再看一眼」——库里只有哈希。
  * 2. **创建要输当前密码**。令牌是 90 天的长期凭证，只凭会话就能签发
  *    等于「谁短暂拿到过会话，谁就能留一个长期后门」。
- * 3. **撤销即时生效**。所以按钮是 Popconfirm 而不是「勾选后批量删除」，
- *    让人看清自己撤销的是哪一条（设备丢失时这是应急动作）。
+ * 3. **删除即时生效且不可恢复**。所以按钮是 Popconfirm 而不是「勾选后批量删除」，
+ *    让人看清自己删的是哪一条（设备丢失时这是应急动作）。
+ * 4. **禁用是管理员的事**，本人不能解除。本人看到「已禁用」就该找管理员，
+ *    而不是再建一条——建了也会被再停用。全平台列表里超管可以禁用 / 删除
+ *    任何人的令牌（有人把令牌贴进群里的止血动作）。
  */
 export default function TokensPage() {
   const user = getCurrentUser()
@@ -110,13 +128,37 @@ export default function TokensPage() {
     }
   }
 
-  const doRevoke = async (id: number) => {
+  const doDelete = async (id: number) => {
     try {
-      await revokeToken(id)
-      message.success('已撤销')
+      await deleteToken(id)
+      message.success('已删除')
       void reload()
-      // 超管那张表也要刷：否则撤销完还显示「有效」，排查时会误以为撤销没生效
+      // 超管那张表也要刷：否则删完那一行还在，排查时会误以为删除没生效
       if (isSuperAdmin) refreshAll()
+    } catch (e) {
+      message.error((e as Error).message)
+    }
+  }
+
+  // ---- 以下两个动作仅超管可用（后端两层校验，这里只做入口） ----
+  const doAdminDelete = async (id: number) => {
+    try {
+      await adminDeleteToken(id)
+      message.success('已删除')
+      void reload()
+      refreshAll()
+    } catch (e) {
+      message.error((e as Error).message)
+    }
+  }
+
+  const doAdminDisable = async (t: AccessToken) => {
+    const next = !t.disabled_at
+    try {
+      await setTokenDisabled(t.id, next)
+      message.success(next ? '已禁用' : '已启用')
+      void reload()
+      refreshAll()
     } catch (e) {
       message.error((e as Error).message)
     }
@@ -143,23 +185,20 @@ export default function TokensPage() {
     { title: '过期时间', dataIndex: 'expires_at', width: 170, render: fmtTime },
     {
       title: '操作',
-      width: 100,
-      render: (_, t) =>
-        t.revoked_at ? (
-          <Text type="secondary">—</Text>
-        ) : (
-          <Popconfirm
-            title="撤销这个令牌？"
-            description="使用它的客户端会立刻失去访问权限，且无法恢复。"
-            okText="撤销"
-            cancelText="取消"
-            onConfirm={() => doRevoke(t.id)}
-          >
-            <Button size="small" danger>
-              撤销
-            </Button>
-          </Popconfirm>
-        ),
+      width: 90,
+      render: (_, t) => (
+        <Popconfirm
+          title="删除这个令牌？"
+          description="使用它的客户端会立刻失去访问权限。删除后无法恢复，也查不到记录（审计日志里还留有一条）。"
+          okText="删除"
+          cancelText="取消"
+          onConfirm={() => doDelete(t.id)}
+        >
+          <Button size="small" danger>
+            删除
+          </Button>
+        </Popconfirm>
+      ),
     },
   ]
 
@@ -174,7 +213,7 @@ export default function TokensPage() {
             <Paragraph type="secondary" style={{ margin: '4px 0 0', maxWidth: 760 }}>
               给 AI 客户端（Claude Desktop、IDE 助手）和脚本用的长期凭证。
               令牌<Text strong>只代表你本人</Text>，能做什么完全取决于你的数据授权；
-              每次调用都会记录到审计日志。丢了或怀疑泄露就立刻撤销，撤销即时生效。
+              每次调用都会记录到审计日志。丢了或怀疑泄露就立刻删除，删除即时生效。
             </Paragraph>
           </div>
           <Button type="primary" onClick={() => setCreateOpen(true)}>
@@ -205,19 +244,28 @@ export default function TokensPage() {
 
       {isSuperAdmin && (
         <Card
-          title="全平台令牌（只读）"
-          extra={<Text type="secondary">排查用；这里不能撤销别人的令牌</Text>}
+          title="全平台令牌"
+          extra={
+            <Text type="secondary">
+              有人把令牌贴进聊天群时：先禁用（可恢复），确认要作废再删除
+            </Text>
+          }
         >
           <Table
             rowKey="id"
             columns={[
               { title: 'ID', dataIndex: 'id', width: 70 },
-              { title: '归属用户', dataIndex: 'user_id', width: 100 },
+              {
+                title: '归属用户',
+                dataIndex: 'user_id',
+                width: 160,
+                render: (uid: number, t: AccessToken) => t.username || `#${uid}`,
+              },
               { title: '名称', dataIndex: 'name', ellipsis: true },
               {
                 title: '前缀',
                 dataIndex: 'prefix',
-                width: 150,
+                width: 140,
                 render: (p: string) => <Text code>dw_{p}_…</Text>,
               },
               {
@@ -229,10 +277,40 @@ export default function TokensPage() {
                 },
               },
               { title: '最近使用', dataIndex: 'last_used_at', width: 170, render: fmtTime },
+              {
+                title: '操作',
+                width: 150,
+                render: (_, t: AccessToken) => (
+                  <Space size={4}>
+                    {/* 禁用/启用是同一个按钮：文案跟着当前状态反转，
+                        比并排两个按钮更不容易点错（点错就是把停用解除了）。
+                        失效的（已过期）令牌不允许启用——启用了也验不过去。 */}
+                    <Button
+                      size="small"
+                      disabled={!isUsable(t)}
+                      onClick={() => void doAdminDisable(t)}
+                    >
+                      {t.disabled_at ? '启用' : '禁用'}
+                    </Button>
+                    <Popconfirm
+                      title="删除这个令牌？"
+                      description="归属人的客户端会立刻失去访问权限，且无法恢复。"
+                      okText="删除"
+                      cancelText="取消"
+                      onConfirm={() => doAdminDelete(t.id)}
+                    >
+                      <Button size="small" danger>
+                        删除
+                      </Button>
+                    </Popconfirm>
+                  </Space>
+                ),
+              },
             ]}
             dataSource={all}
             pagination={{ pageSize: 20 }}
             size="small"
+            scroll={{ x: 900 }}
           />
         </Card>
       )}

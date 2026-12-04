@@ -539,7 +539,14 @@ export interface AccessToken {
   created_at: string
   last_used_at: string | null
   expires_at: string
+  /** 被管理员禁用的时间。非空 = 本人不能用了，但行还在，管理员可再启用。 */
+  disabled_at: string | null
+  /** 删除时间。删除是物理删除，正常查不到这类行；保留字段只为兼容旧数据。 */
+  deleted_at: string | null
+  /** 旧版「撤销」列，存量数据可能非空，展示层当作「已删除」。 */
   revoked_at: string | null
+  /** 仅全平台列表（/admin/tokens）返回：归属人用户名。 */
+  username?: string
 }
 
 /** 创建令牌的响应。token 字段此后永远拿不到，必须当场提示用户保存。 */
