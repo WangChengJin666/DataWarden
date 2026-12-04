@@ -41,11 +41,14 @@ func setupPool(t *testing.T) *pgxpool.Pool {
 	for _, stmt := range []string{
 		"DELETE FROM access_token",
 		"DELETE FROM change_ticket_item",
+		"DELETE FROM change_ticket_promotion",
 		"DELETE FROM change_ticket",
 		"DELETE FROM grant_request",
 		"DELETE FROM grant_record",
 		"DELETE FROM datasource",
+		"DELETE FROM ds_group",
 		"DELETE FROM app_user",
+		"DELETE FROM datasource_env WHERE builtin = false",
 	} {
 		if _, err := pool.Exec(ctx, stmt); err != nil {
 			t.Fatalf("clean fixture (%s): %v", stmt, err)
