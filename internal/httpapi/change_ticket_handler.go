@@ -41,6 +41,12 @@ type ChangeTicketStore interface {
 	Approve(ctx context.Context, id, reviewerID int64, comment string) error
 	Reject(ctx context.Context, id, reviewerID int64, comment string) error
 	Cancel(ctx context.Context, id, userID int64) error
+	// Discard 作废一张「刚建成、还没有任何执行证据」的工单，供平台自己补偿用。
+	//
+	// 与 Cancel 的区别是**不按状态判**：Cancel 只认 pending / approved，
+	// 而流转撞并发时新单可能已被自动执行链路推过 approved，用 Cancel 必然失败，
+	// 于是「已自动撤销」就成了谎话。Discard 只认「建单人 + 一条语句都没执行过」。
+	Discard(ctx context.Context, id, ownerID int64) error
 	// BeginTicketExecute 把父单推进到 executing（首跑或续跑）；FinishTicketExecute 按子单重算父单状态。
 	BeginTicketExecute(ctx context.Context, id int64) (bool, error)
 	FinishTicketExecute(ctx context.Context, id int64) error

@@ -161,6 +161,15 @@ docs/superpowers/         # plans / specs，内部设计资料
   建单**之后**才写记录：反过来会在中途失败时留下一张永远无法重建的挡板，
   把原单永久锁死。极端情况下回 **201** + `promotion_recorded:false`，前端用
   warning 弹窗（不是 success）——当成功报的话人会再点一次，那就是第二张生产单。
+- **撞 UNIQUE 时的补偿必须用 `Discard`，不能用 `Cancel`**：`Cancel` 是「申请人撤销
+  自己的单」，只认 `pending` / `approved`；而撞 UNIQUE 的那一刻，本次刚建的新单可能
+  已被自动执行链路推过 `approved`、甚至已进 `executing`，用 `Cancel` 必然拿到
+  `ErrTicketState`，「已自动撤销」就成了谎话，残留一张没人知道的生产待审批单。
+  `Discard` 不按状态判，只认两条证据：**建单人 == 操作人**，且**没有任何子单
+  `executed_at` 非空**（有语句真跑过就不能作废——那等于把「改过什么」抹掉）。
+  它只该用在「平台自己的补偿」这条路径上，不要拿它替代用户侧的撤销。
+  撤不掉时如实回 201 + warning（文案里不许出现「已撤销」），并写进 `change.promote`
+  审计的 `warning` 字段，否则事后没人能追这张单是谁建的。
 - **`GET /datasource-envs` / `GET /ds-groups` 只对 DBA 开放**（环境清单能推断出
   有几套生产集群），而前端拦截器对 403 一律 `clearSession()`。工单列表页要给
   环境标签配色，所以 `listDatasourceEnvs()` 带 `skipAuthRedirect: true`，且

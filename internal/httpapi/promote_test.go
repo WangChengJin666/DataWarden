@@ -188,12 +188,23 @@ func TestPromote_LongDescriptionStaysWithinLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get new ticket: %v", err)
 	}
-	if n := len([]rune(nt.Description)); n > maxDescriptionRunes {
-		t.Fatalf("new description is %d runes, exceeds limit %d", n, maxDescriptionRunes)
+	// 必须**恰好**是上限，不能更少。
+	//
+	// 只判「不超限」抓不到那个曾经的真 bug：预算用 `tail.Len()`（字节）去减
+	// `maxDescriptionRunes`（rune），来源行里全是中文（一汉字三字节），
+	// 于是 budget 被压小、白切掉几十个汉字——结果仍然「不超限」，
+	// 断言照样过，但审批人在生产单上看到的说明少了半段「为什么改」。
+	if n := len([]rune(nt.Description)); n != maxDescriptionRunes {
+		t.Fatalf("new description is %d runes, want exactly %d", n, maxDescriptionRunes)
 	}
-	// 来源行必须还在：截断只该吃掉原说明的尾巴
-	if !strings.Contains(nt.Description, "#"+itoaInt64(id)) {
-		t.Errorf("description must still carry the source line: %q", nt.Description)
+	// 来源行必须完整还在：截断只该吃掉原说明的尾巴
+	if !strings.Contains(nt.Description, "#"+itoaInt64(id)) ||
+		!strings.Contains(nt.Description, "由工单") {
+		t.Errorf("description must still carry the full source line: %q", nt.Description)
+	}
+	// 原说明的开头要保留（截的是尾不是头）
+	if !strings.HasPrefix(nt.Description, "改改改") {
+		t.Errorf("description should keep the head of the original: %q", nt.Description[:20])
 	}
 }
 
@@ -201,17 +212,25 @@ func TestPromote_LongDescriptionStaysWithinLimit(t *testing.T) {
 //
 // 本次建出来的那张单必须被撤销并按 409 返回——「409 + 留一张没人知道的生产待审批单」
 // 比两者都糟：操作人以为什么都没发生，列表里却躺着两张来源相同的单。
-func TestPromote_ConcurrentConflictCancelsDuplicate(t *testing.T) {
+// 并发流转：另一路在**本次建单与写记录之间**抢先写进了流转记录。
+//
+// 构造方式必须精确：若像早先那样直接往 `promotions[原单id]` 塞一条，
+// memTickets 的 withPromotedTo 会让原单的 promoted_to_ticket_id 立刻有值，
+// promoteTicket 在**建单之前**的便宜检查里就 return 了 409 ——
+// 请求根本走不到 CreatePromotion 与补偿逻辑，这条用例就成了空跑
+// （实测：把补偿分支整个禁用，它照样 PASS）。
+//
+// 真实竞态窗口是：两路都通过了前置检查（此时都没有记录），
+// 各自建出一张新单，先写记录的那路成功，后写的那路撞 UNIQUE。
+// 所以这里用 lockOnCreate 标记「下一张建成的新单占住 source 位」，
+// 让冲突发生在 CreatePromotion 而不是前置检查。
+func TestPromote_ConcurrentConflictDiscardsDuplicate(t *testing.T) {
 	f := promoteFixture(t, string(model.RoleDBA))
 	token, _ := loginChange(t, f)
 	id := seedExecuted(t, f, token)
 
-	// 模拟另一处已经成功流转：记录先占位（UNIQUE 从此拒第二路），
-	// 但原单的 promoted_to 反查保持空——这正是并发窗口里真实存在的形态，
-	// 也正好绕过 promoteTicket 前面那两个「查得到记录就拒」的便宜判断。
-	f.tickets.mu.Lock()
-	f.tickets.promotions[id] = &model.ChangeTicketPromotion{SourceTicketID: id, TargetTicketID: 999}
-	f.tickets.mu.Unlock()
+	// 建单时占位：新单 id 在 CreateTicket 里才产生，所以只能等到那一刻。
+	f.tickets.lockOnCreate = id
 
 	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":3}`)
@@ -222,18 +241,25 @@ func TestPromote_ConcurrentConflictCancelsDuplicate(t *testing.T) {
 	if !strings.Contains(msg, "流转") {
 		t.Errorf("error = %q, want it to describe the conflict", msg)
 	}
+	// 文案不许说「已自动撤销」而实际没撤 —— 断言里带单号，能被人工追溯
+	if !strings.Contains(msg, "已撤销") {
+		t.Errorf("error = %q, want it to state the duplicate was discarded", msg)
+	}
 
-	// 本次误建的工单必须已经撤销：错误文案里那句「已自动撤销」不能是空话
 	f.tickets.mu.Lock()
 	defer f.tickets.mu.Unlock()
+	// 必须只剩原单：误建的那张既不能停在 pending/approved，也不能停在 executed
 	var leftovers []*model.ChangeTicket
 	for _, tk := range f.tickets.items {
-		if tk.Status == model.TicketPending && tk.PromotedFromTicketID != nil {
+		if tk.ID != id && tk.PromotedFromTicketID != nil {
 			leftovers = append(leftovers, tk)
 		}
 	}
-	if len(leftovers) != 0 {
-		t.Fatalf("duplicate ticket left pending: %d (%+v)", len(leftovers), leftovers[0].ID)
+	if len(leftovers) != 1 {
+		t.Fatalf("want exactly one (discarded) duplicate ticket, got %d", len(leftovers))
+	}
+	if st := leftovers[0].Status; st != model.TicketCanceled {
+		t.Fatalf("duplicate ticket %d status = %s, want canceled", leftovers[0].ID, st)
 	}
 }
 

@@ -52,6 +52,12 @@ type memTickets struct {
 	// 第 1 次读取必须成功，否则 handler 在 itemOf 就退出了）。
 	getErrAfter int
 	getCount    int
+	// lockOnCreate 非 0 时，下一张新建的工单建好的瞬间就在 promotions 里
+	// 占住这个 source 位——用来精确复现「建单成功、写流转记录时撞 UNIQUE」
+	// 那个并发窗口（见 TestPromote_ConcurrentConflictDiscardsDuplicate）。
+	// 不能直接往 promotions 里塞原单：那会让原单的 promoted_to 立刻有值，
+	// 请求在建单前的便宜检查里就被劝退，走不到补偿逻辑。
+	lockOnCreate int64
 }
 
 func newMemTickets() *memTickets {
@@ -162,6 +168,16 @@ func (m *memTickets) CreateTicket(_ context.Context, t *model.ChangeTicket) (int
 	}
 	cp := cloneTicket(t)
 	m.items[t.ID] = &cp
+	if m.lockOnCreate != 0 {
+		// 假装另一路已经把这单作为流转目标写进了记录（UNIQUE 从此拒第二次写），
+		// 并且这单已经被审批链路推到 approved —— 真实并发下这一步随时可能发生，
+		// 而 Cancel 只认 pending/approved，Discard 必须连它一起能撤。
+		m.promotions[m.lockOnCreate] = &model.ChangeTicketPromotion{
+			SourceTicketID: m.lockOnCreate, TargetTicketID: t.ID}
+		cp.Status = model.TicketApproved
+		m.items[t.ID] = &cp
+		m.lockOnCreate = 0
+	}
 	return t.ID, nil
 }
 
@@ -292,6 +308,42 @@ func (m *memTickets) Cancel(_ context.Context, id, userID int64) error {
 			}
 		}
 	})
+}
+
+// Discard 与 store 同语义：不按状态判，只认「建单人 + 一条语句都没执行过」。
+//
+// **不能实现成 Cancel 的别名**：Discard 存在的意义正是 Cancel 撤不掉的那些状态
+// （新单可能已被自动执行链路推过 approved 甚至 executed）。替身若照抄 Cancel，
+// 那条「并发冲突时重复单被撤销」的用例就会假绿。
+func (m *memTickets) Discard(_ context.Context, id, ownerID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.items[id]
+	if !ok {
+		return store.ErrTicketNotFound
+	}
+	if t.UserID != ownerID {
+		return store.ErrTicketState
+	}
+	if t.Status == model.TicketRolledBack || t.Status == model.TicketRollbackFailed {
+		return store.ErrTicketState
+	}
+	for i := range t.Items {
+		// 按 status 判，不只看 executed：executing 的子单 executed_at 还空着，
+		// 但它正在往目标库写数据，作废它等于让写入结果悬空。
+		switch t.Items[i].Status {
+		case model.TicketExecuting, model.TicketExecuted, model.TicketRolledBack:
+			return store.ErrTicketState
+		}
+		if t.Items[i].RollbackAt != nil {
+			return store.ErrTicketState
+		}
+	}
+	t.Status = model.TicketCanceled
+	for i := range t.Items {
+		t.Items[i].Status = model.TicketCanceled
+	}
+	return nil
 }
 
 // ticketRollbackClaimable 与 store 同口径。

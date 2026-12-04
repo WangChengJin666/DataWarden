@@ -424,6 +424,59 @@ func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error 
 	return wrapTicketErr("cancel change ticket", err)
 }
 
+// Discard 作废一张「刚建成、还没有任何执行证据」的工单。
+//
+// 与 Cancel 的分工：Cancel 是**申请人**在界面上撤销自己的单，只认
+// pending / approved —— 那是从用户体验出发的口径（执行中的单不该被撤走）。
+// Discard 是**平台自己的补偿手段**：建单成功之后才发现必须回滚这次操作
+// （目前唯一调用点是跨环境流转撞上并发，见 httpapi/promote.go），
+// 此时新单可能已经被自动执行链路推过了 approved，甚至已经完成 ——
+// 用 Cancel 撤必然拿到 ErrTicketState，于是「撤销失败」的残留单留在库里没人知道。
+//
+// 因此这里不按状态判，只按**证据**判（这是刻意放宽，理由必须成立）：
+//
+//   - ownerID 必须是建单人：平台只该撤销自己刚替操作人建的那张，不能替别人作废；
+//   - 没有任何子单「跑过或正在跑」：一旦有语句真的在目标库执行，这条单就不能作废了——
+//     它可能已经改了数据，作废等于把「改过什么」这件事抹掉。
+//     **判据必须是 status 而不是 executed_at**：子单停在 executing（占位已写、
+//     结果还没落）时 executed_at 仍是空的，只看它会把「正在执行」当成「没执行」，
+//     于是作废掉一条正在往生产库写数据的单，紧接着执行线程还会照常写结果。
+//   - 父单不在 rolled_back / rollback_failed：那两种状态说明有人已经在处理它了。
+//
+// 子单状态统一改成 canceled（条件同样钉住「没跑过也没在跑」），canceled 比留在 pending 更准确，
+// 列表与详情也不会再提示「可以执行」。
+//
+// 命中 0 行返回 ErrTicketState（与其它条件更新同口径），调用方据此知道
+// 「这张单已经不能撤了」，必须如实告诉操作人而不是假装成功。
+func (s *ChangeTicketStore) Discard(ctx context.Context, id, ownerID int64) error {
+	_, _, err := s.ticketOrdered(ctx, id, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`UPDATE change_ticket SET status = 'canceled'
+			 WHERE id = $1
+			   AND user_id = $2
+			   AND status NOT IN ('rolled_back', 'rollback_failed')
+			   AND NOT EXISTS (SELECT 1 FROM change_ticket_item
+			                    WHERE ticket_id = $1
+			                      AND (executed_at IS NOT NULL
+			                           OR status IN ('executing', 'executed', 'rolled_back')))`, id, ownerID)
+		if err != nil {
+			return fmt.Errorf("discard change ticket: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return s.stateErr(ctx, id)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE change_ticket_item SET status = 'canceled'
+			 WHERE ticket_id = $1
+			   AND executed_at IS NULL
+			   AND status NOT IN ('executing', 'executed', 'rolled_back')`, id); err != nil {
+			return fmt.Errorf("discard change ticket items: %w", err)
+		}
+		return nil
+	})
+	return wrapTicketErr("discard change ticket", err)
+}
+
 // ---------- 父单：执行 ----------
 
 // resumeNote 是「继续执行」时写进失败子单 exec_error 的提示。

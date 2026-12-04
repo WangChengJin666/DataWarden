@@ -108,14 +108,22 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 	// 任何冒泡出去的 500 都会让操作人重试——而重试是再建一张生产单。
 	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
 	defer acancel()
-	auditEventCtx(actx, c, uid, username, "change.promote", res.TargetDatasourceID, map[string]any{
+	auditDetail := map[string]any{
 		"ticket_id":          res.TicketID,
 		"source_ticket_id":   id,
 		"from_env":           res.FromEnvName,
 		"to_env":             res.EnvName,
 		"database":           res.Database,
 		"promotion_recorded": res.Recorded,
-	})
+	}
+	if res.Warning != "" {
+		// 降级路径必须留下证据：这条新单是**本次操作**建出来的，
+		// 而它的 change.submit 通知在下面对应的分支里已经发过了。
+		// 不记这一句的话，事后有人看到「一张来源不明的生产待审批单」时，
+		// 审计里只能查到 change.promote，串不起「谁建的、为什么留下来了」。
+		auditDetail["warning"] = res.Warning
+	}
+	auditEventCtx(actx, c, uid, username, "change.promote", res.TargetDatasourceID, auditDetail)
 
 	// 通知明细走 changeTicketSubmitDetail（与网页建单同一份：ticket_id + datasource_id）。
 	// datasource_id 是 notify.send 审计的 object 依据（datasourceIDOf），
@@ -296,24 +304,26 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 		// 此时本次刚建的那张单必须撤掉再报 409 ——「409 + 留一张没人知道的
 		// 生产待审批单」比两种错误都糟：操作人看到「不能重复流转」以为什么都没发生，
 		// 而列表里实际躺着两张来源相同的单，DBA 分不清该批哪张。
-		// 撤单要连记录一起回滚式处理：Cancel 只改状态，记录本来也没写进去。
+		// 补偿要用 Discard 而不是 Cancel：Cancel 只认 pending / approved，
+		// 而这张新单可能已经被自动执行链路推过 approved（审批通过即执行），
+		// 用 Cancel 撤必然拿到 ErrTicketState ——「撤销失败」的残留单就此留在库里。
 		if errors.Is(perr, store.ErrTicketPromoted) {
-			log.Printf("change ticket %d promote: concurrent promotion, canceling duplicate ticket %d",
+			log.Printf("change ticket %d promote: concurrent promotion, discarding duplicate ticket %d",
 				src.ID, res.TicketID)
 			cctx, ccancel := context.WithTimeout(context.Background(), changePersistTimeout)
 			defer ccancel()
-			if cerr := h.Tickets.Cancel(cctx, res.TicketID, actor.UserID); cerr != nil {
+			if cerr := h.Tickets.Discard(cctx, res.TicketID, actor.UserID); cerr != nil {
 				// 撤不掉就只能如实返回 201：那张单确实存在，不能说「没成功」，
-				// 否则操作人会以为可以再点一次。
-				log.Printf("change ticket %d promote: cancel duplicate ticket %d failed: %v",
-					res.TicketID, res.TicketID, cerr)
+				// 否则操作人会以为可以再点一次。文案里不许出现「已撤销」。
+				log.Printf("change ticket %d promote: discard duplicate ticket %d failed: %v",
+					src.ID, res.TicketID, cerr)
 				out.Recorded = false
-				out.Warning = fmt.Sprintf("这张工单刚刚已被其他人流转过；本次误建的工单 #%d 未能自动撤销，请到工单列表手动取消。",
-					res.TicketID)
+				out.Warning = fmt.Sprintf("这张工单刚刚已被其他人流转过；本次误建的工单 #%d 未能自动撤销"+
+					"（它可能已经在目标库执行过），请立刻到工单列表核实并处理。", res.TicketID)
 				return out, nil
 			}
 			return nil, &inputError{fmt.Sprintf(
-				"这张工单刚刚已被（另一处操作）流转过，本次未重复流转；误建的工单 #%d 已自动撤销",
+				"这张工单刚刚已被（另一处操作）流转过，本次未重复流转；误建的工单 #%d 已撤销",
 				res.TicketID)}
 		}
 		// 其它写失败不能把「建单成功」变成失败：新单已经在目标库采过快照、落了库，
@@ -365,12 +375,19 @@ func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor 
 	tail.WriteString(actor.Username)
 
 	head := strings.TrimSpace(src.Description)
-	// 预算 = 上限 - 来源行。来源行长度基本恒定（约 60 字符），
-	// 但这里按实际值算，改名/换用户名都不影响。
-	if budget := maxDescriptionRunes - tail.Len(); budget < 0 {
-		// 理论上到不了（来源行最长也就几十字符）；真到了就只留来源行，
-		// 说明被截空也强过整条请求被下游拒掉或落一个超长值。
-		return strings.TrimPrefix(tail.String(), "\n\n")
+	// 预算 = 上限 - 来源行，**两边都按 rune 算**。
+	//
+	// 不能用 tail.Len()（字节数）：上限 maxDescriptionRunes 数的是 rune，
+	// 而来源行里全是中文（「从「测试」流转而来」），一个汉字三字节，
+	// 字节数远大于 rune 数。混用会把 budget 压小、白切掉几十个汉字
+	// （实测 68 rune 的来源行占 110 字节 → 白切 42 字），
+	// 而这一段是**审批人在生产单上看到的说明**，切掉的是「为什么改」。
+	tailStr := tail.String()
+	tailRunes := len([]rune(tailStr))
+	if budget := maxDescriptionRunes - tailRunes; budget <= 0 {
+		// 理论上到不了（来源行最长也就几十字）；真到了就只留来源行，
+		// 说明被截空也强过落一个超长值。
+		return strings.TrimPrefix(tailStr, "\n\n")
 	} else if r := []rune(head); len(r) > budget {
 		head = string(r[:budget])
 	}

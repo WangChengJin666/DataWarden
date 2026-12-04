@@ -1530,3 +1530,89 @@ func TestGetPromotionBySource_NotFoundReturnsNil(t *testing.T) {
 		t.Fatalf("want nil promotion, got %+v", p)
 	}
 }
+
+// Discard 与 Cancel 的边界：Discard 不按状态判，只认「建单人 + 没有执行证据」。
+//
+// 这是跨环境流转撞并发时的补偿手段（httpapi/promote.go）。用它而不是 Cancel 的
+// 原因就在这个用例里：新单在撞上 UNIQUE 时可能已经被审批通过、甚至已经执行完，
+// 而 Cancel 只认 pending / approved —— 用它撤必然 ErrTicketState，
+// 于是「已自动撤销」变成谎话，残留一张没人知道的生产待审批单。
+func TestChangeTicketStore_Discard(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+
+	// 1) pending 可作废
+	id1 := seedTicket(t, pool, s, 10)
+	t1 := mustGet(t, s, id1)
+	if err := s.Discard(ctx, id1, t1.UserID+999); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("discard by non-owner = %v, want ErrTicketState", err)
+	}
+	if err := s.Discard(ctx, id1, t1.UserID); err != nil {
+		t.Fatalf("discard pending: %v", err)
+	}
+	if got := mustGet(t, s, id1); got.Status != model.TicketCanceled ||
+		got.Items[0].Status != model.TicketCanceled {
+		t.Fatalf("after discard = %s / %s", got.Status, got.Items[0].Status)
+	}
+
+	// 2) 父单已进 executing（自动执行链路已经开始，子单还没落结果）：
+	//    Cancel 撤不掉（它只认 pending / approved），Discard 必须能撤——
+	//    这正是多一个 Discard 的理由。撞 UNIQUE 的那一刻新单随时可能处在这个状态。
+	id2 := seedTicket(t, pool, s, 11, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	t2 := mustGet(t, s, id2)
+	if err := s.Approve(ctx, id2, 7, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	ok2, err2 := s.BeginTicketExecute(ctx, id2)
+	mustBegin(t, ok2, err2, "BeginTicketExecute id2")
+	if err := s.Cancel(ctx, id2, t2.UserID); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("Cancel while executing = %v, want ErrTicketState (that is why Discard exists)", err)
+	}
+	if err := s.Discard(ctx, id2, t2.UserID); err != nil {
+		t.Fatalf("discard executing ticket with no executed items: %v", err)
+	}
+	if got := mustGet(t, s, id2); got.Status != model.TicketCanceled {
+		t.Fatalf("after discard = %s, want canceled", got.Status)
+	}
+
+	// 2b) 子单停在 executing（占位已写、结果未落）同样不能作废：
+	//     executed_at 此刻仍是空的，只按它判会把「正在执行」当成「没执行」，
+	//     作废掉一条正在往生产库写数据的单，紧接着执行线程还会照常落结果。
+	idExec := seedTicket(t, pool, s, 13, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	tExec := mustGet(t, s, idExec)
+	if err := s.Approve(ctx, idExec, 7, "ok"); err != nil {
+		t.Fatalf("approve idExec: %v", err)
+	}
+	okE, errE := s.BeginTicketExecute(ctx, idExec)
+	mustBegin(t, okE, errE, "BeginTicketExecute idExec")
+	okE, errE = s.BeginItemExecute(ctx, tExec.Items[0].ID)
+	mustBegin(t, okE, errE, "BeginItemExecute idExec item 1")
+	if err := s.Discard(ctx, idExec, tExec.UserID); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("discard while an item is executing = %v, want ErrTicketState", err)
+	}
+	if got := mustGet(t, s, idExec); got.Items[0].Status != model.TicketExecuting {
+		t.Fatalf("item 1 status = %s, want executing (discard must not touch it)", got.Items[0].Status)
+	}
+
+	// 3) 已经有语句真的执行过 → 不能作废：作废等于把「改过什么」抹掉
+	id3 := seedTicket(t, pool, s, 12, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
+	t3 := mustGet(t, s, id3)
+	if err := s.Approve(ctx, id3, 7, "ok"); err != nil {
+		t.Fatalf("approve id3: %v", err)
+	}
+	ok, err := s.BeginTicketExecute(ctx, id3)
+	mustBegin(t, ok, err, "BeginTicketExecute id3")
+	ok, err = s.BeginItemExecute(ctx, t3.Items[0].ID)
+	mustBegin(t, ok, err, "BeginItemExecute id3 item 1")
+	if err := s.FinishItemExecute(ctx, t3.Items[0].ID, 1, 1, "", false); err != nil {
+		t.Fatalf("finish item: %v", err)
+	}
+	if err := s.Discard(ctx, id3, t3.UserID); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("discard a ticket with executed items = %v, want ErrTicketState", err)
+	}
+	// 结果没被抹掉：那条子单仍是 executed
+	if got := mustGet(t, s, id3); got.Items[0].Status != model.TicketExecuted {
+		t.Fatalf("item 1 status = %s, want executed (discard must not touch it)", got.Items[0].Status)
+	}
+}
