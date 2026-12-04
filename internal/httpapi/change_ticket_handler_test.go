@@ -27,10 +27,14 @@ import (
 // 父单存在 items（含子单）；父单 id 与子单 id 共用一个自增序号（与真实库一样
 // 是两个序列，这里图省事）——按 id 找子单时只在子单里找，不会混淆。
 type memTickets struct {
-	mu      sync.Mutex
-	next    int64
-	items   map[int64]*model.ChangeTicket // 父单，子单在 Items 里
-	execErr error                         // 非 nil 时模拟 FinishItemExecute 两次落库都失败
+	mu    sync.Mutex
+	next  int64
+	items map[int64]*model.ChangeTicket // 父单，子单在 Items 里
+	// promotions 是流转记录，source → record。语义必须与表的 UNIQUE 一致：
+	// 同一 source 第二次写入要 reject，否则「重复流转」的测试会假绿。
+	promotions map[int64]*model.ChangeTicketPromotion
+	// execErr 非 nil 时模拟 FinishItemExecute 两次落库都失败
+	execErr error
 	// rollbackErr 非 nil 时模拟「回滚语句跑完、两次落库都没记上」
 	rollbackErr error
 	// beginErr / getErr 非 nil 时模拟平台库在「占位」/「读取」这一步故障
@@ -51,7 +55,12 @@ type memTickets struct {
 }
 
 func newMemTickets() *memTickets {
-	return &memTickets{items: map[int64]*model.ChangeTicket{}, next: 1, runBusy: map[int64]struct{}{}}
+	return &memTickets{
+		items:      map[int64]*model.ChangeTicket{},
+		promotions: map[int64]*model.ChangeTicketPromotion{},
+		next:       1,
+		runBusy:    map[int64]struct{}{},
+	}
 }
 
 // cloneTicket 深拷贝父单（含子单切片），避免调用方拿到内部指针。
@@ -59,6 +68,40 @@ func cloneTicket(t *model.ChangeTicket) model.ChangeTicket {
 	cp := *t
 	cp.Items = append([]model.ChangeTicketItem(nil), t.Items...)
 	return cp
+}
+
+// withPromotedTo 给工单补上「已流转到 #Y」。**调用方必须已持锁。**
+//
+// List 与 Get 都要补：只补列表的话，详情弹窗里已流转的工单仍显示流转按钮，
+// 点下去才吃 409——而那时人已经在弹窗里填完表单了。
+func (m *memTickets) withPromotedTo(t *model.ChangeTicket) {
+	if p, ok := m.promotions[t.ID]; ok {
+		dst := p.TargetTicketID
+		t.PromotedToTicketID = &dst
+	}
+}
+
+// CreatePromotion 与 store 同语义：同一 source 第二次写入返回 ErrTicketPromoted。
+func (m *memTickets) CreatePromotion(_ context.Context, p *model.ChangeTicketPromotion) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.promotions[p.SourceTicketID]; ok {
+		return store.ErrTicketPromoted
+	}
+	p.ID = int64(len(m.promotions) + 1)
+	m.promotions[p.SourceTicketID] = p
+	if t, ok := m.items[p.TargetTicketID]; ok {
+		src := p.SourceTicketID
+		t.PromotedFromTicketID = &src
+	}
+	return nil
+}
+
+// GetPromotionBySource：没有记录返回 (nil, nil)，与 store 一致。
+func (m *memTickets) GetPromotionBySource(_ context.Context, sourceTicketID int64) (*model.ChangeTicketPromotion, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.promotions[sourceTicketID], nil
 }
 
 // LockTicket / UnlockTicket 与 store 同语义：同一张工单同时只能有一个在执行 / 回滚。
@@ -137,6 +180,7 @@ func (m *memTickets) Get(_ context.Context, id int64) (*model.ChangeTicket, erro
 		return nil, store.ErrTicketNotFound
 	}
 	cp := cloneTicket(t)
+	m.withPromotedTo(&cp)
 	return &cp, nil
 }
 
@@ -164,7 +208,9 @@ func (m *memTickets) ListByStatus(_ context.Context, status string) ([]model.Cha
 	out := []model.ChangeTicket{}
 	for _, t := range m.items {
 		if status == "" || string(t.Status) == status {
-			out = append(out, cloneTicket(t))
+			cp := cloneTicket(t)
+			m.withPromotedTo(&cp)
+			out = append(out, cp)
 		}
 	}
 	return out, nil
@@ -176,7 +222,9 @@ func (m *memTickets) ListByUser(_ context.Context, userID int64) ([]model.Change
 	out := []model.ChangeTicket{}
 	for _, t := range m.items {
 		if t.UserID == userID {
-			out = append(out, cloneTicket(t))
+			cp := cloneTicket(t)
+			m.withPromotedTo(&cp)
+			out = append(out, cp)
 		}
 	}
 	return out, nil

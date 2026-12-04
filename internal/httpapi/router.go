@@ -165,6 +165,11 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.POST("/change-tickets/:id/approve", d.Change.Approve)
 			authed.POST("/change-tickets/:id/reject", d.Change.Reject)
 			authed.POST("/change-tickets/:id/cancel", d.Change.Cancel)
+			// 跨环境流转：把这张单的语句复制到同一实例组的另一个环境，
+			// 建出一张新的待审批工单。权限是「申请人本人或 DBA」，在 handler 内判定，
+			// 所以不挂 requireDBAMiddleware——开发者把自己的测试单流转到预发是正常操作，
+			// 但新单一律待审批，DBA 仍会把关。
+			authed.POST("/change-tickets/:id/promote", d.Change.Promote)
 			authed.POST("/change-tickets/:id/execute", d.Change.Execute)
 			authed.POST("/change-tickets/:id/rollback", d.Change.Rollback)
 			// 子单的运维出口：seq 是工单内的执行顺序（从 1 起）。

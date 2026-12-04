@@ -1,0 +1,349 @@
+package httpapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
+)
+
+// PromoteRequest 是流转的 HTTP 入参。
+type PromoteRequest struct {
+	TargetDatasourceID int64 `json:"target_datasource_id" binding:"required"`
+	// TargetDatabase 为空时继承原单的 database。
+	// 允许改是因为测试与生产的库名不一定一致（shop_test / shop），
+	// 但不填时预填原值能省掉大部分输入。
+	TargetDatabase string `json:"target_database"`
+}
+
+// promoteOutcome 是 promoteTicket 的完整结果，内含审计与通知要的字段。
+//
+// SourceTicketID 与 TargetDatasourceID 等放在外层而不是塞进 PromoteResult：
+// PromoteResult 是「给前端的响应要点」，这里是「给审计与通知的内部事实」，
+// 两者混在一起会让 ticketResult() 依赖一堆前端用不到的字段。
+type promoteOutcome struct {
+	PromoteResult
+	SourceTicketID     int64
+	TargetDatasourceID int64
+	Database           string
+	FromEnvName        string
+	StatementCount     int
+	SQLList            []string
+	Description        string
+}
+
+// PromoteResult 是流转成功的结果（前端要的那几项）。
+type PromoteResult struct {
+	TicketID       int64
+	DatasourceName string
+	EnvName        string
+	// Recorded 为 false 表示新单建成了，但流转记录没写进去。
+	// 这是有意接受的残留：见 promoteTicket 末尾的说明。
+	Recorded bool
+}
+
+// ticketResult 把流转结果转成通知 / 审计共用的 BuildTicketResult。
+//
+// 走这个转换而不是在通知处另拼一份正文：网页提交与流转必须共用
+// changeTicketSubmitLines，否则同一条消息在群里会出现两种格式。
+func (o *promoteOutcome) ticketResult() *BuildTicketResult {
+	return &BuildTicketResult{
+		TicketID:       o.TicketID,
+		DatasourceID:   o.TargetDatasourceID,
+		Database:       o.Database,
+		DatasourceName: o.DatasourceName,
+		Description:    o.Description,
+		StatementCount: o.StatementCount,
+		SQLList:        o.SQLList,
+		PromotedFrom: &PromotedFrom{
+			TicketID:  o.SourceTicketID,
+			EnvName:   o.FromEnvName,
+			ToEnvName: o.EnvName,
+		},
+	}
+}
+
+// Promote 把一张已执行成功的工单流转到同一实例组的另一个环境，生成待审批的新工单。
+//
+// 权限是「申请人本人或 DBA」（与 Get 同口径），**不是** DBA 专属：
+// 流转目标由操作人自选、新单走完整审批，所以申请人自己发起一单生产变更
+// 并不越权——它只是一张待审批单，真正放行仍要 DBA 点头。
+func (h *ChangeTicketHandler) Promote(c *gin.Context) {
+	uid, username, role := currentUser(c)
+	id, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	var req PromoteRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBindError(c, err)
+		return
+	}
+
+	actor := Actor{
+		UserID:    uid,
+		Username:  username,
+		Role:      model.Role(role),
+		IP:        c.ClientIP(),
+		UserAgent: c.Request.UserAgent(),
+	}
+	res, err := h.promoteTicket(c.Request.Context(), actor, id, req)
+	if err != nil {
+		writePromoteError(c, err)
+		return
+	}
+
+	// 新单已在目标库采过快照、落了库，剩下的都是跨切面副作用：
+	// 它们必须自己吞掉错误（审计侧有 recover，通知侧由 Safe 包住），
+	// 任何冒泡出去的 500 都会让操作人重试——而重试是再建一张生产单。
+	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
+	defer acancel()
+	auditEventCtx(actx, c, uid, username, "change.promote", res.TargetDatasourceID, map[string]any{
+		"ticket_id":          res.TicketID,
+		"source_ticket_id":   id,
+		"from_env":           res.FromEnvName,
+		"to_env":             res.EnvName,
+		"database":           res.Database,
+		"promotion_recorded": res.Recorded,
+	})
+
+	notifyEvent(c, "change", "change.submit",
+		changeTicketSubmitLines(res.ticketResult()),
+		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
+		changeTicketSubmitDetail(res.ticketResult()))
+
+	out := gin.H{
+		"id":            res.TicketID,
+		"promoted_from": id,
+		"env_name":      res.EnvName,
+		"datasource":    res.DatasourceName,
+	}
+	if !res.Recorded {
+		// 仍然回 201：新单**已经建成**，回 500 会让人以为没成功再点一次，
+		// 那才是真正的危害（第二张生产单）。用 warning 说清残留。
+		out["promotion_recorded"] = false
+		out["warning"] = "新工单已创建，但流转记录没有写入。请到「我的工单」确认；" +
+			"若原工单仍显示可流转，请勿重复操作并联系管理员。"
+	}
+	c.JSON(http.StatusCreated, out)
+}
+
+// promoteTicket 是流转的完整编排。
+//
+// 与 createTicket 的分工：createTicket 只管「按入参建单」；这里负责
+// 「读原单 → 校验配对 → 拼说明 → 调 createTicket → 落流转记录」。
+// 不把流转塞进 createTicket：它是网页与 MCP 共用的建单函数，给它加一条
+// 「原单」语义会让普通提交与流转提交在每个分支里都分叉一次。
+//
+// 校验顺序刻意把便宜的放前面：状态 → 回滚 → 已流转 → 组与类型 → 建单
+// （这一步才连目标库、采快照）。建单失败时**不留流转记录**，原单可再流转。
+func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, sourceID int64, req PromoteRequest) (*promoteOutcome, error) {
+	if h.Service == nil {
+		return nil, fmt.Errorf("change service not configured")
+	}
+
+	src, err := h.Tickets.Get(ctx, sourceID)
+	if err != nil {
+		if errors.Is(err, store.ErrTicketNotFound) {
+			return nil, &inputError{"工单不存在"}
+		}
+		return nil, err
+	}
+	// 不是自己的单子一律说「不存在」，与 Get 同口径：
+	// 用 403 会让前端拦截器清会话跳登录（client.ts 对 403 一律 clearSession）。
+	if !actor.Role.IsPrivileged() && src.UserID != actor.UserID {
+		return nil, &inputError{"工单不存在"}
+	}
+
+	// 回滚检查放在状态检查**之前**：已回滚的单子状态是 rolled_back，
+	// 被状态检查先拦住时提示是「只有执行成功的工单才能流转」——
+	// 而用户明明执行成功过（只是又撤回了），提示会让人以为是另一回事。
+	for _, it := range src.Items {
+		if it.RollbackAt != nil {
+			return nil, &inputError{"这张工单已经回滚过，不能流转（请重新提交）"}
+		}
+	}
+	if src.Status != model.TicketExecuted && src.Status != model.TicketPartialFailed {
+		return nil, &inputError{"只有执行成功的工单才能流转到其他环境"}
+	}
+	if src.PromotedToTicketID != nil {
+		return nil, &inputError{fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", *src.PromotedToTicketID)}
+	}
+	// 再查一次记录：上面的 PromotedToTicketID 来自 store 的反查，
+	// 极端情况（历史数据、装配缺失）下可能是空的。这只是把错误提示做得
+	// 更好懂；真正的最终防线仍是 source_ticket_id 上的 UNIQUE。
+	if p, perr := h.Tickets.GetPromotionBySource(ctx, sourceID); perr == nil && p != nil {
+		return nil, &inputError{fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", p.TargetTicketID)}
+	}
+
+	srcDS, err := h.Datasrc.Get(ctx, src.DatasourceID)
+	if err != nil {
+		return nil, &inputError{"源数据源不存在"}
+	}
+	if req.TargetDatasourceID == src.DatasourceID {
+		return nil, &inputError{"目标数据源与源数据源是同一个，请选择另一个环境的数据源"}
+	}
+	dstDS, err := h.Datasrc.Get(ctx, req.TargetDatasourceID)
+	if err != nil {
+		return nil, &inputError{"目标数据源不存在"}
+	}
+	// 同组校验：这是「同一个应用库的不同环境」的唯一依据。
+	//
+	// 不用「环境名相似」「库名相同」这类推断——一个环境里有两套同名库是常态，
+	// 按名字配对会把 order 库的测试单流转到另一个团队的 order 生产库。
+	if srcDS.GroupID == nil || dstDS.GroupID == nil || *srcDS.GroupID != *dstDS.GroupID {
+		return nil, &inputError{"目标数据源与源数据源不在同一个实例组里，无法流转"}
+	}
+	// 类型再判一次：组内一致性由 CheckGroupType 在写入时保证，但手工改库、
+	// 迁移历史数据都可能留下不一致的行。这里判的是「这次流转实际要做的事」，
+	// 不依赖别处的不变量——把 MySQL 的语句发到 PostgreSQL 必然失败。
+	if dstDS.Type != srcDS.Type {
+		return nil, &inputError{fmt.Sprintf("目标数据源是 %s，源数据源是 %s，类型不同无法流转",
+			dstDS.Type, srcDS.Type)}
+	}
+
+	database := strings.TrimSpace(req.TargetDatabase)
+	if database == "" {
+		database = src.Database
+	}
+	// Redis 不绑定库：db 号是每次请求带上的，必须先归一成非负整数再往下走。
+	if dstDS.Type == model.TypeRedis {
+		normalized, dbErr := normalizeTicketRedisDB(database)
+		if dbErr != nil {
+			return nil, &inputError{dbErr.Error()}
+		}
+		database = normalized
+	}
+	if database == "" {
+		return nil, &inputError{"请填写目标库"}
+	}
+
+	desc := promoteDescription(src, srcDS, actor)
+	res, err := h.createTicket(ctx, actor, CreateTicketInput{
+		DatasourceID: req.TargetDatasourceID,
+		Database:     database,
+		Description:  desc,
+		Statements:   statementsOf(src),
+		PromotedFrom: &PromotedFrom{
+			TicketID:  src.ID,
+			EnvName:   srcDS.EnvName,
+			ToEnvName: dstDS.EnvName,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := &promoteOutcome{
+		SourceTicketID:     src.ID,
+		TargetDatasourceID: req.TargetDatasourceID,
+		Database:           database,
+		FromEnvName:        srcDS.EnvName,
+		StatementCount:     res.StatementCount,
+		SQLList:            res.SQLList,
+		Description:        res.Description,
+		PromoteResult: PromoteResult{
+			TicketID:       res.TicketID,
+			DatasourceName: dstDS.Name,
+			EnvName:        dstDS.EnvName,
+			Recorded:       true,
+		},
+	}
+
+	// 流转记录用独立短超时 ctx：它是平台库上的一条 INSERT，不该跟着请求走——
+	// 上面的 createTicket 可能已经跑了几十秒（逐条采快照），
+	// 请求 ctx 这时可能已经被客户端断开取消了。
+	pctx, pcancel := context.WithTimeout(context.Background(), changePersistTimeout)
+	defer pcancel()
+	p := &model.ChangeTicketPromotion{
+		SourceTicketID: src.ID, TargetTicketID: res.TicketID,
+		FromEnvID: srcDS.EnvID, ToEnvID: dstDS.EnvID,
+		FromEnvName: srcDS.EnvName, ToEnvName: dstDS.EnvName,
+		PromotedBy: actor.UserID,
+	}
+	if perr := h.Tickets.CreatePromotion(pctx, p); perr != nil {
+		// 写失败不能把「建单成功」变成失败：新单已经在目标库采过快照、落了库，
+		// 回 500 会让人再点一次 → 第二张生产单。降级成 warning 返回。
+		//
+		// 代价是：原单看起来仍可流转（反查不到记录），残留是一张「没有记录的
+		// 待审批单」——它无害，最坏是被 DBA 拒掉，不会造成重复执行。
+		if errors.Is(perr, store.ErrTicketPromoted) {
+			// 并发：另一路已经流转成功（那张单也建好了）。明说，避免他以为
+			// 这两张单都是自己的。
+			log.Printf("change ticket %d promote: concurrent promotion detected", src.ID)
+		} else {
+			log.Printf("change ticket %d promote record: %v", res.TicketID, perr)
+		}
+		out.Recorded = false
+	}
+	return out, nil
+}
+
+// statementsOf 取原单的全部语句（按子单顺序）。
+//
+// 已回滚的单子在 promoteTicket 里就拒掉了，所以这里不必再筛。
+func statementsOf(t *model.ChangeTicket) []string {
+	out := make([]string, 0, len(t.Items))
+	for _, it := range t.Items {
+		out = append(out, it.SQLText)
+	}
+	return out
+}
+
+// promoteDescription 拼新单的变更说明。
+//
+// 追加而不是替换：审批人在生产单上看到的说明必须包含申请人原来写的「为什么改」。
+// 来源行是**平台生成**的，不接受前端传入——否则人可以在流转时把说明改成别的，
+// 而原单上那段审批过的描述与生产单上的对不上，审批记录也就失去意义了。
+func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor Actor) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(src.Description))
+	b.WriteString("\n\n—— 由工单 #")
+	b.WriteString(itoaInt64(src.ID))
+	b.WriteString(" 从「")
+	b.WriteString(srcDS.EnvName)
+	b.WriteString("」流转而来（原目标：")
+	b.WriteString(srcDS.Name)
+	b.WriteString(" / ")
+	b.WriteString(src.Database)
+	b.WriteString("），")
+	b.WriteString(time.Now().Format("2006-01-02 15:04"))
+	b.WriteString(" by ")
+	b.WriteString(actor.Username)
+	return b.String()
+}
+
+// writePromoteError 把流转编排的错误映射成状态码。
+//
+// 业务性拒绝一律 409：客户端对 403 会清会话跳登录，
+// 把「不在同一个实例组」报成 403 等于把人踢下线。
+// 只有「工单不存在」用 404，与 Get 同口径。
+func writePromoteError(c *gin.Context, err error) {
+	if errors.Is(err, ErrAuthzNotConfigured) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "authz not configured"})
+		return
+	}
+	var ie *inputError
+	if errors.As(err, &ie) {
+		msg := ie.Error()
+		if msg == "工单不存在" {
+			c.JSON(http.StatusNotFound, gin.H{"error": msg})
+			return
+		}
+		c.JSON(http.StatusConflict, gin.H{"error": msg})
+		return
+	}
+	if errors.Is(err, store.ErrTicketNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "工单不存在"})
+		return
+	}
+	log.Printf("promote change ticket: %v", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+}

@@ -25,6 +25,14 @@ import (
 type ChangeTicketStore interface {
 	// CreateTicket 建出一张父单与它的全部子单（单事务），返回父单 id。
 	CreateTicket(ctx context.Context, t *model.ChangeTicket) (int64, error)
+	// CreatePromotion / GetPromotionBySource 是跨环境流转记录的读写。
+	//
+	// 防重复流转**不能**靠「先 GetPromotionBySource 再 CreatePromotion」：
+	// 两步之间有竞态窗口，两个人同时点会双双查到「没流转过」，
+	// 然后各建一张生产单。最终防线是 source_ticket_id 上的 UNIQUE，
+	// store 把冲突翻译成 ErrTicketPromoted。
+	CreatePromotion(ctx context.Context, p *model.ChangeTicketPromotion) error
+	GetPromotionBySource(ctx context.Context, sourceTicketID int64) (*model.ChangeTicketPromotion, error)
 	// Get 返回父单及其子单。
 	Get(ctx context.Context, id int64) (*model.ChangeTicket, error)
 	ListByStatus(ctx context.Context, status string) ([]model.ChangeTicket, error)
