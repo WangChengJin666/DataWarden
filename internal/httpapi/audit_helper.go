@@ -62,7 +62,10 @@ func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName
 	// 吞成一行日志，表现为「MCP 提的单子通知发了，但 notify.send 审计
 	// 一条都没落」。用 recover 兜 nil 不是边界，是掩盖。
 	role, ip, ua := "", "", ""
-	if c != nil {
+	// 连 c.Request 一起判：gin 的正常路径里它恒非 nil，
+	// 但手工 CreateTestContext 或极早期中间件里可能是 nil，而这里 panic
+	// 的代价是「审计静默丢失」，宁可多一个判断。
+	if c != nil && c.Request != nil {
 		role = roleOf(c)
 		ip = c.ClientIP()
 		ua = c.Request.UserAgent()
@@ -91,6 +94,11 @@ func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName
 //
 // 规则：object 原串记数据源（动的确实是那个库），但业务主体
 // 若带 ticket_id 则提成 ticket ——「按对象查」才能精确找到某张工单的全部记录。
+//
+// 因此 object 与 objectType 在工单类动作上是**故意不一致**的
+// （`datasource:14` + `ticket/7`）：object 回答「动了哪个库」，
+// object_type/object_id 回答「业务上在操作哪张单」。落库后两个字段各自
+// 独立查询，历史数据也是这个形态，不要为了「看起来一致」把它改掉。
 func auditObjectFor(datasourceID int64, detail map[string]any) (object, objectType string, objectID int64) {
 	object, objectType = "system", "system"
 	if datasourceID > 0 {

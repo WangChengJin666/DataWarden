@@ -134,6 +134,32 @@ func TestNotify_ChangeReject(t *testing.T) {
 	}
 }
 
+// 网页入口的 change.submit 审计记的是**落库后**的说明（trim 过），
+// 与 MCP 那条同源。这条用例拦住「两边各记一份，谁改了另一处不知道」。
+func TestNotify_ChangeSubmitAuditUsesTrimmedDescription(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+	rec := &memAuditRecorder{}
+	installAudit(t, rec)
+
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	body := `{"datasource_id":1,"database":"shop","description":"  上线  ",` +
+		`"statements":[{"sql_text":"UPDATE a SET x = 1"}]}`
+	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %v", code, resp)
+	}
+
+	recs := rec.byAction("change.submit")
+	if len(recs) != 1 {
+		t.Fatalf("change.submit 条数 = %d, want 1", len(recs))
+	}
+	if got := recs[0].Detail["description"]; got != "上线" {
+		t.Errorf("detail.description = %q, want 上线（落库值，已 trim）", got)
+	}
+}
+
 // 通知失败照样写 notify.send 审计（ok=false），且不影响接口返回。
 func TestNotify_FailureStillAudited(t *testing.T) {
 	f := newChangeFixture(t, "developer", false)

@@ -218,7 +218,9 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	auditEventCtx(actx, c, uid, username, "change.submit", res.DatasourceID, map[string]any{
 		"ticket_id":   res.TicketID,
 		"database":    res.Database,
-		"description": req.Description,
+		// 用 res.Description（落库值）而不是 req.Description：两条入口
+		// （网页 / MCP）在审计里必须是同一个值，否则「按说明检索」会漏单。
+		"description": res.Description,
 		"statements":  res.StatementCount,
 		"sql":         res.SQLList[0],
 		"sql_list":    res.SQLList,
