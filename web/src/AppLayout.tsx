@@ -3,6 +3,7 @@ import { Layout, Menu, Dropdown, Avatar, Space, Tag, Typography } from 'antd'
 import type { MenuProps } from 'antd'
 import {
   DatabaseOutlined,
+  ApartmentOutlined,
   FileDoneOutlined,
   FileProtectOutlined,
   FileSearchOutlined,
@@ -11,6 +12,7 @@ import {
   LogoutOutlined,
   NotificationOutlined,
   SearchOutlined,
+  TagOutlined,
   UserOutlined,
   AuditOutlined,
   SafetyCertificateOutlined,
@@ -41,6 +43,8 @@ const groupOfPath: Record<string, string> = {
   '/changes/mine': 'group:changes',
   '/changes/review': 'group:changes',
   '/datasources': 'group:security',
+  '/envs': 'group:security',
+  '/ds-groups': 'group:security',
   '/grants': 'group:security',
   '/review': 'group:security',
   '/users': 'group:system',
@@ -151,6 +155,20 @@ export default function AppLayout() {
             key: '/datasources',
             icon: <DatabaseOutlined />,
             label: <Link to="/datasources">数据源管理</Link>,
+          },
+          // 环境与实例组是数据源的分类维度，属于「配置数据源」的一部分：
+          // 先有环境和组，才能在数据源上选它们。所以排在数据源管理之后
+          // 而不是之前——按用户实际的动作顺序排，不按概念上的依赖顺序排。
+          // 两者都只对 DBA 开放，与数据源管理同权限档。
+          {
+            key: '/envs',
+            icon: <TagOutlined />,
+            label: <Link to="/envs">环境管理</Link>,
+          },
+          {
+            key: '/ds-groups',
+            icon: <ApartmentOutlined />,
+            label: <Link to="/ds-groups">实例组管理</Link>,
           },
         ],
       })
