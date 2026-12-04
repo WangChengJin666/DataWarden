@@ -178,8 +178,11 @@ func TestMCP_ToolsCall(t *testing.T) {
 		t.Fatalf("tools/call status = %d, body=%s", w.Code, w.Body.String())
 	}
 	out := w.Body.String()
-	if !strings.Contains(out, "shop") {
-		t.Errorf("tools/call result missing payload: %s", out)
+	// **必须断言具体的数据值**，不能只断言「结果里出现了 shop」：
+	// "shop" 也出现在 inputSchema / 描述里，那种断言在「结果根本没进 content」时照样通过
+	// （曾经就是这样漏掉了「模型只能看到一行摘要」这个 Critical）。
+	if !strings.Contains(out, `\"shop\"`) {
+		t.Errorf("tools/call result does not carry the data payload in content: %s", out)
 	}
 	// 身份必须是从令牌鉴权结果里带进来的那个 userID，而不是工具参数里编的
 	if gotUID != 42 {

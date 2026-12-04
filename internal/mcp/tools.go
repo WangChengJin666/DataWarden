@@ -92,7 +92,7 @@ func (s *Server) listDatasources(ctx context.Context, _ *sdkmcp.CallToolRequest,
 			Databases: it.Databases,
 		})
 	}
-	return textResult(fmt.Sprintf("你有权查询 %d 个数据源", len(out.Items))), out, nil
+	return nil, out, nil
 }
 
 // dsBrief 是内部中转结构，避免在工具里直接操作 model 包的类型。
@@ -128,8 +128,9 @@ func (s *Server) listDatabases(ctx context.Context, _ *sdkmcp.CallToolRequest, i
 	if err != nil {
 		return failureOf(err), listDatabasesOut{}, err
 	}
-	return textResult(fmt.Sprintf("%d 个库或 db", len(res.Items))),
-		listDatabasesOut{Items: res.Items, NonEmpty: res.NonEmpty, ScanMaxKeys: res.ScanMaxKeys}, nil
+	return nil, listDatabasesOut{
+		Items: res.Items, NonEmpty: res.NonEmpty, ScanMaxKeys: res.ScanMaxKeys,
+	}, nil
 }
 
 // ---------- list_tables ----------
@@ -154,7 +155,7 @@ func (s *Server) listTables(ctx context.Context, _ *sdkmcp.CallToolRequest, in l
 	if err != nil {
 		return failureOf(err), listTablesOut{}, err
 	}
-	return textResult(fmt.Sprintf("%d 张表", len(items))), listTablesOut{Items: items}, nil
+	return nil, listTablesOut{Items: items}, nil
 }
 
 // ---------- describe_table ----------
@@ -181,8 +182,7 @@ func (s *Server) describeTable(ctx context.Context, _ *sdkmcp.CallToolRequest, i
 	if err != nil {
 		return failureOf(err), describeTableOut{}, err
 	}
-	return textResult(fmt.Sprintf("%s 有 %d 个字段", in.Table, len(cols))),
-		describeTableOut{Table: in.Table, Columns: cols}, nil
+	return nil, describeTableOut{Table: in.Table, Columns: cols}, nil
 }
 
 // ---------- 三个查询工具 ----------
@@ -216,6 +216,9 @@ type queryOut struct {
 	RowCount  int      `json:"row_count"`
 	Truncated bool     `json:"truncated"`
 	ElapsedMs int64    `json:"elapsed_ms"`
+	// Note 是给模型的操作提示（例如「已截断，请加 WHERE」）。
+	// 它必须放在结构化输出里：单独塞进 content 会把 SDK 的兜底挡掉。
+	Note string `json:"note,omitempty"`
 }
 
 func (s *Server) querySQL(ctx context.Context, _ *sdkmcp.CallToolRequest, in querySQLIn) (*sdkmcp.CallToolResult, queryOut, error) {
@@ -273,19 +276,19 @@ func queryResult(out *QueryOutput, err error) (*sdkmcp.CallToolResult, queryOut,
 		return failureOf(err), queryOut{}, err
 	}
 	if out == nil {
-		return textResult("查询没有返回结果"), queryOut{}, nil
+		return nil, queryOut{}, nil
 	}
-	msg := fmt.Sprintf("返回 %d 行（%d 列）· 耗时 %d ms", out.RowCount, len(out.Columns), out.ElapsedMs)
-	if out.Truncated {
-		msg += " · 已截断，请加 WHERE 收窄范围"
-	}
-	return textResult(msg), queryOut{
+	q := queryOut{
 		Columns:   out.Columns,
 		Rows:      out.Rows,
 		RowCount:  out.RowCount,
 		Truncated: out.Truncated,
 		ElapsedMs: out.ElapsedMs,
-	}, nil
+	}
+	if out.Truncated {
+		q.Note = "结果已截断，请用 WHERE / LIMIT 收窄范围后再取"
+	}
+	return nil, q, nil
 }
 
 // ---------- submit_change_ticket ----------
@@ -306,15 +309,20 @@ type submitChangeOut struct {
 
 func (s *Server) submitChange(ctx context.Context, _ *sdkmcp.CallToolRequest, in submitChangeIn) (*sdkmcp.CallToolResult, submitChangeOut, error) {
 	id := identityOf(ctx)
+	// 参数校验也要过 invoke：它在计时与审计之内，
+	// 否则「模型循环提交 21 条」在审计里一条记录都没有——
+	// 而那恰恰是最需要事后追「这个令牌在刷什么」的场景。
+	var validateErr error
 	if len(in.Statements) == 0 {
-		return failureOf(toolErr("statements 不能为空")), submitChangeOut{}, toolErr("statements 不能为空")
-	}
-	if len(in.Statements) > 20 {
-		e := toolErr("一次最多提交 20 条语句，当前 %d 条", len(in.Statements))
-		return failureOf(e), submitChangeOut{}, e
+		validateErr = toolErr("statements 不能为空")
+	} else if len(in.Statements) > 20 {
+		validateErr = toolErr("一次最多提交 20 条语句，当前 %d 条", len(in.Statements))
 	}
 	var res *TicketResult
 	err := s.invoke(ctx, "submit_change_ticket", in.DatasourceID, func() error {
+		if validateErr != nil {
+			return validateErr
+		}
 		var e error
 		res, e = s.deps.SubmitChange(ctx, id, CreateTicketInput{
 			DatasourceID: in.DatasourceID,
@@ -333,23 +341,38 @@ func (s *Server) submitChange(ctx context.Context, _ *sdkmcp.CallToolRequest, in
 	}
 	note := "工单已提交，等待 DBA 审批。审批通过后由平台自动执行，回滚语句已按提交时的数据快照生成。" +
 		"你无法审批或执行，也不要声称已经改完。"
-	return textResult(fmt.Sprintf("已提交工单 #%d，共 %d 条语句，状态：待审批", res.TicketID, res.StatementCount)),
-		submitChangeOut{
-			TicketID:       res.TicketID,
-			Status:         "pending",
-			StatementCount: res.StatementCount,
-			Note:           note,
-		}, nil
+	return nil, submitChangeOut{
+		TicketID:       res.TicketID,
+		Status:         "pending",
+		StatementCount: res.StatementCount,
+		Note:           note,
+	}, nil
 }
 
 // ---------- 公共小工具 ----------
 
-// textResult 生成只含一行文本的结果。模型先读这一行再决定要不要展开结构化输出。
+// textResult 生成**只含一行文本**的结果。
+//
+// ⚠ 只能用在「没有结构化数据」的场合（例如参数错误）。
+// 带数据的工具必须用 dataResult：SDK 只在 Content 为空时才把结构化输出
+// 兜底塞进 content，一旦这里给了摘要文本，模型就**只剩那句摘要**——
+// 「返回 12 行（3 列）」而 12 行是什么它永远看不到。
 func textResult(msg string) *sdkmcp.CallToolResult {
 	return &sdkmcp.CallToolResult{
 		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: msg}},
 	}
 }
+
+// 带数据的工具一律返回 nil 的 CallToolResult：
+//
+// SDK 在 Content 为空时会把结构化输出（函数的第二个返回值）序列化成 JSON 文本
+// 放进 content，这是 MCP 规范建议的形态，也是各家 function-calling 客户端
+// 真正会读的地方。一旦自己塞了「返回 12 行（3 列）」这类摘要，
+// SDK 就不再兜底（见 sdk mcp/server.go 里 `if res.Content == nil` 那个分支），
+// 模型于是**只能看到摘要**，看不到任何一行数据。
+//
+// 想加提示就写进结构化输出本身（各 Out 类型里的 note / hint 字段），
+// 不要单独拼一段文本。
 
 // failureOf 把错误翻译成「模型能行动的」工具结果。
 //

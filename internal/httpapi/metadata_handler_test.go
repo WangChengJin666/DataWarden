@@ -975,3 +975,34 @@ func TestMetadata_ListDatabases_RedisFailuresAreReported(t *testing.T) {
 		t.Errorf("Queryer 不能列 db 时 status = %d, want 503", code)
 	}
 }
+
+// TestMetadataTool_ZeroGrantDoesNotLeakExistence 守住一条 MCP 特有的边界：
+//
+// datasource_id 是模型可以随便填的整数。如果「数据源不存在」与「存在但你无权」
+// 返回不同文案，就等于给了个数据源 ID 枚举 Oracle —— 而 MCP 客户端会自动遍历参数。
+// 两种情况的错误必须完全相同。
+func TestMetadataTool_ZeroGrantDoesNotLeakExistence(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{
+		{ID: 1, Name: "shop", Type: model.TypeMySQL, Database: "shop"},
+	}}
+	// 该用户对 ds:1 没有任何 scope：grantStorer.scopes 为空切片
+	m := &MetadataHandler{
+		Store:    &grantStorer{memDatasources: ds},
+		Factory:  func(int64) (adapter.Adapter, error) { return nil, errors.New("should not connect") },
+		Enforcer: &recordingEnforcer{allowed: false},
+	}
+
+	_, _, _, _, errExist := m.databasesForTool(context.Background(), 7, 1)
+	_, _, _, _, errMissing := m.databasesForTool(context.Background(), 7, 999)
+
+	if errExist == nil {
+		t.Fatal("零授权的数据源不应返回库列表（那会连目标库并枚举库名）")
+	}
+	if errMissing == nil {
+		t.Fatal("不存在的数据源应当报错")
+	}
+	if errExist.Error() != errMissing.Error() {
+		t.Errorf("两种情况的文案不同，构成存在性 Oracle：存在但无权 = %q；不存在 = %q",
+			errExist.Error(), errMissing.Error())
+	}
+}

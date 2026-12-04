@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/adapter"
+	"github.com/opensourceprj/datawarden/internal/authz"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/redisq"
 )
@@ -643,14 +644,43 @@ type scopeLister interface {
 // 私有方法（databasesFor / redisDatabasesFor / tablesFor / allowed + columnsFor）。
 // 两处各写一份的话，Redis 的「不按授权过滤」这类有意为之的特例迟早只在
 // 一边实现，表现为「网页看得到、AI 看不到」（或反过来）。
+// datasourceForTool 取数据源，并在「这个身份完全碰不到它」时给出与「不存在」
+// **完全相同**的错误文案。
+//
+// 为什么并成一句：MCP 的 datasource_id 是模型（或用户）随手填的整数。
+// 若「不存在」与「存在但你无权」能区分，就等于给了一个数据源 ID 枚举 Oracle ——
+// 而 MCP 面向的正是会自动遍历参数的调用方（网页侧是带 id 的 URL，枚举成本高得多）。
+//
+// 判定口径与列表一致：管理角色免授权；其它角色要求至少有一条生效授权。
+func (h *MetadataHandler) datasourceForTool(ctx context.Context, uid, datasourceID int64) (*model.Datasource, error) {
+	ds, err := h.Store.Get(ctx, datasourceID)
+	if err != nil {
+		return nil, &toolInputError{"数据源不存在或无权限"}
+	}
+	// 管理角色对所有数据源免授权（内置策略 ds:*:*:*），与 grants/mine 口径一致。
+	//
+	// 这里必须判 **ds:*:*:*** 这个管理角色专用的对象，不能判 ds:<id>:*:*：
+	// 后者会被「整源授权」的普通开发者命中，于是「零授权」判定失效，
+	// 一个还没拿到任何授权的开发者就能列出该数据源的全部库名。
+	if h.Enforcer != nil && !h.Enforcer.Enforce(SubjectOf(uid), authz.BuiltinPolicyObject, "read") {
+		if st, ok := h.Store.(scopeLister); ok {
+			scopes, serr := st.GrantScopes(ctx, uid, datasourceID)
+			if serr == nil && len(scopes) == 0 {
+				return nil, &toolInputError{"数据源不存在或无权限"}
+			}
+		}
+	}
+	return ds, nil
+}
+
 func (h *MetadataHandler) databasesForTool(ctx context.Context, uid, datasourceID int64) (
 	names, nonEmpty []string, scanMaxKeys int, isRedis bool, err error) {
 	if h.Factory == nil {
 		return nil, nil, 0, false, &toolInputError{"元数据服务未配置"}
 	}
-	ds, gerr := h.Store.Get(ctx, datasourceID)
+	ds, gerr := h.datasourceForTool(ctx, uid, datasourceID)
 	if gerr != nil {
-		return nil, nil, 0, false, &toolInputError{"数据源不存在"}
+		return nil, nil, 0, false, gerr
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
@@ -666,9 +696,9 @@ func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID i
 	if h.Factory == nil {
 		return nil, &toolInputError{"元数据服务未配置"}
 	}
-	ds, err := h.Store.Get(ctx, datasourceID)
+	ds, err := h.datasourceForTool(ctx, uid, datasourceID)
 	if err != nil {
-		return nil, &toolInputError{"数据源不存在"}
+		return nil, err
 	}
 	// Redis 没有表：给空列表而不是报错，模型据此知道该改用 query_redis
 	if ds.Type == model.TypeRedis {
@@ -683,9 +713,9 @@ func (h *MetadataHandler) columnsForTool(ctx context.Context, uid, datasourceID 
 	if h.Factory == nil {
 		return nil, &toolInputError{"元数据服务未配置"}
 	}
-	ds, err := h.Store.Get(ctx, datasourceID)
+	ds, err := h.datasourceForTool(ctx, uid, datasourceID)
 	if err != nil {
-		return nil, &toolInputError{"数据源不存在"}
+		return nil, err
 	}
 	// 表级鉴权与 /columns 完全一致：没读过这张表的人不需要知道它的列名
 	if !h.allowed(uid, ds.ID, database, table) {

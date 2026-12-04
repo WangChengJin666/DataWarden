@@ -159,6 +159,11 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		case errors.Is(perr, adapter.ErrWriteUnsupported):
 			return nil, &inputError{"该数据源类型不支持数据更新工单"}
 		}
+		// 「没装配」是部署问题，不是用户填错了：包成 inputError 会让网页回 400、
+		// MCP 把英文原文透给模型，排障会往错误的方向走。用与鉴权未配置同一个哨兵。
+		if errors.Is(perr, ErrChangeBackendNotConfigured) {
+			return nil, ErrAuthzNotConfigured
+		}
 		// 其余是探测/连接类错误：保留原文——那是用户排错所需，且只含目标库的报错信息。
 		return nil, &inputError{perr.Error()}
 	}

@@ -12,6 +12,13 @@ import (
 	"github.com/opensourceprj/datawarden/internal/redisq"
 )
 
+// ErrChangeBackendNotConfigured 表示变更后端（SQL / Redis）没有装配。
+//
+// 这是**部署缺陷**而不是用户输入问题：用 errors.Is 判它，
+// 不要靠匹配错误文案——文案一改就静默失效，而失效的表现是
+// 「部署没配好却提示用户检查语句」，排障方向完全错。
+var ErrChangeBackendNotConfigured = errors.New("变更执行未配置")
+
 // ChangeBackend 按数据源与目标库装配变更链路要用的连接。
 //
 // 四种数据源共用一套状态机，但连接形态完全不同：
@@ -83,7 +90,7 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.B
 
 	default:
 		if f.SQL == nil {
-			return b, nil, fmt.Errorf("变更执行未配置")
+			return b, nil, ErrChangeBackendNotConfigured
 		}
 		ad, err := f.SQL(ds.ID)
 		if err != nil {

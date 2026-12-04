@@ -277,7 +277,7 @@ func probeBackend(ctx context.Context, b changesvc.Backend) error {
 	case b.Redis != nil:
 		return adapter.ProbeWrite(ctx, b.Redis.AsAdapter())
 	}
-	return errors.New("变更执行未配置")
+	return ErrChangeBackendNotConfigured
 }
 
 // insertPendingRollback 判断这条变更的回滚是否「要等执行后才能生成」。

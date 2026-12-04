@@ -44,7 +44,10 @@ func (a *TokenAuthenticator) Authenticate(ctx context.Context, raw string) (user
 		// 而实际上是元数据库不可用。回 500 才能让运维看到真实原因。
 		return 0, "", "", err
 	}
-	if userID == 0 {
+	// id 也必须非零：它只用于 TouchLastUsed，若某个实现只给了 userID 而漏了 id，
+	// 鉴权会「通过」但 last_used_at 永远写不进去（UPDATE ... WHERE id = 0 命中 0 行），
+	// 界面上表现为「这个令牌从没被用过」，而实际上它一直在跑。
+	if userID == 0 || id == 0 {
 		return 0, "", "", ErrInvalidAccessToken
 	}
 	// 最近使用时间是**旁路信息**：写失败只丢一次记录，绝不能让鉴权失败。

@@ -79,6 +79,14 @@ export default function TokensPage() {
     void reload()
   }, [reload])
 
+  const refreshAll = useCallback(() => {
+    void listAllTokens()
+      .then(setAll)
+      .catch(() => {
+        // 排查用途，失败不打扰
+      })
+  }, [])
+
   useEffect(() => {
     if (!isSuperAdmin) return
     void listAllTokens()
@@ -106,6 +114,8 @@ export default function TokensPage() {
       await revokeToken(id)
       message.success('已撤销')
       void reload()
+      // 超管那张表也要刷：否则撤销完还显示「有效」，排查时会误以为撤销没生效
+      if (isSuperAdmin) refreshAll()
     } catch (e) {
       message.error((e as Error).message)
     }

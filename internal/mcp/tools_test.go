@@ -227,3 +227,25 @@ func TestToolFailure_Tiers(t *testing.T) {
 		t.Errorf("internal error should be prefixed, got %q", txt)
 	}
 }
+
+// TestSubmitChange_ParamErrorsAreAudited 守住「参数错误也要留痕」：
+// 模型如果在一个循环里反复提交 21 条，审计里必须能看到这些失败的调用，
+// 否则事后问「这个令牌在刷什么」时会一片空白。
+func TestSubmitChange_ParamErrorsAreAudited(t *testing.T) {
+	cap := &captured{}
+	s := New(fakeDeps(cap), 0)
+	ctx := WithIdentity(context.Background(), Identity{UserID: 1})
+
+	if _, _, err := s.submitChange(ctx, nil, submitChangeIn{DatasourceID: 7}); err == nil {
+		t.Fatal("空 statements 应当失败")
+	}
+	if len(cap.events) != 1 {
+		t.Fatalf("事件数 = %d, want 1", len(cap.events))
+	}
+	if cap.events[0].OK || cap.events[0].Tool != "submit_change_ticket" {
+		t.Errorf("事件 = %+v, want submit_change_ticket 失败", cap.events[0])
+	}
+	if cap.events[0].ErrText == "" {
+		t.Error("失败事件必须带原因，否则审计里看不出为什么被拒")
+	}
+}
