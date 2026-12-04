@@ -134,6 +134,57 @@ const (
 	TypeMongoDB    DatasourceType = "mongodb"
 )
 
+// DatasourceEnv 是数据源的环境标签（测试 / 预发 / 生产…），值由 DBA 自定义。
+//
+// Sort 只决定下拉与列表里的排序，**不参与任何校验**：流转目标由操作人自选，
+// 平台不判断「哪个环境更该先上」。把它当权限或流程判断用是**错的**——
+// 它只是一个可改的显示序号。
+type DatasourceEnv struct {
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Sort    int    `json:"sort"`
+	Builtin bool   `json:"builtin"`
+	// DatasourceCount 只在列表接口填充（删除前提示「还有 N 个数据源在用」）。
+	DatasourceCount int       `json:"datasource_count"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// DSGroup 是「同一个应用库的多个环境」的分组（实例组）。
+//
+// 组内所有数据源必须是同一 DatasourceType：这是跨环境流转的前提——把 MySQL 的
+// 变更语句流转到 PostgreSQL 目标库，语法与回滚形态都不同，必然失败。
+// 校验在写数据源时做（store.CheckGroupType），数据源类型一旦进组就被组钉住。
+type DSGroup struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// DatasourceCount / Types 只在列表接口填充：
+	// 前端要显示「shop（mysql）」这样的提示，且空组要显示「—」。
+	DatasourceCount int              `json:"datasource_count"`
+	Types           []DatasourceType `json:"types"`
+	CreatedAt       time.Time        `json:"created_at"`
+}
+
+// ChangeTicketPromotion 是一次跨环境流转的记录。
+//
+// 一张工单只能被流转一次（source_ticket_id UNIQUE）。这个唯一约束是防重复
+// 流转的**唯一事实**：先查再插有竞态窗口，两个人同时点（或一个人双击），
+// 两次都会查到「没流转过」，然后建出两张相同的生产单。
+type ChangeTicketPromotion struct {
+	ID             int64  `json:"id"`
+	SourceTicketID int64  `json:"source_ticket_id"`
+	TargetTicketID int64  `json:"target_ticket_id"`
+	FromEnvID      *int64 `json:"from_env_id"`
+	ToEnvID        *int64 `json:"to_env_id"`
+	// FromEnvName / ToEnvName 是环境名快照：环境后来被改名（测试 → QA）时，
+	// 历史流转记录仍应保留「当时是从哪到哪」，与审计的 ActorRole 同一口径。
+	FromEnvName    string    `json:"from_env_name"`
+	ToEnvName      string    `json:"to_env_name"`
+	PromotedBy     int64     `json:"promoted_by"`
+	PromotedByName string    `json:"promoted_by_name,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
 // ApplyScope 是数据源允许申请的一个库表范围。
 //
 // 已废弃（仅作结构保留）：数据源不再配置「允许申请的库表范围」，
@@ -155,6 +206,16 @@ type Datasource struct {
 	Host     string         `json:"host"`
 	Port     int            `json:"port"`
 	Database string         `json:"database"`
+
+	// EnvID 是环境标签的 id。迁移后不应为 nil（存量回填到「未分类」），
+	// 允许 nil 只是为了兼容手工改库的行与测试替身——判定逻辑**不能**依赖它非空。
+	EnvID *int64 `json:"env_id"`
+	// EnvName 是联表取出的环境名，非表字段。为空表示未设置（前端不显示后半段）。
+	EnvName string `json:"env_name"`
+	// GroupID 是实例组 id，nil 表示不参与跨环境配对。
+	GroupID *int64 `json:"group_id"`
+	// GroupName 是联表取出的组名，非表字段。
+	GroupName string `json:"group_name"`
 
 	// 连接目标库使用的账号。每个数据源独立配置，便于按库分配最小权限账号。
 	Username string `json:"username"`
@@ -292,6 +353,17 @@ type DatasourceBrief struct {
 	Name        string         `json:"name"`
 	Type        DatasourceType `json:"type"`
 	Description string         `json:"description"`
+
+	// EnvID / EnvName 用于在提交页与查询页的下拉里标出环境。
+	EnvID   *int64 `json:"env_id"`
+	EnvName string `json:"env_name"`
+
+	// GroupID 用于流转弹窗筛出「同组」的目标数据源。
+	// 放在这里而不是新开一条「给我这个组的其他数据源」接口：数据源列表本来就
+	// 一次全给，再开一条意味着两处都要维护「谁能看哪些数据源」的过滤规则
+	// （MyDatasources 与 AllDatasources 是两套 SQL），漏一处就是
+	// 「开发者点流转没有目标可选」。
+	GroupID *int64 `json:"group_id"`
 	// Database 是数据源配置的默认库，用于帮用户预填查询表单。
 	// 对 Redis 而言它是 db 号。
 	Database string `json:"database"`
@@ -434,6 +506,8 @@ type ChangeTicket struct {
 	// DatasourceType 决定详情 / 审批页怎么渲染变更语句（Redis 的命令按行高亮命令名）。
 	// 不是 change_ticket 的列：来自 select 里 JOIN 出来的 datasource.type。
 	DatasourceType DatasourceType `json:"datasource_type,omitempty"`
+	// EnvName 是目标数据源的环境名（JOIN datasource_env 得到），非表字段。
+	EnvName string `json:"env_name,omitempty"`
 	// Database 是目标库。MySQL 用它在专用连接上 USE；PostgreSQL 的这个值
 	// 是 schema，只用于鉴权，SQL 里的表名需要自己带 schema 前缀。
 	Database string `json:"database"`
@@ -451,6 +525,13 @@ type ChangeTicket struct {
 	RollbackAffectedRows int64      `json:"rollback_affected_rows"`
 	RollbackError        string     `json:"rollback_error,omitempty"`
 	CreatedAt            time.Time  `json:"created_at"`
+	// PromotedFromTicketID 非空表示这张单是从别环境的工单流转来的（表字段）。
+	PromotedFromTicketID *int64 `json:"promoted_from_ticket_id,omitempty"`
+	// PromotedToTicketID 非空表示这张单已经被流转出去过了。**非表字段**：
+	// 由 change_ticket_promotion 反查填充（列表与详情都要填，否则详情弹窗里
+	// 已流转的工单还显示「流转」按钮，点下去才吃 409）。
+	PromotedToTicketID *int64 `json:"promoted_to_ticket_id,omitempty"`
+
 	// Items 是子单（按 Seq 升序）。列表与详情都带；Snapshot 不序列化。
 	Items []ChangeTicketItem `json:"items"`
 }
