@@ -25,7 +25,7 @@ import {
   revokeToken,
 } from '@/api/client'
 import type { AccessToken, CreatedAccessToken } from '@/api/types'
-import McpUsageCard, { CONFIG_PRE_STYLE, buildMcpConfig, mcpEndpoint } from './McpUsageCard'
+import McpConfigSnippet, { CONFIG_PRE_STYLE, buildMcpConfig, mcpEndpoint } from './McpConfigSnippet'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -181,6 +181,11 @@ export default function TokensPage() {
             新建令牌
           </Button>
         </Space>
+
+        {/* 用法放在这里而不是单独一张卡：用户进页面先要知道「怎么把它用起来」，
+            而不是先看一张空列表。内容只留配置片段本身——放哪个文件、
+            连不上查什么，属于一次性信息，常驻反而是噪声。 */}
+        <McpConfigSnippet />
       </Card>
 
       <Card title="我的令牌">
@@ -192,12 +197,11 @@ export default function TokensPage() {
           pagination={false}
           size="small"
           locale={{
-            emptyText: '还没有令牌。新建一个之后，下面的「怎么用」里有可直接复制的客户端配置。',
+            emptyText: '还没有令牌。新建一个之后，把令牌填进上面那段配置里的占位符即可。',
           }}
         />
       </Card>
 
-      <McpUsageCard />
 
       {isSuperAdmin && (
         <Card

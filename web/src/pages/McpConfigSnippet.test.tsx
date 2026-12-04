@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { CONFIG_PRE_STYLE, buildMcpConfig } from './McpUsageCard'
+import { CONFIG_PRE_STYLE, buildMcpConfig } from './McpConfigSnippet'
 
 /**
  * 这段配置是要被用户**原样**粘进客户端的，错一个字段名客户端就起不来、
