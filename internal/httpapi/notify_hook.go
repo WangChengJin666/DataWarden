@@ -310,12 +310,21 @@ func deliverChangeSubmitted(actorID int64, actorName string, res *BuildTicketRes
 //
 // 网页与 MCP 两条入口共用一份：这两处各写一遍时，改了一处忘了另一处，
 // 群里就会出现两种格式的消息，而没有任何测试会报出来。
+//
+// 流转产生的单子多一行来源：否则 DBA 群会收到两条一模一样的「新工单待审批」，
+// 第二条没人知道为什么要再批一次——而「要不要把同一段变更再放行到生产」
+// 恰恰是审批人最需要知道的那件事。
 func changeTicketSubmitLines(res *BuildTicketResult) []string {
 	if res == nil {
 		return nil
 	}
-	return changeNotifyLines(res.TicketID, res.DatasourceName, res.Database,
+	lines := changeNotifyLines(res.TicketID, res.DatasourceName, res.Database,
 		res.StatementCount, model.TicketPending, 0)
+	if p := res.PromotedFrom; p != nil && p.TicketID > 0 {
+		lines = append(lines, "来源：由工单 #"+strconv.FormatInt(p.TicketID, 10)+
+			" 从「"+p.EnvName+"」流转到「"+p.ToEnvName+"」")
+	}
+	return lines
 }
 
 // firstSQL 取首条语句，供审计 detail 的 "sql" 字段使用。

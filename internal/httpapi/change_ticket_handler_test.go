@@ -2931,3 +2931,59 @@ func (s fakeRedisSnapshotService) SnapshotKeys(_ context.Context, keys []string)
 	}
 	return out, nil
 }
+
+// 流转来的工单要在通知正文里多一行来源：否则 DBA 群会收到两条一模一样的
+// 「新工单待审批」，第二条没人知道为什么要再批一次。
+func TestChangeTicketSubmitLines_PromotedFrom(t *testing.T) {
+	plain := changeTicketSubmitLines(&BuildTicketResult{
+		TicketID: 12, DatasourceName: "shop-prod", Database: "shop", StatementCount: 2,
+	})
+	for _, l := range plain {
+		if strings.Contains(l, "流转") {
+			t.Fatalf("plain ticket should not mention 流转: %v", plain)
+		}
+	}
+
+	promoted := changeTicketSubmitLines(&BuildTicketResult{
+		TicketID: 13, DatasourceName: "shop-prod", Database: "shop", StatementCount: 2,
+		PromotedFrom: &PromotedFrom{TicketID: 12, EnvName: "测试", ToEnvName: "生产"},
+	})
+	var found bool
+	for _, l := range promoted {
+		if strings.Contains(l, "#12") && strings.Contains(l, "测试") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("promoted ticket should mention source ticket and env: %v", promoted)
+	}
+	if len(promoted) != len(plain)+1 {
+		t.Fatalf("promoted should have exactly one extra line: plain=%v promoted=%v", plain, promoted)
+	}
+}
+
+// PromotedFrom 为零值时（TicketID=0）不追加来源行：
+// 半构造的结果（有 EnvName 没 TicketID）不该在群里打出「由 #0 流转而来」。
+func TestChangeTicketSubmitLines_PromotedFromZeroID(t *testing.T) {
+	lines := changeTicketSubmitLines(&BuildTicketResult{
+		TicketID: 14, DatasourceName: "shop-prod", Database: "shop", StatementCount: 1,
+		PromotedFrom: &PromotedFrom{EnvName: "测试", ToEnvName: "生产"},
+	})
+	for _, l := range lines {
+		if strings.Contains(l, "流转") {
+			t.Fatalf("zero-id PromotedFrom should be ignored: %v", lines)
+		}
+	}
+}
+
+// promotedFromTicketID：nil 必须变成 nil，不能是 0 的指针——
+// 0 会写进 promoted_from_ticket_id 并撞上外键（没有 id=0 的工单）。
+func TestPromotedFromTicketID(t *testing.T) {
+	if got := promotedFromTicketID(nil); got != nil {
+		t.Errorf("nil PromotedFrom should map to nil, got %v", *got)
+	}
+	got := promotedFromTicketID(&PromotedFrom{TicketID: 42})
+	if got == nil || *got != 42 {
+		t.Fatalf("want 42, got %v", got)
+	}
+}

@@ -32,6 +32,28 @@ type CreateTicketInput struct {
 	Database     string
 	Description  string
 	Statements   []string
+	// PromotedFrom 非空表示这次建单是「跨环境流转」产生的。
+	//
+	// 只用于生成说明前缀、通知正文与落库的来源标记，**不参与任何校验**：
+	// 流转的前置校验（原单状态、是否已流转、目标是否同组同类型）全在
+	// promoteTicket 里。建单函数保持「给什么建什么」，不要在写路径上
+	// 再加一份会分叉的规则。
+	PromotedFrom *PromotedFrom
+}
+
+// PromotedFrom 描述「这张单是从哪一张单、从哪个环境流转来的」。
+//
+// 单独一个结构体而不是几个平铺字段：它要么整体有值、要么整体为空。
+// 平铺后一定会出现「TicketID 有值但 EnvName 空」的中间态，
+// 而那种单子在通知正文里会打出「由 #12 从「」流转到「」」。
+type PromotedFrom struct {
+	// TicketID 是原单（源环境那张已执行的单）。
+	TicketID int64
+	// EnvName / ToEnvName 是流转时的环境名快照。
+	// 用快照而不是回查数据源：环境后来被改名或数据源换了环境标签，
+	// 这条历史记录仍应显示「当时是从哪到哪」。
+	EnvName   string
+	ToEnvName string
 }
 
 // BuildTicketResult 是建单成功的结果。
@@ -49,6 +71,8 @@ type BuildTicketResult struct {
 	SQLList        []string
 	// Items 是落库后的子单（含平台生成的回滚语句），供需要时回显。
 	Items []model.ChangeTicketItem
+	// PromotedFrom 原样带给调用方（通知正文与审计要用）。
+	PromotedFrom *PromotedFrom
 }
 
 // ErrAuthzNotConfigured 表示授权判定器没有装配。
@@ -188,6 +212,9 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		DatasourceID: in.DatasourceID,
 		Database:     database,
 		Description:  strings.TrimSpace(in.Description),
+		// 来源标记：详情页据此显示「↑ 来自 #12」，也是「这单是流转来的」在库里
+		// 唯一的一处记录（change_ticket_promotion 那边的 source/target 是双向索引）。
+		PromotedFromTicketID: promotedFromTicketID(in.PromotedFrom),
 		// 整段原文按提交顺序拼回去：详情展示与审计用，真正执行的是子单的 sql_text。
 		SQLText: strings.Join(stmts, ";\n"),
 	}
@@ -253,5 +280,18 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		StatementCount: len(stmts),
 		SQLList:        stmts,
 		Items:          parent.Items,
+		PromotedFrom:   in.PromotedFrom,
 	}, nil
+}
+
+// promotedFromTicketID 把 PromotedFrom 转成落库用的 *int64。
+//
+// 单独一个函数而不是内联：in.PromotedFrom 为 nil 时不能取 .TicketID，
+// 内联写法得先声明临时变量再取地址，反而更容易写错。
+func promotedFromTicketID(p *PromotedFrom) *int64 {
+	if p == nil {
+		return nil
+	}
+	id := p.TicketID
+	return &id
 }
