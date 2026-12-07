@@ -210,14 +210,14 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	src, err := h.Tickets.Get(ctx, sourceID)
 	if err != nil {
 		if errors.Is(err, store.ErrTicketNotFound) {
-			return nil, &inputError{msgTicketNotFound}
+			return nil, &inputError{msg: msgTicketNotFound, notFound: true}
 		}
 		return nil, err
 	}
 	// 不是自己的单子一律说「不存在」，与 Get 同口径：
 	// 用 403 会让前端拦截器清会话跳登录（client.ts 对 403 一律 clearSession）。
 	if !actor.Role.IsPrivileged() && src.UserID != actor.UserID {
-		return nil, &inputError{msgTicketNotFound}
+		return nil, &inputError{msg: msgTicketNotFound, notFound: true}
 	}
 
 	// 回滚检查放在状态检查**之前**：已回滚的单子状态是 rolled_back，
@@ -225,7 +225,7 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	// 而用户明明执行成功过（只是又撤回了），提示会让人以为是另一回事。
 	for _, it := range src.Items {
 		if it.RollbackAt != nil {
-			return nil, &inputError{"这张工单已经回滚过，不能流转（请重新提交）"}
+			return nil, &inputError{msg: "这张工单已经回滚过，不能流转（请重新提交）"}
 		}
 	}
 	// 只放行「全部语句都执行成功」的单子。
@@ -237,29 +237,29 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	// 更糟的是 partial_failed 里还可能有 exec_unknown（结果未定）的子单：
 	// 它在测试环境到底做了什么没人知道，把它再往生产发一遍是纯赌博。
 	if src.Status != model.TicketExecuted {
-		return nil, &inputError{"只有全部语句执行成功的工单才能流转到其他数据源；" +
+		return nil, &inputError{msg: "只有全部语句执行成功的工单才能流转到其他数据源；" +
 			"这张工单有未成功的语句，请先处理（继续执行或回滚）后再流转"}
 	}
 	if src.PromotedToTicketID != nil {
-		return nil, &inputError{fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", *src.PromotedToTicketID)}
+		return nil, &inputError{msg: fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", *src.PromotedToTicketID)}
 	}
 	// 再查一次记录：上面的 PromotedToTicketID 来自 store 的反查，
 	// 极端情况（历史数据、装配缺失）下可能是空的。这只是把错误提示做得
 	// 更好懂；真正的最终防线仍是 source_ticket_id 上的 UNIQUE。
 	if p, perr := h.Tickets.GetPromotionBySource(ctx, sourceID); perr == nil && p != nil {
-		return nil, &inputError{fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", p.TargetTicketID)}
+		return nil, &inputError{msg: fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", p.TargetTicketID)}
 	}
 
 	srcDS, err := h.Datasrc.Get(ctx, src.DatasourceID)
 	if err != nil {
-		return nil, &inputError{"源数据源不存在"}
+		return nil, &inputError{msg: "源数据源不存在"}
 	}
 	if req.TargetDatasourceID == src.DatasourceID {
-		return nil, &inputError{"目标数据源与源数据源是同一个，请选择另一个环境的数据源"}
+		return nil, &inputError{msg: "目标数据源与源数据源是同一个，请选择另一个环境的数据源"}
 	}
 	dstDS, err := h.Datasrc.Get(ctx, req.TargetDatasourceID)
 	if err != nil {
-		return nil, &inputError{"目标数据源不存在"}
+		return nil, &inputError{msg: "目标数据源不存在"}
 	}
 	// 唯一的硬约束：源与目标的**数据源类型必须一致**。
 	//
@@ -272,7 +272,7 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	//      平台用一个必须提前维护准确的归类去代替判断，维护不到位就卡住流转。
 	// 因此这里只判类型；其余一切（要不要流转到那台库）交给审批环节。
 	if dstDS.Type != srcDS.Type {
-		return nil, &inputError{fmt.Sprintf("目标数据源是 %s，源数据源是 %s，类型不同无法流转",
+		return nil, &inputError{msg: fmt.Sprintf("目标数据源是 %s，源数据源是 %s，类型不同无法流转",
 			dstDS.Type, srcDS.Type)}
 	}
 
@@ -284,12 +284,12 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	if dstDS.Type == model.TypeRedis {
 		normalized, dbErr := normalizeTicketRedisDB(database)
 		if dbErr != nil {
-			return nil, &inputError{dbErr.Error()}
+			return nil, &inputError{msg: dbErr.Error()}
 		}
 		database = normalized
 	}
 	if database == "" {
-		return nil, &inputError{"请填写目标库"}
+		return nil, &inputError{msg: "请填写目标库"}
 	}
 
 	desc := promoteDescription(src, srcDS, actor)
@@ -352,6 +352,11 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 			if cerr := h.Tickets.Discard(cctx, res.TicketID, actor.UserID); cerr != nil {
 				// 撤不掉就只能如实返回 201：那张单确实存在，不能说「没成功」，
 				// 否则操作人会以为可以再点一次。文案里不许出现「已撤销」。
+				//
+				// 走到这里的前提不是「子单一定已经在执行」，而是 Discard 失败：
+				// 有可能是那张单在几毫秒内已被推过审批、进了执行态（Discard 只认
+				// pending/未回滚），也有可能是数据库瞬断。两种情况下这张单都还在，
+				// 所以文案只说「未能自动撤销」+「可能已经执行过」，不替人下结论。
 				log.Printf("change ticket %d promote: discard duplicate ticket %d failed: %v",
 					src.ID, res.TicketID, cerr)
 				// 这一张单是**残留的重复单**：必须让通知正文带上告警，
@@ -363,7 +368,7 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 					"（它可能已经在目标库执行过），请立刻到工单列表核实并处理。", res.TicketID)
 				return out, nil
 			}
-			return nil, &inputError{fmt.Sprintf(
+			return nil, &inputError{msg: fmt.Sprintf(
 				"这张工单刚刚已被（另一处操作）流转过，本次未重复流转；误建的工单 #%d 已撤销",
 				res.TicketID)}
 		}
@@ -468,7 +473,8 @@ func writePromoteError(c *gin.Context, err error) {
 	var ie *inputError
 	if errors.As(err, &ie) {
 		msg := ie.Error()
-		if msg == msgTicketNotFound {
+		// 用 notFound 标记而不是比文案：文案改了不该影响状态码。
+		if ie.notFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": msg})
 			return
 		}

@@ -96,7 +96,15 @@ var ErrAuthzNotConfigured = errors.New("authz not configured")
 //
 // UserActionable 是**跨包**的判定出口：internal/mcp 用它实现
 // appmcp.UserInputError，从而不必依赖 httpapi 的私有类型。
-type inputError struct{ msg string }
+type inputError struct {
+	msg string
+	// notFound 为真表示「要操作的对象不存在」，路由层据此回 404 而不是 409。
+	//
+	// 用字段而不是「比较错误文案」判：文案是给人看的，随时可能改
+	// （加标点、换说法、补上下文），改一次就会让一个 404 悄悄变成 409，
+	// 而没有任何测试会报出来——前端只按状态码分流。
+	notFound bool
+}
 
 func (e *inputError) Error() string { return e.msg }
 
@@ -118,10 +126,10 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 	}
 	ds, err := h.Datasrc.Get(ctx, in.DatasourceID)
 	if err != nil {
-		return nil, &inputError{"数据源不存在"}
+		return nil, &inputError{msg: "数据源不存在"}
 	}
 	if !ChangeTypeSupported(ds.Type) {
-		return nil, &inputError{"该数据源类型不支持数据更新工单"}
+		return nil, &inputError{msg: "该数据源类型不支持数据更新工单"}
 	}
 
 	database := strings.TrimSpace(in.Database)
@@ -134,7 +142,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 	if ds.Type == model.TypeRedis {
 		normalized, dbErr := normalizeTicketRedisDB(database)
 		if dbErr != nil {
-			return nil, &inputError{dbErr.Error()}
+			return nil, &inputError{msg: dbErr.Error()}
 		}
 		database = normalized
 	}
@@ -147,19 +155,19 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 			prefix = fmt.Sprintf("第 %d 条：", i+1)
 		}
 		if s == "" {
-			return nil, &inputError{prefix + "变更语句不能为空"}
+			return nil, &inputError{msg: prefix + "变更语句不能为空"}
 		}
 		// 逐条校验（放在取到数据源之后：`#` 是否算注释取决于方言）。
 		// SQL 走原有通用校验（条数 / 禁止关键字 / 方言），Redis 与 MongoDB
 		// 走各自的命令或操作白名单——它们不是 SQL，不能塞进同一条词法规则里。
 		if dialectOK(ds.Type) {
 			if verr := changesvc.ValidateChangeSQL(s, dialectOf(ds.Type)); verr != nil {
-				return nil, &inputError{prefix + changeSQLErrorText(verr)}
+				return nil, &inputError{msg: prefix + changeSQLErrorText(verr)}
 			}
 		} else {
 			normalized, _, perr := changesvc.Prepare(ds.Type, s)
 			if perr != nil {
-				return nil, &inputError{prefix + changeStatementErrorText(ds.Type, perr)}
+				return nil, &inputError{msg: prefix + changeStatementErrorText(ds.Type, perr)}
 			}
 			s = normalized
 		}
@@ -176,7 +184,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		}
 		obj := fmt.Sprintf("ds:%d:%s:*", in.DatasourceID, database)
 		if !h.Enforcer.Enforce(SubjectOf(actor.UserID), obj, "read") {
-			return nil, &inputError{"你对目标库没有查询授权，无法提交该库的变更工单"}
+			return nil, &inputError{msg: "你对目标库没有查询授权，无法提交该库的变更工单"}
 		}
 	}
 
@@ -190,7 +198,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		if errors.Is(err, ErrChangeBackendNotConfigured) {
 			return nil, ErrAuthzNotConfigured
 		}
-		return nil, &inputError{"无法连接数据源：" + err.Error()}
+		return nil, &inputError{msg: "无法连接数据源：" + err.Error()}
 	}
 	defer closeBackend()
 	if perr := probeBackend(ctx, backend); perr != nil {
@@ -199,9 +207,9 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		// 也不知道下一步该找谁。这里与 writeChangeError 的文案保持一致。
 		switch {
 		case errors.Is(perr, adapter.ErrReadOnlyAccount):
-			return nil, &inputError{"该数据源账号只有查询权限，无法提交更新工单。请联系 DBA 为该数据源配置具备写权限的账号"}
+			return nil, &inputError{msg: "该数据源账号只有查询权限，无法提交更新工单。请联系 DBA 为该数据源配置具备写权限的账号"}
 		case errors.Is(perr, adapter.ErrWriteUnsupported):
-			return nil, &inputError{"该数据源类型不支持数据更新工单"}
+			return nil, &inputError{msg: "该数据源类型不支持数据更新工单"}
 		}
 		// 「没装配」是部署问题，不是用户填错了：包成 inputError 会让网页回 400、
 		// MCP 把英文原文透给模型，排障会往错误的方向走。用与鉴权未配置同一个哨兵。
@@ -209,7 +217,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 			return nil, ErrAuthzNotConfigured
 		}
 		// 其余是探测/连接类错误：保留原文——那是用户排错所需，且只含目标库的报错信息。
-		return nil, &inputError{perr.Error()}
+		return nil, &inputError{msg: perr.Error()}
 	}
 
 	// 逐条采集前置状态并生成回滚语句。生成不了就直接拒绝提交：
@@ -243,7 +251,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 			if snap != nil && snap.Warning != "" {
 				msg = prefix + snap.Warning
 			}
-			return nil, &inputError{msg}
+			return nil, &inputError{msg: msg}
 		}
 		if pending && snap != nil && snap.Warning != "" {
 			// 能补回滚，但提交时看不到内容：把原因带到子单上，审批人要知道

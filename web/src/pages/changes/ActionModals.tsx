@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Collapse, Form, Input, Modal, Select, Table, Typography } from 'antd'
 import dayjs from 'dayjs'
 import { listMyDatasources } from '@/api/client'
@@ -371,22 +371,38 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
 
   // 拉取候选列表。抽成函数是因为「列表失败」的告警里也要有「重新加载」，
   // 两处逐字重复十行的话，改一处忘一处就会走岔（例如只在一处清 sourcesFailed）。
+  //
+  // reqSeq 是「只认最后一次请求」的序号：
+  //   - 打开 A → 立刻关掉 → 打开 B：A 的响应后到，会把 A 的列表与
+  //     sourcesFailed 写进 B 的弹窗（列表内容相同倒无妨，但 A 若失败、
+  //     B 若成功，B 就会显示「加载失败」而其实是 A 失败了）。
+  //   - 连点两次「重新加载」：先发的后到，用旧结果盖掉新结果。
+  // 只要挂载期间 reqSeq 变了，前面那些响应一律丢弃。
+  const reqSeq = useRef(0)
   const reload = useCallback(() => {
+    const seq = ++reqSeq.current
     setLoadingSources(true)
     setSourcesFailed(false)
     void listMyDatasources()
       .then((list) => {
+        if (seq !== reqSeq.current) return
         setSources(list)
         setSourcesFailed(false)
       })
       .catch(() => {
+        if (seq !== reqSeq.current) return
         // 静默清空会让下面的「看不到原单的数据源」变成一句**谎**：
         // 那句话说的是「已被删除或授权被收回」，而真相可能是网络抖了一下。
         // 两条错误指向完全不同的下一步（找 DBA / 重新加载），必须分开说。
         setSources([])
         setSourcesFailed(true)
       })
-      .finally(() => setLoadingSources(false))
+      .finally(() => {
+        // loading 同理：被丢弃的请求不能把 loading 关掉（新请求还在飞），
+        // 否则下拉会先显示「加载中…」再跳成「没有可流转的目标数据源」。
+        if (seq !== reqSeq.current) return
+        setLoadingSources(false)
+      })
   }, [])
 
   // 只在「打开的那张单」变化时重置：上一次选的目标不该带到下一条工单上，
@@ -516,7 +532,7 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
             description="语句与变更说明（含来源行）会照搬到新单上；回滚语句会在目标库上重新采集生成。新单仍需审批通过才会执行。"
           />
           <Text type="secondary">
-            当前：{srcDS?.env_name || '—'} · {promoteTarget.datasource_name} /{' '}
+            当前：{srcDS?.env_name || '未设置环境'} · {promoteTarget.datasource_name} /{' '}
             <Text code>{promoteTarget.database}</Text>
           </Text>
           {srcUnknown ? (

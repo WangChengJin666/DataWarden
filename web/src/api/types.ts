@@ -51,7 +51,7 @@ export interface Datasource {
    * **判断逻辑不要依赖它一定非空**，要按 env_name 是否有值来展示。
    */
   env_id?: number
-  /** 环境名，后端联表带出；空串或全空格表示未设置（前端回落「未设置环境」）。 */
+  /** 环境名，后端联表带出；空串或全空格表示未设置。列表列回落「—」，句子/弹窗里回落「未设置环境」。 */
   env_name: string
 }
 
@@ -282,7 +282,7 @@ export interface ChangeTicket {
   rollback_error?: string
   created_at: string
   /**
-   * 非空表示这张单是跨环境流转来的，值是原单 id。详情页据此显示「↑ 来自 #12」。
+   * 非空表示这张单是跨数据源流转来的（旧名「跨环境流转」），值是原单 id。详情页据此显示「↑ 来自 #12」。
    * 后端写这条标记与写 change_ticket_promotion 是两处，前者用于展示，
    * 后者（UNIQUE source_ticket_id）才是防重复流转的事实。
    */

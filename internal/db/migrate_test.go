@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -403,6 +404,20 @@ func TestMigrate_CancelsPrivilegedPendingRequests(t *testing.T) {
 	}
 }
 
+// endClauseRe 匹配 END，以及它后面可能跟的从句关键字。
+//
+// 两个坑：
+//   - 用 strings.Count(inner, "END") 会把 WEEKEND / APPEND / DEPEND 里的 END
+//     也算一次。多出来的 `END $` 让 depth 提前见底再涨，块后的裸 DROP INDEX
+//     就被放行了——新增迁移里随手写一句 'WEEKEND' 就能静默关掉整个守卫。
+//   - PL/pgSQL 的 `CASE ... END CASE` / `IF ... END IF` / `LOOP ... END LOOP`
+//     都不结束 BEGIN...END 块（只有裸 END 才结束）。把它们当收块同样会把
+//     depth 提前归零，块后的裸 DROP INDEX 一样被放行。
+//
+// 前后用「非标识符字符」限定；从句关键字单独成组，由调用方判第 1 组。
+// Go 的 regexp 是 RE2，不支持负向前瞻，所以只能这样分组再筛。
+var endClauseRe = regexp.MustCompile(`(?i)(?:^|[^[:alnum:]_$])END(?:[[:space:]]+(CASE|IF|LOOP))?(?:[^[:alnum:]_$]|$)`)
+
 // stripSQLStringBodies 去掉字符串字面量与 dollar-quote 的**内容**，
 // 只留 SQL 的词法骨架。
 //
@@ -413,8 +428,12 @@ func TestMigrate_CancelsPrivilegedPendingRequests(t *testing.T) {
 // DROP INDEX 就报错」。当时还是绿的，纯粹因为 0024/0026 的注释行里恰好
 // 各有一个 DROP INDEX 字样凑数。
 //
-// 现在由 TestMigrate_NoUnconditionalDropIndex_RuleSelfCheck（规则本身）与
-// TestStripSQLStringBodies_DoesNotSwallowCode 的第 7 条（标签保留）双重钉住。
+// 现在由两处钉住：
+//   - TestMigrate_NoUnconditionalDropIndex 开头的 assertDropIndexRule（规则本身，
+//     12 条样例：块内放行、块外必报、WEEKEND、END CASE/IF/LOOP、多层 END IF、
+//     内层 dollar-quote……）
+//   - TestStripSQLStringBodies_DoesNotSwallowCode 末尾的标签保留断言
+//     （`DO $dw$` / `END $dw$` 必须还在剥离结果里）
 //
 // 用途只有一个：让 TestMigrate_NoUnconditionalDropIndex 判 DROP INDEX 时
 // 不会把 `COMMENT ON ... IS '... DROP INDEX ...'` 这类正文当成真语句。
@@ -451,11 +470,19 @@ func stripSQLStringBodies(src string) string {
 		}
 		// dollar-quote：$tag$ ... $tag$
 		//
-		// 标签写回、正文换成空格。⚠ **`END` 这个词必须留下**：
-		// `DO $$ ... END $$` 里 `END` 属于正文，吃掉它之后剥出来就是
-		// `DO $$ $$` —— 规则的收块判定（找 `END $`）再也命中不了，
-		// depth 只增不减，块外的 DROP INDEX 反而被当成块内放行（漏报）。
-		// 早先这里两种错都犯过：标签被吃 → 误报；END 被吃 → 漏报。
+		// 标签写回、正文换成空格，**但正文里有两类东西必须留下**：
+		//
+		//  1. 独立的 `END` 单词。`DO $$ ... END $$` 里 END 属于正文，吃掉它
+		//     之后剥出来就是 `DO $$ $$`——规则的收块判定（找 `END $`）再也
+		//     命中不了，depth 只增不减，块外的 DROP INDEX 反被当块内放行。
+		//  2. 内层的 dollar-quote 标签。`DO $$ ... $q$ ... $q$ ... $$` 里
+		//     `EXECUTE $q$DROP INDEX ...$q$` 是真会执行 DDL 的写法，整段吃掉
+		//     就是漏报；留标签让规则能看见它，至于它在不在块内由 depth 判。
+		//
+		// 「独立的」不能省：用 strings.Count(inner, "END") 会把 WEEKEND /
+		// APPEND / DEPEND 里的 END 也算一次，多出来的 `END $` 让 depth 提前
+		// 见底再涨，后面块外的裸 DROP INDEX 就被放行了。新增迁移里随手写一句
+		// 'WEEKEND' 就能静默关掉整个守卫。
 		if c == '$' && isDollarQuoteStart(src, i) {
 			tag := dollarTagAt(src, i)
 			if tag != "" {
@@ -471,18 +498,83 @@ func stripSQLStringBodies(src string) string {
 					inner = rest[:end]
 					i = i + len(tag) + end + len(tag)
 				}
-				// 只保留 END：它是块结构的唯一痕迹。每个 END 后面补一个标签，
-				// 让 `END $` 这个组合仍然成立（规则据此判收块）。
-				for n := 0; n < strings.Count(strings.ToUpper(inner), "END"); n++ {
-					b.WriteString("END ")
-					b.WriteString(tag)
-					b.WriteString(" ")
-				}
+				b.WriteString(dollarBodySkeleton(inner, tag))
 				continue
 			}
 		}
 		b.WriteByte(c)
 		i++
+	}
+	return b.String()
+}
+
+// dollarBodySkeleton 把 dollar-quote 的正文压成「等长空格 + 关键骨架」。
+//
+// 骨架只有两种：独立的 END 单词、内层其它标签的 dollar-quote（连标签带正文一起，
+// 正文再压成空格）。**顺序按原位置保留**——把骨架挪到末尾会打散块内语句，
+// depth 的语义随之失真。
+func dollarBodySkeleton(inner, tag string) string {
+	upper := strings.ToUpper(inner)
+	type keep struct {
+		at, end int
+		text    string
+	}
+	var keeps []keep
+	for _, loc := range endClauseRe.FindAllStringSubmatchIndex(upper, -1) {
+		// loc 布局：[全匹配 start, end, 组1 start, end]。
+		// 组 1 命中 = END CASE / END IF / END LOOP，它们不结束 BEGIN...END 块，跳过。
+		if loc[2] >= 0 {
+			continue
+		}
+		// 模式会把 END 前后的分隔符一起吃掉，这里只写回 END + 标签。
+		// 必须补上外层标签：规则的收块判定找的是 `END $`，只留裸 END
+		// 会剥出 `END;`，depth 永不回落——比吃掉 END 更糟（块后全放行）。
+		keeps = append(keeps, keep{at: loc[0], end: loc[1], text: "END " + tag})
+	}
+	// 内层 dollar-quote：标签原样保留，正文压成空格。
+	for i := 0; i < len(inner); {
+		if inner[i] == '$' && isDollarQuoteStart(inner, i) {
+			tag := dollarTagAt(inner, i)
+			if tag != "" {
+				rest := inner[i+len(tag):]
+				end := strings.Index(rest, tag)
+				stop := len(inner)
+				if end >= 0 {
+					stop = i + len(tag) + end + len(tag)
+				}
+				keeps = append(keeps, keep{at: i, end: stop, text: tag + " " + tag})
+				i = stop
+				continue
+			}
+		}
+		i++
+	}
+	if len(keeps) == 0 {
+		return strings.Repeat(" ", len(inner))
+	}
+	var b strings.Builder
+	b.Grow(len(inner) + 16)
+	cursor := 0
+	for _, k := range keeps {
+		if k.at < cursor {
+			continue // 被外层区间吃掉（例如 END 落在内层字符串里）
+		}
+		for n := cursor; n < k.at; n++ {
+			if inner[n] == '\n' || inner[n] == '\r' || inner[n] == '\t' {
+				b.WriteByte(inner[n]) // 换行必须留：规则的按语句切分靠分号，不是换行，但留着重叠更安全
+				continue
+			}
+			b.WriteByte(' ')
+		}
+		b.WriteString(k.text)
+		cursor = k.end
+	}
+	for n := cursor; n < len(inner); n++ {
+		if inner[n] == '\n' || inner[n] == '\r' || inner[n] == '\t' {
+			b.WriteByte(inner[n])
+			continue
+		}
+		b.WriteByte(' ')
 	}
 	return b.String()
 }
@@ -559,6 +651,25 @@ func TestStripSQLStringBodies_DoesNotSwallowCode(t *testing.T) {
 			sql:      `SELECT 'a''b', 'c'; DROP INDEX x`,
 			contains: true,
 		},
+		{
+			// 块内 EXECUTE 的是普通字符串，正文属于「程序里的数据」，
+			// 不算顶层语句——放行是正确行为。
+			name:     "块内 EXECUTE 字符串里的 DROP INDEX 不放行到外面",
+			sql:      `DO $$ BEGIN EXECUTE 'DROP INDEX x'; END $$;`,
+			contains: false,
+		},
+		{
+			// 内层 $q$ 也是 dollar-quote，正文同样不算。这条守的是
+			// 「递归/骨架化之后内层正文没有被漏到外层」。
+			name:     "内层 dollar-quote 的正文也不算",
+			sql:      `DO $$ BEGIN EXECUTE $q$DROP INDEX x$q$; END $$;`,
+			contains: false,
+		},
+		{
+			name:     "块内出现 WEEKEND/APPEND 不影响外面的真语句",
+			sql:      "DO $$ BEGIN EXECUTE 'WEEKEND APPEND'; END $$;\nDROP INDEX x",
+			contains: true,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -568,6 +679,20 @@ func TestStripSQLStringBodies_DoesNotSwallowCode(t *testing.T) {
 					c.sql, got, c.contains, stripSQLStringBodies(c.sql))
 			}
 		})
+	}
+
+	// dollar-quote 的**标签必须保留**：规则的「开块 / 收块」判定全靠它。
+	// 早先这里把整段（含标签）换成一个空格，`DO $dw$ ... $dw$` 变成 `DO  ;`，
+	// 所有 DO 块都识别不了，规则静默退化成「出现 DROP INDEX 就报错」。
+	for _, c := range []struct{ sql, want string }{
+		{`DO $$ BEGIN END $$;`, "DO $$"},
+		{`DO $dw$ BEGIN END $dw$;`, "DO $dw$"},
+		{`DO $a$ BEGIN END $a$;`, "END $a$"},
+	} {
+		got := stripSQLStringBodies(c.sql)
+		if !strings.Contains(got, c.want) {
+			t.Errorf("strip(%q) = %q，缺少 %q（标签被吃掉了）", c.sql, got, c.want)
+		}
 	}
 }
 
@@ -607,6 +732,22 @@ func dropIndexViolations(sql string) []dropIndexFinding {
 		// 同一条语句里既开块又有 DROP 的情况（单行 DO 块）同样受保护。
 		bad := strings.Contains(upper, "DROP INDEX") && depth == 0 && opens == 0
 		out = append(out, dropIndexFinding{Stmt: code, Violation: bad})
+
+		// 块深度必须**只由结构决定**：一行里既开又收是正常的（单行 DO 块），
+		// 但 closes 多于 opens 只可能来自「把不该算的东西算成了收块」——
+		// 例如把正文里 WEEKEND 的 END、或 END CASE 的 END 数进来。
+		// 不显式拦的话，clamp 会把多算的损失悄悄吞掉，后续块的 depth 就偏了，
+		// 而表现只是「某条本该报的语句没报」——静默失明。
+		// 剥离后的骨架必须**每个块只留一条收块标记**：一个 `DO $` 只配一个
+		// `END $`。当一条语句里 closes 多于 opens，说明正文里的 END 被多折算
+		// 了（多层 END IF、END CASE、WEEKEND 里的 END……），depth 会因此提前
+		// 归零，块后的顶格 DROP INDEX 就被放行——这是静默漏报，必须报出来。
+		if closes != opens {
+			out = append(out, dropIndexFinding{
+				Stmt:      code,
+				Violation: true,
+			})
+		}
 
 		depth += opens - closes
 		if depth < 0 {
@@ -682,12 +823,91 @@ CREATE INDEX IF NOT EXISTS x ON t (a);`,
 		},
 		{
 			name: "字符串常量里的字样不算",
-			sql: `COMMENT ON TABLE t IS 'never DROP INDEX here';`,
+			sql:  `COMMENT ON TABLE t IS 'never DROP INDEX here';`,
 			want: 0,
 		},
 		{
+			// 块内出现 WEEKEND / APPEND 时，若把其中的 END 也算作收块，
+			// depth 会提前归零，块后的裸 DROP INDEX 就被放行。
+			name: "块内 WEEKEND / APPEND 里的 END 不算收块",
+			sql: `DO $$
+BEGIN
+    EXECUTE 'SELECT 1 WEEKEND APPEND';
+END $$;
+DROP INDEX bad;`,
+			want: 1,
+		},
+		{
+			// CASE / IF / LOOP 的 END 都不结束 BEGIN...END 块，同样不能算收块。
+			name: "END CASE / END IF / END LOOP 不算收块",
+			sql: `DO $$
+BEGIN
+    CASE WHEN true THEN NULL; END CASE;
+    IF true THEN NULL; END IF;
+    LOOP EXIT; END LOOP;
+END $$;
+DROP INDEX bad;`,
+			want: 1,
+		},
+		{
+			// 块内是 EXECUTE '...'（普通单引号字符串），DDL 在字符串里，
+			// 由 depth>0 放行——这是 0015 那类迁移的正常形态。
+			name: "块内 EXECUTE 字符串里的 DROP INDEX 放行",
+			sql: `DO $$
+BEGIN
+    EXECUTE 'DROP INDEX idx_x';
+END $$;`,
+			want: 0,
+		},
+		{
+			name: "内层 dollar-quote 不会把外层的收块吞掉",
+			sql: `DO $$
+BEGIN
+    EXECUTE $q$SELECT 1$q$;
+END $$;
+DROP INDEX bad;`,
+			want: 1,
+		},
+		{
+			name: "块内真的裸写 DROP INDEX 也放行（0015 就是这样写的）",
+			sql: `DO $$
+BEGIN
+    IF EXISTS (SELECT 1) THEN
+        DROP INDEX IF EXISTS idx_real;
+    END IF;
+END $$;`,
+			want: 0,
+		},
+		{
+			// 一个 DO 块里可能有多层 IF，正文里就有多个 END，而块只有一个。
+			// 若把它们都折算成 `END $`，closes 会多于 opens，depth 提前归零，
+			// 块外的顶格 DROP INDEX 就被放行了。收块永远只折算一次。
+			name: "块内多层 END IF 时块外的顶格 DROP INDEX 仍要报",
+			sql: `DO $$
+BEGIN
+    IF EXISTS (SELECT 1) THEN
+        IF EXISTS (SELECT 2) THEN
+            PERFORM 1;
+        END IF;
+    END IF;
+END $$;
+DROP INDEX bad;`,
+			want: 1,
+		},
+		{
+			name: "块内多句 CASE/IF/LOOP 叠加，块外顶格 DROP INDEX 仍要报",
+			sql: `DO $$
+BEGIN
+    CASE WHEN true THEN NULL; END CASE;
+    IF true THEN NULL; END IF;
+    LOOP EXIT; END LOOP;
+END $$;
+DROP INDEX bad;`,
+			want: 1,
+		},
+		{
 			name: "完全没有 DROP INDEX",
-			sql: `CREATE TABLE IF NOT EXISTS t (id BIGSERIAL PRIMARY KEY);`,
+			sql:  `CREATE TABLE IF NOT EXISTS t (id BIGSERIAL PRIMARY KEY);`,
 			want: 0,
 		},
 	}
@@ -705,4 +925,3 @@ CREATE INDEX IF NOT EXISTS x ON t (a);`,
 		})
 	}
 }
-

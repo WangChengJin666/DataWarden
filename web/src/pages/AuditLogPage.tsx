@@ -82,6 +82,10 @@ const actionMeta: Record<string, ActionMeta> = {
 
   // ---- 数据变更工单 ----
   'change.submit': { label: '提交变更工单', color: 'gold', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
+  // 流转：一张单被复制到另一个同类型数据源上。审计里 object 仍是**源单**
+  // （auditObjectFor 取 ticket_id），所以摘要以源单号打头，再点出目标单号——
+  // 只看 {ticket_id} 的话，人会把这张新单当成原单的又一次提交。
+  'change.promote': { label: '流转到其他数据源', color: 'cyan', summary: '源单 {ticket_id} → 新单 {target_ticket_id} · 库 {database}' },
   'change.approve': { label: '审批通过工单', color: 'green', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
   'change.approve_deferred': { label: '审批通过（待执行）', color: 'green', summary: '工单 {ticket_id}' },
   'change.reject': { label: '驳回工单', color: 'orange', summary: '工单 {ticket_id}' },
@@ -141,6 +145,13 @@ const actionMeta: Record<string, ActionMeta> = {
  */
 const detailLabels: Record<string, string> = {
   ticket_id: '工单号',
+  target_ticket_id: '目标工单号',
+  source_ticket_id: '源工单号',
+  from_env: '原环境',
+  to_env: '目标环境',
+  promotion_recorded: '已落流转记录',
+  duplicate_of_promotion: '重复流转残留',
+  warning: '告警',
   request_id: '申请单号',
   grant_id: '授权编号',
   item_id: '子单编号',
@@ -535,8 +546,9 @@ function renderSummary(
  * 让 error 混在中间每次都要重新找一遍。
  */
 const detailOrder = [
-  'ticket_id', 'request_id', 'grant_id', 'item_id', 'seq',
+  'ticket_id', 'target_ticket_id', 'source_ticket_id', 'request_id', 'grant_id', 'item_id', 'seq',
   'database', 'authz_database', 'collection', 'tables', 'op', 'scope',
+  'from_env', 'to_env',
   'target_user', 'user_id', 'username', 'name', 'type', 'host', 'role', 'status',
   'days', 'can_export', 'password_reset', 'apply_enabled', 'max_apply_days',
   'enabled', 'before_enabled', 'active', 'base_url', 'has_webhook', 'has_secret',

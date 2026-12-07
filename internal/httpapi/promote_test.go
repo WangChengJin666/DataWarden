@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/store"
 )
@@ -541,6 +543,42 @@ func TestPromote_MissingTicketIs404(t *testing.T) {
 		`{"target_datasource_id":3}`)
 	if code != 404 {
 		t.Fatalf("code = %d body = %v, want 404", code, body)
+	}
+}
+
+// 404 与 409 的分流必须由 inputError.notFound 决定，**不能靠比较错误文案**。
+//
+// 早先 writePromoteError 写的是 `if ie.Error() == msgTicketNotFound`：文案是
+// 给人看的，改一次标点或补一句上下文，所有 404 就会静默变成 409，
+// 而前端只按状态码分流——没有任何测试会红。这条用例直接构造一个
+// 「文案恰好等于 msgTicketNotFound 但没有 notFound 标记」的错误，
+// 确认它仍按业务拒绝（409）处理。
+func TestWritePromoteError_SameTextButNotNotFound(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"有 notFound 标记 → 404",
+			&inputError{msg: msgTicketNotFound, notFound: true}, 404},
+		{"文案相同但没标记 → 409（不能被文案带偏）",
+			&inputError{msg: msgTicketNotFound}, 409},
+		{"普通业务拒绝 → 409",
+			&inputError{msg: "目标数据源与原单类型不同"}, 409},
+		{"工单不存在（store 侧）→ 404",
+			store.ErrTicketNotFound, 404},
+	}
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(w)
+			writePromoteError(ctx, c.err)
+			if w.Code != c.want {
+				t.Fatalf("code = %d, want %d (body=%s)", w.Code, c.want, w.Body.String())
+			}
+		})
 	}
 }
 
