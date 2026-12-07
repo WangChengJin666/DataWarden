@@ -235,6 +235,11 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     // 传 stmts 显式覆盖 hook 里的快照：hook 闭包里的是**上一帧**的语句，
     // 而后面 createChangeTicket 用的是这份 stmts。不传就会出现「校验了 A、
     // 提交了 B」——用户粘贴一大段后立刻点提交时最容易踩到。
+    // unverified 记「校验服务故障，本次没验成」。
+    // 不在拿到结论时立刻弹提示，而是等表单校验也过了、真要建单之前再弹：
+    // 必填项没填时根本不会提交，此时先弹「本次提交未经数据库校验」
+    // 会让人以为工单已经发出去了。
+    let unverified = false
     if (isSQL) {
       submitLock.current = true
       setSubmitting(true)
@@ -251,7 +256,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
         // 校验服务故障：放行，由后端在真正建单时兜底（与查询页同口径）。
         // 不能说「请再次提交」——服务挂着时点多少次都不会成功，
         // 而那会让用户以为是自己语句的问题。
-        message.warning('语句校验服务暂不可用，本次提交未经数据库校验')
+        unverified = true
       }
       if (fresh.issues?.some((x) => x.severity === 'error')) {
         submitLock.current = false
@@ -277,6 +282,9 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       return
     }
     try {
+      if (unverified) {
+        message.warning('语句校验服务暂不可用，本次提交未经数据库校验')
+      }
       // 只提交变更语句：回滚语句由平台在执行前采集原值后生成，不接受用户输入。
       // 后端不拆分——顺序就是这里给出的顺序。
       await createChangeTicket({
