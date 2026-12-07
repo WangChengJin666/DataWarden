@@ -30,9 +30,9 @@ type envReq struct {
 	Sort int    `json:"sort"`
 }
 
-// maxEnvNameRunes 是环境名与实例组名的字数上限。
+// maxEnvNameRunes 是环境名的字数上限。
 //
-// 这两个名字都会出现在数据源列表、工单列表、通知正文里，太长会把列撑坏；
+// 这个名字会出现在数据源列表、工单列表、通知正文里，太长会把列撑坏；
 // 而且它们本质上只是一个标签。用 rune 数而不是字节数：
 // 「预发布」三个汉字是 9 字节，按字节算会在 7 个字时就拒掉。
 const maxEnvNameRunes = 20

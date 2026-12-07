@@ -339,6 +339,12 @@ function kindLabel(kind: string): string {
     // 与这一列其他中文标签并排看着像没做完。
     case 'datasource_env':
       return '环境'
+    // 实例组已经删除（迁移 0026），但**历史审计记录还在**，
+    // 且后端 audit_log.object_type 里的值不会跟着改。不映射的话，
+    // 这一列会在中文标签之间混进英文「ds_group #7」——
+    // 与本文件对 datasource_env 的取舍不一致（见上一分支的注释）。
+    case 'ds_group':
+      return '实例组（已下线）'
     default:
       return kind
   }
@@ -360,6 +366,9 @@ function legacyObjectText(object: string, names: Record<number, string>): string
       return `用户组 #${raw}`
     case 'notify':
       return '通知配置'
+    // 同 kindLabel：历史 object 字符串里会有 ds_group:7。
+    case 'ds_group':
+      return `实例组 #${raw}（已下线）`
     default:
       return v
   }

@@ -70,17 +70,28 @@ func TestMigrate_DropMigrationsStayDropped(t *testing.T) {
 	// **这一步不能省**：测试库被别人跑过一次之后残留就没了，此时直接断言
 	// 「不存在」永远为真，于是「0026 被误删」这种回归根本抓不住（实测过）。
 	// 造出来再跑迁移，才真正验证「0026 能把残留清掉」。
+	//
+	// 造的结构要**与真实旧版一致**（带 FK、带列注释），不是「有个同名列就行」：
+	// 无 FK 时 `DROP COLUMN ... CASCADE` 与不带 CASCADE 的行为差异被掩盖，
+	// 将来有人往 0026 里加个 CASCADE 就会连带删掉依赖对象而测试照绿。
 	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS ds_group (
-		id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE)`); err != nil {
+		id BIGSERIAL PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE,
+		description TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT now())`); err != nil {
 		t.Fatalf("seed ds_group: %v", err)
 	}
 	if _, err := pool.Exec(ctx,
-		`ALTER TABLE datasource ADD COLUMN IF NOT EXISTS group_id BIGINT`); err != nil {
+		`ALTER TABLE datasource ADD COLUMN IF NOT EXISTS group_id BIGINT REFERENCES ds_group(id)`); err != nil {
 		t.Fatalf("seed group_id: %v", err)
 	}
 	if _, err := pool.Exec(ctx,
 		`CREATE INDEX IF NOT EXISTS idx_datasource_group_id ON datasource (group_id)`); err != nil {
 		t.Fatalf("seed idx: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`COMMENT ON COLUMN datasource.group_id IS 'seed：模拟旧版残留的列注释'`); err != nil {
+		t.Fatalf("seed column comment: %v", err)
 	}
 	// 兜底清理：断言失败时用例会提前返回，此时迁移可能还没跑到 0026，
 	// 残留的 ds_group / group_id 会留在共享测试库里。虽然它们不影响 store 包
@@ -126,6 +137,22 @@ func TestMigrate_DropMigrationsStayDropped(t *testing.T) {
 		t.Errorf("datasource.group_id still exists: 取消实例组后不应再有这一列")
 	}
 
+	// 旧版列注释必须一并消失：DROP COLUMN 会连带删掉该列上的 COMMENT，
+	// 若有人把 0026 改成「先删列再加回一个同名列」，注释就成了残留证据。
+	var cmts int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM pg_description d
+		   JOIN pg_class c ON c.oid = d.objoid
+		   JOIN pg_namespace n ON n.oid = c.relnamespace
+		  WHERE n.nspname='public' AND c.relname='datasource' AND d.objsubid > 0
+		    AND col_description(c.oid, d.objsubid) LIKE 'seed%'`,
+	).Scan(&cmts); err != nil {
+		t.Fatalf("probe column comment: %v", err)
+	}
+	if cmts != 0 {
+		t.Errorf("datasource.group_id 的列注释仍在：说明那一列没被真正删掉")
+	}
+
 	// 反向确认环境列还在：0026 只该删 group_id，不该连带把 env_id 也删掉。
 	if err := pool.QueryRow(ctx,
 		`SELECT count(*) FROM information_schema.columns
@@ -161,15 +188,20 @@ func TestMigrate_NoUnconditionalDropIndex(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", f, err)
 		}
-		// 判定方式：按语句切分（分号），对每条含 DROP INDEX 的语句看它的
-		// **缩进与上下文**——放在 IF / DO 块里的（前面已出现 IF ... THEN 且还没
-		// END IF / END $$）是条件删除，合理；顶格的则每次启动都会执行。
+		// 判定方式：按分号切分（`DO $...$` / `IF ... THEN` 块内的分号不算切点），
+		// 对每条含 DROP INDEX 的语句看它是否**落在条件块里**——块内的只在旧形态
+		// 表上执行，合理；块外的每次启动都会执行。
+		//
+		// ⚠ 不能直接 `strings.Split(sql, ";")`：dollar-quote 里的分号会把一个
+		// DO 块切成碎片，"块已开启"的状态随之丢失，于是 0015 里那三条合法的
+		// 条件 DROP INDEX 会被误报成顶格语句（实测过）。切分必须先剥引号内容。
 		//
 		// 这么做而不是做完整的 SQL 解析：迁移脚本的形态很固定（块内一律缩进），
 		// 而真正的反例（0024 曾经那样）是顶格写的两条平铺语句。宁可规则简单可读，
-		// 也不要为了精确而引入一个 SQL 词法分析器。
+		// 也不要为了精确而引入一个完整的 SQL 词法分析器。
 		depth := 0
-		for _, stmt := range strings.Split(string(raw), ";") {
+		// 先剥引号内容再按分号切：否则 dollar-quote 里的分号会切断 DO 块。
+		for _, stmt := range strings.Split(stripSQLStringBodies(string(raw)), ";") {
 			code := strings.TrimSpace(stmt)
 			// 去掉行注释后再判断，避免注释里的字样干扰
 			var lines []string
@@ -180,6 +212,10 @@ func TestMigrate_NoUnconditionalDropIndex(t *testing.T) {
 				lines = append(lines, ln)
 			}
 			body := strings.Join(lines, "\n")
+			// 剥引号内容的作用有两个：让上面的分号切分不被 dollar-quote 里的
+			// 分号误导，以及不把 `COMMENT ON ... IS '不再 DROP INDEX 重建'`
+			// 这类正文当成真语句（后者只是误报，方向安全，但一条永远红着的
+			// 测试会被人加 t.Skip 跳过，那才是真正的损失）。
 			upper := strings.ToUpper(body)
 
 			// 先看这条语句本身是否在开块（DO/IF ... THEN）或收块。
@@ -398,5 +434,147 @@ func TestMigrate_CancelsPrivilegedPendingRequests(t *testing.T) {
 	if _, err := pool.Exec(ctx,
 		`DELETE FROM app_user WHERE id = ANY($1)`, []int64{devID, dbaID}); err != nil {
 		t.Fatalf("cleanup users: %v", err)
+	}
+}
+
+// stripSQLStringBodies 去掉字符串字面量与 dollar-quote 的**内容**，
+// 只留 SQL 的词法骨架（引号保留，内容换成一个空格）。
+//
+// 用途只有一个：让 TestMigrate_NoUnconditionalDropIndex 判 DROP INDEX 时
+// 不会把 `COMMENT ON ... IS '... DROP INDEX ...'` 这类正文当成真语句。
+// 它不是 SQL 解析器，也不打算变成解析器——迁移脚本的形态很固定
+// （注释与正文分开、没有嵌套的异构引号），覆盖这几种引号就够了。
+//
+// 已知边界（真实迁移里都不出现，遇到再补）：
+//   - PostgreSQL 的 `E'...'` 反斜杠转义：这里按「反斜杠不转义」处理，
+//     对 E 前缀字符串里转义的单引号会提前闭合。方向偏保守（多切一段 → 可能误报）。
+//   - MySQL 的反引号标识符：不在这里处理（迁移只用 PostgreSQL 方言）。
+func stripSQLStringBodies(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	// dollar-quote 标签：`$$` / `$dw$` / `$body$`。
+	// 只在词首（前一个非空白字符不是标识符字符）时当引号开——`a$b$` 不是引号。
+	for i := 0; i < len(src); {
+		c := src[i]
+		// 单引号字符串：'' 是转义的单引号，继续在同一串里。
+		if c == '\'' {
+			b.WriteByte(c)
+			j := i + 1
+			for j < len(src) {
+				if src[j] == '\'' {
+					if j+1 < len(src) && src[j+1] == '\'' {
+						j += 2
+						continue
+					}
+					j++
+					break
+				}
+				j++
+			}
+			b.WriteByte(' ')
+			i = j
+			continue
+		}
+		// dollar-quote：$tag$ ... $tag$
+		if c == '$' && isDollarQuoteStart(src, i) {
+			tag := dollarTagAt(src, i)
+			if tag != "" {
+				end := strings.Index(src[i+len(tag):], tag)
+				b.WriteString(" ")
+				if end < 0 {
+					i = len(src) // 未闭合：整段当内容吃掉
+				} else {
+					i = i + len(tag) + end + len(tag)
+				}
+				continue
+			}
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
+}
+
+// dollarTagAt 返回从 i 开始的 dollar-quote 标签（含首尾的 $），不是标签则返回空。
+// 标签文法：$ [A-Za-z_][A-Za-z0-9_]* $ 或 $$ 。
+func dollarTagAt(src string, i int) string {
+	if i >= len(src) || src[i] != '$' {
+		return ""
+	}
+	j := i + 1
+	for j < len(src) {
+		c := src[j]
+		if c == '$' {
+			return src[i : j+1]
+		}
+		isLetter := c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9')
+		if !isLetter {
+			return ""
+		}
+		j++
+	}
+	return ""
+}
+
+// isDollarQuoteStart 判断 i 处的 $ 是否可能开启 dollar-quote：
+// 前一个字符不能是标识符字符或另一个 $（那样它是标识符的一部分）。
+func isDollarQuoteStart(src string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	p := src[i-1]
+	isIdent := p == '_' || p == '$' || (p >= 'a' && p <= 'z') ||
+		(p >= 'A' && p <= 'Z') || (p >= '0' && p <= '9')
+	return !isIdent
+}
+
+// 规则本身的单元校验：这几条样例覆盖「该报的报、该放行的放行」。
+// 依赖真实迁移文件的话，规则松了也不会有人发现（现状恰好没有反例）。
+func TestStripSQLStringBodies_DoesNotSwallowCode(t *testing.T) {
+	cases := []struct {
+		name     string
+		sql      string
+		contains bool // 剥离后是否还应看到 DROP INDEX
+	}{
+		{
+			name:     "注释正文里的 DROP INDEX 不算",
+			sql:      `COMMENT ON TABLE t IS 'never DROP INDEX here'`,
+			contains: false,
+		},
+		{
+			name:     "字符串常量里的 DROP INDEX 不算",
+			sql:      `SELECT 'DROP INDEX x'`,
+			contains: false,
+		},
+		{
+			name:     "真语句必须留下",
+			sql:      `DROP INDEX x`,
+			contains: true,
+		},
+		{
+			name:     "dollar-quote 里的内容不算",
+			sql:      `DO $dw$ BEGIN RAISE NOTICE 'DROP INDEX hidden'; END $dw$`,
+			contains: false,
+		},
+		{
+			name:     "dollar-quote 外的真语句必须留下",
+			sql:      `DO $$ BEGIN END $$; DROP INDEX x`,
+			contains: true,
+		},
+		{
+			name:     "两个相邻的字符串字面量不会吃掉中间的真语句",
+			sql:      `SELECT 'a''b', 'c'; DROP INDEX x`,
+			contains: true,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := strings.Contains(strings.ToUpper(stripSQLStringBodies(c.sql)), "DROP INDEX")
+			if got != c.contains {
+				t.Fatalf("strip(%q) contains DROP INDEX = %v, want %v (got %q)",
+					c.sql, got, c.contains, stripSQLStringBodies(c.sql))
+			}
+		})
 	}
 }

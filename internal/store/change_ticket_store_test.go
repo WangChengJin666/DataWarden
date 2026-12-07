@@ -1602,6 +1602,36 @@ func TestChangeTicketStore_Discard(t *testing.T) {
 		t.Fatalf("parent status = %s, want executing (discard must not cancel a running ticket)", gotExec.Status)
 	}
 
+	// 2c) 子单「执行过又回滚过」同样不能作废：
+	//     这条路径在复核里被指出过——回滚失败/完成后子单状态是 rolled_back
+	//     或 rollback_failed，其中 rollback_failed **不在** status 黑名单里，
+	//     过去只靠 executed_at 间接拦住。这里手工清掉 executed_at 再测，
+	//     证明 rollback_at 那条判据是**独立**生效的，不是被 executed_at 顺带挡住。
+	idRB := seedTicket(t, pool, s, 14, "UPDATE a SET x = 1")
+	tRB := mustGet(t, s, idRB)
+	if err := s.Approve(ctx, idRB, 7, "ok"); err != nil {
+		t.Fatalf("approve idRB: %v", err)
+	}
+	okRB, errRB := s.BeginTicketExecute(ctx, idRB)
+	mustBegin(t, okRB, errRB, "BeginTicketExecute idRB")
+	okRB, errRB = s.BeginItemExecute(ctx, tRB.Items[0].ID)
+	mustBegin(t, okRB, errRB, "BeginItemExecute idRB item 1")
+	if err := s.FinishItemExecute(ctx, tRB.Items[0].ID, 1, 1, "", false); err != nil {
+		t.Fatalf("finish idRB item: %v", err)
+	}
+	// 手工造「回滚过、且 executed_at 被清空」的残留：状态改成 rollback_failed，
+	// executed_at 置 NULL。这正是「只靠 status + executed_at 判据会漏掉」的形态。
+	if _, err := pool.Exec(ctx,
+		`UPDATE change_ticket_item
+		    SET status = 'rollback_failed', rollback_at = now(), executed_at = NULL
+		  WHERE id = $1`, tRB.Items[0].ID); err != nil {
+		t.Fatalf("seed rollback_failed item: %v", err)
+	}
+	if err := s.Discard(ctx, idRB, tRB.UserID); !errors.Is(err, ErrTicketState) {
+		t.Fatalf("discard a ticket whose item was rolled back = %v, want ErrTicketState"+
+			" (rollback_at 判据必须独立生效，不能只靠 executed_at)", err)
+	}
+
 	// 3) 已经有语句真的执行过 → 不能作废：作废等于把「改过什么」抹掉
 	id3 := seedTicket(t, pool, s, 12, "UPDATE a SET x = 1", "UPDATE b SET y = 2")
 	t3 := mustGet(t, s, id3)

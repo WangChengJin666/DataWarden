@@ -243,7 +243,7 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
       setPromoteError('')
       void load()
     } catch (e) {
-      // 409（不在同组 / 已流转 / 已回滚 / 类型不符）要留在弹窗里说明：
+      // 409（类型不符 / 已流转 / 已回滚 / 有未成功语句）要留在弹窗里说明：
       // 只闪一条 toast 的话，人还得重新打开弹窗才知道该换哪个目标。
       setPromoteError((e as Error).message)
       // 状态已被别人改过时列表还是旧快照，顺手刷新

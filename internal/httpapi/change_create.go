@@ -54,6 +54,11 @@ type PromotedFrom struct {
 	// 这条历史记录仍应显示「当时是从哪到哪」。
 	EnvName   string
 	ToEnvName string
+	// Suspect 为 true 表示这张单是「并发流转撞车后没能撤掉」的残留重复单。
+	// 它**确实**是从原单建出来的，但另一路已经成功流转过一次，所以这张单
+	// 不该被当成正常流转单放行。通知正文与落库的 promoted_from_ticket_id
+	// 都要据此打标：否则 DBA 群里会收到一条看起来完全正常的生产待审批单。
+	Suspect bool
 }
 
 // BuildTicketResult 是建单成功的结果。

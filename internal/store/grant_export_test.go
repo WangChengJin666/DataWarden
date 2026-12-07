@@ -337,4 +337,3 @@ func TestGrantStore_CanExportDatabaseIsPerDatabase(t *testing.T) {
 		t.Error("库名为空时不能放行")
 	}
 }
-

@@ -11,13 +11,17 @@ import (
 	"github.com/opensourceprj/datawarden/internal/store"
 )
 
-// promoteFixture 在 changeFixture 之上准备「同组两个环境」的数据源。
+// promoteFixture 在 changeFixture 之上准备五个数据源，覆盖流转的各条判定。
 //
-// 1 = shop-qa（测试），3 = shop-prod（生产），同组 gid=7，都是 mysql。
-// 2 是 Redis（不进组），4 是另一组的 mysql，5 是同组但类型不同的 pg。
+// 1 = shop-qa（MySQL，环境「测试」）、3 = shop-prod（MySQL，环境「生产」）：
+// 同类型、不同环境，正常流转用这两个。
+// 2 = Redis：类型不同，用来钉类型校验。
+// 4 = crm-test（MySQL，**没有环境标签**、也不同应用）：跨应用/无环境流转必须放行，
+// 这是取消实例组之后的核心行为，见 TestPromote_AnySameTypeDatasource。
+// 5 = shop-pg（PostgreSQL）：同名不同源的干扰项，防止「按名字配对」复活。
 //
-// 用这五个而不是新建一堆：流转的拒绝路径全是「配对不上」的各种形态，
-// 摆在同一个夹具里才能一眼看出它们互不相同。
+// 实例组（ds_group / datasource.group_id）已经删除（迁移 0026），
+// 夹具里不再有任何组字段——需要「配对」语义时才应该想起这件事。
 func promoteFixture(t *testing.T, role string) *changeFixture {
 	t.Helper()
 	f := newChangeFixture(t, role, false)
@@ -244,8 +248,9 @@ func TestPromote_ConcurrentConflictDiscardsDuplicate(t *testing.T) {
 
 	// 父单已被审批链路推到 executing，但还没有子单真正开跑。
 	f.tickets.lockOnCreate = id
-	f.tickets.lockStatus = model.TicketExecuting
-	f.tickets.lockItemStatus = model.TicketPending
+	// 两个 set 标志都必须显式置真：零值就是 pending，不置真等于"没指定"。
+	f.tickets.lockStatus, f.tickets.lockStatusSet = model.TicketExecuting, true
+	f.tickets.lockItemStatus, f.tickets.lockItemStatusSet = model.TicketPending, true
 
 	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":3}`)
@@ -289,8 +294,8 @@ func TestPromote_ConcurrentConflictRunningTicketKeepsWarning(t *testing.T) {
 	id := seedExecuted(t, f, token)
 
 	f.tickets.lockOnCreate = id
-	f.tickets.lockStatus = model.TicketExecuting
-	f.tickets.lockItemStatus = model.TicketExecuting
+	f.tickets.lockStatus, f.tickets.lockStatusSet = model.TicketExecuting, true
+	f.tickets.lockItemStatus, f.tickets.lockItemStatusSet = model.TicketExecuting, true
 
 	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":3}`)
@@ -319,6 +324,16 @@ func TestPromote_ConcurrentConflictRunningTicketKeepsWarning(t *testing.T) {
 			if tk.Status != model.TicketExecuting {
 				t.Fatalf("duplicate %d status = %s, want executing (still running)", tk.ID, tk.Status)
 			}
+			if dup, _ := body["id"].(float64); int64(dup) != tk.ID {
+				t.Fatalf("warning names ticket %v but the leftover duplicate is %d", body["id"], tk.ID)
+			}
+			// 这里**不能**断言「promotions[id] 不存在」或「它不指向 tk.ID」：
+			// 夹具的 lockOnCreate 就是靠「写一条指向新建单的占位记录」来模拟
+			// 『另一路已经流转过、UNIQUE 从此拒第二次写』的，记录必然存在且
+			// 必然指向这张单。那种断言在任何实现下都失败，不具区分力。
+			//
+			// 本用例真正守住的是：撤不掉时如实回 201 + warning（上面断言），
+			// 且那张单仍留在 executing 没被假装撤掉（这里是最后一道）。
 			return
 		}
 	}
@@ -417,8 +432,6 @@ func TestPromote_RejectsSecondTime(t *testing.T) {
 	}
 }
 
-// 别人的工单：非 DBA 且不是自己的，一律 404「工单不存在」，
-// 与 Get 同口径——不泄露「这张单存在但不是你的」。
 // 别人的工单：非 DBA 且不是自己的，一律 404「工单不存在」，
 // 与 Get 同口径——不泄露「这张单存在但不是你的」。
 //
@@ -559,5 +572,144 @@ func TestPromoteDescription(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("description missing %q: %q", want, got)
 		}
+	}
+}
+
+// 空环境名是**可达**状态（新建数据源允许不选环境，EnvName 是
+// COALESCE(e.name, 空串) 的结果）。原样拼进说明会得到「从「」流转而来」，
+// 审批人在生产单上看到这句话会以为平台坏了，甚至以为「来源不明不用当回事」。
+func TestPromoteDescription_EmptyEnv(t *testing.T) {
+	src := &model.ChangeTicket{ID: 7, Database: "shop", Description: "修一下订单状态"}
+	srcDS := &model.Datasource{Name: "crm-test"} // 没有环境标签
+	got := promoteDescription(src, srcDS, Actor{Username: "alice"})
+
+	if strings.Contains(got, "「」") {
+		t.Errorf("empty env name must not render as 「」: %q", got)
+	}
+	if !strings.Contains(got, "未设置环境") {
+		t.Errorf("description should say 未设置环境 instead of blank: %q", got)
+	}
+	if !strings.HasPrefix(got, "修一下订单状态") {
+		t.Errorf("should still keep the original description: %q", got)
+	}
+}
+
+// 流转单的来源行在两个地方出现：审批人看的新单说明、群里的通知正文。
+// 两处都必须把空环境名换成「未设置环境」——前端 useTickets 的
+// message.success 已经回落成「未知」，后端不能保留空串或拼出「」。
+func TestChangeTicketSubmitLines_EmptyEnv(t *testing.T) {
+	lines := changeTicketSubmitLines(&BuildTicketResult{
+		TicketID: 13, DatasourceName: "shop-prod", Database: "shop", StatementCount: 1,
+		PromotedFrom: &PromotedFrom{TicketID: 12, ToEnvName: "生产"},
+	})
+	var src string
+	for _, l := range lines {
+		if strings.Contains(l, "来源") {
+			src = l
+		}
+	}
+	if src == "" {
+		t.Fatalf("missing source line: %v", lines)
+	}
+	if strings.Contains(src, "「」") {
+		t.Errorf("empty env must not render as 「」: %q", src)
+	}
+	if !strings.Contains(src, "未设置环境") {
+		t.Errorf("source line should say 未设置环境: %q", src)
+	}
+}
+
+// Suspect 的来源行必须带醒目的重复单告警。
+//
+// 这是并发流转撞车的**最坏**结局：另一路已经成功流转过，本次建出来的单
+// 又撤不掉（子单已 executing）。若不告警，群里这条消息与正常流转单逐字相同，
+// DBA 顺手一通过就是在生产库上把同一段变更又放行一次。
+func TestChangeTicketSubmitLines_SuspectWarns(t *testing.T) {
+	ok := changeTicketSubmitLines(&BuildTicketResult{
+		TicketID: 13, DatasourceName: "shop-prod", Database: "shop", StatementCount: 1,
+		PromotedFrom: &PromotedFrom{TicketID: 12, EnvName: "测试", ToEnvName: "生产"},
+	})
+	for _, l := range ok {
+		if strings.Contains(l, "重复单") {
+			t.Fatalf("normal promotion must not be flagged as duplicate: %v", ok)
+		}
+	}
+
+	suspect := changeTicketSubmitLines(&BuildTicketResult{
+		TicketID: 13, DatasourceName: "shop-prod", Database: "shop", StatementCount: 1,
+		PromotedFrom: &PromotedFrom{TicketID: 12, EnvName: "测试", ToEnvName: "生产", Suspect: true},
+	})
+	var s string
+	for _, l := range suspect {
+		if strings.Contains(l, "来源") {
+			s = l
+		}
+	}
+	if !strings.Contains(s, "重复单") {
+		t.Errorf("suspect source line must warn about duplicate: %q", s)
+	}
+	if !strings.Contains(s, "#12") {
+		t.Errorf("suspect source line must name the source ticket: %q", s)
+	}
+}
+
+// 并发补偿没撤掉时，走 HTTP 这一层必须让**通知正文**带上重复单告警，
+// 而不只是把 warning 塞进 201 响应。
+//
+// 只测 promoteTicket 的返回值抓不到这个：warning 回给了发起人（可能已关页面），
+// 而群里的 change.submit 才是真正被人看到、被人据以点「通过」的东西。
+// 早先这条路径整个通知面没有任何测试，改坏了不会红。
+func TestPromote_ConcurrentConflictWarnsInNotification(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seedExecuted(t, f, token)
+
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+
+	f.tickets.lockOnCreate = id
+	f.tickets.lockStatus, f.tickets.lockStatusSet = model.TicketExecuting, true
+	f.tickets.lockItemStatus, f.tickets.lockItemStatusSet = model.TicketExecuting, true
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3}`)
+	if code != 201 {
+		t.Fatalf("code = %d body = %v, want 201", code, body)
+	}
+
+	ev := cap.findEvent("change.submit")
+	if ev == nil {
+		t.Fatalf("must still notify about the leftover ticket: %v", cap.events())
+	}
+	joined := strings.Join(ev.Lines, "\n")
+	if !strings.Contains(joined, "重复单") {
+		t.Errorf("notification must warn that this is a duplicate: %q", joined)
+	}
+	if !strings.Contains(joined, fmt.Sprintf("#%d", id)) {
+		t.Errorf("notification must name the source ticket #%d: %q", id, joined)
+	}
+}
+
+// 正常流转的通知里绝不能出现重复单告警：否则 DBA 会对每一张流转单都起疑。
+func TestPromote_HappyPathNotificationHasNoWarning(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seedExecuted(t, f, token)
+
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+	if code != 201 {
+		t.Fatalf("promote: code = %d body = %v", code, body)
+	}
+	ev := cap.findEvent("change.submit")
+	if ev == nil {
+		t.Fatalf("no change.submit: %v", cap.events())
+	}
+	joined := strings.Join(ev.Lines, "\n")
+	if strings.Contains(joined, "重复单") {
+		t.Errorf("normal promotion must not warn: %q", joined)
 	}
 }

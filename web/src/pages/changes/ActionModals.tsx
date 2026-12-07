@@ -365,6 +365,9 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
   const [targetDS, setTargetDS] = useState<number | undefined>(undefined)
   const [database, setDatabase] = useState('')
   const [loadingSources, setLoadingSources] = useState(false)
+  // sourcesFailed 区分「确实看不到这个数据源」与「列表根本没取到」：
+  // 两者的处置完全不同（找 DBA / 刷新重试），不能共用一句提示。
+  const [sourcesFailed, setSourcesFailed] = useState(false)
 
   // 只在「打开的那张单」变化时重置：上一次选的目标不该带到下一条工单上，
   // 但每次渲染都重置会让下拉自己弹回去。
@@ -381,9 +384,16 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
     setTargetDS(undefined)
     setDatabase(promoteTarget.database)
     setLoadingSources(true)
+    setSourcesFailed(false)
     void listMyDatasources()
       .then(setSources)
-      .catch(() => setSources([]))
+      .catch(() => {
+        // 静默清空会让下面的「看不到原单的数据源」变成一句**谎**：
+        // 那句话说的是「已被删除或授权被收回」，而真相可能是网络抖了一下。
+        // 两条错误指向完全不同的下一步（找 DBA / 刷新），必须分开说。
+        setSources([])
+        setSourcesFailed(true)
+      })
       .finally(() => setLoadingSources(false))
     // promoteTarget.database 只用于初始化输入框，不随每次渲染重跑
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -407,15 +417,63 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
     return sources.filter((d) => d.id !== promoteTarget.datasource_id)
   }, [sources, promoteTarget])
 
+  // 同类型排前面：能选的那几项必须第一眼看到。
+  const optionGroups = useMemo(() => {
+    const same = srcDS?.type
+    const pickable: typeof candidates = []
+    const blocked: typeof candidates = []
+    for (const d of candidates) {
+      // 灰掉的项要写清「为什么不能选」：候选现在是「全部数据源」，
+      // 类型不一致的会很多，光置灰而不给原因，人会以为系统坏了。
+      if (!same || d.type === same) pickable.push(d)
+      else blocked.push(d)
+    }
+    const label = (d: DatasourceBrief, mismatch: boolean) =>
+      `${d.env_name || '未设置环境'} · ${d.name}（${d.type}）` +
+      (mismatch ? ' — 类型不同，不可选' : '')
+    const groups: {
+      label: string
+      options: { value: number; label: string; disabled?: boolean }[]
+    }[] = []
+    if (pickable.length) {
+      groups.push({
+        label: '同类型（可流转）',
+        options: pickable.map((d) => ({ value: d.id, label: label(d, false) })),
+      })
+    }
+    if (blocked.length) {
+      groups.push({
+        label: '类型不同（不可选）',
+        options: blocked.map((d) => ({
+          value: d.id,
+          label: label(d, true),
+          disabled: true,
+        })),
+      })
+    }
+    return groups
+  }, [candidates, srcDS])
+
   const picked = candidates.find((d) => d.id === targetDS)
   const typeMismatch = !!picked && !!srcDS && picked.type !== srcDS.type
+  // 源数据源读不到时，类型校验在前端**整体失效**（typeMismatch 恒 false）：
+  // 那时任何目标都能选中并提交，用户填完才吃后端 409「源数据源不存在」。
+  // 更糟的是他本来就没有这个数据源的授权，让它挑一个生产库再被拒，
+  // 等于在引导他「换个目标试试」。这里直接拦在按钮上。
+  const srcUnknown = !loadingSources && !srcDS
 
   const submit = () => {
     if (!targetDS) {
       ops.setPromoteError('请选择目标数据源')
       return
     }
+    if (srcUnknown) {
+      // 按钮已置灰，这里是纵深防御（回车提交等旁路）。
+      ops.setPromoteError('看不到原单的数据源，无法判断类型是否一致，不能流转')
+      return
+    }
     if (typeMismatch) {
+      // 同理：typeMismatch 时按钮已置灰，这里是保底。
       ops.setPromoteError('目标数据源与原单的数据源类型不同，不能流转')
       return
     }
@@ -433,7 +491,7 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
       confirmLoading={busy}
       onOk={submit}
       okText="创建目标工单"
-      okButtonProps={{ disabled: !targetDS || typeMismatch }}
+      okButtonProps={{ disabled: !targetDS || typeMismatch || srcUnknown }}
       width={760}
       // 点遮罩就关会丢掉已填的目标库；这张单建出来后是不可撤销的待审批单，
       // 值得多一次确认动作。
@@ -452,17 +510,44 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
             当前：{srcDS?.env_name || '—'} · {promoteTarget.datasource_name} /{' '}
             <Text code>{promoteTarget.database}</Text>
           </Text>
-          {!loadingSources && !srcDS ? (
+          {srcUnknown ? (
             // 源数据源读不到（被删掉，或当前账号对它的授权已收回——
             // listMyDatasources 只返回有授权的数据源）。不单独说明的话，
             // 用户会看到「没有可选的数据源」而去反复刷新，
             // 而真正的原因是权限/数据源本身没了。
+            // 列表请求本身失败时又是另一回事，两种原因必须分开说。
             <Alert
-              type="warning"
+              type={sourcesFailed ? 'error' : 'warning'}
               showIcon
               style={{ margin: '12px 0' }}
-              message="看不到原单的数据源。"
-              description="它可能已被删除，或者你对它的授权已被收回。请刷新重试；仍不行请联系 DBA。"
+              message={
+                sourcesFailed ? '数据源列表加载失败。' : '看不到原单的数据源。'
+              }
+              description={
+                sourcesFailed
+                  ? '可能是网络或服务异常，点「重试」再试一次；仍然失败请联系 DBA。'
+                  : '它可能已被删除，或者你对它的授权已被收回。请刷新重试；仍不行请联系 DBA。'
+              }
+              action={
+                sourcesFailed ? (
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setLoadingSources(true)
+                      setSourcesFailed(false)
+                      void listMyDatasources()
+                        .then(setSources)
+                        .catch(() => {
+                          setSources([])
+                          setSourcesFailed(true)
+                        })
+                        .finally(() => setLoadingSources(false))
+                    }}
+                  >
+                    重试
+                  </Button>
+                ) : null
+              }
             />
           ) : null}
           <Form layout="vertical" style={{ marginTop: 12 }}>
@@ -475,24 +560,16 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
                   setTargetDS(v)
                   ops.setPromoteError('')
                 }}
-                options={candidates.map((d) => {
-                  const mismatch = !!srcDS && d.type !== srcDS.type
-                  return {
-                    value: d.id,
-                    // 灰掉的项要写清「为什么不能选」：候选现在是「全部数据源」，
-                    // 类型不一致的会很多，光置灰而不给原因，人会以为系统坏了。
-                    label:
-                      `${d.env_name || '未设置环境'} · ${d.name}（${d.type}）` +
-                      (mismatch ? ' — 类型不同，不可选' : ''),
-                    disabled: mismatch,
-                  }
-                })}
+                // 分组：取消实例组后候选是**全部**数据源，类型不同的会占多数。
+                // 不分组的话下拉里一大片灰项排在同类型项前面，人要滚很远才找到能选的。
+                options={optionGroups}
                 notFoundContent={
+                  // 第三支（!srcDS）不写：那种情况下方已有 Alert 说明原因，
+                  // 下拉里再塞一句会更含糊。AntD 在 options 为空时显示这句，
+                  // 而此时 srcDS 必然存在。
                   loadingSources
                     ? '加载中…'
-                    : srcDS
-                      ? '没有其它数据源；需要 DBA 先登记目标数据源并授权给你'
-                      : '先解决上面的提示：看不到原单的数据源，就无法判断类型是否一致'
+                    : '没有可流转的目标数据源：可能还没登记同类数据源，或你对它们没有授权'
                 }
               />
             </Form.Item>

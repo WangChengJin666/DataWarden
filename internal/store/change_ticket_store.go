@@ -441,6 +441,9 @@ func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error 
 //     **判据必须是 status 而不是 executed_at**：子单停在 executing（占位已写、
 //     结果还没落）时 executed_at 仍是空的，只看它会把「正在执行」当成「没执行」，
 //     于是作废掉一条正在往生产库写数据的单，紧接着执行线程还会照常写结果。
+//     rollback_at 非空也一并拒：回滚失败的子单状态是 rollback_failed，
+//     它不在上面的 status 列表里，只靠 executed_at 间接拦截太脆
+//     （清一次 executed_at 就失去防线）。这里与 memTickets.Discard 同口径。
 //   - 父单不在 rolled_back / rollback_failed：那两种状态说明有人已经在处理它了。
 //
 // 子单状态统一改成 canceled（条件同样钉住「没跑过也没在跑」），canceled 比留在 pending 更准确，
@@ -458,6 +461,7 @@ func (s *ChangeTicketStore) Discard(ctx context.Context, id, ownerID int64) erro
 			   AND NOT EXISTS (SELECT 1 FROM change_ticket_item
 			                    WHERE ticket_id = $1
 			                      AND (executed_at IS NOT NULL
+			                           OR rollback_at IS NOT NULL
 			                           OR status IN ('executing', 'executed', 'rolled_back')))`, id, ownerID)
 		if err != nil {
 			return fmt.Errorf("discard change ticket: %w", err)
@@ -469,6 +473,7 @@ func (s *ChangeTicketStore) Discard(ctx context.Context, id, ownerID int64) erro
 			`UPDATE change_ticket_item SET status = 'canceled'
 			 WHERE ticket_id = $1
 			   AND executed_at IS NULL
+			   AND rollback_at IS NULL
 			   AND status NOT IN ('executing', 'executed', 'rolled_back')`, id); err != nil {
 			return fmt.Errorf("discard change ticket items: %w", err)
 		}

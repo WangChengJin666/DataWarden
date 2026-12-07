@@ -98,10 +98,10 @@ func NewRouter(d Deps) *gin.Engine {
 		authed.PUT("/datasources/:id", requireDBAMiddleware(), d.Datasource.Update)
 		authed.DELETE("/datasources/:id", requireDBAMiddleware(), d.Datasource.Delete)
 
-		// 环境与实例组：数据源的两个分类维度，仅 DBA 维护。
+		// 环境标签：数据源**唯一**的分类维度，仅 DBA 维护。
 		//
 		// 读接口也限 DBA：环境清单本身不含凭据，但「平台上登记了哪些环境」
-		// 属于内网拓扑的一部分（能从环境名与实例组推断出有几套生产集群），
+		// 属于内网拓扑的一部分（能从环境名推断出有几套生产集群），
 		// 开发者用不到——他只需要数据源下拉里那一个环境名（已随数据源列表带出）。
 		if d.DatasourceEnv != nil {
 			authed.GET("/datasource-envs", requireDBAMiddleware(), d.DatasourceEnv.List)
@@ -158,7 +158,7 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.POST("/change-tickets/:id/approve", d.Change.Approve)
 			authed.POST("/change-tickets/:id/reject", d.Change.Reject)
 			authed.POST("/change-tickets/:id/cancel", d.Change.Cancel)
-			// 跨环境流转：把这张单的语句复制到同一实例组的另一个环境，
+			// 跨数据源流转：把这张单的语句复制到另一个**同类型**的数据源，
 			// 建出一张新的待审批工单。权限是「申请人本人或 DBA」，在 handler 内判定，
 			// 所以不挂 requireDBAMiddleware——开发者把自己的测试单流转到预发是正常操作，
 			// 但新单一律待审批，DBA 仍会把关。

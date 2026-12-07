@@ -21,6 +21,9 @@
 --     「永远不允许存在没有环境的数据源」——这正是想要的。将来若支持环境可空，
 --     必须先删掉这条语句，否则新写入的空环境会在下次重启时被悄悄改掉
 --     （与 0008 把库级授权收成整源是同一类陷阱）。
+--     **注意它也会把 DBA 手工 SET env_id=NULL 改回去**（实测：手工置空后
+--     重启，该行变回「未分类」）。这是有意的兜底，不是 bug；列注释里已写明
+--     「手工置空只在下一次启动前有效」，不要按「NULL 能长期保留」去设计功能。
 
 CREATE TABLE IF NOT EXISTS datasource_env (
     id         BIGSERIAL PRIMARY KEY,
@@ -63,7 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_change_ticket_promoted_from
 COMMENT ON TABLE datasource_env IS '数据源的环境标签（测试 / 预发 / 生产…），值由 DBA 自定义。';
 COMMENT ON COLUMN datasource_env.sort IS '下拉与列表排序用，不参与任何校验。';
 COMMENT ON COLUMN datasource_env.builtin IS '内置兜底行（未分类）：不可改名、不可删除。存量数据源由迁移回填到它。';
-COMMENT ON COLUMN datasource.env_id IS '环境标签。迁移后不存在 NULL（未分类兜底）；允许 NULL 只是为了兼容手工改库。';
+COMMENT ON COLUMN datasource.env_id IS '环境标签。迁移后不存在 NULL（未分类兜底）。手工置 NULL 只在下一次进程启动前有效：每次启动都会重跑回填语句。';
 COMMENT ON TABLE change_ticket_promotion IS '跨环境流转记录：一张工单只能被流转一次（source_ticket_id UNIQUE）。';
 COMMENT ON COLUMN change_ticket_promotion.from_env_name IS '环境名快照：环境后来被改名，历史记录仍保留当时的名字。';
 COMMENT ON COLUMN change_ticket.promoted_from_ticket_id IS '非空表示这张单是从别环境的工单流转来的。';

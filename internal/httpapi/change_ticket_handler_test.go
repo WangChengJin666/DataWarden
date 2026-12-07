@@ -58,22 +58,21 @@ type memTickets struct {
 	// 不能直接往 promotions 里塞原单：那会让原单的 promoted_to 立刻有值，
 	// 请求在建单前的便宜检查里就被劝退，走不到补偿逻辑。
 	lockOnCreate int64
-	// lockStatus 是占位时把新单父单推到的状态。零值当 pending。
+	// lockStatus 是占位时把新单父单推到的状态。
+	// **只有 lockStatusSet 为真时才生效**，零值没有含义。
+	lockStatus    model.ChangeTicketStatus
+	lockStatusSet bool
+	// lockItemStatus 单独指定占位时子单的状态。
 	//
-	// **子单不跟着父单走**，一律留 pending：真实执行链是「父单先置 executing，
-	// 再逐条把子单推过去」，所以「父单 executing + 子单 pending」是真实可达的
-	// 窄窗口，也正是 Cancel 与 Discard 判定相反的唯一档位——
-	//   Cancel：只看父单状态，executing 一律拒；
-	//   Discard：看子单有没有跑过，子单还 pending 就放行。
-	// 只有这一档能把「实现成 Cancel 别名」的替身钉出来。
-	lockStatus model.ChangeTicketStatus
-	// lockItemStatus 单独指定子单状态。
-	//
-	// **空则回落成 lockStatus**（父子同状态），这是真实形态之一（都在 executing）。
-	// ⚠ 但如果你要的是「**父 executing、子还没跑**」那种窄窗口——也就是唯一能
-	// 把「Discard 实现成 Cancel 别名」钉出来的档位——**必须显式写** =Pending，
-	// 否则会悄悄变成父子都 executing，用例照绿而什么也没测到。
-	lockItemStatus model.ChangeTicketStatus
+	// 为什么要 locks 成一对「Set + 值」而不是靠零值回落：model.TicketPending
+	// 就是空串，"写 pending" 与 "没写" 在字面上完全相同。早先靠 "空则回落
+	// 成 lockStatus"，结果是只要有人漏写 lockItemStatus 就会悄悄得到
+	// 「父子都 executing」——而那是 Cancel 与 Discard **判定相同**的档位，
+	// 唯一能钉出 "把 Discard 实现成 Cancel 别名" 的用例会照绿而什么都没测到。
+	// 那正是本项目已经发生过一次的事故（见 22c8b0e）。
+	// 现在两个字段都必须显式设 set 标志，漏写就是 pending 而非"跟父单一起跑"。
+	lockItemStatus    model.ChangeTicketStatus
+	lockItemStatusSet bool
 }
 
 func newMemTickets() *memTickets {
@@ -195,13 +194,17 @@ func (m *memTickets) CreateTicket(_ context.Context, t *model.ChangeTicket) (int
 		// （语句已经在目标库上跑起来了）。
 		m.promotions[m.lockOnCreate] = &model.ChangeTicketPromotion{
 			SourceTicketID: m.lockOnCreate, TargetTicketID: t.ID}
-		st := m.lockStatus
-		if st == "" {
-			st = model.TicketPending
+		// 两个状态都必须**显式设过**才生效：零值（空串）本身就是
+		// model.TicketPending，所以「没设」与「设成 pending」在值上无法区分。
+		// 靠零值回落会让「漏写 lockItemStatus」悄悄变成「子单跟着父单跑」，
+		// 而那恰好是 Cancel 与 Discard 判定相同的档位——唯一的区分力就没了。
+		st := model.TicketPending
+		if m.lockStatusSet {
+			st = m.lockStatus
 		}
-		ist := m.lockItemStatus
-		if ist == "" {
-			ist = st
+		ist := model.TicketPending
+		if m.lockItemStatusSet {
+			ist = m.lockItemStatus
 		}
 		cp.Status = st
 		for i := range cp.Items {
@@ -342,11 +345,19 @@ func (m *memTickets) Cancel(_ context.Context, id, userID int64) error {
 	})
 }
 
-// Discard 与 store 同语义：不按状态判，只认「建单人 + 一条语句都没执行过」。
+// Discard 与 store **近似**同语义：不按父单状态判，只认「建单人 + 一条语句都没执行过」。
 //
 // **不能实现成 Cancel 的别名**：Discard 存在的意义正是 Cancel 撤不掉的那些状态
 // （新单可能已被自动执行链路推过 approved 甚至 executed）。替身若照抄 Cancel，
 // 那条「并发冲突时重复单被撤销」的用例就会假绿。
+//
+// 与真实 store 的两处有意保留的差异（**别把它当规格**）：
+//   - 替身不持锁：真实实现走 ticketOrdered 先 SELECT ... FOR UPDATE 再更新，
+//     替身是「加 Go 互斥锁 + 读改写」，并发窗口的时序行为测不出来；
+//   - 替身按 RollbackAt / Status 判，真实还多一条 executed_at IS NOT NULL。
+//     两者在「子单 executing / executed / rolled_back / rollback_at 非空」上结论一致，
+//     只有「executed_at 非空但 status 仍 pending」这种脏数据（真实拒、替身放行）不同，
+//     那类数据不会由任何代码路径产生，所以不补。
 func (m *memTickets) Discard(_ context.Context, id, ownerID int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

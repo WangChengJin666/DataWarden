@@ -38,7 +38,8 @@ func (m *memUsers) FindByUsername(ctx context.Context, username string) (int64, 
 // memDatasources 是内存数据源存储。
 type memDatasources struct {
 	items []model.Datasource
-	// 真实实现是 store.CheckGroupType，替身只模拟它的结果，不重写判定逻辑。
+	// 数据源替身只保存 Create/Update 的结果，不重写任何判定逻辑：
+	// 组类型冲突那套校验已随实例组一起删除（见迁移 0026）。
 }
 
 func (m *memDatasources) List(ctx context.Context) ([]model.Datasource, error) {

@@ -37,6 +37,10 @@ type promoteOutcome struct {
 	StatementCount     int
 	SQLList            []string
 	Description        string
+	// Duplicate 为 true 表示这是一张**没能撤掉**的重复单：另一路已经把
+	// 同一张原单流转成功了，本次建出来的单是并发撞车的残留。
+	// 它决定通知正文是否带告警，也决定 change.submit 审计里留不留证据。
+	Duplicate bool
 }
 
 // PromoteResult 是流转成功的结果（前端要的那几项）。
@@ -69,6 +73,8 @@ func (o *promoteOutcome) ticketResult() *BuildTicketResult {
 			TicketID:  o.SourceTicketID,
 			EnvName:   o.FromEnvName,
 			ToEnvName: o.EnvName,
+			// 并发补偿没撤掉时，这张单是残留的重复单：通知正文必须打标。
+			Suspect: o.Duplicate,
 		},
 	}
 }
@@ -109,9 +115,15 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 	// 任何冒泡出去的 500 都会让操作人重试——而重试是再建一张生产单。
 	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
 	defer acancel()
+	// ticket_id 放**源单**而不是新单：auditObjectFor 用 ticket_id 决定
+	// object_type/object_id（「按对象查」的口径）。这个动作的业务主体是
+	// 「原单被流转走了」——DBA 在工单 #12 的详情页点「审计」时，必须能看到
+	// 「谁把它流转到哪」；若记在新单上，按原单查永远少这一条，而按新单查
+	// 又会看到一条「在它自己身上发生的流转」（新单从没被流转过，读起来矛盾）。
+	// 新单号单独用 target_ticket_id 记，两边都能串起来。
 	auditDetail := map[string]any{
-		"ticket_id":          res.TicketID,
-		"source_ticket_id":   id,
+		"ticket_id":          id,
+		"target_ticket_id":   res.TicketID,
 		"from_env":           res.FromEnvName,
 		"to_env":             res.EnvName,
 		"database":           res.Database,
@@ -124,6 +136,12 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 		// 审计里只能查到 change.promote，串不起「谁建的、为什么留下来了」。
 		auditDetail["warning"] = res.Warning
 	}
+	if res.Duplicate {
+		// 与 warning 分开记：duplicate 是**可判定**的事实（另一路流转成功了），
+		// warning 是给人看的处置建议。事后按这个键能一次捞出所有并发撞车残留单，
+		// 而不用在自由文本里做字符串匹配。
+		auditDetail["duplicate_of_promotion"] = true
+	}
 	auditEventCtx(actx, c, uid, username, "change.promote", res.TargetDatasourceID, auditDetail)
 
 	// 通知明细走 changeTicketSubmitDetail（与网页建单同一份：ticket_id + datasource_id）。
@@ -132,6 +150,9 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 	// 原单号单独补进去，让审计里「通知」与「流转」两条能互相串起来。
 	notifyDetail := changeTicketSubmitDetail(res.ticketResult())
 	notifyDetail["source_ticket_id"] = id
+	if res.Duplicate {
+		notifyDetail["duplicate_of_promotion"] = true
+	}
 	notifyEvent(c, "change", "change.submit",
 		changeTicketSubmitLines(res.ticketResult()),
 		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
@@ -178,14 +199,14 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	src, err := h.Tickets.Get(ctx, sourceID)
 	if err != nil {
 		if errors.Is(err, store.ErrTicketNotFound) {
-			return nil, &inputError{"工单不存在"}
+			return nil, &inputError{msgTicketNotFound}
 		}
 		return nil, err
 	}
 	// 不是自己的单子一律说「不存在」，与 Get 同口径：
 	// 用 403 会让前端拦截器清会话跳登录（client.ts 对 403 一律 clearSession）。
 	if !actor.Role.IsPrivileged() && src.UserID != actor.UserID {
-		return nil, &inputError{"工单不存在"}
+		return nil, &inputError{msgTicketNotFound}
 	}
 
 	// 回滚检查放在状态检查**之前**：已回滚的单子状态是 rolled_back，
@@ -231,7 +252,7 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	}
 	// 唯一的硬约束：源与目标的**数据源类型必须一致**。
 	//
-	// 为什么不按「环境名相似」「库名相同」「实例组」去配对：
+	// 为什么不按「环境名相似」「库名相同」（以及曾经引入过的实例组）去配对：
 	//   1) 一个环境里有两套同名库是常态，按名字配对会把 order 库的测试单
 	//      流转到另一个团队的 order 生产库——这是纯粹的误伤；
 	//   2) 类型是唯一「必然导致失败」的事实：把 MySQL 的语句与平台生成的
@@ -322,7 +343,11 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 				// 否则操作人会以为可以再点一次。文案里不许出现「已撤销」。
 				log.Printf("change ticket %d promote: discard duplicate ticket %d failed: %v",
 					src.ID, res.TicketID, cerr)
+				// 这一张单是**残留的重复单**：必须让通知正文带上告警，
+				// 否则生产群里收到的消息与正常流转单逐字相同，
+				// DBA 顺手一通过就是在生产库上把同一段变更又放行一次。
 				out.Recorded = false
+				out.Duplicate = true
 				out.Warning = fmt.Sprintf("这张工单刚刚已被其他人流转过；本次误建的工单 #%d 未能自动撤销"+
 					"（它可能已经在目标库执行过），请立刻到工单列表核实并处理。", res.TicketID)
 				return out, nil
@@ -369,7 +394,10 @@ func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor 
 	tail.WriteString("\n\n—— 由工单 #")
 	tail.WriteString(itoaInt64(src.ID))
 	tail.WriteString(" 从「")
-	tail.WriteString(srcDS.EnvName)
+	// 空环境名要用占位替换：数据源允许不设环境标签，EnvName 那时是空串，
+	// 原样拼进去会得到「从「」流转而来」——审批人在生产单上看到这句话，
+	// 会以为平台坏了，或者更糟：以为「来源不明所以不用当回事」。
+	tail.WriteString(envDisplayName(srcDS.EnvName))
 	tail.WriteString("」流转而来（原目标：")
 	tail.WriteString(srcDS.Name)
 	tail.WriteString(" / ")
@@ -389,18 +417,32 @@ func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor 
 	// 而这一段是**审批人在生产单上看到的说明**，切掉的是「为什么改」。
 	tailStr := tail.String()
 	tailRunes := len([]rune(tailStr))
+	// 原说明为空（申请人没写描述）时只留来源行——这与下面 budget 用尽
+	// 的处置是同一件事，所以先统一判掉，别让两个分支各返回一份。
+	if head == "" {
+		return strings.TrimPrefix(tailStr, "\n\n")
+	}
 	if budget := maxDescriptionRunes - tailRunes; budget <= 0 {
-		// 理论上到不了（来源行最长也就几十字）；真到了就只留来源行，
-		// 说明被截空也强过落一个超长值。
+		// 理论上到不了（来源行最长也就几十字，而 maxDescriptionRunes 是两千）；
+		// 真到了说明上限被调小或 actor.Username 异常长。留一行日志当证据：
+		// 此时落库的说明**不含原说明**，那是一张平台自己生成了半截说明的流转单，
+		// 事后没人能从库里看出「为什么没有原说明」。
+		log.Printf("change ticket %d promote: description budget exhausted (tail=%d runes, max=%d), "+
+			"keeping source line only", src.ID, tailRunes, maxDescriptionRunes)
 		return strings.TrimPrefix(tailStr, "\n\n")
 	} else if r := []rune(head); len(r) > budget {
 		head = string(r[:budget])
 	}
-	if head == "" {
-		return strings.TrimPrefix(tail.String(), "\n\n")
-	}
 	return head + tail.String()
 }
+
+// msgTicketNotFound 是「单据不存在」的统一文案。
+//
+// 抽成常量而不是散落的字面量：writePromoteError 用 == 精确匹配这句话
+// 来决定回 404 还是 409。任何一处改了文案（或新增一处同义但不同的写法），
+// 那条错误就会静默从 404 变成 409 —— 前端把 409 当业务拒绝塞进弹窗，
+// 「单据不存在」被当成「操作被拒绝」显示，排查方向会完全错。
+const msgTicketNotFound = "工单不存在"
 
 // writePromoteError 把流转编排的错误映射成状态码。
 //
@@ -415,7 +457,7 @@ func writePromoteError(c *gin.Context, err error) {
 	var ie *inputError
 	if errors.As(err, &ie) {
 		msg := ie.Error()
-		if msg == "工单不存在" {
+		if msg == msgTicketNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": msg})
 			return
 		}
@@ -423,7 +465,7 @@ func writePromoteError(c *gin.Context, err error) {
 		return
 	}
 	if errors.Is(err, store.ErrTicketNotFound) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "工单不存在"})
+		c.JSON(http.StatusNotFound, gin.H{"error": msgTicketNotFound})
 		return
 	}
 	log.Printf("promote change ticket: %v", err)

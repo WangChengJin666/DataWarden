@@ -342,13 +342,15 @@ func (p *pagedAuditStore) DatasourceNames(_ context.Context) (map[int64]string, 
 	return nil, nil
 }
 
-// auditObjectFor 的对象推导：环境 / 实例组只在「不针对某个数据源」时才接管。
+// auditObjectFor 的对象推导：环境只在「不针对某个数据源」时才接管。
 //
 // 这条守的是一个真实的回归：datasource.create / update 的明细里本来就带
-// env_id / group_id（「这条数据源被设成了哪个环境/组」），若环境分支不看
+// env_id（「这条数据源被设成了哪个环境」），若环境分支不看
 // datasourceID，`datasource.update` 的 object 会被改写成 `datasource_env:3`——
 // 审计页按数据源查历史静默少一条，按环境查又多出一条「设置环境」。
-// 这种错误没有登录会报错，只能靠用例挡住。
+// 这种错误不会报任何错，只能靠用例挡住。
+//
+// 实例组维度已经随迁移 0026 一起删除，本用例不再有 group_id 分支。
 func TestAuditObjectFor(t *testing.T) {
 	cases := []struct {
 		name       string

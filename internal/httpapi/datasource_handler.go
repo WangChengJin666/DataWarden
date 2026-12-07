@@ -272,4 +272,3 @@ func (h *DatasourceHandler) Delete(c *gin.Context) {
 	auditEvent(c, uid, username, "datasource.delete", id, nil)
 	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
 }
-

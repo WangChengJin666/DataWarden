@@ -409,6 +409,7 @@ func (s *GrantStore) SetCanExport(ctx context.Context, id int64, canExport bool)
 //   - "*"        整个数据源（申请审批通过后落这种）
 //   - "<库>:*"   该库整库
 //   - "<库>:t1"  该库指定表（表不参与鉴权，能查库下别的表也就覆盖该库）
+//
 // "*:*" 属于"显示得出、鉴权不生效"的脏数据，这里同样不认，
 // 与 authz.SyncGrants 跳过它保持一致。
 //
