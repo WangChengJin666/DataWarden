@@ -2,11 +2,14 @@ package httpapi
 
 import (
 	"context"
+	"errors"
+	"log"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // DatasourceStore 是数据源持久化的最小接口。
@@ -22,6 +25,19 @@ type DatasourceHandler struct {
 	Store DatasourceStore
 	// Tester 用于「测试连接」。为 nil 时该接口返回 503。
 	Tester ConnTester
+	// Envs 用于校验 env_id 指向的环境是否真的存在，可为 nil。
+	//
+	// 为什么必须在写入前校验、而不是靠外键兜底：env_id 指向已删除/不存在的环境时，
+	// INSERT/UPDATE 会抛 23503，handler 只能看到一条英文数据库错误，
+	// 于是「这个环境不在了，请重新选」被报成 500 —— 用户不知道该怎么办，
+	// 还会以为平台坏了。这与「填错库名」是同一类用户输入问题，必须给 409 + 中文。
+	//
+	// 可达路径：DBA A 打开数据源编辑弹窗，DBA B 把该数据源改到别的环境后删掉原环境，
+	// A 点保存时提交的仍是旧 env_id。实测过，不是理论问题。
+	//
+	// 为 nil 时不校验（旧装配 / 只测其它接口的夹具）：这时外键仍会拦住脏数据，
+	// 只是错误形态退化成 500。生产装配在 main 里必须给它赋值。
+	Envs EnvStore
 }
 
 func (h *DatasourceHandler) List(c *gin.Context) {
@@ -158,6 +174,35 @@ func validateDatasource(ds *model.Datasource) string {
 	return ""
 }
 
+// checkEnvExists 校验 env_id 指向的环境存在。返回 false 时已写入响应。
+//
+// 三类结果分开处理：
+//   - env_id 为 nil：放行。新建时允许不选环境，迁移里那条「env_id IS NULL
+//     就回填未分类」的 UPDATE 会兜底，不会留下没有环境的数据源。
+//   - 环境查不到（store.ErrEnvNotFound）：**409**。这是用户输入问题（选了一个
+//     已经不存在的环境），处置是「重新选一个」；用 400 也说得过去，但这里统一
+//     走 409，与 env_handler 的「业务性拒绝一律 409」同一口径，也避开 403。
+//     **绝不能**让它落到外键上变 500——那样用户看到的是英文 SQL 错误。
+//   - 查环境时出错（平台库瞬断）：500。这时**不能**当成「不存在」放行：
+//     放行等于把同一个 23503 推迟到 INSERT 那一句，错误形态反而更糟。
+func (h *DatasourceHandler) checkEnvExists(c *gin.Context, envID *int64) bool {
+	if envID == nil || h.Envs == nil {
+		return true
+	}
+	if _, err := h.Envs.Get(c.Request.Context(), *envID); err != nil {
+		if errors.Is(err, store.ErrEnvNotFound) {
+			c.JSON(http.StatusConflict, gin.H{
+				"error": "选择的环境不存在（可能已被删除），请重新选择一个环境",
+			})
+			return false
+		}
+		log.Printf("check datasource env %d: %v", *envID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+		return false
+	}
+	return true
+}
+
 // requireDBA 校验当前用户是否为 DBA 及以上。返回 false 时已写入响应。
 func requireDBA(c *gin.Context) (int64, string, bool) {
 	uid, username, role := currentUser(c)
@@ -191,9 +236,14 @@ func (h *DatasourceHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
+	// 环境存在性校验放在 store 之前：让「环境不在了」以 409 + 中文返回，
+	// 而不是落到外键上变成 500 + 原始 SQL 错误。
+	if !h.checkEnvExists(c, ds.EnvID) {
+		return
+	}
 	id, err := h.Store.Create(c.Request.Context(), ds)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDatasourceStoreError(c, "create", err)
 		return
 	}
 	auditEvent(c, uid, username, "datasource.create", id, map[string]any{
@@ -239,8 +289,13 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
+	// 与 Create 同一处校验：编辑弹窗里带回的 env_id 可能是**已删除**的环境
+	// （打开弹窗后环境被别人删掉），不校验就会撞外键变 500。
+	if !h.checkEnvExists(c, ds.EnvID) {
+		return
+	}
 	if err := h.Store.Update(c.Request.Context(), ds); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDatasourceStoreError(c, "update", err)
 		return
 	}
 	auditEvent(c, uid, username, "datasource.update", id, map[string]any{
@@ -266,9 +321,47 @@ func (h *DatasourceHandler) Delete(c *gin.Context) {
 	}
 
 	if err := h.Store.Delete(c.Request.Context(), id); err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		// 这里原本是一律 409 + err.Error()：被授权/申请引用时数据库会返回
+		// 「violates foreign key constraint ...」，那是英文且暴露了表名——
+		// 用户只需要知道「还有东西在引用它」以及该去处理什么。
+		if errors.Is(err, store.ErrDatasourceInUse) {
+			c.JSON(http.StatusConflict, gin.H{
+				"error": "这个数据源还有授权或申请在引用，不能删除。请先撤销相关授权并处理未完成的申请",
+			})
+			return
+		}
+		log.Printf("delete datasource %d: %v", id, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
 	auditEvent(c, uid, username, "datasource.delete", id, nil)
 	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
+}
+
+// writeDatasourceStoreError 把数据源写入失败的 store 错误映射成响应。
+//
+// 为什么不再直接回 err.Error()：store 返回的是**包装后的数据库错误**，
+// 里面有表名、约束名、SQLSTATE，甚至可能带连接串片段。那既是信息泄漏，
+// 也对用户毫无用处（「insert datasource: ERROR: ...」读不出该做什么）。
+// 三种情形分开：
+//   - 唯一冲突（重名）：409 + 中文；
+//   - 环境不存在（env_id 指向已删除环境，或并发下环境刚被删）：409 + 中文，
+//     虽然 checkEnvExists 已经先拦一遍，但两步之间仍有窗口；
+//   - 其它：500，日志留原始错误，响应只给通用文案。
+//
+// 注意这里**不收** ErrDatasourceInUse：它只可能来自 Delete，
+// 而 Delete 自己处理（文案是「还有授权在引用」，与「环境不存在」完全不同）。
+// 收进来会让一个「删不掉」误报成「环境不存在」。
+func writeDatasourceStoreError(c *gin.Context, op string, err error) {
+	switch {
+	case errors.Is(err, store.ErrDatasourceNameTaken):
+		c.JSON(http.StatusConflict, gin.H{"error": "数据源名称已存在，请换一个"})
+	case errors.Is(err, store.ErrEnvNotFound):
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "选择的环境不存在（可能已被删除），请重新选择一个环境",
+		})
+	default:
+		log.Printf("%s datasource: %v", op, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+	}
 }

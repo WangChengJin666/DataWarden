@@ -20,6 +20,12 @@ var (
 // uniqueViolation 是 PostgreSQL 唯一约束冲突的 SQLSTATE。
 const uniqueViolation = "23505"
 
+// foreignKeyViolation 是 PostgreSQL 外键约束冲突的 SQLSTATE。
+//
+// 用它而不用 pgErr.ConstraintName：约束名是迁移脚本里的字面量，改名、重建表都会变，
+// 而错误码是标准。判定「被别的表引用着」只需要知道它是外键冲突。
+const foreignKeyViolation = "23503"
+
 // GroupStore 是用户组的持久化层。
 //
 // 组只做归类，不参与任何权限判定，所以这里没有任何和 authz 的交互。
@@ -121,6 +127,20 @@ func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		return pgErr.Code == uniqueViolation
+	}
+	return false
+}
+
+// isForeignKeyViolation 判断错误是否为外键约束冲突（23503）。
+//
+// 用在「乐观删除」的地方：先 count 再 DELETE 之间存在竞态窗口，
+// 计数为 0 不代表删除时仍然为 0。此时数据库替我们守住了数据完整性，
+// 但裸的 23503 会让调用方回 500 并把约束名吐给用户——它其实是
+// 「还有东西在引用它」这件业务事实，该翻译成哨兵错误。
+func isForeignKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == foreignKeyViolation
 	}
 	return false
 }

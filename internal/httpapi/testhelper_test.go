@@ -49,6 +49,19 @@ type memDatasources struct {
 	// store.ErrDatasourceNotFound 作哨兵区分，替身必须同语义：真不存在
 	// 回哨兵，注入的故障回原始错误。
 	getErr map[int64]error
+
+	// nextID 用于 Create 分配 id。原来是写死返回 99——
+	// 那样「新建两条数据源」在替身里会得到同一个 id，任何依赖 id 的断言都失真。
+	nextID int64
+
+	// knownEnv 是「替身认可存在的环境 id 集合」。
+	// 为 nil 表示不校验（只测其它接口的夹具），非 nil 时 Create/Update
+	// 遇到集合外的 env_id 会回 store.ErrEnvNotFound —— 与真实 store
+	// 「外键 23503 → ErrEnvNotFound」同语义。
+	knownEnv map[int64]bool
+
+	// inUse 标记哪些数据源被授权/申请引用，Delete 时回 ErrDatasourceInUse。
+	inUse map[int64]bool
 }
 
 func (m *memDatasources) List(ctx context.Context) ([]model.Datasource, error) {
@@ -75,12 +88,53 @@ func (m *memDatasources) Get(ctx context.Context, id int64) (*model.Datasource, 
 }
 
 func (m *memDatasources) Create(ctx context.Context, ds *model.Datasource) (int64, error) {
-	return 99, nil
+	// 必须守真实 store 的两条判定，否则 handler 层的 409 映射会「测试绿、线上 500」：
+	//   1) 重名 → ErrDatasourceNameTaken；
+	//   2) 环境不存在 → ErrEnvNotFound（真实 store 由外键 23503 翻译而来）。
+	// 原来这里直接 `return 99, nil`：于是「env_id 指向已删环境」这条路径
+	// 在所有 handler 测试里都走不到——实测线上回 500 并把约束名吐给用户，
+	// 而 httpapi 包全绿。替身宽松 = 测试空转。
+	for _, it := range m.items {
+		if it.Name == ds.Name {
+			return 0, store.ErrDatasourceNameTaken
+		}
+	}
+	if err := m.checkEnv(ds.EnvID); err != nil {
+		return 0, err
+	}
+	m.nextID++
+	id := m.nextID
+	cp := *ds
+	cp.ID = id
+	m.items = append(m.items, cp)
+	return id, nil
+}
+
+// checkEnv 按真实 store 的外键语义判定 env_id：指向不存在的环境时返回 ErrEnvNotFound。
+//
+// knownEnv 为 nil 表示「替身不校验环境」（只测其它接口的夹具用它）：
+// 那时保持宽松，但任何要验证环境行为的用例都必须先装满 knownEnv。
+func (m *memDatasources) checkEnv(envID *int64) error {
+	if envID == nil || m.knownEnv == nil {
+		return nil
+	}
+	if m.knownEnv[*envID] {
+		return nil
+	}
+	return store.ErrEnvNotFound
 }
 
 // Update 与真实 store 保持一致：密码为空表示「不修改」，保留原值。
 // 内存实现如果直接整体覆盖，就没法验证「编辑时不重填密码不会清空密码」这条规则。
 func (m *memDatasources) Update(ctx context.Context, ds *model.Datasource) error {
+	for _, it := range m.items {
+		if it.Name == ds.Name && it.ID != ds.ID {
+			return store.ErrDatasourceNameTaken
+		}
+	}
+	if err := m.checkEnv(ds.EnvID); err != nil {
+		return err
+	}
 	for i := range m.items {
 		if m.items[i].ID == ds.ID {
 			if ds.Password == "" {
@@ -94,6 +148,9 @@ func (m *memDatasources) Update(ctx context.Context, ds *model.Datasource) error
 }
 
 func (m *memDatasources) Delete(ctx context.Context, id int64) error {
+	if m.inUse != nil && m.inUse[id] {
+		return store.ErrDatasourceInUse
+	}
 	return nil
 }
 
@@ -129,16 +186,85 @@ func buildRouter(t *testing.T, passwords map[string]string, role string) *gin.En
 }
 
 // buildRouterWithStore 与 buildRouter 相同，但允许注入带数据的内存存储。
+//
+// Envs 必须装上一个**认可 ds.knownEnv 的环境存储**：不装的话
+// DatasourceHandler.checkEnvExists 直接放行（它把 nil 当「不校验」），
+// 于是「env_id 指向已删环境」在 handler 层永远走不到——
+// 实测就是这样：不装 Envs 时 create with stale env 回了 201。
+// 真实装配（main.go）里 Envs 一定非 nil，测试夹具必须同形，
+// 否则测的是一条生产上不存在的路径。
 func buildRouterWithStore(t *testing.T, ds *memDatasources, role string) *gin.Engine {
 	t.Helper()
 	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
 	return NewRouter(Deps{
 		Issuer:      issuer,
 		AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "correct"}, role: role}, Issuer: issuer},
-		Datasource:  &DatasourceHandler{Store: ds},
+		Datasource:  &DatasourceHandler{Store: ds, Envs: &knownEnvStore{m: ds}},
 		Query:       &QueryHandler{},
 	})
 }
+
+// knownEnvStore 把 memDatasources.knownEnv 当作「存在的环境集合」暴露给 handler 的预检。
+//
+// knownEnv 为 nil 时不校验（Get 一律成功）：那是「只测其它接口」的夹具，
+// 与 DatasourceHandler.Envs 为 nil 的效果一致。
+type knownEnvStore struct {
+	m *memDatasources
+}
+
+func (s *knownEnvStore) List(context.Context) ([]model.DatasourceEnv, error) {
+	return nil, nil
+}
+
+func (s *knownEnvStore) Get(_ context.Context, id int64) (*model.DatasourceEnv, error) {
+	if s.m.knownEnv == nil || s.m.knownEnv[id] {
+		return &model.DatasourceEnv{ID: id, Name: "env-" + itoa(int(id))}, nil
+	}
+	return nil, store.ErrEnvNotFound
+}
+
+func (s *knownEnvStore) Create(context.Context, *model.DatasourceEnv) (int64, error) { return 0, nil }
+func (s *knownEnvStore) Update(context.Context, int64, string, int) error            { return nil }
+func (s *knownEnvStore) Delete(context.Context, int64) error                         { return nil }
+
+// buildRouterWithStoreAndEnvs 让「store 替身是否校验环境」与
+// 「handler 预检认为哪些环境存在」分开设定。
+//
+// 为什么需要这种分离：环境校验有 L1（handler 预检）与 L2（store 错误映射）
+// 两道防线，共用同一个 knownEnv 集合会让两层同时命中，
+// 于是删掉任意一层另一层照样给 409——测试变成空转（实测证实过）。
+//   - 测 L1：store 侧 knownEnv = nil（不校验），envs = 预检集合
+//   - 测 L2：store 侧用 staleWriteDatasources（直接回 ErrEnvNotFound），
+//     envs 让预检通过
+func buildRouterWithStoreAndEnvs(t *testing.T, ds *memDatasources, role string, envs map[int64]bool) *gin.Engine {
+	t.Helper()
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	return NewRouter(Deps{
+		Issuer:        issuer,
+		AuthHandler:   &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "correct"}, role: role}, Issuer: issuer},
+		Datasource:    &DatasourceHandler{Store: ds, Envs: &envSetStore{known: envs}},
+		DatasourceEnv: &DatasourceEnvHandler{Store: &envSetStore{known: envs}},
+		Query:         &QueryHandler{},
+	})
+}
+
+// envSetStore 是「只按显式集合判存在」的环境存储，用于单独测试 handler 的预检。
+type envSetStore struct {
+	known map[int64]bool
+}
+
+func (s *envSetStore) List(context.Context) ([]model.DatasourceEnv, error) { return nil, nil }
+
+func (s *envSetStore) Get(_ context.Context, id int64) (*model.DatasourceEnv, error) {
+	if s.known[id] {
+		return &model.DatasourceEnv{ID: id, Name: "env-" + itoa(int(id))}, nil
+	}
+	return nil, store.ErrEnvNotFound
+}
+
+func (s *envSetStore) Create(context.Context, *model.DatasourceEnv) (int64, error) { return 0, nil }
+func (s *envSetStore) Update(context.Context, int64, string, int) error            { return nil }
+func (s *envSetStore) Delete(context.Context, int64) error                         { return nil }
 
 // recordingEnforcer 记录最后一次鉴权 object，便于断言。
 type recordingEnforcer struct {

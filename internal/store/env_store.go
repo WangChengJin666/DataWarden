@@ -148,6 +148,16 @@ func (s *EnvStore) Delete(ctx context.Context, id int64) error {
 
 	tag, err := s.pool.Exec(ctx, `DELETE FROM datasource_env WHERE id = $1`, id)
 	if err != nil {
+		// 计数之后、DELETE 之前有人新建了指向本环境的数据源，或者有人把
+		// 某条数据源改回本环境：上面的 count 是 0，外键却会拦住这次删除。
+		//
+		// 不翻译的话，用户看到的是一条 500 加原始的
+		// `violates foreign key constraint "datasource_env_id_fkey"`——
+		// 而真相是「还有数据源在用这个环境」，与上面 ErrEnvInUse 完全同一件事，
+		// 处置也是同一个（先改走那几条数据源）。让同一种业务事实只有一种出口。
+		if isForeignKeyViolation(err) {
+			return ErrEnvInUse
+		}
 		return fmt.Errorf("delete datasource env: %w", err)
 	}
 	if tag.RowsAffected() == 0 {

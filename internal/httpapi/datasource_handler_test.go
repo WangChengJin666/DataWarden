@@ -1,11 +1,18 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/opensourceprj/datawarden/internal/auth"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // Redis 数据源不绑定 db：database 一律存空，db 号在查询 / 导出 / 工单时指定。
@@ -129,6 +136,168 @@ func TestDatasourceReq_ToModel_KeepsNilEnv(t *testing.T) {
 	}
 }
 
+// env_id 指向不存在的环境时，Create/Update 必须回 **409 + 中文提示**，
+// 不能是 500，更不能把原始 SQL 错误吐给用户。
+//
+// 修之前实测的行为：`status=500 {"error":"insert datasource: ERROR: insert or
+// update on table \"datasource\" violates foreign key constraint
+// \"datasource_env_id_fkey\" (SQLSTATE 23503)"}` —— 用户看到英文约束名，
+// 而真相是「选的环境已经被删了，重新选一个」。
+//
+// 可达路径是真实的：DBA A 打开编辑弹窗，DBA B 把该数据源改到别的环境后
+// 删掉原环境，A 点保存时提交的仍是旧 env_id。
+//
+// ⚠ 这条用例的区分力来自**替身收紧**：memDatasources.checkEnv 在 knownEnv
+// 非 nil 时按真实 store 的外键语义回 ErrEnvNotFound。替身原来是
+// `return 99, nil`，于是这条路径在所有 handler 测试里都走不到——
+// 线上回 500，httpapi 包全绿（实测）。
+// ⚠ 这一层有**两道**独立防线，必须分开钉：
+//
+//	L1 handler 的 checkEnvExists（写库前先查环境）
+//	L2 writeDatasourceStoreError 把 store 的 ErrEnvNotFound 映射成 409
+//
+// 只删掉其中任意一层，另一层照样给出 409 —— 实测「两条调用短路掉，
+// 本用例仍然全绿」。所以拆成下面两条：L1 用**不校验环境的 store**
+// （knownEnv=nil，让 checkEnv 放行）单独测，L2 用**报错的 Envs**单独测。
+// 把它们写成一条，任何一层被回滚都不会有人发现。
+func TestDatasource_StaleEnvIs409Not500(t *testing.T) {
+	// 替身**不校验环境**（knownEnv=nil → memDatasources.checkEnv 放行），
+	// 但 handler 的预检要知道「2 号环境不存在」——于是显式给一个
+	// 只为预检服务的集合：precheckEnv。两层各管一层，才能分开钉。
+	ds := &memDatasources{
+		items: []model.Datasource{{
+			ID: 7, Name: "shop-prod", Type: model.TypeMySQL, Host: "h", Port: 3306,
+		}},
+	}
+	r := buildRouterWithStoreAndEnvs(t, ds, string(model.RoleDBA), map[int64]bool{1: true})
+	token := loginAndGetToken(t, r, "alice", "correct")
+
+	do := func(method, path, body string) (int, string) {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code, w.Body.String()
+	}
+
+	// 新建：env_id = 2（不存在）
+	code, body := do("POST", "/api/v1/datasources",
+		`{"name":"new-ds","type":"mysql","host":"h","port":3306,"env_id":2}`)
+	if code != 409 {
+		t.Fatalf("create with stale env: code = %d body = %s，want 409", code, body)
+	}
+	if strings.Contains(body, "foreign key") || strings.Contains(body, "23503") {
+		t.Errorf("响应里不能出现数据库约束细节: %s", body)
+	}
+	if !strings.Contains(body, "环境不存在") {
+		t.Errorf("文案应说明环境不存在，实际 %s", body)
+	}
+
+	// 编辑：同一条故事（弹窗里的旧 env_id）
+	code, body = do("PUT", "/api/v1/datasources/7",
+		`{"name":"shop-prod","type":"mysql","host":"h","port":3306,"env_id":2}`)
+	if code != 409 {
+		t.Fatalf("update with stale env: code = %d body = %s，want 409", code, body)
+	}
+	if strings.Contains(body, "foreign key") || strings.Contains(body, "23503") {
+		t.Errorf("响应里不能出现数据库约束细节: %s", body)
+	}
+
+	// 不填环境必须放行：否则上面两条可能只是「所有请求都被 409」的假绿。
+	// （不用 env_id=1 —— 替身 trusted 环境集合为空，那条会走 L2 而不是放行。）
+	code, body = do("POST", "/api/v1/datasources",
+		`{"name":"new-ds-2","type":"mysql","host":"h","port":3306}`)
+	if code != 201 {
+		t.Fatalf("create without env: code = %d body = %s，want 201", code, body)
+	}
+}
+
+// L2：handler 的环境预检**放过**之后，store 侧的外键错误仍必须变成 409。
+//
+// 守的是 writeDatasourceStoreError 里的 ErrEnvNotFound 分支。
+// 场景是并发窗口：checkEnvExists 查到环境还在，紧接着环境被另一个人删掉，
+// 于是写库时才撞外键。此时只有 L2 能救——删掉那个分支就回 500 internal error（实测）。
+//
+// 用 stubEnvs 让 Get 返回「环境存在」，再让 Store 报 ErrEnvNotFound，
+// 精确复现这个窗口，不依赖时序。
+func TestDatasource_EnvDeletedBetweenCheckAndWrite(t *testing.T) {
+	// 环境预检必须**真的跑**（Envs 非 nil 且 Get 成功），否则测的就不是 L2。
+	// staleWriteDatasources.Create 恒定回 ErrEnvNotFound，模拟「预检时还在、
+	// 写库时已经被删」这个窗口。memEnvs 里 3 号环境存在。
+	storeStub := &staleWriteDatasources{createErr: store.ErrEnvNotFound}
+	envs := newMemEnvs()
+	envs.items = append(envs.items, model.DatasourceEnv{ID: 3, Name: "测试", Sort: 10})
+
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer:        issuer,
+		AuthHandler:   &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "correct"}, role: string(model.RoleDBA)}, Issuer: issuer},
+		Datasource:    &DatasourceHandler{Store: storeStub, Envs: envs},
+		DatasourceEnv: &DatasourceEnvHandler{Store: envs},
+	})
+	token := loginAndGetToken(t, r, "alice", "correct")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/datasources",
+		strings.NewReader(`{"name":"race-ds","type":"mysql","host":"h","port":3306,"env_id":3}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != 409 {
+		t.Fatalf("code = %d body = %s，want 409（预检通过后写库撞外键仍要翻译成业务拒绝）",
+			w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "foreign key") || strings.Contains(w.Body.String(), "23503") {
+		t.Errorf("响应里不能出现数据库约束细节: %s", w.Body.String())
+	}
+}
+
+// 重名的数据源必须回 409 中文，不能是 500 + 原始 23505。
+func TestDatasource_NameTakenIs409(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{{
+		ID: 7, Name: "shop-prod", Type: model.TypeMySQL, Host: "h", Port: 3306,
+	}}}
+	r := buildRouterWithStore(t, ds, string(model.RoleDBA))
+	token := loginAndGetToken(t, r, "alice", "correct")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/datasources",
+		strings.NewReader(`{"name":"shop-prod","type":"mysql","host":"h","port":3306}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 409 {
+		t.Fatalf("code = %d body = %s，want 409", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "已存在") {
+		t.Errorf("文案应说明名称已存在，实际 %s", w.Body.String())
+	}
+}
+
+// 删除被授权引用的数据源必须回 409 中文，不能把外键名吐给用户。
+func TestDatasource_DeleteInUseIs409(t *testing.T) {
+	ds := &memDatasources{
+		items: []model.Datasource{{ID: 7, Name: "shop-prod", Type: model.TypeMySQL}},
+		inUse: map[int64]bool{7: true},
+	}
+	r := buildRouterWithStore(t, ds, string(model.RoleDBA))
+	token := loginAndGetToken(t, r, "alice", "correct")
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/datasources/7", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 409 {
+		t.Fatalf("code = %d body = %s，want 409", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "foreign key") {
+		t.Errorf("响应里不能出现外键名: %s", w.Body.String())
+	}
+}
+
 func itoa(v int) string {
 	if v == 0 {
 		return "0"
@@ -139,4 +308,69 @@ func itoa(v int) string {
 		v /= 10
 	}
 	return string(buf)
+}
+
+// staleWriteDatasources 是「环境预检通过、写库时才撞外键」的 store 桩。
+//
+// 存在的意义是精确复现那条并发窗口，而不是靠 sleep 去赌时序：
+// checkEnvExists 查得到环境（用 memEnvs），Create/Update 却回 store.ErrEnvNotFound。
+// 这样 L2（writeDatasourceStoreError 的映射）是唯一能把它变成 409 的地方。
+type staleWriteDatasources struct {
+	createErr error
+	updateErr error
+	deleteErr error
+}
+
+func (s *staleWriteDatasources) List(context.Context) ([]model.Datasource, error) {
+	return nil, nil
+}
+
+func (s *staleWriteDatasources) Get(context.Context, int64) (*model.Datasource, error) {
+	return &model.Datasource{ID: 1, Name: "race-ds", Type: model.TypeMySQL}, nil
+}
+
+func (s *staleWriteDatasources) Create(context.Context, *model.Datasource) (int64, error) {
+	if s.createErr != nil {
+		return 0, s.createErr
+	}
+	return 1, nil
+}
+
+func (s *staleWriteDatasources) Update(context.Context, *model.Datasource) error {
+	return s.updateErr
+}
+
+func (s *staleWriteDatasources) Delete(context.Context, int64) error { return s.deleteErr }
+
+// Delete 的「其它故障」必须是 500，不能因为「原来是 409」就一律吞成 409。
+//
+// 原来 Delete 对任何 store 错误都回 409 + err.Error()：平台库瞬断时
+// 用户看到的是一个**业务拒绝**（「删不掉」），于是会去撤销授权、反复重试；
+// 而真相是数据库连不上，该等一会儿或找运维。同时 err.Error() 还把
+// 原始错误吐了出去。
+//
+// 这条与 TestDatasource_DeleteInUseIs409 是一对：一个钉「引用 → 409」，
+// 一个钉「其它 → 500」。
+func TestDatasource_DeleteOtherFailureIs500(t *testing.T) {
+	ds := &staleWriteDatasources{deleteErr: errors.New("connection refused")}
+	envs := newMemEnvs()
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "correct"}, role: string(model.RoleDBA)}, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: ds, Envs: envs},
+	})
+	token := loginAndGetToken(t, r, "alice", "correct")
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/datasources/7", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 500 {
+		t.Fatalf("code = %d body = %s，want 500（数据库故障不是业务拒绝）", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "connection refused") {
+		t.Errorf("响应里不能带原始错误: %s", w.Body.String())
+	}
 }

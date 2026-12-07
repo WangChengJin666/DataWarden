@@ -24,6 +24,21 @@ import (
 // 是它就回「不存在」，不是就必须回 5xx。
 var ErrDatasourceNotFound = errors.New("datasource not found")
 
+// ErrDatasourceNameTaken 表示数据源名已被占用。
+//
+// 名称上的唯一约束是用户输入问题（换一个名字即可），不是故障：
+// 不翻译成哨兵，handler 只能看到包装后的 23505 文本，
+// 于是「名字重复」被报成 500，运维还会被叫去查数据库日志。
+var ErrDatasourceNameTaken = errors.New("datasource name already taken")
+
+// ErrDatasourceInUse 表示数据源仍被授权或申请引用，不能删除。
+//
+// 数据库会用外键拦住这次删除（grant_record / grant_request 都引用 datasource）。
+// 那本质上是一条业务拒绝：处置是「先撤销相关授权、处理未完成的申请」。
+// 让它在 store 层就变成一个语义明确的错误，handler 才不用去解析 SQLSTATE，
+// 也不会把约束名吐给用户。
+var ErrDatasourceInUse = errors.New("datasource is still referenced")
+
 type DatasourceStore struct {
 	pool *pgxpool.Pool
 }
@@ -52,6 +67,14 @@ func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int
 		ds.EnvID,
 	).Scan(&id)
 	if err != nil {
+		// 两类冲突都要翻译：重名是用户输入问题；env_id 指向不存在的环境
+		// （或被并发删掉）同样要在 handler 层变成 409 + 中文，而不是 500。
+		if isUniqueViolation(err) {
+			return 0, ErrDatasourceNameTaken
+		}
+		if isForeignKeyViolation(err) {
+			return 0, ErrEnvNotFound
+		}
 		return 0, fmt.Errorf("insert datasource: %w", err)
 	}
 	return id, nil
@@ -81,6 +104,15 @@ func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) erro
 		ds.ApplyEnabled, orDefaultInt(ds.MaxApplyDays, 7), scopes, ds.Description,
 		ds.AuthSource, orEmptyOptions(ds.Options), ds.EnvID, ds.ID)
 	if err != nil {
+		// 与 Create 同口径：重名与「环境不在了」都是用户能改的输入问题。
+		// Update 撞外键的路径更真实——编辑弹窗打开后环境被别人删掉，
+		// 表单里带回的仍是旧 env_id。
+		if isUniqueViolation(err) {
+			return ErrDatasourceNameTaken
+		}
+		if isForeignKeyViolation(err) {
+			return ErrEnvNotFound
+		}
 		return fmt.Errorf("update datasource: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
@@ -93,6 +125,11 @@ func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) erro
 func (s *DatasourceStore) Delete(ctx context.Context, id int64) error {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM datasource WHERE id = $1`, id)
 	if err != nil {
+		// 被 grant_record / grant_request 引用时数据库会拒绝删除。
+		// 那是业务拒绝（先撤销授权、处理未完成的申请），不是故障。
+		if isForeignKeyViolation(err) {
+			return ErrDatasourceInUse
+		}
 		return fmt.Errorf("delete datasource: %w", err)
 	}
 	if tag.RowsAffected() == 0 {

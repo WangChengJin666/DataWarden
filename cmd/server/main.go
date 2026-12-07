@@ -233,6 +233,9 @@ func main() {
 		Datasource: &httpapi.DatasourceHandler{
 			Store:  dsStore,
 			Tester: adapterProbe{},
+			// Envs 用于写入前校验 env_id 是否存在：不装的话，指向已删环境的
+			// 保存请求会撞外键变 500，用户看到的是英文 SQL 错误。
+			Envs: envStore,
 		},
 		// 环境标签：仅 DBA 维护，只用于展示与配色。
 		DatasourceEnv: &httpapi.DatasourceEnvHandler{Store: envStore},

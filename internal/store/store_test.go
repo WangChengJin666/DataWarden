@@ -196,6 +196,97 @@ func TestDatasourceStore_GetMissing(t *testing.T) {
 	}
 }
 
+// env_id 指向不存在的环境时，Create/Update 必须回 ErrEnvNotFound，
+// 而不是一条包装过的 23503。
+//
+// 这条守的是「外键冲突 → 业务语义」的翻译。把翻译删掉，
+// store 只返回 `insert datasource: ERROR: ... violates foreign key constraint
+// "datasource_env_id_fkey" (SQLSTATE 23503)`，handler 就只能回 500 ——
+// 用户看到英文 SQL 错误与约束名，而真相是「选的环境已经被删了，重选一个」。
+//
+// ⚠ 这条必须在 **store 层** 断言：handler 测试用的是替身，替身不回真外键错误，
+// 于是「翻译被删」在 httpapi 包里不可见（这正是上一轮漏掉它的原因，实测）。
+func TestDatasourceStore_EnvForeignKeyTranslated(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewDatasourceStore(pool)
+
+	bogus := int64(999999)
+	_, err := s.Create(ctx, &model.Datasource{
+		Name: "ds-bad-env", Type: model.TypeMySQL, Host: "h", Port: 3306, EnvID: &bogus,
+	})
+	if !errors.Is(err, ErrEnvNotFound) {
+		t.Fatalf("Create err = %v，want ErrEnvNotFound（外键冲突必须翻译成「环境不存在」）", err)
+	}
+
+	// Update 那条路径更真实：编辑弹窗打开后环境被别人删掉。
+	// 先建一条正常的数据源（不设 env，避免依赖环境表内容），再带着假的 env_id 改它。
+	id, err := s.Create(ctx, &model.Datasource{
+		Name: "ds-ok", Type: model.TypeMySQL, Host: "h", Port: 3306,
+	})
+	if err != nil {
+		t.Fatalf("create ok: %v", err)
+	}
+	if err := s.Update(ctx, &model.Datasource{
+		ID: id, Name: "ds-ok", Type: model.TypeMySQL, Host: "h", Port: 3306, EnvID: &bogus,
+	}); !errors.Is(err, ErrEnvNotFound) {
+		t.Fatalf("Update err = %v，want ErrEnvNotFound", err)
+	}
+}
+
+// 重名必须回 ErrDatasourceNameTaken：名字冲突是用户输入问题，
+// 不翻译就是 23505 原文 → handler 回 500，运维被叫去查数据库日志。
+func TestDatasourceStore_NameTakenTranslated(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewDatasourceStore(pool)
+
+	mk := func() *model.Datasource {
+		return &model.Datasource{Name: "dup-name", Type: model.TypeMySQL, Host: "h", Port: 3306}
+	}
+	if _, err := s.Create(ctx, mk()); err != nil {
+		t.Fatalf("create first: %v", err)
+	}
+	if _, err := s.Create(ctx, mk()); !errors.Is(err, ErrDatasourceNameTaken) {
+		t.Fatalf("Create err = %v，want ErrDatasourceNameTaken", err)
+	}
+}
+
+// 数据源被授权引用时，Delete 必须回 ErrDatasourceInUse（而不是裸的 23503）。
+//
+// 这条用真实的 grant_record 引用关系触发外键，不靠 mock：
+// 一旦迁移里的外键被去掉，这条用例会先红，而不是等到线上删出孤儿授权。
+func TestDatasourceStore_DeleteInUseTranslated(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+
+	users := NewUserStore(pool)
+	uid, err := users.Create(ctx, &model.User{
+		Username: "bob", PasswordHash: "x", Role: model.RoleDeveloper,
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	dss := NewDatasourceStore(pool)
+	dsID, err := dss.Create(ctx, &model.Datasource{
+		Name: "ds-in-use", Type: model.TypePostgreSQL, Host: "h", Port: 5432, Username: "u", Password: "e",
+	})
+	if err != nil {
+		t.Fatalf("create ds: %v", err)
+	}
+	gs := NewGrantStore(pool)
+	if _, err := gs.Create(ctx, &model.Grant{
+		UserID: uid, DatasourceID: dsID, Scope: "*", Action: "read",
+		ExpiresAt: time.Now().Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("create grant: %v", err)
+	}
+
+	if err := dss.Delete(ctx, dsID); !errors.Is(err, ErrDatasourceInUse) {
+		t.Fatalf("Delete err = %v，want ErrDatasourceInUse（被授权引用时不能裸报外键错）", err)
+	}
+}
+
 func TestGrantStore_ActiveGrantsExcludesExpired(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
