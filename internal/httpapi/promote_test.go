@@ -1001,11 +1001,36 @@ func TestPromote_MissingDatasourceStillSaysNotFound(t *testing.T) {
 
 	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":999,"target_database":"shop"}`)
+	// **状态码要精确**，不能只判「不是 500」：那条路会把 `%w` 写成 `%v` 的
+	// 断链漏过去——一旦不通，哨兵失效、真不存在被当成内部故障回 500，
+	// 用户就收不到「请换一个数据源」的指引了（第 14 轮复核 M2 实测：
+	// 改成 `%v` 后本条仍绿）。
 	if code != 409 {
 		t.Fatalf("code = %d body = %v, want 409", code, body)
 	}
 	if msg, _ := body["error"].(string); msg != "目标数据源不存在" {
 		t.Errorf("error = %q，want 目标数据源不存在", msg)
+	}
+}
+
+// 源数据源不存在也要回「源数据源不存在」这句——只测目标一侧的话，
+// 有人把源分支的文案或判定写反不会有任何测试报警（第 13 轮复核指出的盲区）。
+func TestPromote_SourceMissingSaysSourceNotFound(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seedExecuted(t, f, token)
+	// 把源数据源从替身里摘掉（只留目标）
+	f.datasrc.items = []model.Datasource{
+		{ID: 3, Name: "shop-prod", Type: model.TypeMySQL},
+	}
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+	if code != 409 {
+		t.Fatalf("code = %d body = %v, want 409", code, body)
+	}
+	if msg, _ := body["error"].(string); msg != "源数据源不存在" {
+		t.Errorf("error = %q，want 源数据源不存在", msg)
 	}
 }
 
@@ -1056,13 +1081,20 @@ func TestPromote_CancelledLeavesNoDeniedAudit(t *testing.T) {
 	f.tickets.promotionLookupErr = context.Canceled
 	f.tickets.mu.Unlock()
 
-	code, _ := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+	w := f.doRaw(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":3,"target_database":"shop"}`)
-	// 取消走 c.Abort()，没有响应体——gin 的 httptest 记录里 code 是 200
-	// （默认值）而不是 500。这里断言「不是 5xx」而不是具体的 200：
-	// 要守的是「取消不该被当成服务故障」，不是某个确切的数字。
-	if code >= 500 {
-		t.Errorf("code = %d，客户端取消不该回 5xx（连接已断，写 body 只会产生噪声日志）", code)
+	// 要守的是「取消时不写响应体」，所以断言**必须是 body 为空**，
+	// 不能只断言「不是 5xx」。
+	//
+	// 弱断言有多弱：c.Abort() 什么都不写，httptest 记下的 code 停在默认 200，
+	// 「code >= 500 就报错」对它恒不成立——等于没测。而换个写法（比如取消时
+	// 回 409「请求已取消」并带上 JSON body），旧断言照样绿，可客户端那头连接
+	// 早就断了，这条 body 只会进服务端日志。
+	if w.Code != http.StatusOK {
+		t.Errorf("code = %d，want 200（c.Abort() 不写状态码，httptest 记录默认值）", w.Code)
+	}
+	if got := w.Body.String(); got != "" {
+		t.Errorf("响应体 = %q，want 空——客户端已经断开，写 body 只会产生噪声日志", got)
 	}
 	// **必须断言工单数**：这条用例原来只查审计，于是「取消时误建一张单」
 	// 完全不会被发现——而建一张没人知道的生产待审批单，比回什么状态码
@@ -1113,11 +1145,17 @@ func TestCreate_MissingDatasourceStillSaysMissing(t *testing.T) {
 	body := `{"datasource_id":999,"database":"shop","description":"上线","statements":[` +
 		strings.Join(mapStatements([]string{"UPDATE users SET name = 'x' WHERE id = 1"}), ",") + `]}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
+	// **必须是 4xx，且文案整串相等**。
+	//
+	// 原来写的是 `code != 500` + `Contains("不存在")`：把 `%w` 改成 `%v`
+	// 之后哨兵断链、真不存在被当成内部故障回 500，而 `"读取数据源失败: ...
+	// not found"` 里**碰巧含「不存在」**——用例照样绿（第 14 轮复核实测）。
+	// 断言写成整串相等才能挡住这一类。
 	if code == http.StatusInternalServerError {
-		t.Fatalf("code = %d body = %v，真不存在不该回 500", code, resp)
+		t.Fatalf("code = %d body = %v，真不存在不该回 500（错误链断了？）", code, resp)
 	}
-	if msg, _ := resp["error"].(string); !strings.Contains(msg, "不存在") {
-		t.Errorf("error = %q，应说明数据源不存在", msg)
+	if msg, _ := resp["error"].(string); msg != "数据源不存在" {
+		t.Errorf("error = %q，want 数据源不存在", msg)
 	}
 	if n := len(f.tickets.items); n != 0 {
 		t.Errorf("工单数 = %d，数据源不存在时不该建单", n)

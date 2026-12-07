@@ -280,7 +280,7 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	// errors.Is 之外的一切错误都往上抛（走 5xx），审计落「internal error」。
 	srcDS, err := h.Datasrc.Get(ctx, src.DatasourceID)
 	if err != nil {
-		if !errors.Is(err, store.ErrDatasourceNotFound) {
+		if !isDatasourceMissing(err) {
 			return nil, fmt.Errorf("读取源数据源失败: %w", err)
 		}
 		return nil, &inputError{msg: "源数据源不存在"}
@@ -290,7 +290,7 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	}
 	dstDS, err := h.Datasrc.Get(ctx, req.TargetDatasourceID)
 	if err != nil {
-		if !errors.Is(err, store.ErrDatasourceNotFound) {
+		if !isDatasourceMissing(err) {
 			return nil, fmt.Errorf("读取目标数据源失败: %w", err)
 		}
 		return nil, &inputError{msg: "目标数据源不存在"}
@@ -541,8 +541,9 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 	// 超时同样不落「被拒」：它不是一个判定结果，而是「没等到结果」。
 	// 上面那段注释说了「按故障处理」，这里必须真的把它挡掉——
 	// 只写注释不写分支，结果就是超时仍然落一条 reason=internal error，
-	// 与注释所说相反。这个缺口在第 12 轮复核时发现、由本提交补上，
-	// 并由 TestPromote_TimeoutIsNotDenied 守住（先补测试就当场红了）。
+	// 与注释所说相反。这个缺口在第 12 轮复核时发现并修复（提交 a0a0430），
+	// 由 TestPromote_TimeoutIsNotDenied 守住——那条用例是先写的，
+	// 写完当场就红，证明它锁的确实是这个分支。
 	// 与 Canceled 的区别：Canceled 是调用方放弃（用户都没看见），
 	// 超时是平台自己等了太久（有人真的在等，结果未知），两者都要
 	// 有条日志，但都不该出现在「被拒绝」的检索结果里。

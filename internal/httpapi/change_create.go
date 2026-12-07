@@ -112,6 +112,21 @@ func (e *inputError) Error() string { return e.msg }
 // UserActionable 表示「这条错误改参数就能解决」，MCP 侧可原样交给模型。
 func (e *inputError) UserActionable() bool { return true }
 
+// isDatasourceMissing 判定「数据源这行真的不存在」，而不是「读取失败」。
+//
+// 抽成函数是因为这个判定在 promote（源 + 目标）、createTicket、授权申请
+// 四处各写过一遍。四处逐字重复的危险在于**改一处漏三处**：第 12 轮复核
+// 修了 promote 的两处，createTicket 与授权申请两处直到第 13/14 轮才补齐，
+// 中间那段时间同一个缺陷在两条入口上原样存活——用户看到「数据源不存在」
+// 去重建数据源，而真相只是平台库瞬断。
+//
+// 判据只能是哨兵：store.Get 用 %w 包装 ErrDatasourceNotFound，
+// errors.Is 穿透包装链才算「不存在」。任何别的错误（连接失败、超时、
+// 语法错）都必须由调用方当成 5xx 处理，不能引导用户去核对或重建数据源。
+func isDatasourceMissing(err error) bool {
+	return errors.Is(err, store.ErrDatasourceNotFound)
+}
+
 // createTicket 是网页与 MCP 共用的建单编排：
 // 取数据源 → 归一目标库 → 逐条校验 → 库级授权 → 探写权限 → 逐条快照与生成回滚 → 落库。
 //
@@ -129,7 +144,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 	if err != nil {
 		// 读失败 ≠ 不存在：平台库瞬断时不能说「数据源不存在」，
 		// 那会把用户引向重建数据源（第 12 轮复核 High，与 promote 同源）。
-		if !errors.Is(err, store.ErrDatasourceNotFound) {
+		if !isDatasourceMissing(err) {
 			return nil, fmt.Errorf("读取数据源失败: %w", err)
 		}
 		return nil, &inputError{msg: "数据源不存在"}

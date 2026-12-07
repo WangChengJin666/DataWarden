@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/authz"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // captureRequests 记录 Create 收到的申请单，用于断言落库形态。
@@ -189,20 +192,119 @@ func TestCreateGrantRequest_StillValidatesApplyGate(t *testing.T) {
 	})
 }
 
-// applyableStub 提供 ListApplyable / Get。
-type applyableStub struct{ items []model.Datasource }
+// 数据源**读不出来**不能报成「数据源不存在」。
+//
+// 这是第 12 轮复核发现的同一个缺陷在第三处入口的复现（promote、createTicket
+// 已各自补过），但直到第 14 轮复核才被发现这里一行测试都没有：把这四行
+// 判定整个删掉、无条件回 404，测试照样全绿。
+//
+// 用户可见的差别：平台库瞬断 → 申请人被告知「这个数据源不存在」，于是去
+// 核对数据源名称、甚至找管理员重建，而真相是数据库连不上。404 在这里是
+// **错误处置的引导**，不能拿来兜故障。
+//
+// 断言点必须打在状态码与响应体上，且**不能用 Contains("不存在")**：
+// 故障分支回的是固定文案 "internal error"，而把判定写反后回的是
+// "datasource not found"——两者都不含「不存在」，但只有前者正确。
+// 更重要的是别让「包一层再原样透出」的实现蒙混：那种写法回 404 时
+// body 里带着连接串，泄露面比错状态码大得多。
+func TestCreateGrantRequest_DatasourceReadFailureIsNotMissing(t *testing.T) {
+	store := &captureRequests{}
+	h := &GrantRequestHandler{
+		Requests: store,
+		Datasrc: &applyableStub{
+			getErr: fmt.Errorf("query datasource %d: %w", 1,
+				errors.New("dial tcp 10.1.2.3:5432: connection refused")),
+		},
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"datasource_id": 1, "days": 3, "reason": "排查线上问题",
+	})
+	w := doCreate(t, h, raw)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500（读失败是服务故障，不是不存在），body=%s",
+			w.Code, w.Body.String())
+	}
+	var resp struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	// 整串相等，不用 Contains：故障分支的文案必须是那个固定值，
+	// 顺带保证连接串/主机名不会被透出。
+	if resp.Error != "internal error" {
+		t.Errorf("error = %q，want %q", resp.Error, "internal error")
+	}
+	if len(store.got) != 0 {
+		t.Error("数据源读失败时不该落库")
+	}
+}
+
+// 真不存在才回 404——与上一条成对，防止「一律回 500」的反向退化解法。
+//
+// 反向退化是很容易顺手写出来的：只要把哨兵判定写成「有错就 500」，
+// 上一条照样绿，而「数据源被删了，用户却看到 500 并反复重试」没人发现。
+func TestCreateGrantRequest_MissingDatasourceSaysNotFound(t *testing.T) {
+	store := &captureRequests{}
+	h := &GrantRequestHandler{
+		Requests: store,
+		// 空表：替身回 store.ErrDatasourceNotFound，与真实 store 同语义。
+		Datasrc: &applyableStub{},
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"datasource_id": 99, "days": 3, "reason": "排查线上问题",
+	})
+	w := doCreate(t, h, raw)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404, body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	if resp.Error != "datasource not found" {
+		t.Errorf("error = %q，want %q", resp.Error, "datasource not found")
+	}
+	if len(store.got) != 0 {
+		t.Error("数据源不存在时不该落库")
+	}
+}
+
+// applyableStub 是数据源读取的测试替身。
+//
+// getErr 用来注入「读失败」——注意它与「不存在」是**两种不同的情形**，
+// 替身必须分别表达，否则「实现把读失败说成不存在」的缺陷在测试里永远
+// 看不见（替身回不去别的错误，代码也就没机会判错）。
+type applyableStub struct {
+	items  []model.Datasource
+	getErr error
+}
 
 func (a *applyableStub) ListApplyable(ctx context.Context) ([]model.Datasource, error) {
 	return a.items, nil
 }
+
+// Get 的三种返回必须与真实 store 同语义：
+//   - getErr 非 nil → 包装后的故障（不是哨兵，调用方必须判成 500）
+//   - id 命中 → 数据源
+//   - 未命中 → store.ErrDatasourceNotFound（哨兵，调用方判成 404）
+//
+// 用 errNotFound{} 冒充「不存在」是不行的：它不带哨兵语义，
+// 调用方正确的 errors.Is 判定会把它当成故障，于是「真不存在」
+// 反而回 500——替身与真实实现不一致，测试就在替身上测。
 func (a *applyableStub) Get(ctx context.Context, id int64) (*model.Datasource, error) {
+	if a.getErr != nil {
+		return nil, a.getErr
+	}
 	for i := range a.items {
 		if a.items[i].ID == id {
 			d := a.items[i]
 			return &d, nil
 		}
 	}
-	return nil, errNotFound{}
+	return nil, store.ErrDatasourceNotFound
 }
 
 // TestCreateGrantRequest_RejectsDuplicatePending 锁住「同一数据源不重复排队」。
@@ -296,10 +398,6 @@ func TestListApplyable_MarksApplied(t *testing.T) {
 		t.Error("数据源 2 有待审批申请，applied 应为 true")
 	}
 }
-
-type errNotFound struct{}
-
-func (errNotFound) Error() string { return "not found" }
 
 // 授权申请的**自审拦截刻意保留**，与数据更新工单（已放开自审）口径不同：
 // 管理员与 DBA 对所有数据源本来就免授权、直接可查，不需要走申请；

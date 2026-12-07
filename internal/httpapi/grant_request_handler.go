@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -10,7 +9,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/authz"
 	"github.com/opensourceprj/datawarden/internal/model"
-	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // GrantRequestStore 是申请单持久化接口。
@@ -141,7 +139,7 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 		// 申请人看到的差别是「这个数据源不存在」vs「服务暂时不可用」：
 		// 前者会让人去核对数据源名称、甚至找管理员重建，而真相往往只是
 		// 平台库瞬断。404 在这里是**错误处置的引导**，不能拿来兜故障。
-		if !errors.Is(err, store.ErrDatasourceNotFound) {
+		if !isDatasourceMissing(err) {
 			log.Printf("grant request: read datasource %d: %v", req.DatasourceID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 			return

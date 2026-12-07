@@ -959,6 +959,26 @@ func newChangeFixture(t *testing.T, role string, readOnly bool) *changeFixture {
 	return f
 }
 
+// doRaw 与 do 同一条请求链路，但把响应原样交回。
+//
+// do 会把 body 解析成 map 后丢弃原文，于是「不该有任何响应体」这类断言
+// 在调用方拿不到证据：空 body 与非法 JSON 都解析成 nil map，
+// 和被吞掉的错误分辨不开。要守「取消时不写响应体」就必须看原始字节。
+func (f *changeFixture) doRaw(t *testing.T, token, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var req *http.Request
+	if body == "" {
+		req = httptest.NewRequest(method, path, nil)
+	} else {
+		req = httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	f.engine.ServeHTTP(w, req)
+	return w
+}
+
 func (f *changeFixture) do(t *testing.T, token, method, path, body string) (int, map[string]any) {
 	t.Helper()
 	var req *http.Request
