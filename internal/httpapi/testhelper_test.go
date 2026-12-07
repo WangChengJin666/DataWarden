@@ -58,6 +58,12 @@ type memDatasources struct {
 	// 为 nil 表示不校验（只测其它接口的夹具），非 nil 时 Create/Update
 	// 遇到集合外的 env_id 会回 store.ErrEnvNotFound —— 与真实 store
 	// 「外键 23503 → ErrEnvNotFound」同语义。
+	//
+	// **nil 与空 map 是两回事，别为了省事把 nil 统一成 map[int64]bool{}**：
+	// 空 map 依然会走校验（任何 env_id 都不在集合里 → ErrEnvNotFound），
+	// 那会让所有「只想测别的接口」的夹具突然开始拒绝带 env_id 的请求。
+	// 「不校验」这个语义只能由 nil 表达（实测：改成空 map 后
+	// TestDatasource_NameTakenIs409 立刻变红）。
 	knownEnv map[int64]bool
 
 	// inUse 标记哪些数据源被授权/申请引用，Delete 时回 ErrDatasourceInUse。

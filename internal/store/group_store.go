@@ -144,3 +144,22 @@ func isForeignKeyViolation(err error) bool {
 	}
 	return false
 }
+
+// isForeignKeyViolationOn 判断错误是否为**指定外键约束**的冲突（23503）。
+//
+// 与 isForeignKeyViolation 的区别：那张表上有多个外键时，只看 SQLSTATE
+// 分不清是哪一个撞了，翻译出来的哨兵就可能指向错误的业务事实
+// ——用户会照着错的方向去处置（「请重新选择一个环境」，而真相是别的引用）。
+//
+// 判据是 ConstraintName 而不是 TableName：约束名由建表语句固定
+// （migrations 里写死的 `datasource_env_id_fkey` 之类），PG 不会改名；
+// 而 TableName 在分区表、视图改写等场景下可能不是直觉的那张表。
+// 约束名对不上时返回 false，让调用方走通用分支（500 + 日志），
+// 宁可报「内部错误」也不要报一个**确定的错答案**。
+func isForeignKeyViolationOn(err error, constraint string) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == foreignKeyViolation && pgErr.ConstraintName == constraint
+	}
+	return false
+}

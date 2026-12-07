@@ -229,8 +229,11 @@ export async function updateDatasourceEnv(
 }
 
 /**
- * 删除环境。内置「未分类」与「还有数据源在用」的都会以 409 拒绝，
- * 错误文案里带在用数量，直接展示给用户即可。
+ * 删除环境。内置「未分类」与被引用的都会以 409 拒绝。
+ *
+ * 「被引用」不限数据源：流转记录（change_ticket_promotion 的 from_env_id /
+ * to_env_id）同样会让删除撞外键，所以后端文案只写「还有数据源或流转记录在用」。
+ * 直接展示后端给的文案即可，别在前端按自己的猜测重写原因。
  */
 export async function deleteDatasourceEnv(id: number): Promise<void> {
   await http.delete(`/datasource-envs/${id}`)

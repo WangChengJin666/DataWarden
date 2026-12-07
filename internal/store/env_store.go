@@ -153,8 +153,16 @@ func (s *EnvStore) Delete(ctx context.Context, id int64) error {
 		//
 		// 不翻译的话，用户看到的是一条 500 加原始的
 		// `violates foreign key constraint "datasource_env_id_fkey"`——
-		// 而真相是「还有数据源在用这个环境」，与上面 ErrEnvInUse 完全同一件事，
-		// 处置也是同一个（先改走那几条数据源）。让同一种业务事实只有一种出口。
+		// 而真相是「还有东西在引用这个环境」，与上面 ErrEnvInUse 完全同一件事，
+		// 处置也是同一个（先把引用它的东西改走）。让同一种业务事实只有一种出口。
+		//
+		// 注意上面那个 count **只统计 datasource**，而引用 datasource_env 的
+		// 还有 change_ticket_promotion.from_env_id / to_env_id（迁移 0025）：
+		// 只要存在一条流转记录指着本环境，count 就是 0、DELETE 却撞外键。
+		// 所以这条分支**不需要并发就能命中**，handler 那句「还有数据源在用」
+		// 也就可能名不副实——文案已改成「仍被引用」，不点名是哪一种。
+		// 这里刻意不按约束名分流成两条文案：无论谁在引用，用户要做的事都是
+		// 「找出引用方并改走」，而平台目前也没有提供按环境反查流转记录的界面。
 		if isForeignKeyViolation(err) {
 			return ErrEnvInUse
 		}

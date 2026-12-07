@@ -39,6 +39,16 @@ var ErrDatasourceNameTaken = errors.New("datasource name already taken")
 // 也不会把约束名吐给用户。
 var ErrDatasourceInUse = errors.New("datasource is still referenced")
 
+// envIDForeignKey 是 datasource.env_id 的外键约束名（见迁移 0025）。
+//
+// 翻译 ErrEnvNotFound 时必须带上它：datasource 表上现在只有一个外键，
+// 但「只有 23503 就够」是个**会过期的假设**——将来给这张表加第二个外键，
+// 或者某张引用它的表改成 ON DELETE CASCADE / RESTRICT，同一个 SQLSTATE
+// 就会被翻译成「请重新选择一个环境」，把用户引向错误的处置方向。
+// 约束名是建表时写死的，不会漂；对不上就返回通用错误（500 + 日志），
+// 宁可报「内部错误」也不要报一个确定的错答案。
+const envIDForeignKey = "datasource_env_id_fkey"
+
 type DatasourceStore struct {
 	pool *pgxpool.Pool
 }
@@ -69,10 +79,12 @@ func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int
 	if err != nil {
 		// 两类冲突都要翻译：重名是用户输入问题；env_id 指向不存在的环境
 		// （或被并发删掉）同样要在 handler 层变成 409 + 中文，而不是 500。
+		// 外键那一支认**约束名**：这张表若将来多出别的外键，不该再被说成
+		// 「环境不存在」。
 		if isUniqueViolation(err) {
 			return 0, ErrDatasourceNameTaken
 		}
-		if isForeignKeyViolation(err) {
+		if isForeignKeyViolationOn(err, envIDForeignKey) {
 			return 0, ErrEnvNotFound
 		}
 		return 0, fmt.Errorf("insert datasource: %w", err)
@@ -82,8 +94,13 @@ func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int
 
 // Update 更新数据源。名称唯一冲突会返回错误。
 //
-// 密码为空时表示「不修改密码」——即前端编辑时没重填密码，
-// 就保留数据库里原有的值，避免把已设置的密码意外清空。
+// 两处「缺省表示不改」的字段，语义刻意一致：
+//   - 密码为空 → 保留原值。前端编辑时没重填密码，不能把已设置的密码清空。
+//   - EnvID 为 nil → 保留原值。**不能**把 nil 写成 NULL：迁移 0025 之后
+//     库里的 env_id 不存在 NULL（未分类兜底），写进 NULL 要么被下次启动的
+//     回填 UPDATE 悄悄改回未分类、要么（若将来放开可空）留下一条没有环境
+//     的数据源。转成 nil 的路径是存在的——客户端不带 env_id 字段发 PUT。
+//     想真正清空环境，只能由 DBA 手工操作，不是本接口的语义。
 func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) error {
 	scopes, err := json.Marshal(orEmptyScopes(ds.ApplyScopes))
 	if err != nil {
@@ -97,7 +114,7 @@ func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) erro
 		   password = CASE WHEN $7 = '' THEN password ELSE $7 END,
 		   apply_enabled = $8, max_apply_days = $9, apply_scopes = $10,
 		   description = $11, auth_source = $12, options = $13,
-		   env_id = $14
+		   env_id = COALESCE($14, env_id)
 		 WHERE id = $15`,
 		ds.Name, string(ds.Type), ds.Host, ds.Port, ds.Database,
 		ds.Username, ds.Password,
@@ -110,7 +127,7 @@ func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) erro
 		if isUniqueViolation(err) {
 			return ErrDatasourceNameTaken
 		}
-		if isForeignKeyViolation(err) {
+		if isForeignKeyViolationOn(err, envIDForeignKey) {
 			return ErrEnvNotFound
 		}
 		return fmt.Errorf("update datasource: %w", err)

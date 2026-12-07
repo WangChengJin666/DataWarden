@@ -147,3 +147,99 @@ func TestEnvStore_InUseRejected(t *testing.T) {
 		t.Fatalf("datasource_count not reported: %+v", items)
 	}
 }
+
+// 删环境时撞上外键，也必须翻译成 ErrEnvInUse，不能裸报 23503。
+//
+// 上一条（InUseRejected）走的是 count>0 的**预检**分支，根本到不了 DELETE；
+// 本用例专门打 count→DELETE 之间那个竞态窗口：count 那一刻确实没有数据源
+// 引用，删之前被别的会话挂了上去，于是只有外键能拦住。
+//
+// 为什么用「流转记录」而不是「数据源」来制造这个窗口：count 只统计
+// datasource（`SELECT count(*) FROM datasource WHERE env_id = $1`），
+// 从不看 change_ticket_promotion；而 promotion 的 from_env_id/to_env_id
+// 同样 REFERENCES datasource_env(id)（迁移 0025）。所以只要有一条流转记录
+// 指着本环境，count 就是 0、DELETE 却撞外键——这个窗口**不需要并发**就能
+// 稳定复现，是这条翻译分支最可靠的入口。
+//
+// 译与不译的用户差别：不译是一条 500 加原始
+// `violates foreign key constraint "change_ticket_promotion_from_env_id_fkey"`，
+// 用户读不出「还有东西在引用它」；译了才是可以照着做的处置提示。
+//
+// 变异哨兵：删掉 env_store.go Delete 里的 isForeignKeyViolation 分支，本条红（实测）。
+func TestEnvStore_DeleteForeignKeyRaceTranslated(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewEnvStore(pool)
+	cleanupEnvs(t, pool)
+
+	envID, err := s.Create(ctx, &model.DatasourceEnv{Name: "竞态环境", Sort: 50})
+	if err != nil {
+		t.Fatalf("create env: %v", err)
+	}
+
+	// 流转记录需要两张真工单：source/target 都是 NOT NULL 外键。
+	users := NewUserStore(pool)
+	uid, err := users.Create(ctx, &model.User{
+		Username: "envrace", PasswordHash: "x", Role: model.RoleDBA,
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	dss := NewDatasourceStore(pool)
+	dsID, err := dss.Create(ctx, &model.Datasource{
+		Name: "ds-envrace", Type: model.TypeMySQL, Host: "h", Port: 3306,
+	})
+	if err != nil {
+		t.Fatalf("create datasource: %v", err)
+	}
+	// 直接建两张最小可用的工单行，不经过 submit 流程：
+	// 本用例的命题只是「promotion 的外键会挡住删环境」。
+	// 注意 0015 之后 change_ticket 是**父单**表，语句与回滚语句在
+	// change_ticket_item，所以这里没有 rollback_sql 列可填。
+	var srcID, dstID int64
+	for i, dst := range []*int64{&srcID, &dstID} {
+		title := "env-race-a"
+		if i == 1 {
+			title = "env-race-b"
+		}
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO change_ticket
+			   (user_id, datasource_id, database, title, sql_text)
+			 VALUES ($1, $2, 'shop', $3, 'UPDATE t SET a=1 WHERE id=1')
+			 RETURNING id`,
+			uid, dsID, title,
+		).Scan(dst); err != nil {
+			t.Fatalf("create ticket %d: %v", i, err)
+		}
+	}
+
+	// from_env_id 指向待删环境，to_env_id 留空（NULL 不参与外键检查）。
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO change_ticket_promotion
+		   (source_ticket_id, target_ticket_id, from_env_id, promoted_by)
+		 VALUES ($1, $2, $3, $4)`,
+		srcID, dstID, envID, uid,
+	); err != nil {
+		t.Fatalf("create promotion: %v", err)
+	}
+
+	// 前提确认：count 分支看不到这条引用，否则本用例测的就是预检而不是翻译。
+	var n int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM datasource WHERE env_id = $1`, envID).Scan(&n); err != nil {
+		t.Fatalf("count datasources: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("夹具不合格：count = %d，want 0（必须只有流转记录在引用，才能走到 DELETE）", n)
+	}
+
+	if err := s.Delete(ctx, envID); !errors.Is(err, ErrEnvInUse) {
+		t.Fatalf("delete env referenced by promotion: err = %v，want ErrEnvInUse"+
+			"（外键冲突必须翻译成业务拒绝，不能裸报 23503）", err)
+	}
+
+	// 环境必须还在：翻译成 ErrEnvInUse 的同时绝不能真删掉。
+	if _, err := s.Get(ctx, envID); err != nil {
+		t.Fatalf("环境被删掉了（翻译不该影响事务结果）: %v", err)
+	}
+}

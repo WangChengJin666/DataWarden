@@ -162,8 +162,8 @@ func TestDatasourceReq_ToModel_KeepsNilEnv(t *testing.T) {
 // 把它们写成一条，任何一层被回滚都不会有人发现。
 func TestDatasource_StaleEnvIs409Not500(t *testing.T) {
 	// 替身**不校验环境**（knownEnv=nil → memDatasources.checkEnv 放行），
-	// 但 handler 的预检要知道「2 号环境不存在」——于是显式给一个
-	// 只为预检服务的集合：precheckEnv。两层各管一层，才能分开钉。
+	// 但 handler 的预检要知道「2 号环境不存在」——于是给路由装一个
+	// 只为预检服务的已知集合 envSetStore{1: true}。两层各管一层，才能分开钉。
 	ds := &memDatasources{
 		items: []model.Datasource{{
 			ID: 7, Name: "shop-prod", Type: model.TypeMySQL, Host: "h", Port: 3306,
@@ -205,7 +205,13 @@ func TestDatasource_StaleEnvIs409Not500(t *testing.T) {
 	}
 
 	// 不填环境必须放行：否则上面两条可能只是「所有请求都被 409」的假绿。
-	// （不用 env_id=1 —— 替身 trusted 环境集合为空，那条会走 L2 而不是放行。）
+	//
+	// 这一条是**回归保护**，不是变异哨兵：把 checkEnvExists 的 `envID == nil`
+	// 放行删掉，它不会单独变红（那时整条用例已因上面两条的 201/500 变红）。
+	// 它守的是「别为了修 env 那个 bug 把所有无 env 的请求也一起拦住」。
+	//
+	// 不用 env_id=1：本用例的 envSetStore 只认 1 号环境存在，用 1 会成功建单、
+	// 测不到「不填」这个语义。
 	code, body = do("POST", "/api/v1/datasources",
 		`{"name":"new-ds-2","type":"mysql","host":"h","port":3306}`)
 	if code != 201 {
@@ -293,8 +299,13 @@ func TestDatasource_DeleteInUseIs409(t *testing.T) {
 	if w.Code != 409 {
 		t.Fatalf("code = %d body = %s，want 409", w.Code, w.Body.String())
 	}
-	if strings.Contains(w.Body.String(), "foreign key") {
-		t.Errorf("响应里不能出现外键名: %s", w.Body.String())
+	// 断言必须落到**文案**上，不能只断言「不含 foreign key」：
+	// 后者对「409 + 随便一句不相干的话」同样是绿的，证明不了用户看得懂。
+	if body := w.Body.String(); !strings.Contains(body, "授权") {
+		t.Errorf("文案应说明还有授权/申请在引用，实际 %s", body)
+	}
+	if strings.Contains(w.Body.String(), "23503") {
+		t.Errorf("响应里不能出现 SQLSTATE: %s", w.Body.String())
 	}
 }
 

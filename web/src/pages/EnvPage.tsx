@@ -149,8 +149,12 @@ export default function EnvPage() {
       key: 'actions',
       width: 160,
       render: (_, r) => {
-        // 「还有数据源在用」时删除按钮直接禁用：后端也会以 409 拒绝，
+        // 有数据源在用这个环境时删除按钮直接禁用：后端也会以 409 拒绝，
         // 但让用户点一次才知道不行是白费一次往返，而且弹窗里已经写清原因了。
+        //
+        // 注意这个判定**不是全部**：`datasource_count` 只统计数据源，
+        // 而 change_ticket_promotion 的 from_env_id / to_env_id 也引用环境表，
+        // 存在流转记录时后端仍会 409。那部分前端拿不到计数，只能靠后端文案兜住。
         const blocked = r.builtin || r.datasource_count > 0
         return (
           <Space size="small">

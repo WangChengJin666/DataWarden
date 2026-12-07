@@ -130,7 +130,11 @@ func writeEnvStoreError(c *gin.Context, err error) {
 	case errors.Is(err, store.ErrEnvNameTaken):
 		c.JSON(http.StatusConflict, gin.H{"error": "环境名已存在，请换一个"})
 	case errors.Is(err, store.ErrEnvInUse):
-		c.JSON(http.StatusConflict, gin.H{"error": "还有数据源在用这个环境，请先把它们改到别的环境"})
+		// 不写「还有数据源在用」：count 只统计 datasource，而
+		// change_ticket_promotion.from_env_id / to_env_id 同样引用环境表
+		// （迁移 0025），流转记录也会让删除撞外键。说死是哪一种会把用户
+		// 引去一个查不到问题的方向。
+		c.JSON(http.StatusConflict, gin.H{"error": "还有数据源或流转记录在用这个环境，请先把它们改到别的环境"})
 	case errors.Is(err, store.ErrEnvBuiltin):
 		c.JSON(http.StatusConflict, gin.H{"error": "「未分类」是内置环境，不能改名或删除（可以改排序）"})
 	default:

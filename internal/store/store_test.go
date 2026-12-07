@@ -252,8 +252,62 @@ func TestDatasourceStore_NameTakenTranslated(t *testing.T) {
 	}
 }
 
-// 数据源被授权引用时，Delete 必须回 ErrDatasourceInUse（而不是裸的 23503）。
+// Update 时 EnvID 为 nil 表示「不改环境」，不能把已有环境清成 NULL。
 //
+// 这条守的是 SQL 里的 `env_id = COALESCE($14, env_id)`。写回 `env_id = $14`
+// 时，任何不带 env_id 字段的 PUT 都会把记录的环境悄悄置空——而迁移 0025
+// 之后库里的 env_id 本不该出现 NULL（未分类兜底），下次启动那条回填
+// UPDATE 又会把它塞回未分类，用户看到的是「我没动它，环境自己变了」。
+//
+// 前端目前总会带回 env_id，所以这只是接口语义的防线；但只要有人写脚本
+// 或旧版客户端漏了这一个字段就会命中，而那种回归没有别的地方能发现。
+//
+// 变异哨兵：把 COALESCE 改回 `$14`，本条红（实测）。
+func TestDatasourceStore_UpdateKeepsEnvWhenNil(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewDatasourceStore(pool)
+
+	envID, err := s.Create(ctx, &model.Datasource{
+		Name: "ds-env-keep", Type: model.TypeMySQL, Host: "h", Port: 3306,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// 先给它挂上一个真实环境（不设内置的未分类，用一个自建环境）。
+	envs := NewEnvStore(pool)
+	targetEnv, err := envs.Create(ctx, &model.DatasourceEnv{Name: "keep-env", Sort: 60})
+	if err != nil {
+		t.Fatalf("create env: %v", err)
+	}
+	if err := s.Update(ctx, &model.Datasource{
+		ID: envID, Name: "ds-env-keep", Type: model.TypeMySQL, Host: "h", Port: 3306,
+		EnvID: &targetEnv,
+	}); err != nil {
+		t.Fatalf("update with env: %v", err)
+	}
+
+	// 关键一步：不带 EnvID 再改一次（模拟客户端漏传字段）。
+	if err := s.Update(ctx, &model.Datasource{
+		ID: envID, Name: "ds-env-keep", Type: model.TypeMySQL, Host: "h", Port: 3306,
+		EnvID: nil,
+	}); err != nil {
+		t.Fatalf("update without env: %v", err)
+	}
+
+	got, err := s.Get(ctx, envID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.EnvID == nil {
+		t.Fatalf("env_id 被清成 NULL 了——nil 必须表示「不改环境」")
+	}
+	if *got.EnvID != targetEnv {
+		t.Fatalf("env_id = %d，want %d（nil 不该改动原环境）", *got.EnvID, targetEnv)
+	}
+}
+
+// 数据源被授权引用时，Delete 必须回 ErrDatasourceInUse（而不是裸的 23503）。
 // 这条用真实的 grant_record 引用关系触发外键，不靠 mock：
 // 一旦迁移里的外键被去掉，这条用例会先红，而不是等到线上删出孤儿授权。
 func TestDatasourceStore_DeleteInUseTranslated(t *testing.T) {

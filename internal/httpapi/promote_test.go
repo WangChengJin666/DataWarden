@@ -1256,6 +1256,72 @@ func TestPromote_CancelledLeavesNoDeniedAudit(t *testing.T) {
 	}
 }
 
+// 响应侧与审计侧必须对「这次失败算不算中断」给同一个答案。
+//
+// 这条钉的是「中断判定只有一处定义（promoteAbortKind）」这个**主张本身**。
+// 上面的 TestPromote_CancelledLeavesNoDeniedAudit 拦不住它：那条的 ctx 是活的，
+// 命中的是 `errors.Is(cause, context.Canceled)` 这条哨兵分支，此时响应侧
+// 无论用共享函数还是自己写的 `errors.Is` 判断，动作都是「不写体」——两种实现
+// 不可区分（第 18 轮复核对 writePromoteError 做变异实测：换回只认哨兵的第二份
+// 实现后，TestPromote* 全部仍绿）。
+//
+// 真正能区分两者的是 **ctx 已结束 + 错误本身不是取消哨兵** 这个组合，也就是
+// 第 17 轮 H1 的原场景（HTTP/2 关页面：错误是 "connection reset by peer"）：
+//   - 共享一个函数：ctx.Err() 认出取消 → 响应 c.Abort()（200 空体）、审计不落；
+//   - 响应侧自己写一份只认哨兵的判断：哨兵不命中 → 判「业务拒绝」→ 500
+//     internal error，而审计侧仍按中断处理、一条不落。
+//     「审计判中断、响应报 500」，正是这一轮要消掉的不一致。
+//
+// 因此断言必须同时看三件事：状态码是 200（不是 500）、body 为空、没有 denied 审计。
+// 只断言其中一项都拦不住：只断言 denied=0 时两处实现在此场景下都是 0。
+func TestPromote_ResponseAgreesWithAuditOnCancelledCtx(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	audit := &memAuditRecorder{}
+	installAudit(t, audit)
+
+	id := seedExecuted(t, f, token)
+	f.tickets.mu.Lock()
+	before := len(f.tickets.items)
+	// 关键：错误**不是** context.Canceled 哨兵，只能靠 ctx 认出来。
+	// 用真实世界的那句话（HTTP/2 关页面时下游看到的形态）。
+	f.tickets.promotionLookupErr = errors.New("connection reset by peer")
+	f.tickets.mu.Unlock()
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := f.doWithCtx(t, reqCtx, token, "POST",
+		fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+
+	// 1) 响应：必须与「取消」一致（c.Abort() → 200 空体）。
+	//    若响应侧退化成自己写的一份判定，这里会是 500。
+	if w.Code != http.StatusOK {
+		t.Fatalf("code = %d body = %q，want 200（请求 ctx 已结束＝中断，不是业务拒绝）",
+			w.Code, w.Body.String())
+	}
+	if got := w.Body.String(); got != "" {
+		t.Errorf("响应体 = %q，want 空——客户端已经断开，写 body 只会产生噪声日志", got)
+	}
+
+	// 2) 审计：中断不落 denied。与响应侧同一口径。
+	if n := len(audit.byAction("change.promote_denied")); n != 0 {
+		t.Errorf("中断不该留 denied 审计，得到 %d 条——响应与审计口径不一致", n)
+	}
+
+	// 3) 副作用：中断时不能建单，也不能留下流转记录。
+	f.tickets.mu.Lock()
+	after := len(f.tickets.items)
+	_, hasRecord := f.tickets.promotions[id]
+	f.tickets.mu.Unlock()
+	if after != before {
+		t.Errorf("建出了 %d 张新单，want 0", after-before)
+	}
+	if hasRecord {
+		t.Error("不该留下流转记录")
+	}
+}
+
 // 建单入口的同一个缺陷：数据源**读不出来**不能报成「数据源不存在」。
 //
 // promote 有测试守着，建单入口（createTicket）没有——第 13 轮复核实测：
