@@ -67,8 +67,12 @@ type memTickets struct {
 	//   Discard：看子单有没有跑过，子单还 pending 就放行。
 	// 只有这一档能把「实现成 Cancel 别名」的替身钉出来。
 	lockStatus model.ChangeTicketStatus
-	// lockItemStatus 单独指定子单状态；空则与 lockStatus 一致
-	// （保留「父单子单同状态」这种真实形态，例如都是 executing）。
+	// lockItemStatus 单独指定子单状态。
+	//
+	// **空则回落成 lockStatus**（父子同状态），这是真实形态之一（都在 executing）。
+	// ⚠ 但如果你要的是「**父 executing、子还没跑**」那种窄窗口——也就是唯一能
+	// 把「Discard 实现成 Cancel 别名」钉出来的档位——**必须显式写** =Pending，
+	// 否则会悄悄变成父子都 executing，用例照绿而什么也没测到。
 	lockItemStatus model.ChangeTicketStatus
 }
 

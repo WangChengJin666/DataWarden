@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS access_token (
     revoked_at   TIMESTAMPTZ
 );
 
+-- 注意这里只能判 revoked_at：本脚本执行时 **disabled_at / deleted_at 两列还不存在**
+-- （它们是 0024 才加的）。写成三列会让全新库在这一步直接报
+-- 「column "disabled_at" does not exist」。
+-- 放宽成「三个时间戳全空」的升级由 0024 负责，那里会先补列再按需重建索引。
 CREATE INDEX IF NOT EXISTS idx_access_token_user
     ON access_token (user_id, id DESC)
     WHERE revoked_at IS NULL;

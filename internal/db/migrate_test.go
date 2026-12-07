@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -81,6 +82,14 @@ func TestMigrate_DropMigrationsStayDropped(t *testing.T) {
 		`CREATE INDEX IF NOT EXISTS idx_datasource_group_id ON datasource (group_id)`); err != nil {
 		t.Fatalf("seed idx: %v", err)
 	}
+	// 兜底清理：断言失败时用例会提前返回，此时迁移可能还没跑到 0026，
+	// 残留的 ds_group / group_id 会留在共享测试库里。虽然它们不影响 store 包
+	// （那套夹具不碰这两样），但「用例名说 StayDropped 而库里真有这张表」
+	// 会误导下一个人。断言成功时这里是 no-op。
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `ALTER TABLE datasource DROP COLUMN IF EXISTS group_id`)
+		_, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS ds_group`)
+	})
 
 	// 跑两遍：第二遍才暴露「本次重建、下次才删」这类顺序问题。
 	for i := 0; i < 2; i++ {
@@ -126,6 +135,73 @@ func TestMigrate_DropMigrationsStayDropped(t *testing.T) {
 	}
 	if cols != 1 {
 		t.Errorf("datasource.env_id missing: 环境标签必须保留")
+	}
+}
+
+// TestMigrate_NoUnconditionalDropIndex 守住「每次启动白做 DDL」这条陷阱。
+//
+// db.Migrate 没有版本表，每次启动重跑全部脚本。一条无条件的
+// `DROP INDEX IF EXISTS x` 紧跟 `CREATE INDEX IF NOT EXISTS x`，
+// 等于每次启动都把索引删了重建：大表会持锁、耗时，pg_class 的 OID 也随之
+// 单调增长（实测过：连跑三次迁移，OID 每次 +1，新增实体恒为该索引）。
+//
+// 需要「把旧形状的索引换成新形状」时，正确写法是先查 pg_get_indexdef
+// 判断谓词对不对，形状不对才重建（见 0024）。这里直接把规则钉成断言，
+// 免得后人为了省事又退回两条平铺语句。
+func TestMigrate_NoUnconditionalDropIndex(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("migrations", "*.sql"))
+	if err != nil {
+		t.Fatalf("list migrations: %v", err)
+	}
+	if len(files) == 0 {
+		t.Fatal("no migration files found; 路径变了要同步改这里")
+	}
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("read %s: %v", f, err)
+		}
+		// 判定方式：按语句切分（分号），对每条含 DROP INDEX 的语句看它的
+		// **缩进与上下文**——放在 IF / DO 块里的（前面已出现 IF ... THEN 且还没
+		// END IF / END $$）是条件删除，合理；顶格的则每次启动都会执行。
+		//
+		// 这么做而不是做完整的 SQL 解析：迁移脚本的形态很固定（块内一律缩进），
+		// 而真正的反例（0024 曾经那样）是顶格写的两条平铺语句。宁可规则简单可读，
+		// 也不要为了精确而引入一个 SQL 词法分析器。
+		depth := 0
+		for _, stmt := range strings.Split(string(raw), ";") {
+			code := strings.TrimSpace(stmt)
+			// 去掉行注释后再判断，避免注释里的字样干扰
+			var lines []string
+			for _, ln := range strings.Split(code, "\n") {
+				if t := strings.TrimSpace(ln); strings.HasPrefix(t, "--") {
+					continue
+				}
+				lines = append(lines, ln)
+			}
+			body := strings.Join(lines, "\n")
+			upper := strings.ToUpper(body)
+
+			// 先看这条语句本身是否在开块（DO/IF ... THEN）或收块。
+			opensBlock := strings.Contains(upper, "DO $") && !strings.Contains(upper, "END $$") &&
+				!strings.Contains(upper, "END $")
+			closesBlock := strings.Contains(upper, "END $$") || strings.Contains(upper, "END $")
+
+			if strings.Contains(upper, "DROP INDEX") && depth == 0 && !opensBlock {
+				t.Errorf("%s: 顶格的 DROP INDEX 会让索引每次启动都重建；"+
+					"请包进 IF 判断（先看 pg_get_indexdef 的形状）再重建：\n%s",
+					filepath.Base(f), code)
+			}
+
+			if opensBlock {
+				depth++
+			} else if closesBlock {
+				depth--
+				if depth < 0 {
+					depth = 0
+				}
+			}
+		}
 	}
 }
 
