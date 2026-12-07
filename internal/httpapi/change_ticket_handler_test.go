@@ -983,6 +983,23 @@ func (f *changeFixture) doRaw(t *testing.T, token, method, path, body string) *h
 	return w
 }
 
+// doWithCtx 与 doRaw 同一条请求链路，但让调用方指定请求 ctx。
+//
+// 用来构造「请求上下文已经结束」的场景：关页面 / 客户端断开时 server 的
+// cancelCtx 就是这样（HTTP/2 下 Errors() 里还会有取消原因）。走真实 gin 引擎
+// 而不是直接调 writePromoteError，是因为要守的不变量跨了
+// auditPromoteDenied 与 writePromoteError 两处使用点。
+func (f *changeFixture) doWithCtx(t *testing.T, ctx context.Context, token, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req = req.WithContext(ctx)
+	w := httptest.NewRecorder()
+	f.engine.ServeHTTP(w, req)
+	return w
+}
+
 func (f *changeFixture) do(t *testing.T, token, method, path, body string) (int, map[string]any) {
 	t.Helper()
 	var req *http.Request

@@ -743,11 +743,100 @@ func TestWritePromoteError_SameTextButNotNotFound(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(w)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/", nil)
 			writePromoteError(ctx, c.err)
 			if w.Code != c.want {
 				t.Fatalf("code = %d, want %d (body=%s)", w.Code, c.want, w.Body.String())
 			}
 		})
+	}
+}
+
+// 部署故障（ErrAuthzNotConfigured）恰逢请求 ctx 已取消时，仍是 503。
+//
+// 场景是真实的：开发者点流转，授权判定器没装配（部署缺陷），用户等不及先关了页面。
+//
+// 守的是「AuthzNotConfigured 必须排在 promoteAbortKind 之前」：
+//   - 把 503 分支挪到中断判定之后（或让中断判定覆盖它）→ 503 变 200 空响应，
+//     部署故障在事后检索里变成「用户点了取消」（用例红，实测）；
+//   - 反过来把**业务拒绝**（inputError）也提到中断判定之前 → 「ctx 已结束 ⇒ 中断」
+//     这个口径就从两处使用点一起被改掉，见 promoteAbortKind 注释里的「已知代价」。
+//
+// ⚠ 它复现不了 HTTP/2 关页面：httptest 的请求 ctx 包装成 cancelCtx 之后
+// ctx.Err() 仍是 nil（实测）。所以「ctx 已结束」这一层在审计侧由
+// TestPromoteAbortKind_SeparatesTimeoutFromCancel 钉住，本用例只钉**顺序**。
+func TestPromoteAuthzNotConfigured_WinsOverCancelledCtx(t *testing.T) {
+	// developer 会走 createTicket 的 Enforcer 分支；工单用户与 actor 同为 alice，
+	// 才过得了「不是自己的单一律说不存在」那道判定。
+	f := promoteFixture(t, string(model.RoleDeveloper))
+	token, _ := loginChange(t, f)
+	// 夹具账号恒为 developer，审批接口要求 DBA：直接在替身里把单子置成已执行。
+	id := seed(f, t, "UPDATE users SET name = 'x' WHERE id = 1")
+	f.tickets.mu.Lock()
+	f.tickets.items[id].Status = model.TicketExecuted
+	for k := range f.tickets.items[id].Items {
+		f.tickets.items[id].Items[k].Status = model.TicketExecuted
+	}
+	f.tickets.mu.Unlock()
+	f.handler.Enforcer = nil
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := f.doWithCtx(t, ctx, token, "POST",
+		fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+
+	// 断言**精确状态码与文案**，不是「不是 200」：把 503 改成 500 也会被后者放过。
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d body = %q，want 503（部署故障不能被 ctx 吞成取消）", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "authz not configured") {
+		t.Errorf("body = %q，want 含 authz not configured", w.Body.String())
+	}
+}
+
+// 审计侧：部署故障恰逢「请求 ctx 已结束」时，必须仍落一条 denied 审计。
+//
+// 与 TestPromoteAuthzNotConfigured_WinsOverCancelledCtx 是一对：那条打响应状态码，
+// 这条打审计。两处使用点**各自**有一份中断判定入口，只在那条上加顺序保护
+// 会出现「503 写回去了、审计里却只剩一行 promote cancelled」——审计是事后
+// 唯一能按 reason 检索的入口，丢掉的正是「有人在这个窗口试过、且授权判定器没装」。
+//
+// 这条用例钉的就是 auditPromoteDenied 里那个 errors.Is(cause, ErrAuthzNotConfigured)
+// 分支：删掉它，本条红（实测）。
+func TestPromoteAuthzNotConfigured_AuditedWhenCtxCancelled(t *testing.T) {
+	// developer 角色才会走 createTicket 的 Enforcer 分支（管理员免授权）。
+	f := promoteFixture(t, string(model.RoleDeveloper))
+	token, _ := loginChange(t, f)
+	id := seed(f, t, "UPDATE users SET name = 'x' WHERE id = 1")
+	// 夹具账号恒为 developer，审批接口要求 DBA：直接在替身里把单子置成已执行。
+	f.tickets.mu.Lock()
+	f.tickets.items[id].Status = model.TicketExecuted
+	for k := range f.tickets.items[id].Items {
+		f.tickets.items[id].Items[k].Status = model.TicketExecuted
+	}
+	f.tickets.mu.Unlock()
+	f.handler.Enforcer = nil
+	audit := &memAuditRecorder{}
+	installAudit(t, audit)
+
+	// 制造「请求 ctx 已结束」：httptest 的请求被包装成 cancelCtx 之后
+	// ctx.Err() 仍是 nil，只能显式换一个已取消的 ctx（HTTP/2 关页面在
+	// 服务端也是同一个已结束的 ctx，区别只在那时 Done() 也关了）。
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := f.doWithCtx(t, reqCtx, token, "POST",
+		fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d body = %q，want 503", w.Code, w.Body.String())
+	}
+	evs := audit.byAction("change.promote_denied")
+	if len(evs) != 1 {
+		t.Fatalf("denied 审计 %d 条，want 1（部署故障必须留痕，不能被 ctx 吞掉）", len(evs))
+	}
+	if got := fmt.Sprint(evs[0].Detail["reason"]); got != "authorization service not configured" {
+		t.Errorf("audit reason = %q，want authorization service not configured", got)
 	}
 }
 

@@ -550,9 +550,21 @@ const (
 //
 // 为什么用 ctx.Err() 而不是去匹配那个错误字符串：ctx 结束是**平台自己知道的
 // 事实**，比反推某个错误对象从哪来可靠得多；stdlib 的内部错误名也不是
-// 稳定契约，哪天改了字符串匹配就静默失效。代价是「请求 ctx 恰好超时、
-// 而失败另有真实原因」时会归类成超时——但那种情形下响应本来就写不回去，
-// 唯一影响是日志措辞，可接受。
+// 稳定契约，哪天改了字符串匹配就静默失效。
+//
+// ## 已知代价（写清楚，别在评审里再争一次）
+//
+// 「ctx 已结束」会**盖过**业务语义：业务拒绝（inputError）、
+// store.ErrTicketNotFound 恰逢取消时，会先被归成「中断」。
+//   - 响应：客户端已经走了，200 空体 / 504 本来就写不回去，没有用户可见差异；
+//   - 审计：这类请求**不落 denied**（这正是本函数想要的：不给「被拒」留假记录）；
+//   - 日志：措辞变成 "promote cancelled" / "promote timed out"，仍能看出「有人试过」。
+//
+// 唯一**例外**是 ErrAuthzNotConfigured：它代表部署缺陷，被 ctx 吞成「取消」后
+// 事后查不出「有人在这个窗口试过、且平台没配好」。所以两处使用点都把它
+// 排在 promoteAbortKind **之前**：writePromoteError 的 503 分支在前，
+// auditPromoteDenied 的 case 里也有一个 Authz 分支（见那里的注释）。
+// 由 TestPromoteAuthzNotConfigured_WinsOverCancelledCtx 钉住。
 //
 // 顺序：先认 ctx（更权威），再认哨兵（更具体）。两者同时成立时 ctx 说了算，
 // 不会出现「ctx 已取消却报超时」。
@@ -614,12 +626,23 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 	// 不必依赖整条链路的日志输出（第 15 轮复核 M2）。
 	switch promoteAbortKind(c.Request.Context(), cause) {
 	case promoteAbortCancelled:
+		// 部署故障先于中断判定：ctx 已结束时 ErrAuthzNotConfigured 会被归成
+		// 「取消」而在这里 return，审计里就只剩一行 "promote cancelled"，
+		// 事后搜不到「有人在这个窗口试过、且授权判定器没装配」。
+		// 与 writePromoteError 的 503 分支同一条顺序，两处都必须有。
+		if errors.Is(cause, ErrAuthzNotConfigured) {
+			break
+		}
 		// 留一行日志：不落审计就没有任何痕迹，反复被中断的流转尝试
 		// 事后零证据（第 12 轮复核 Low）。
 		log.Printf("promote cancelled: actor=%d/%s source=%d target=%d",
 			actor.UserID, actor.Username, sourceID, req.TargetDatasourceID)
 		return
 	case promoteAbortTimedOut:
+		// 部署故障同样不能被超时吞掉：见上面 cancelled 分支的说明。
+		if errors.Is(cause, ErrAuthzNotConfigured) {
+			break
+		}
 		// 超时同样不落「被拒」：它不是判定结果，而是「没等到结果」。
 		// 与 Canceled 的区别：Canceled 是调用方放弃（用户都没看见），
 		// 超时是平台自己等了太久（有人真的在等，结果未知）。两者都不该
@@ -663,30 +686,40 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 // 把「目标类型不一致」这类业务原因报成 403 等于把人踢下线。
 // 只有「工单不存在」用 404，与 Get 同口径。
 func writePromoteError(c *gin.Context, err error) {
+	// 部署故障必须排在中断判定**之前**：请求 ctx 已结束时（HTTP/2 关页面、
+	// 客户端断开）promoteAbortKind 会把它归成「取消」，于是 503 被吞成
+	// 200 空响应、审计里也只剩 "promote cancelled" 一行——一次部署缺陷
+	// 在事后检索里变成「用户点了取消」。
+	//
+	// 顺序由 TestPromoteAuthzNotConfigured_WinsOverCancelledCtx 钉住。
+	// 业务拒绝（inputError）则刻意排在中断**之后**：两者口径不同，见下方注释。
 	if errors.Is(err, ErrAuthzNotConfigured) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "authz not configured"})
 		return
 	}
-	// 客户端主动取消（关标签页、切页面）：用 c.Abort 而不是 c.JSON。
-	// 连接已经断了，写 body 只会产生 "write on hijacked connection" 这类
-	// 噪声日志；与 writeStoreError（audit_helper.go:408）同一口径。
-	//
-	// 不加这条时取消会落到最后的默认分支，回一个 500 `internal error`——
-	// 用户看不到（连接已断），但日志里多一条假故障，且测试里
-	// 「取消回什么状态码」变成了非预期行为（第 13 轮复核 Medium）。
-	if errors.Is(err, context.Canceled) {
+	switch promoteAbortKind(c.Request.Context(), err) {
+	case promoteAbortCancelled:
+		// 客户端主动放弃（关标签页、切页面、断网）：用 c.Abort 而不是 c.JSON。
+		// 连接已经断了，写 body 只会产生 "write on hijacked connection" 这类噪声。
 		c.Abort()
 		return
-	}
-	// 超时是**结果未知**，不是业务拒绝（第 12 轮复核 High 2）：
-	// 用户看到「被拒」会以为规则挡住了，实际可能只是库慢、单子已经建出来了。
-	// 504 让前端提示「超时，请刷新确认」。denied 审计已在 auditPromoteDenied
-	// 里主动跳过这个 error，不留「被拒」假记录。
-	if errors.Is(err, context.DeadlineExceeded) {
+	case promoteAbortTimedOut:
+		// 超时是**结果未知**，不是业务拒绝（第 12 轮复核 High 2）：用户看到
+		// 「被拒」会以为规则挡住了，实际可能只是库慢、单子已经建出来了。
+		// 504 让前端提示「超时，请刷新确认」。
 		log.Printf("promote timed out: %v", err)
 		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "请求超时，结果未知，请刷新工单列表确认是否已建单"})
 		return
 	}
+	// 中断判定**不再在这里各写一份 errors.Is**：审计侧一直用的是
+	// promoteAbortKind（带「请求 ctx 已结束」第二层判据，认 HTTP/2 关页面），
+	// 两处各写一份的直接后果是「审计判中断、响应判 500」——同一个失败
+	// 审计里没有记录、日志里却多一条假故障（第 17 轮复核 H1 实测：
+	// ctx 已取消 + 查询报 connection reset → 响应 500 internal error）。
+	// 现在两处调用同一个函数，「哪一类错误算中断」只有一处定义。
+	//
+	// 已知代价：ctx 已结束时业务拒绝也会被归成中断（响应写不回去、
+	// denied 审计不落）。见 promoteAbortKind 注释里的「已知代价」。
 	var ie *inputError
 	if errors.As(err, &ie) {
 		msg := ie.Error()
