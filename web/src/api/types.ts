@@ -618,3 +618,30 @@ export interface CreatedAccessToken {
   token: string
   expires_at: string
 }
+
+/** 一处语句校验问题。severity 为 error 时不能提交 / 执行。 */
+export interface SqlValidateIssue {
+  /** 第几条语句（从 0 起），前端按它定位到对应的语句块 */
+  index: number
+  severity: 'error' | 'warning'
+  /** 给用户看的中文说明 */
+  message: string
+  /** 数据库原文（连库校验失败时），比 message 更具体 */
+  detail?: string
+  /** 问题在该条语句里的字节偏移；-1 表示没有具体位置 */
+  offset: number
+}
+
+/** POST /sql/validate 的响应。 */
+export interface SqlValidateResult {
+  issues: SqlValidateIssue[]
+  /**
+   * 是否真的做了连库校验。
+   *
+   * false 时只有本地检查的结论，提示文案必须区分开：
+   * 「校验通过」与「基础检查通过（数据库校验未执行）」对用户的承诺不同。
+   */
+  probed: boolean
+  /** 没做连库校验的原因，probed 为 false 时有值 */
+  probed_reason?: string
+}

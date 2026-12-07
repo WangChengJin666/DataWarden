@@ -45,8 +45,16 @@ import {
   listTables,
   saveBlob,
 } from '@/api/client'
-import type { DatasourceBrief, QueryResult, RedisKeyValue, RedisQueryResult } from '@/api/types'
+import type {
+  DatasourceBrief,
+  QueryResult,
+  RedisKeyValue,
+  RedisQueryResult,
+  SqlValidateIssue,
+} from '@/api/types'
 import { buildSchemaMap, buildSqlExtensions, type SchemaMap } from '@/sql/completion'
+import { firstIssueText, useSqlValidation } from './sqlValidate'
+import { SqlCheckNote } from './SqlCheckNote'
 import { attachContextMenu, formatSql, pickStatement, sqlMenuItems } from '@/sql/menu'
 
 const { Text, Paragraph } = Typography
@@ -546,6 +554,10 @@ export default function QueryPage() {
   const schemaRef = useRef<SchemaMap>({})
   schemaRef.current = schemaMap
   const dialectRef = useRef<SQLDialect>(PostgreSQL)
+  // 光标所在语句的快照：校验与执行都只看这一条
+  const [currentStmt, setCurrentStmt] = useState('')
+  // 执行时被拦下的问题：面板要显示它们，否则用户只看到一个 toast 就没了
+  const [sqlIssues, setSqlIssues] = useState<SqlValidateIssue[]>([])
 
   const current = datasources.find((d) => d.id === datasourceId)
   const isRedis = current?.type === 'redis'
@@ -562,6 +574,28 @@ export default function QueryPage() {
   // 方言由数据源类型决定。写进 ref 让补全来源始终读到最新值：
   // EditorView 是长期的，闭包捕获的 current 会停留在首次渲染的那份。
   dialectRef.current = current?.type === 'mysql' ? MySQL : PostgreSQL
+
+  // 只校验「光标所在的那条语句」——执行按钮也只看这一条
+  // （run 里拿的是 pickStatementText()），两者口径必须一致：
+  // 若校验整篇，编辑器末尾放一条废弃的错语句会永久禁用执行按钮。
+  // currentStmt 由编辑器的 onUpdate 维护（见下方 CodeMirror 的 onUpdate）：
+  // 它是「光标所在那条语句」的实时快照。编辑器还没挂载时退化成整篇。
+  const currentStatement = isSQL ? currentStmt || sql : ''
+  const validation = useSqlValidation(
+    currentStatement.trim() ? [currentStatement] : [],
+    {
+      datasourceId: datasourceId || undefined,
+      database,
+      kind: current?.type,
+      mode: 'query',
+    },
+    { enabled: isSQL },
+  )
+
+  // 面板显示的问题：优先显示「上次执行被拦下」的那批（用户刚点了执行，
+  // 需要看到为什么没跑）；没有就用实时结论。
+  // 两者不能同时显示：实时结论更新一次就会把拦截原因盖掉，用户看不懂为什么没执行。
+  const displayIssues = sqlIssues.length > 0 ? sqlIssues : validation.remoteIssues
 
   useEffect(() => {
     void (async () => {
@@ -820,6 +854,18 @@ export default function QueryPage() {
       // 任何表。表下拉只是可选的补全辅助，留空合法。
       if (!effectiveSql.trim()) {
         message.warning('请输入 SQL')
+        return
+      }
+      // 语法检查没过就不发请求：交给数据库只会拿到一行更难懂的报错，
+      // 而且真发出去还要占一次审计记录。
+      //
+      // 这里**同步再问一次**（checkNow）而不是只看已有的结论：
+      // 用户可能刚改完就按了 Ctrl+Enter，停顿防抖的请求还没发出去，
+      // 拿上一轮的结果判会把改好的语句拦下来。
+      const fresh = await validation.checkNow()
+      if (fresh.some((x) => x.severity === 'error')) {
+        setSqlIssues(fresh)
+        message.warning(firstIssueText(fresh))
         return
       }
     } else {
@@ -1688,8 +1734,16 @@ export default function QueryPage() {
               extensions={extensions}
               onCreateEditor={(view) => {
                 editorRef.current = view
+                setCurrentStmt(pickStatement(view))
                 detachMenu.current?.()
                 detachMenu.current = attachContextMenu(view, () => sqlMenuItems(() => void runRef.current()))
+              }}
+              // 光标移动也会切「当前语句」，所以挂在 onUpdate 上：
+              // 校验与执行都只看光标所在的那一条。
+              onUpdate={(vu) => {
+                if (vu.selectionSet || vu.docChanged) {
+                  setCurrentStmt(pickStatement(vu.view))
+                }
               }}
               height="260px"
               placeholder={
@@ -1706,6 +1760,16 @@ export default function QueryPage() {
                 searchKeymap: true,
               }}
               style={{ border: '1px solid #d9d9d9', borderRadius: 6, fontSize: 13 }}
+            />
+            {/* 校验结论：error 挡住执行，warning 只提示。
+                「基础检查通过」与「校验通过」必须分开说——前者没连库，
+                不能给用户「数据库那边已经确认过」的错觉。 */}
+            <SqlCheckNote
+              issues={displayIssues}
+              checking={validation.checking}
+              probed={validation.probed}
+              probedReason={validation.probedReason}
+              hasInput={currentStatement.trim() !== ""}
             />
             <Space size={4} wrap>
               <Text type="secondary" style={{ fontSize: 12 }}>

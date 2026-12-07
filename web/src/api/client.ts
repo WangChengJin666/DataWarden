@@ -22,6 +22,7 @@ import type {
   RedisKeyPreview,
   RedisQueryResult,
   Role,
+  SqlValidateResult,
   TableColumns,
   TestConnResult,
   UserFilter,
@@ -1017,5 +1018,25 @@ export async function promoteChangeTicket(
   payload: { target_datasource_id: number; target_database?: string },
 ): Promise<PromoteTicketResult> {
   const { data } = await http.post<PromoteTicketResult>(`/change-tickets/${id}/promote`, payload)
+  return data
+}
+
+/**
+ * 校验一批语句是否正确（不执行）。
+ *
+ * 与 executeSQL 的区别：它**不会**执行语句，可以随用户的输入反复调用。
+ * 后端做两层检查——本地形态检查（引号/括号/逗号）与连库检查
+ * （把语句交给目标库解析，不执行）；连库检查拿不到连接时
+ * 只返回本地结论，此时 probed 为 false。
+ *
+ * datasource_id 为 0 表示还没选数据源，只做本地检查。
+ */
+export async function validateSql(payload: {
+  datasource_id?: number
+  database?: string
+  statements: string[]
+  mode: 'query' | 'change'
+}): Promise<SqlValidateResult> {
+  const { data } = await http.post<SqlValidateResult>('/sql/validate', payload)
   return data
 }

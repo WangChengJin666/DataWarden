@@ -22,6 +22,8 @@ import {
 } from './shared'
 import RedisValueEditor from './RedisValueEditor'
 import { renderCommands, tooManyCommands, type RedisChange } from './redisCommands'
+import { useSqlValidation } from '../sqlValidate'
+import { SqlCheckNote } from '../SqlCheckNote'
 
 const { Text } = Typography
 
@@ -136,9 +138,24 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     [stmts, dialect],
   )
   const hasError = tooMany || issues.some((i) => i.level === 'error')
+
+  // 服务端校验：本地检查只能看出「引号没闭合」这类形态问题，表名列名写错
+  // 只有数据库知道。它比本地检查慢（要连库），所以由 hook 停顿后才发。
+  //
+  // 只在 SQL 类型上启用：Redis 的命令与 Mongo 的脚本走各自的白名单，
+  // 交给 SQL 解析器只会得到一串不相关的报错。
+  const remote = useSqlValidation(stmts, {
+    datasourceId,
+    database: (form.getFieldValue('database') as string | undefined)?.trim(),
+    kind: dsType,
+    mode: 'change',
+  })
+  // 服务端报错也算「不能提交」。checking 时不拦：等结论回来按钮自然会变灰，
+  // 否则每次打字都要卡一下按钮。
+  const remoteError = remote.remoteHasError
   // 空内容也禁用提交：只有注释 / 空白时 stmts 会是空数组，别让按钮点了才吃后端 400
   const cannotSubmit =
-    hasError || stmts.length === 0 || (dsType === 'redis' && redisMode === 'form' && tooManyCommands(stmts))
+    hasError || remoteError || stmts.length === 0 || (dsType === 'redis' && redisMode === 'form' && tooManyCommands(stmts))
 
   useEffect(() => {
     listMyDatasources()
@@ -201,6 +218,15 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
           : '变更内容不能为空',
       )
       return
+    }
+    // 按下提交时再同步问一次服务端：按钮的 disabled 可能落后一帧（防抖里的
+    // 请求还没回来时按钮是亮的），只靠它会把一条刚改错的语句提交上去。
+    if (isSQL) {
+      const fresh = await remote.checkNow()
+      if (fresh.some((x) => x.severity === 'error')) {
+        message.error(fresh.find((x) => x.severity === 'error')?.message ?? '语句校验未通过')
+        return
+      }
     }
     setSubmitting(true)
     const values = await form
@@ -552,6 +578,17 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
         </Card>
       )}
       {issueAlerts(issues)}
+      {/* 服务端结论单独一块：它比本地检查慢、也比本地检查准（能看见表名列名），
+          两者混在一起会让用户分不清哪条是自己能改的形态问题。 */}
+      {isSQL ? (
+        <SqlCheckNote
+          issues={remote.remoteIssues}
+          checking={remote.checking}
+          probed={remote.probed}
+          probedReason={remote.probedReason}
+          hasInput={stmts.length > 0}
+        />
+      ) : null}
 
       <Button type="primary" onClick={submit} loading={submitting} disabled={cannotSubmit}>
         提交工单

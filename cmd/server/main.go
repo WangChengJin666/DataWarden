@@ -240,6 +240,12 @@ func main() {
 		// 环境标签：仅 DBA 维护，只用于展示与配色。
 		DatasourceEnv: &httpapi.DatasourceEnvHandler{Store: envStore},
 		Query:         queryHandler,
+		// 语句校验：连库校验要真的连一次目标库，所以复用查询那套工厂。
+		// 它不执行语句、不写业务审计，只把结论返回给前端决定按钮能否点。
+		SQLValidate: &httpapi.SQLValidateHandler{
+			Datasrc: dsStore,
+			Factory: makeAdapterFactory(ctx, dsStore),
+		},
 		Export: &httpapi.ExportHandler{
 			Service: querySvc,
 			Factory: makeAdapterFactory(ctx, dsStore),

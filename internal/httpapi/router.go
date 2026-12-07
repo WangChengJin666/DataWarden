@@ -17,6 +17,8 @@ type Deps struct {
 	// Query 负责 SQL / Mongo / Redis 查询；Export 负责把结果导出成 Excel，
 	// 两者共用同一个 querysvc.Service（导出多一道权限闸门）。
 	Query    *QueryHandler
+	// SQLValidate 是「这条语句写得对不对」的前置校验（不执行、不写审计）。
+	SQLValidate *SQLValidateHandler
 	Export   *ExportHandler
 	GrantReq *GrantRequestHandler
 	Grant    *GrantHandler
@@ -111,6 +113,12 @@ func NewRouter(d Deps) *gin.Engine {
 		}
 
 		// 查询
+		// 语句校验：与 /query/sql 同一档鉴权（已登录即可），但它**不执行**语句。
+		// 放在 /query 之外是因为它同时服务于查询页与工单页两个入口，
+		// 挂到任一侧都会让另一侧的权限口径变形。
+		if d.SQLValidate != nil {
+			authed.POST("/sql/validate", d.SQLValidate.Validate)
+		}
 		authed.POST("/query/sql", d.Query.ExecuteSQL)
 		authed.POST("/query/mongo", d.Query.ExecuteMongo)
 		if d.Redis != nil {

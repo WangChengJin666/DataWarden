@@ -1,0 +1,203 @@
+package changesvc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/opensourceprj/datawarden/internal/adapter"
+	"github.com/opensourceprj/datawarden/internal/model"
+)
+
+// probeAdapter 是「只关心连库校验」的替身：其他能力一律返回零值。
+//
+// 单独造一个而不是复用 adapter 包里的 baseAdapter（那是包内私有的）：
+// ValidateStatements 只碰 ProbeSyntax，让替身只实现这一处，
+// 其他方法谁调了都会拿到无意义的值——被别处偷偷依赖时就会暴露出来。
+type probeAdapter struct{}
+
+func (probeAdapter) Ping(context.Context) error                                 { return nil }
+func (probeAdapter) ListDatabases(context.Context) ([]string, error)            { return nil, nil }
+func (probeAdapter) ListTables(context.Context, string) ([]string, error)       { return nil, nil }
+func (probeAdapter) Query(context.Context, string, int) (*adapter.QueryResult, error) {
+	return nil, nil
+}
+func (probeAdapter) QueryWithArgs(context.Context, string, []any, int) (*adapter.QueryResult, error) {
+	return nil, nil
+}
+func (probeAdapter) Close() error { return nil }
+
+// probeStub 记录收到的语句，并按预设的错误序列返回。
+type probeStub struct {
+	probeAdapter
+	// failAt 是第几条语句失败（0 起）；-1 表示全通过。
+	failAt int
+	err    error
+	got    []string
+}
+
+func (p *probeStub) ProbeSyntax(_ context.Context, _, sqlText string) error {
+	if p.failAt >= 0 && len(p.got) == p.failAt {
+		p.got = append(p.got, sqlText)
+		return p.err
+	}
+	p.got = append(p.got, sqlText)
+	return nil
+}
+
+// TestValidateStatements_OfflineErrorSkipsProbe 钉住「离线检查有错就不连库」。
+//
+// 这条不是性能优化，而是提示质量：`SELECT id, name, FROM t` 交给 PG 解析，
+// 用户看到的是 "syntax error at or near \"FROM\""，中文提示反倒被盖住了。
+func TestValidateStatements_OfflineErrorSkipsProbe(t *testing.T) {
+	st := &probeStub{failAt: -1}
+	res := ValidateStatements(context.Background(), st, "shop", ValidateOptions{
+		Statements: []string{"SELECT id, name, FROM app_user"},
+		Kind:       model.TypePostgreSQL,
+		Dialect:    DialectGeneric,
+		Mode:       ValidateQuery,
+	})
+	if !res.HasError() {
+		t.Fatalf("应报离线错误：%+v", res)
+	}
+	if res.Probed {
+		t.Error("离线检查有错时不应连库校验")
+	}
+	if len(st.got) != 0 {
+		t.Errorf("不应把语句送去连库校验，实际送了 %v", st.got)
+	}
+	if !strings.Contains(res.Issues[0].Message, "逗号后面缺少内容") {
+		t.Errorf("提示不该被数据库原文覆盖，实际 %q", res.Issues[0].Message)
+	}
+}
+
+// TestValidateStatements_ConnectionFailureIsNotSyntaxError 钉住「连不上 ≠ 语句错」。
+//
+// 这是本次改动最容易写错的分支：把 ErrTargetDatabase 报成 error，
+// 用户会去反复修改一条本来正确的语句。
+// 用「错的对象」做替身（adapter 不支持）与「错误原因」都要分开测。
+func TestValidateStatements_ConnectionFailureIsNotSyntaxError(t *testing.T) {
+	// ① 连不上目标库：不能报 error，要走 ProbedReason
+	st := &probeStub{failAt: 0, err: fmt.Errorf("%w: dial tcp timeout", adapter.ErrTargetDatabase)}
+	res := ValidateStatements(context.Background(), st, "shop", ValidateOptions{
+		Statements: []string{"UPDATE app_user SET name = 'x'"},
+		Kind:       model.TypeMySQL,
+		Dialect:    DialectMySQL,
+		Mode:       ValidateChange,
+	})
+	if res.HasError() {
+		t.Fatalf("连不上目标库不应报成语句错误：%+v", res.Issues)
+	}
+	if res.Probed {
+		t.Error("连不上时 Probed 应为 false")
+	}
+	if !strings.Contains(res.ProbedReason, "无法连接目标库") {
+		t.Errorf("ProbedReason 应说明连接失败，实际 %q", res.ProbedReason)
+	}
+
+	// ② 数据源类型不支持：同样不能报 error
+	res2 := ValidateStatements(context.Background(), &probeStub{failAt: -1}, "0", ValidateOptions{
+		Statements: []string{"SET k v"},
+		Kind:       model.TypeRedis,
+		Mode:       ValidateChange,
+	})
+	if res2.HasError() {
+		t.Fatalf("Redis 不支持连库校验，不应报 error：%+v", res2.Issues)
+	}
+	if res2.ProbedReason == "" {
+		t.Error("应说明为什么没做连库校验")
+	}
+}
+
+// TestValidateStatements_DatabaseRejectionIsError 钉住「数据库拒绝 → error 且带原文」。
+//
+// 用户要看到表名写错这类具体信息，所以 Detail 必须是数据库原文，
+// 而 Message 是概括——两个分开，前端才能既给标题又给详情。
+func TestValidateStatements_DatabaseRejectionIsError(t *testing.T) {
+	st := &probeStub{failAt: 1, err: errors.New(`ERROR: relation "app_usr" does not exist (SQLSTATE 42P01)`)}
+	res := ValidateStatements(context.Background(), st, "", ValidateOptions{
+		Statements: []string{"UPDATE app_user SET name = 'x'", "UPDATE app_usr SET name = 'y'"},
+		Kind:       model.TypePostgreSQL,
+		Dialect:    DialectGeneric,
+		Mode:       ValidateChange,
+	})
+	if !res.Probed {
+		t.Fatal("应标记为做过连库校验")
+	}
+	if !res.HasError() {
+		t.Fatalf("数据库拒绝应报 error：%+v", res.Issues)
+	}
+	iss := res.Issues[0]
+	if iss.Index != 1 {
+		t.Errorf("问题应指向第 2 条语句（index=1），实际 %d", iss.Index)
+	}
+	if !strings.Contains(iss.Detail, "app_usr") {
+		t.Errorf("Detail 应保留数据库原文，实际 %q", iss.Detail)
+	}
+}
+
+// TestValidateStatements_Mode 钉住「查询页只放只读、工单页只放写」。
+//
+// 这两条判据各有独立用例：只测其中一侧时，另一侧的判反了也不会有任何用例变红。
+func TestValidateStatements_Mode(t *testing.T) {
+	// 查询页收到写语句
+	res := ValidateStatements(context.Background(), nil, "shop", ValidateOptions{
+		Statements: []string{"DELETE FROM app_user WHERE id = 1"},
+		Kind:       model.TypeMySQL,
+		Dialect:    DialectMySQL,
+		Mode:       ValidateQuery,
+	})
+	if !res.HasError() || !strings.Contains(res.Issues[0].Message, "只读") {
+		t.Fatalf("查询页应拒绝写语句：%+v", res.Issues)
+	}
+
+	// 工单页收到查询语句
+	res = ValidateStatements(context.Background(), nil, "shop", ValidateOptions{
+		Statements: []string{"SELECT * FROM app_user"},
+		Kind:       model.TypeMySQL,
+		Dialect:    DialectMySQL,
+		Mode:       ValidateChange,
+	})
+	if !res.HasError() || !strings.Contains(res.Issues[0].Message, "变更") {
+		t.Fatalf("工单页应拒绝查询语句：%+v", res.Issues)
+	}
+
+	// 正常方向：查询页收 SELECT、工单页收 UPDATE，都不报
+	if res := ValidateStatements(context.Background(), nil, "shop", ValidateOptions{
+		Statements: []string{"SELECT 1"},
+		Kind:       model.TypeMySQL,
+		Dialect:    DialectMySQL,
+		Mode:       ValidateQuery,
+	}); res.HasError() {
+		t.Fatalf("查询页不应拒绝 SELECT：%+v", res.Issues)
+	}
+	if res := ValidateStatements(context.Background(), nil, "shop", ValidateOptions{
+		Statements: []string{"UPDATE t SET a = 1 WHERE id = 2"},
+		Kind:       model.TypeMySQL,
+		Dialect:    DialectMySQL,
+		Mode:       ValidateChange,
+	}); res.HasError() {
+		t.Fatalf("工单页不应拒绝 UPDATE：%+v", res.Issues)
+	}
+}
+
+// TestValidateStatements_NilAdapterSkipsProbe 钉住「拿不到连接就只做离线检查」。
+//
+// 前端在查询页初次输入时还没有选库，这时传 nil 是常态；
+// 不能因为 ad 为 nil 就 panic，也不能把它报成错误。
+func TestValidateStatements_NilAdapterSkipsProbe(t *testing.T) {
+	res := ValidateStatements(context.Background(), nil, "", ValidateOptions{
+		Statements: []string{"SELECT * FROM app_user"},
+		Kind:       model.TypePostgreSQL,
+		Dialect:    DialectGeneric,
+		Mode:       ValidateQuery,
+	})
+	if res.HasError() {
+		t.Fatalf("不应报错：%+v", res.Issues)
+	}
+	if res.Probed {
+		t.Error("ad 为 nil 时不应声称做过连库校验")
+	}
+}

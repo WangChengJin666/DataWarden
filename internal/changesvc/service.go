@@ -48,6 +48,15 @@ func (e *MultiStatementError) Error() string {
 // 平台生成不了撤销语句，在提交阶段另有一道闸——见 SnapshotSQL 对 DDL 的处理。
 var forwardDenied = []string{"DROP TABLE", "DROP DATABASE", "DROP SCHEMA", "TRUNCATE"}
 
+// readOnlyHeads 是**查询**语句的起始关键字白名单（与执行层的
+// querysvc / adapter.IsReadOnlySQL 同一口径）。
+//
+// 两份清单必须是同一套事实：adapter 用它决定「这个能不能执行」，
+// 这里用它决定「提交工单时报什么」。只在一处维护会让自查页给出与执行
+// 相反的建议（自查说「这是查询」，点提交被拒却说「不是变更语句」）。
+var readOnlyHeads = []string{"SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "WITH", "TABLE", "VALUES"}
+
+
 // rollbackDenied 是回滚语句禁止出现的起始关键字。
 //
 // 比前向语句少一个 DROP TABLE：建表类工单的回滚就是 DROP TABLE
@@ -74,6 +83,54 @@ func ValidateChangeSQL(sql string, d Dialect) error {
 	// 工单是**写**语句：只读语句提交上来必然是误操作（查询页就能跑），
 	// 而且它的「回滚」无从谈起。这里挡住，提示直接指向查询页。
 	return nil
+}
+
+// ErrNotAChangeStatement 表示这条语句在工单语境下不是变更语句。
+//
+// 只给「提交前自查」用（ValidateChangeSQLStrict）：提交入口本来就只收写语句，
+// 用户把一条 SELECT 填进工单时，原先只会收到「这条变更无法生成回滚语句」——
+// 那句话在讲回滚，而事实是「你提交的是查询，不是变更」。
+var ErrNotAChangeStatement = errors.New("statement is not a change statement")
+
+// ValidateChangeSQLStrict 是 ValidateChangeSQL 的**严格版**，用于提交前的自查提示。
+//
+// 与 ValidateChangeSQL 的差别只有一条：只读语句（SELECT / SHOW / EXPLAIN ...）
+// 单独回 ErrNotAChangeStatement，而不是笼统地落到「无法生成回滚」。
+// 为什么另开一个函数而不是改 ValidateChangeSQL：后者的调用点在建单路径上，
+// 改它的错误语义会牵动对外文案与既有用例；而自查是新增入口，用严格版即可。
+//
+// 注意它**不**判断「语句写得对不对」（括号、引号、数据库报的语法错）——
+// 那些交给 CheckSQLSyntax 与目标库的 EXPLAIN / PREPARE（见 ExplainChange）。
+func ValidateChangeSQLStrict(sqlText string, d Dialect) error {
+	if err := ValidateChangeSQL(sqlText, d); err != nil {
+		return err
+	}
+	masked := collapseSpaces(strings.TrimSpace(maskLiterals(sqlText, d == DialectMySQL)))
+	if headIsReadOnly(masked) {
+		return fmt.Errorf("%w：%s 是查询语句（只读），工单只接受变更语句（INSERT / UPDATE / DELETE / 受支持的结构变更）",
+			ErrNotAChangeStatement, strings.ToUpper(headWord(masked)))
+	}
+	return nil
+}
+
+// headIsReadOnly 判断一句已遮罩、已规并空白的语句是否以只读关键字开头。
+func headIsReadOnly(masked string) bool {
+	upper := strings.ToUpper(headWord(masked))
+	for _, kw := range readOnlyHeads {
+		if upper == kw {
+			return true
+		}
+	}
+	return false
+}
+
+// firstWord 取首个空白前的词（已规并空白，所以首词后面一定是空格或结尾）。
+// 与 sqlddl.go 的 firstWord 区分命名：那个是「跳过空白取裸词」，这里假设已规并空白。
+func headWord(s string) string {
+	if i := strings.IndexByte(s, ' '); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 // ValidateRollbackSQL 校验一条回滚语句的形态。
