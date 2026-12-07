@@ -173,6 +173,13 @@ docs/superpowers/         # plans / specs，内部设计资料
   它只该用在「平台自己的补偿」这条路径上，不要拿它替代用户侧的撤销。
   撤不掉时如实回 201 + warning（文案里不许出现「已撤销」），并写进 `change.promote`
   审计的 `warning` 字段，否则事后没人能追这张单是谁建的。
+  非撞车的「写流转记录失败」同样写 `warning`——两种降级都要留痕。
+- **被拒的流转也写审计**（`change.promote_denied`），不记 `change.promote`：
+  后者意味着「确实建了一张新单」，混进来会让「按动作统计流转次数」失真。
+  不记被拒的话，有人反复把 partial_failed 的单往生产推，事后一条痕迹都查不到。
+- **`GetPromotionBySource` 报错必须中止建单**（500），不能当「没流转过」放行：
+  它和 `fillPromotedTo` 是两条独立 SQL，中间一次瞬断就可能两边不一致；
+  放行的后果是再建一张生产单，最终防线 UNIQUE 撞车后的补偿本身也可能失败。
 - **`GET /datasource-envs` 只对 DBA 开放**（环境清单能推断出
   有几套生产集群），而前端拦截器对 403 一律 `clearSession()`。工单列表页要给
   环境标签配色，所以 `listDatasourceEnvs()` 带 `skipAuthRedirect: true`，且

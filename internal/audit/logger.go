@@ -154,7 +154,7 @@ func splitObject(e querysvc.AuditEvent) (string, int64) {
 // 「取前两个字段」）。**不要**为了覆盖全部动作在这里堆一次性分支——
 // 那种代码没人维护，而一旦和前端漂移，现象是「同一行两处显示不一致」。
 func BuildSummary(action string, d map[string]any) string {
-	tpl, ok := summaryTemplates[action]
+	tpl, ok := pickTemplate(action, d)
 	if !ok || len(d) == 0 {
 		return ""
 	}
@@ -176,6 +176,44 @@ func BuildSummary(action string, d map[string]any) string {
 		return ""
 	}
 	return strings.Join(out, " · ")
+}
+
+// summaryVariant 是按**同一条记录的内容**换模板的少数场景。
+//
+// 只有 change.promote 用它：正常流转与「并发撞车残留」用的是同一套字段，
+// 但读起来必须是两句不同的话——撞车时那条新单**不是本次流转的产物**，
+// 写「源单 #12 → 新单 #24」会被读成「流转成功了」，而实际记录是
+// 「另一路已经流转成功，这张是撤不掉的残留重复单」。
+//
+// 为什么不给每条记录存一个 action 别名：action 是审计检索的主键，
+// 换名等于让同一个动作出现在两个检索词下。模板按内容选，action 不变。
+var summaryVariant = map[string]func(map[string]any) (string, bool){
+	"change.promote": func(d map[string]any) (string, bool) {
+		// duplicate_of_promotion 为真 = 撞车残留（见 promote.go 的审计组装）。
+		if v, ok := d["duplicate_of_promotion"].(bool); ok && v {
+			return "源单 #{ticket_id} → 重复单 #{target_ticket_id}（撤除未果） · 库 {database}", true
+		}
+		// 历史记录（早期版本）只有 source_ticket_id，没有 target_ticket_id，
+		// 而那时 ticket_id 记的是**新单**。主模板缺 target_ticket_id 会整段
+		// 被 fillPart 丢掉，摘要只剩「库 xxx」——看着像记录坏了。
+		// 这里给它一条能完整读出来的形态。
+		_, hasTarget := d["target_ticket_id"]
+		if _, hasSrc := d["source_ticket_id"]; hasSrc && !hasTarget {
+			return "源单 #{source_ticket_id} → 新单 #{ticket_id} · 库 {database}", true
+		}
+		return "", false
+	},
+}
+
+// pickTemplate 取该动作用的模板，优先看内容变体。
+func pickTemplate(action string, d map[string]any) (string, bool) {
+	if f, ok := summaryVariant[action]; ok {
+		if tpl, hit := f(d); hit {
+			return tpl, true
+		}
+	}
+	tpl, ok := summaryTemplates[action]
+	return tpl, ok
 }
 
 // summarySep 切分模板的分隔符。两侧空白可有可无。

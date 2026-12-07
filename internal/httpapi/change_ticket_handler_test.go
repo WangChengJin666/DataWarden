@@ -39,7 +39,13 @@ type memTickets struct {
 	rollbackErr error
 	// beginErr / getErr 非 nil 时模拟平台库在「占位」/「读取」这一步故障
 	beginErr, getErr error
-	runBusy          map[int64]struct{} // LockTicket
+	// promotionLookupErr 非 nil 时 GetPromotionBySource 报错。
+	//
+	// 单独一个开关，是因为它守的是**另一件事**：查询流转记录失败时
+	// promoteTicket 必须中止。吞掉这个错误会让一张已经流转过的源单
+	// 被再建一张新单（撞 UNIQUE 之后的补偿也有失败可能）。
+	promotionLookupErr error
+	runBusy            map[int64]struct{} // LockTicket
 	// failOnce 非 nil 时，落结果的第一次调用失败、第二次成功（模拟 store 的 persistRetry）。
 	failOnce    error
 	finishCalls int
@@ -122,6 +128,9 @@ func (m *memTickets) CreatePromotion(_ context.Context, p *model.ChangeTicketPro
 func (m *memTickets) GetPromotionBySource(_ context.Context, sourceTicketID int64) (*model.ChangeTicketPromotion, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.promotionLookupErr != nil {
+		return nil, m.promotionLookupErr
+	}
 	return m.promotions[sourceTicketID], nil
 }
 

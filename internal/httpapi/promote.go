@@ -111,6 +111,16 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 	}
 	res, err := h.promoteTicket(c.Request.Context(), actor, id, req)
 	if err != nil {
+		// 被拒的流转尝试也要留痕。
+		//
+		// 不记的话，审计里只能看到**成功**的流转——有人反复把一张
+		// partial_failed 的单往生产推（这正是最该被看见的行为），
+		// 事后一条痕迹都查不到，只剩 HTTP 访问日志（多数部署不保留）。
+		//
+		// 记的是「谁、什么时候、想把哪张单推到哪个数据源、被什么理由拦下」。
+		// 状态码与文案仍由 writePromoteError 决定，这里只补审计；
+		// 审计自身有 recover，不会把一次业务拒绝变成 500。
+		auditPromoteDenied(c, actor, id, req, err)
 		writePromoteError(c, err)
 		return
 	}
@@ -249,10 +259,20 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 		return nil, &inputError{msg: fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", *src.PromotedToTicketID)}
 	}
 	// 再查一次记录：上面的 PromotedToTicketID 来自 store 的反查，
-	// 极端情况（历史数据、装配缺失）下可能是空的。这只是把错误提示做得
-	// 更好懂；真正的最终防线仍是 source_ticket_id 上的 UNIQUE。
-	if p, perr := h.Tickets.GetPromotionBySource(ctx, sourceID); perr == nil && p != nil {
-		return nil, &inputError{msg: fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", p.TargetTicketID)}
+	// 极端情况（历史数据、装配缺失）下可能是空的。
+	//
+	// **查询报错时不能继续**：这是第二道「是否已流转」的判据，不是给提示
+	// 润色。 perr 非空时若照旧往下走，一张已经流转过的源单会被再建
+	// 一张新单——最终防线（source_ticket_id 的 UNIQUE）会撞车，但撞
+	// 车后的补偿（Discard）也有失败可能，那时就真的留下
+	// 两张生产单了。宁可这一单报 500 让人重试，也不要在
+	// 「不知道有没有流转过」的状态下建单。
+	existing, perr := h.Tickets.GetPromotionBySource(ctx, sourceID)
+	if perr != nil {
+		return nil, fmt.Errorf("查阅流转记录失败: %w", perr)
+	}
+	if existing != nil {
+		return nil, &inputError{msg: fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", existing.TargetTicketID)}
 	}
 
 	srcDS, err := h.Datasrc.Get(ctx, src.DatasourceID)
@@ -467,6 +487,38 @@ func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor 
 // `ie.Error() == msgTicketNotFound`，改一次标点就会让所有 404 静默变 409，
 // 而前端只按状态码分流。现在由 inputError.notFound 字段决定。
 const msgTicketNotFound = "工单不存在"
+
+// auditPromoteDenied 记一条「流转被拒」的审计。
+//
+// 动作名用 change.promote_denied 而不是复用 change.promote：后者在审计里
+// 是「确实建了一张新单」的意思，混进被拒记录会让「按动作统计流转次数」
+// 直接失真。检索时两个动作名分开查，语义才站得住。
+//
+// object 挂**源单**（与成功的 change.promote 一致）：DBA 在工单详情页点
+// 「审计」时，被拒的尝试和成功的流转应该出现在同一处。
+func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req PromoteRequest, cause error) {
+	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
+	defer acancel()
+	// 理由取给人看的那句（inputError 的文案）；内部故障不把底层错误原样写进
+	// 审计——那里面可能带连接串、主机名。
+	reason := cause.Error()
+	var ie *inputError
+	if errors.As(cause, &ie) {
+		reason = ie.Error()
+	} else if errors.Is(cause, ErrAuthzNotConfigured) {
+		reason = "authorization service not configured"
+	} else if !errors.Is(cause, store.ErrTicketNotFound) {
+		reason = "internal error"
+	}
+	auditEventCtx(actx, c, actor.UserID, actor.Username, "change.promote_denied", sourceID,
+		map[string]any{
+			"ticket_id":            sourceID,
+			"source_ticket_id":     sourceID,
+			"target_datasource_id": req.TargetDatasourceID,
+			"target_database":      req.TargetDatabase,
+			"reason":               reason,
+		})
+}
 
 // writePromoteError 把流转编排的错误映射成状态码。
 //

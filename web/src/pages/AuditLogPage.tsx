@@ -90,6 +90,9 @@ const actionMeta: Record<string, ActionMeta> = {
   // 独占段会走 summaryPrefix 套上「工单 #」，结果是「工单 #12 · 工单 #24」，
   // 而这里要区分的是「源单」与「新单」，套同一个前缀反而读不出来。
   'change.promote': { label: '流转到其他数据源', color: 'cyan', summary: '源单 {ticket_id} → 新单 {target_ticket_id} · 库 {database}' },
+  // 被拒的流转尝试与成功的流转分开成两个动作：混在一起会让
+  // 「按动作统计流转次数」失真。摘要只给主题，理由在详情里。
+  'change.promote_denied': { label: '流转被拒', color: 'orange', summary: '工单 {ticket_id} · {reason}' },
   'change.approve': { label: '审批通过工单', color: 'green', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
   'change.approve_deferred': { label: '审批通过（待执行）', color: 'green', summary: '工单 {ticket_id}' },
   'change.reject': { label: '驳回工单', color: 'orange', summary: '工单 {ticket_id}' },
@@ -155,6 +158,9 @@ const detailLabels: Record<string, string> = {
   to_env: '目标环境',
   promotion_recorded: '已落流转记录',
   duplicate_of_promotion: '重复流转残留',
+  target_datasource_id: '目标数据源',
+  target_database: '目标库名',
+  reason: '拒绝原因',
   warning: '告警',
   request_id: '申请单号',
   grant_id: '授权编号',
@@ -482,7 +488,11 @@ function friendlyBool(key: string, v: boolean): string {
     // 「允许导出」「已清空凭据」这种只描述「发生了什么」的写法，
     // 混进一个是/否会让读者以为这两条是状态字段。
     case 'promotion_recorded':
-      return v ? '已落流转记录' : ''
+      // 撞车路径下后端写的是 false，但**不能渲染成空**：
+      // 那条假流转记录确实没写成（是另一路写的），事后追查「为什么这张单
+      // 被误建了」时，如果这里什么都不显示，就只剩 warning 自由文本可看。
+      // 于是 false 也说一句，只是说清它是被谁写的。
+      return v ? '已落流转记录' : '本次未写流转记录'
     case 'duplicate_of_promotion':
       return v ? '重复流转残留（另一路已成功）' : ''
     case 'outcome_unknown':
@@ -572,7 +582,7 @@ const detailOrder = [
   // 流转的「结果」段：已落记录 / 重复残留 属于结果，warning 属于告警，
   // 与下面的 event/ok/result/error 一路收尾。不登记的话它们会被末尾兜底
   // 追加到最末，读起来像「主体 → 内容 → 错误 → 结果」——顺序反了。
-  'promotion_recorded', 'duplicate_of_promotion',
+  'promotion_recorded', 'duplicate_of_promotion', 'target_datasource_id', 'target_database', 'reason',
   'event', 'ok', 'result', 'warning', 'error',
 ]
 
@@ -681,12 +691,38 @@ function detailRows(detail: Record<string, unknown>): DetailRow[] {
  * 三层回退见列定义处的注释。抽成函数是因为展开行也要用同一份，
  * 两处各写一遍必然漂移。
  */
+/**
+ * 按**同一条记录的内容**换摘要模板。
+ *
+ * 目前只有 change.promote 需要：正常流转与「并发撞车残留」字段一样，
+ * 但读起来必须是两句不同的话——撞车时那张新单不是本次流转的产物，
+ * 写「源单 #12 → 新单 #24」会被读成「流转成功了」，而实际记录是
+ * 「另一路已经流转成功，这张是撤不掉的残留重复单」。
+ *
+ * 与后端 internal/audit/logger.go 的 summaryVariant 是**同一套规则**，
+ * 两边必须同步改：一处改了另一处不改，现象是「同一行两处显示不一致」。
+ */
+function summaryVariantOf(action: string, detail: Record<string, unknown>): string | null {
+  if (action !== 'change.promote') return null
+  if (detail.duplicate_of_promotion) {
+    return '源单 {ticket_id} → 重复单 {target_ticket_id}（撤除未果）· 库 {database}'
+  }
+  // 历史记录只有 source_ticket_id、没有 target_ticket_id，而那时 ticket_id
+  // 记的是**新单**。主模板缺 target_ticket_id 会整段丢，摘要只剩「库 xxx」，
+  // 看着像记录坏了。与后端 summaryVariant 同一条规则。
+  if (detail.source_ticket_id && detail.target_ticket_id == null) {
+    return '源单 {source_ticket_id} → 新单 {ticket_id} · 库 {database}'
+  }
+  return null
+}
+
 function rowSummary(r: AuditLogEntry): string {
   if (r.summary) return r.summary
   const detail = r.detail ?? {}
   const m = actionMeta[r.action]
-  if (m?.summary) {
-    const s = renderSummary(m.summary, detail, REVERSED_UNITS[r.action])
+  const tpl = summaryVariantOf(r.action, detail) ?? m?.summary
+  if (tpl) {
+    const s = renderSummary(tpl, detail, REVERSED_UNITS[r.action])
     if (s) return s
   }
   const rows = detailRows(detail)

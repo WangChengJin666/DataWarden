@@ -179,11 +179,23 @@ func TestBuildSummary(t *testing.T) {
 			"源单 #12 → 新单 #24 · 库 shop",
 		},
 		{
-			// 撞车残留：detail 里还有 duplicate_of_promotion / warning，
-			// 摘要不该把它们拼进来（模板只挑该给人看的字段）。
+			// 撞车残留必须换一句话说。
+			//
+			// 这条新单**不是本次流转的产物**：另一路已经把源单流转走了，
+			// 这一张是那次操作建出来的、又撤不掉的重复单。
+			// 写成「源单 #12 → 新单 #24」会被读成「流转成功了」，
+			// 而 detail 里明明是 promotion_recorded=false + duplicate_of_promotion=true。
 			"change.promote",
 			map[string]any{"ticket_id": int64(12), "target_ticket_id": int64(24), "database": "shop",
 				"duplicate_of_promotion": true, "warning": "某段很长的话"},
+			"源单 #12 → 重复单 #24（撤除未果） · 库 shop",
+		},
+		{
+			// 历史记录：只有 source_ticket_id，没有 target_ticket_id，
+			// 那时 ticket_id 记的是**新单**。主模板缺 target_ticket_id
+			// 会把整段丢掉，摘要只剩「库 shop」，看着像记录坏了。
+			"change.promote",
+			map[string]any{"ticket_id": int64(24), "source_ticket_id": int64(12), "database": "shop"},
 			"源单 #12 → 新单 #24 · 库 shop",
 		},
 		{

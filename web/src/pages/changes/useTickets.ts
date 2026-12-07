@@ -217,9 +217,12 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
    * 「可能已执行」，失败了要刷新列表。流转只是建单，目标库一个字节都没改，
    * 超时最多建出两张待审批单（DBA 看得见、可以驳回），不需要那套告警。
    *
-   * `promotion_recorded === false` 必须用 warning 而不是 success：新单**已经建成**
-   * 了，但流转记录没写上，原单还显示「可流转」。当成功报的话，人会再点一次
-   * ——那就是在生产上多出一张单。
+   * 两种「新建的单没落成流转记录」都用 warning，不用 success：
+   * 新单**已经建成**了，但原单那边没记上，会继续显示「可流转」。当成功报的
+   * 话，人会再点一次——那就是在生产上多出一张单。
+   *
+   * 具体分支顺序（`duplicate` 必须最先判）写在下面的 doPromote 函数体里，
+   * 因为那是实现细节，改的时候只该看一处。
    */
   const doPromote = async (payload: { target_datasource_id: number; target_database?: string }) => {
     if (!promoteTarget) return

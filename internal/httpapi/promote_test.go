@@ -165,6 +165,97 @@ func TestPromote_RejectsPartialFailed(t *testing.T) {
 	}
 }
 
+// 查流转记录失败时必须中止，不能继续建单。
+//
+// 这条守的是 promote.go 里的第二道「是否已流转」判据。早先写成
+// `if p, perr := ...; perr == nil && p != nil`：perr 非空时整个条件为假，
+// 于是**跳过检查继续建单**——一张已经流转过的源单被再建一张新单。
+// 最终防线（source_ticket_id 的 UNIQUE）会撞车，但撞车后的补偿
+// （Discard）本身也可能失败，那时就真的留下两张生产单了。
+//
+// 判据是「没有建出任何东西」：不只看返回码，还要看替身里的单数与流转记录。
+func TestPromote_AbortsWhenPromotionLookupFails(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seedExecuted(t, f, token)
+
+	f.tickets.mu.Lock()
+	before := len(f.tickets.items)
+	f.tickets.promotionLookupErr = errors.New("connection reset by peer")
+	f.tickets.mu.Unlock()
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+	if code != 500 {
+		t.Fatalf("code = %d body = %v, want 500（查询失败不是业务拒绝）", code, body)
+	}
+
+	f.tickets.mu.Lock()
+	after := len(f.tickets.items)
+	_, hasRecord := f.tickets.promotions[id]
+	srcPromoted := f.tickets.items[id].PromotedToTicketID
+	f.tickets.mu.Unlock()
+
+	if after != before {
+		t.Errorf("建出了 %d 张新单，want 0（查询流转记录失败时不能建单）", after-before)
+	}
+	if hasRecord {
+		t.Error("不该留下流转记录")
+	}
+	if srcPromoted != nil {
+		t.Errorf("源单被标记为已流转到 %v，want nil", *srcPromoted)
+	}
+}
+
+// 被拒的流转尝试必须留痕。
+//
+// 不记的话审计里只有成功流转——有人反复把一张 partial_failed 的单
+// 往生产推（最该被看见的行为），事后查不到任何痕迹。
+//
+// 动作名是 change.promote_denied，**不是** change.promote：后者意味着
+// 「确实建了一张新单」，混进来会让「按动作统计流转次数」失真。
+func TestPromote_DeniedIsAudited(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	audit := &memAuditRecorder{}
+	installAudit(t, audit)
+
+	// 造一张 partial_failed 的单，它是最典型的「不该往生产推」形态。
+	id := seed(f, t, "UPDATE users SET name = 'x' WHERE id = 1", "UPDATE users SET age = 1 WHERE id = 2")
+	f.tickets.mu.Lock()
+	f.tickets.items[id].Items[0].Status = model.TicketExecuted
+	f.tickets.items[id].Items[1].Status = model.TicketFailed
+	f.tickets.items[id].Status = model.TicketPartialFailed
+	f.tickets.mu.Unlock()
+
+	code, _ := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3}`)
+	if code != 409 {
+		t.Fatalf("code = %d, want 409", code)
+	}
+
+	denied := audit.byAction("change.promote_denied")
+	if len(denied) != 1 {
+		t.Fatalf("被拒应有 1 条 change.promote_denied，得到 %d", len(denied))
+	}
+	d := denied[0]
+	if d.ObjectID != id {
+		t.Errorf("object 应挂源单 %d，得到 %d", id, d.ObjectID)
+	}
+	// 理由要能看懂：不是空串、也不是「internal error」
+	reason, _ := d.Detail["reason"].(string)
+	if reason == "" || reason == "internal error" {
+		t.Errorf("reason = %q，want 一句人话", reason)
+	}
+	if !strings.Contains(reason, "未成功") {
+		t.Errorf("reason = %q，应说明有语句未成功", reason)
+	}
+	// 关键：不能记成 change.promote（那会让「流转次数」把被拒的也算进去）
+	if got := len(audit.byAction("change.promote")); got != 0 {
+		t.Errorf("被拒不该产生 change.promote 记录，得到 %d 条", got)
+	}
+}
+
 // 说明恰好写满上限时也要能流转：promoteDescription 会给来源行预留长度，
 // 否则「平台自己生成了一条超过自己上限的说明」。
 //

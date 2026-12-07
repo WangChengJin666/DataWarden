@@ -540,11 +540,13 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
           />
           <Text type="secondary">
             {/* 环境名只有**确实取到了**才敢说「未设置环境」：
-                列表拉失败时 srcDS 是 undefined，那时写「未设置环境」是在
-                断言一件我们不知道的事，而下方 Alert 正说着「列表加载失败」，
-                两句话会互相打脸。这种情况用「—」占位，把原因交给 Alert。 */}
+                列表拉失败**或**列表成功但里面没有源单那个数据源（数据源已被
+                删除 / 授权被收回）时，srcDS 都是 undefined——两种情况下写
+                「未设置环境」都是在断言一件我们不知道的事，而下方 Alert 正说着
+                「看不到原单的数据源」，两句话会互相打脸。都用「—」占位，
+                把原因交给 Alert。 */}
             当前：
-            {sourcesFailed ? '—' : srcDS?.env_name || '未设置环境'} ·{' '}
+            {sourcesFailed || !srcDS ? '—' : srcDS.env_name || '未设置环境'} ·{' '}
             {promoteTarget.datasource_name} /{' '}
             <Text code>{promoteTarget.database}</Text>
           </Text>
