@@ -94,6 +94,9 @@ const actionMeta: Record<string, ActionMeta> = {
   // 少了 `#` 就会显示成「源单 12 → 新单 24」，而同列表里新记录是
   // 「源单 #12 → 新单 #24」——同一行两种口径（第 15 轮复核 High 2）。
   // badgePrefix 只有 target_user / datasource_id，管不到工单号。
+  // 这条是**主模板**：新单记在 target_ticket_id。历史记录没有这个字段、那时 ticket_id 记的是新单，
+  // 由 summaryVariantOf 换成另一条占位符不同的模板——两套是故意的，别统一（会渲染成
+  // 「源单 #12 → 新单 #12」）。
   'change.promote': { label: '流转到其他数据源', color: 'cyan', summary: '源单 #{ticket_id} → 新单 #{target_ticket_id} · 库 {database}' },
   // 被拒的流转尝试与成功的流转分开成两个动作：混在一起会让
   // 「按动作统计流转次数」失真。摘要只给主题，理由在详情里。
@@ -693,27 +696,26 @@ function detailRows(detail: Record<string, unknown>): DetailRow[] {
 /**
  * 一行的「做了什么事」文本。
  *
- * 三层回退见列定义处的注释。抽成函数是因为展开行也要用同一份，
- * 两处各写一遍必然漂移。
+ * 三层回退：后端落的 summary → 按内容换的变体/actionMeta 模板 → detail 前两项。
+ * 抽成函数是因为展开行也要用同一份，两处各写一遍必然漂移。
  */
-/**
- * 按**同一条记录的内容**换摘要模板。
- *
- * 目前只有 change.promote 需要：正常流转与「并发撞车残留」字段一样，
- * 但读起来必须是两句不同的话——撞车时那张新单不是本次流转的产物，
- * 写「源单 #12 → 新单 #24」会被读成「流转成功了」，而实际记录是
- * 「另一路已经流转成功，这张是撤不掉的残留重复单」。
- *
- * 与后端 internal/audit/logger.go 的 summaryVariant 是**同一套规则**，
- * 两边必须同步改：一处改了另一处不改，现象是「同一行两处显示不一致」。
- *
- * 这里返回的模板**必须与后端一字不差，包括手写的 `#`**。注意它与下面
- * actionMeta 那批的口径不同：actionMeta 是更早的兜底模板，惯例不写 `#`
- * （靠 renderSummary 的 badgePrefix 补），但 badgePrefix 只有
- * target_user / datasource_id，**管不到工单号**——所以本函数的模板不写
- * `#` 时，历史记录显示「源单 12 → 新单 24」，而同列表里新记录是
- * 「源单 #12 → 新单 #24」（第 15 轮复核 High 2，实测）。别照抄 actionMeta。
- */
+function rowSummary(r: AuditLogEntry): string {
+  if (r.summary) return r.summary
+  const detail = r.detail ?? {}
+  const m = actionMeta[r.action]
+  const tpl = summaryVariantOf(r.action, detail) ?? m?.summary
+  if (tpl) {
+    const s = renderSummary(tpl, detail, REVERSED_UNITS[r.action])
+    if (s) return s
+  }
+  const rows = detailRows(detail)
+  if (rows.length === 0) return ''
+  return rows
+    .slice(0, 2)
+    .map((x) => `${x.label} ${x.text}`)
+    .join(' · ')
+}
+
 /**
  * 一个值能不能被渲染出来——与后端 `valueText` 同一口径。
  *
@@ -730,6 +732,33 @@ function renderable(v: unknown): boolean {
   return true
 }
 
+/**
+ * 按**同一条记录的内容**换摘要模板。
+ *
+ * 目前只有 change.promote 需要：正常流转与「并发撞车残留」字段一样，
+ * 但读起来必须是两句不同的话——撞车时那张新单不是本次流转的产物，
+ * 写「源单 #12 → 新单 #24」会被读成「流转成功了」，而实际记录是
+ * 「另一路已经流转成功，这张是撤不掉的残留重复单」。
+ *
+ * 与后端 internal/audit/logger.go 的 summaryVariant 是**同一套规则**，
+ * 两边必须同步改：一处改了另一处不改，现象是「同一行两处显示不一致」。
+ *
+ * 这里返回的模板**必须与后端一字不差，包括手写的 `#`**。注意它与
+ * actionMeta 那批的口径不同：actionMeta 是更早的兜底模板，惯例不写 `#`
+ * （靠 renderSummary 的 badgePrefix 补），但 badgePrefix 只有
+ * target_user / datasource_id，**管不到工单号**——所以本函数不写 `#` 时，
+ * 历史记录显示「源单 12 → 新单 24」，同列表里新记录却是「源单 #12 → 新单 #24」
+ * （第 15 轮复核 High 2，实测）。别照抄 actionMeta。
+ *
+ * ⚠ 还有一处**故意不同、别去统一**的：主模板与这里的历史变体连占位符都
+ * 不一样 ——
+ *   主模板：   源单 #{ticket_id}          → 新单 #{target_ticket_id}
+ *   历史变体： 源单 #{source_ticket_id}   → 新单 #{ticket_id}
+ * 因为早期版本写这条审计时，ticket_id 记的是**新单**、也没有
+ * target_ticket_id。若按「逐字一致」把历史变体的 #{ticket_id} 改成
+ * #{target_ticket_id}，历史记录会渲染成「源单 #12 → 新单 #12」——
+ * 两个号一样，读者会以为库里数据坏了（第 16 轮复核 M2）。
+ */
 function summaryVariantOf(action: string, detail: Record<string, unknown>): string | null {
   if (action !== 'change.promote') return null
   // 严格判 `=== true`：后端写的是 bool，而真值判断会把字符串 "false"
@@ -752,23 +781,6 @@ function summaryVariantOf(action: string, detail: Record<string, unknown>): stri
     return '源单 #{source_ticket_id} → 新单 #{ticket_id} · 库 {database}'
   }
   return null
-}
-
-function rowSummary(r: AuditLogEntry): string {
-  if (r.summary) return r.summary
-  const detail = r.detail ?? {}
-  const m = actionMeta[r.action]
-  const tpl = summaryVariantOf(r.action, detail) ?? m?.summary
-  if (tpl) {
-    const s = renderSummary(tpl, detail, REVERSED_UNITS[r.action])
-    if (s) return s
-  }
-  const rows = detailRows(detail)
-  if (rows.length === 0) return ''
-  return rows
-    .slice(0, 2)
-    .map((x) => `${x.label} ${x.text}`)
-    .join(' · ')
 }
 
 /**

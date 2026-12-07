@@ -529,9 +529,42 @@ const (
 	promoteAbortTimedOut
 )
 
-// promoteAbortKind 只用 errors.Is，顺序无关：context.Canceled 与
-// context.DeadlineExceeded 是两个不同哨兵，不会互相命中。
-func promoteAbortKind(cause error) promoteAbortKindValue {
+// promoteAbortKind 判定「这次失败是不是中断造成的」。
+//
+// 两层判据，缺一不可：
+//
+//  1. errors.Is 认哨兵。这是最精确的一层，覆盖测试注入与包装过的取消。
+//
+//  2. ctx.Err() —— 请求上下文自己已经结束。这一层是 4b35cd5 之后补的，
+//     原因是 HTTP/2（第 16 轮复核 M3）：
+//
+//     HTTP/1 下用户关页面只关 Done() 通道，下游拿到的是普通的「查询失败」，
+//     所以老注释说「这条分支本来就很少命中」。但 HTTP/2 下 server 的 cancelCtx
+//     会把取消原因塞进 Errors()，context.Cause 能拿到
+//     net/http/internal.ErrRequestCanceled —— 那是**独立的** errors.New
+//     （"net/http: request canceled"），**没有**实现 Is(context.Canceled)，
+//     实测 errors.Is 返回 false。于是它一路冒到入口，落到 promoteAbortNone，
+//     结果就是「用户关页面 → 平台记一条 reason=internal error 的流转被拒」，
+//     正是第 12 轮 High 2 想消掉的东西换个来源又回来了。现在 HTTPS 站点
+//     全走 h2，这不是罕见路径。
+//
+// 为什么用 ctx.Err() 而不是去匹配那个错误字符串：ctx 结束是**平台自己知道的
+// 事实**，比反推某个错误对象从哪来可靠得多；stdlib 的内部错误名也不是
+// 稳定契约，哪天改了字符串匹配就静默失效。代价是「请求 ctx 恰好超时、
+// 而失败另有真实原因」时会归类成超时——但那种情形下响应本来就写不回去，
+// 唯一影响是日志措辞，可接受。
+//
+// 顺序：先认 ctx（更权威），再认哨兵（更具体）。两者同时成立时 ctx 说了算，
+// 不会出现「ctx 已取消却报超时」。
+func promoteAbortKind(ctx context.Context, cause error) promoteAbortKindValue {
+	if ctx != nil {
+		switch ctx.Err() {
+		case context.Canceled:
+			return promoteAbortCancelled
+		case context.DeadlineExceeded:
+			return promoteAbortTimedOut
+		}
+	}
 	switch {
 	case errors.Is(cause, context.Canceled):
 		return promoteAbortCancelled
@@ -564,7 +597,8 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 	// 目标库或平台库慢，**结果未知**——把它当业务拒绝抹掉，事后既
 	// 查不到「有人试过但超时了」，也没法区分「真的被规则拒了」。它应该按
 	// 故障处理：状态码见 writePromoteError（504）；「不落 denied 审计」是本节
-	// 下面那个 switch 的职责，不在 writePromoteError 里（第 15 轮复核 L2：
+	// 下面的 switch promoteAbortKind(cause) 的职责，不在 writePromoteError 里
+	// （第 15 轮复核 L2：
 	// 原来两句并成一句引用，读到的人会去 writePromoteError 找跳审计的分支）。
 	//
 	// 注意 stdlib 的 http 请求 ctx 是 *http.cancelCtx：关页面只关 Done()
@@ -578,7 +612,7 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 	// 而那正是第 12 轮想补救的事情（grep "promote timed out" 要捞得到）。
 	// 分类逻辑抽在 promoteAbortKind 里，以便用表驱动单测直接钉住这个区分，
 	// 不必依赖整条链路的日志输出（第 15 轮复核 M2）。
-	switch promoteAbortKind(cause) {
+	switch promoteAbortKind(c.Request.Context(), cause) {
 	case promoteAbortCancelled:
 		// 留一行日志：不落审计就没有任何痕迹，反复被中断的流转尝试
 		// 事后零证据（第 12 轮复核 Low）。

@@ -99,10 +99,13 @@ var ErrAuthzNotConfigured = errors.New("authz not configured")
 // appmcp.UserInputError，从而不必依赖 httpapi 的私有类型。
 type inputError struct {
 	msg string
-	// notFound 为真表示「要操作的对象不存在」，路由层据此回 404 而不是 409。
+	// notFound 为真表示「要操作的对象不存在」，路由层据此回 404，
+	// 而不是该入口自己的默认错误码——`Create` 的默认是 400、`Promote` 的默认是 409。
+	// 两个入口给不同默认码是对的：建单时「你提交的对象不在」读作 404，
+	// 流转时「这个请求被业务规则挡住」读作 409。别去「统一」成一种。
 	//
 	// 用字段而不是「比较错误文案」判：文案是给人看的，随时可能改
-	// （加标点、换说法、补上下文），改一次就会让一个 404 悄悄变成 409，
+	// （加标点、换说法、补上下文），改一次就会让一个 404 悄悄变成 4xx 里别的码，
 	// 而没有任何测试会报出来——前端只按状态码分流。
 	notFound bool
 }

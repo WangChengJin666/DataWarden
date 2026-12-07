@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/model"
@@ -1054,32 +1055,48 @@ func TestPromote_SourceMissingSaysSourceNotFound(t *testing.T) {
 //
 // 断言分类本身，才不依赖日志字符串去猜。
 func TestPromoteAbortKind_SeparatesTimeoutFromCancel(t *testing.T) {
+	// h2Cause 模拟 net/http 在 HTTP/2 下给出的取消原因。
+	//
+	// 关键是它**不是** context.Canceled：stdlib 里那个是独立的
+	// errors.New("net/http: request canceled")，没有实现 Is(context.Canceled)。
+	// 实测 errors.Is 对它返回 false —— 所以光靠哨兵判定，HTTP/2 下用户
+	// 关页面会落到 promoteAbortNone、记一条 reason=internal error 的假「被拒」
+	// 审计（第 16 轮复核 M3）。现在靠第二层「ctx 已结束」认出来。
+	h2Cause := errors.New("net/http: request canceled")
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	deadlineCtx, cancel2 := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel2()
+	time.Sleep(time.Millisecond) // 让 deadline 真的过掉
+
 	cases := []struct {
 		name  string
+		ctx   context.Context
 		cause error
 		want  promoteAbortKindValue
 	}{
-		{"客户端取消", context.Canceled, promoteAbortCancelled},
-		{"请求超时", context.DeadlineExceeded, promoteAbortTimedOut},
+		{"客户端取消", nil, context.Canceled, promoteAbortCancelled},
+		{"请求超时", nil, context.DeadlineExceeded, promoteAbortTimedOut},
 		// 包装过的也要认：查询会把父 ctx 的取消原因再包一层。
-		{"包装后的取消", fmt.Errorf("lookup: %w", context.Canceled), promoteAbortCancelled},
-		{"包装后的超时", fmt.Errorf("lookup: %w", context.DeadlineExceeded), promoteAbortTimedOut},
+		{"包装后的取消", nil, fmt.Errorf("lookup: %w", context.Canceled), promoteAbortCancelled},
+		{"包装后的超时", nil, fmt.Errorf("lookup: %w", context.DeadlineExceeded), promoteAbortTimedOut},
 		// 普通业务错误不能被误分类，否则「业务拒绝」会被静默吞掉、审计也不落。
-		{"普通错误", errors.New("目标数据源不存在"), promoteAbortNone},
-		{"nil", nil, promoteAbortNone},
+		{"普通错误", nil, errors.New("目标数据源不存在"), promoteAbortNone},
+		{"nil", nil, nil, promoteAbortNone},
+		// HTTP/2 关页面：错误本身不是 Canceled 哨兵，靠 ctx 认。
+		{"HTTP/2 关页面（错误不是 Canceled 哨兵）", cancelCtx, h2Cause, promoteAbortCancelled},
+		// ctx 已超时同理。
+		{"ctx 已超时但错误是普通错误", deadlineCtx, errors.New("dial tcp: i/o timeout"), promoteAbortTimedOut},
+		// 反向：ctx 活着时必须靠哨兵判定，别把所有错误都吞成取消。
+		{"ctx 正常时普通错误仍是拒绝", context.Background(), errors.New("boom"), promoteAbortNone},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := promoteAbortKind(c.cause); got != c.want {
-				t.Fatalf("promoteAbortKind(%v) = %d, want %d", c.cause, got, c.want)
+			if got := promoteAbortKind(c.ctx, c.cause); got != c.want {
+				t.Fatalf("promoteAbortKind(ctx, %v) = %d, want %d", c.cause, got, c.want)
 			}
 		})
-	}
-	// 显式钉住「两者不相等」：上面每条各自断言已经隐含了，但这一行是
-	// 给「有人把两个常量合并成一个」的改动准备的——那种改动会让两条
-	// 子用例同时变成同一个期望值，看起来还能过（若有人连期望一起改）。
-	if promoteAbortCancelled == promoteAbortTimedOut {
-		t.Fatal("取消与超时必须是不同的分类值，否则日志再也分不开")
 	}
 }
 
@@ -1177,6 +1194,31 @@ func TestCreate_DatasourceReadFailureIsNotMissing(t *testing.T) {
 	}
 	if n := len(f.tickets.items); n != 0 {
 		t.Errorf("工单数 = %d，读失败时不该建单", n)
+	}
+}
+
+// 非 notFound 的 inputError 必须**仍然是 400**（第 16 轮复核 M4）。
+//
+// 上一轮给 Create 加了 `if ie.notFound { 404 }` 的分叉，但新用例只锁了
+// 「不存在 → 404」这一个方向。实测：把兜底从 400 改成 404（即所有
+// inputError 都回 404），TestCreate_MissingDatasourceStillSaysMissing
+// **照样绿**——挡住它的反而是更早那批 `want 400` 的旧表驱动。
+// 也就是说「分叉」这件事只有一半有用例，另一半靠运气。
+//
+// 这条把另一半钉住：语句为空是再典型不过的用户输入问题，它与「对象不存在」
+// 是两件事，混成 404 会让用户以为数据源没了。
+func TestCreate_OtherInputErrorStays400(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDeveloper))
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+
+	// statements 为空 → inputError「变更语句不能为空」，notFound 为假。
+	body := `{"datasource_id":1,"database":"shop","description":"上线","statements":[]}`
+	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusBadRequest {
+		t.Fatalf("code = %d body = %v，want 400（输入问题不是「对象不存在」）", code, resp)
+	}
+	if msg, _ := resp["error"].(string); !strings.Contains(msg, "不能为空") {
+		t.Errorf("error = %q，want 含「不能为空」", msg)
 	}
 }
 
