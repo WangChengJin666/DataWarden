@@ -16,7 +16,7 @@ import (
 // 1 = shop-qa（测试），3 = shop-prod（生产），同组 gid=7，都是 mysql。
 // 2 是 Redis（不进组），4 是另一组的 mysql，5 是同组但类型不同的 pg。
 //
-// 用这五个而不是新建一堆：流转的六条拒绝路径全是「配对不上」的各种形态，
+// 用这五个而不是新建一堆：流转的拒绝路径全是「配对不上」的各种形态，
 // 摆在同一个夹具里才能一眼看出它们互不相同。
 func promoteFixture(t *testing.T, role string) *changeFixture {
 	t.Helper()
@@ -226,22 +226,26 @@ func TestPromote_LongDescriptionStaysWithinLimit(t *testing.T) {
 // 所以用 lockOnCreate 标记「下一张建成的新单占住 source 位」，
 // 让冲突发生在 CreatePromotion 而不是前置检查。
 //
-// 两种结局的区别全在新单此刻走到哪一步（见 memTickets.lockOnCreate 的注释）：
+// 两种结局的区别全在新单此刻走到哪一步（见 memTickets 的 lockOnCreate 注释）：
 //
-//   - pending：语句一条都没跑 → 能干净撤掉 → 409「本次未重复流转 + 已撤销」；
-//   - executing：语句已经在目标库上跑起来了 → **撤不掉** → 201 + warning。
+//   - 父单 executing、子单还没开始跑 → Discard 能干净撤掉 → 409「已撤销」；
+//   - 父子单都在 executing → **谁都撤不掉** → 201 + warning。
 //
-// 后者不能报 409：那张单真的可能存在且已经在改生产数据，说「没成功」
-// 会让操作人以为可以再点一次。这一档也正是 Cancel 做不到、Discard 也做不到
-// 的极限——所以用例必须分别钉住，否则「为什么非 Discard 不可」就没有证据。
+// 第一条的档位选得刻意：**不能用 pending**。pending 档 Cancel 也能撤，
+// 于是「把 Discard 换成 Cancel」的变异照样绿，用例就成了自述。
+// 「父单 executing + 子单 pending」是真实执行链里可达的窄窗口
+// （父单先置 executing，再逐条推子单），也是 Cancel 与 Discard 判定**相反**
+// 的唯一档位：Cancel 只看父单状态（executing 必拒），Discard 只看子单有没有跑过。
+// 第二条则把 Discard 的能力边界钉死：它不是万能的，已跑起来的单只能靠人核实。
 func TestPromote_ConcurrentConflictDiscardsDuplicate(t *testing.T) {
 	f := promoteFixture(t, string(model.RoleDBA))
 	token, _ := loginChange(t, f)
 	id := seedExecuted(t, f, token)
 
-	// 占位时新单仍是 pending（建单默认态）：这一档应该被干净撤销。
+	// 父单已被审批链路推到 executing，但还没有子单真正开跑。
 	f.tickets.lockOnCreate = id
-	f.tickets.lockStatus = model.TicketPending
+	f.tickets.lockStatus = model.TicketExecuting
+	f.tickets.lockItemStatus = model.TicketPending
 
 	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":3}`)
@@ -273,13 +277,12 @@ func TestPromote_ConcurrentConflictDiscardsDuplicate(t *testing.T) {
 	}
 }
 
-// 新单已经进了 executing：Cancel **和** Discard 都撤不掉，必须如实回 201，
-// 且 warning 里不许出现「已撤销」。
+// 新单的语句已经在目标库上跑起来了：Cancel **和** Discard 都撤不掉，
+// 必须如实回 201，且 warning 里不许出现「已撤销」。
 //
-// 这条用例的意义是把 Discard 的能力边界钉死：它不是万能的，
-// 「已经跑起来的单」只能靠人去核实。同时它反向证明了
-// TestPromote_ConcurrentConflictDiscardsDuplicate 里的 pending 档
-// 确实是被 Discard 撤掉的（那一档若换成 Cancel 也能过，所以两档必须都在）。
+// 这条与上一条互补：上一条证明 Discard 比 Cancel 能多做一点
+// （父单 executing 也能撤），这一条证明它的边界在哪（子单跑过就不能撤）。
+// 两条都必须有——只留一条，另一种结局就没有证据。
 func TestPromote_ConcurrentConflictRunningTicketKeepsWarning(t *testing.T) {
 	f := promoteFixture(t, string(model.RoleDBA))
 	token, _ := loginChange(t, f)
@@ -287,6 +290,7 @@ func TestPromote_ConcurrentConflictRunningTicketKeepsWarning(t *testing.T) {
 
 	f.tickets.lockOnCreate = id
 	f.tickets.lockStatus = model.TicketExecuting
+	f.tickets.lockItemStatus = model.TicketExecuting
 
 	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":3}`)
@@ -321,7 +325,7 @@ func TestPromote_ConcurrentConflictRunningTicketKeepsWarning(t *testing.T) {
 	t.Fatal("duplicate ticket disappeared; it cannot be discarded while executing")
 }
 
-// 六条拒绝路径。全部必须是 409（业务拒绝），只有「不存在」是 404。
+// 业务性拒绝一律 409（前端对 403 会清会话跳登录）；工单不存在是 404。
 func TestPromote_Rejects(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -346,6 +350,17 @@ func TestPromote_Rejects(t *testing.T) {
 				}
 			},
 			wantSub: "回滚",
+		},
+		{
+			// 目标数据源被删掉（或 id 打错）时必须给出明确拒绝。
+			// 这条路径的 err 若被 `_` 忽略，dstDS 会是 nil，下一行取 dstDS.Type
+			// 就 panic —— 而线上真有人删了数据源、工单还指向它时就会发生。
+			name: "target missing",
+			body: `{"target_datasource_id":9999}`,
+			prepare: func(t *testing.T, f *changeFixture, token string, id int64) {
+				execTicket(t, f, token, id)
+			},
+			wantSub: "目标数据源不存在",
 		},
 		{
 			name: "type mismatch",

@@ -427,12 +427,12 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
 
   return (
     <Modal
-      title={`流转工单 #${promoteTarget?.id ?? ''} 到其他环境`}
+      title={`流转工单 #${promoteTarget?.id ?? ''} 到其他数据源`}
       open={!!promoteTarget}
       onCancel={() => ops.setPromoteTarget(null)}
       confirmLoading={busy}
       onOk={submit}
-      okText="创建目标环境的工单"
+      okText="创建目标工单"
       okButtonProps={{ disabled: !targetDS || typeMismatch }}
       width={760}
       // 点遮罩就关会丢掉已填的目标库；这张单建出来后是不可撤销的待审批单，
@@ -445,8 +445,8 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
             type="info"
             showIcon
             style={{ marginBottom: 12 }}
-            message="这会在目标环境创建一张「待审批」工单，不会立即执行。"
-            description="语句与变更说明（含来源行）会照搬到新单上；回滚语句会在目标库上重新采集生成。目标环境仍需审批通过才会执行。"
+            message="这会在目标数据源上创建一张「待审批」工单，不会立即执行。"
+            description="语句与变更说明（含来源行）会照搬到新单上；回滚语句会在目标库上重新采集生成。新单仍需审批通过才会执行。"
           />
           <Text type="secondary">
             当前：{srcDS?.env_name || '—'} · {promoteTarget.datasource_name} /{' '}
@@ -475,13 +475,24 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
                   setTargetDS(v)
                   ops.setPromoteError('')
                 }}
-                options={candidates.map((d) => ({
-                  value: d.id,
-                  label: `${d.env_name || '未设置环境'} · ${d.name}（${d.type}）`,
-                  disabled: !!srcDS && d.type !== srcDS.type,
-                }))}
+                options={candidates.map((d) => {
+                  const mismatch = !!srcDS && d.type !== srcDS.type
+                  return {
+                    value: d.id,
+                    // 灰掉的项要写清「为什么不能选」：候选现在是「全部数据源」，
+                    // 类型不一致的会很多，光置灰而不给原因，人会以为系统坏了。
+                    label:
+                      `${d.env_name || '未设置环境'} · ${d.name}（${d.type}）` +
+                      (mismatch ? ' — 类型不同，不可选' : ''),
+                    disabled: mismatch,
+                  }
+                })}
                 notFoundContent={
-                  loadingSources ? '加载中…' : '没有其它数据源；需要 DBA 先登记目标数据源并授权给你'
+                  loadingSources
+                    ? '加载中…'
+                    : srcDS
+                      ? '没有其它数据源；需要 DBA 先登记目标数据源并授权给你'
+                      : '先解决上面的提示：看不到原单的数据源，就无法判断类型是否一致'
                 }
               />
             </Form.Item>

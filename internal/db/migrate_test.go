@@ -53,6 +53,82 @@ func TestMigrate_IsIdempotent(t *testing.T) {
 	}
 }
 
+// TestMigrate_DropMigrationsStayDropped 守住「DROP 型迁移」这个陷阱。
+//
+// 背景：db.Migrate 没有版本表，每次启动重跑全部脚本。如果有人在 0025 里把
+// 实例组的建表语句加回来（或误把 0026 删掉/改名），空库与已升级库上都会
+// 重新出现 ds_group 与 datasource.group_id，而**所有其它测试依然会绿**——
+// 直到有人在界面上保存数据源时报「column group_id does not exist」。
+// 这里直接把「它们不存在」钉成断言，跑两遍迁移后再查。
+func TestMigrate_DropMigrationsStayDropped(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	// 先手工把「已按旧版升级过」的残留造出来。
+	//
+	// **这一步不能省**：测试库被别人跑过一次之后残留就没了，此时直接断言
+	// 「不存在」永远为真，于是「0026 被误删」这种回归根本抓不住（实测过）。
+	// 造出来再跑迁移，才真正验证「0026 能把残留清掉」。
+	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS ds_group (
+		id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE)`); err != nil {
+		t.Fatalf("seed ds_group: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`ALTER TABLE datasource ADD COLUMN IF NOT EXISTS group_id BIGINT`); err != nil {
+		t.Fatalf("seed group_id: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`CREATE INDEX IF NOT EXISTS idx_datasource_group_id ON datasource (group_id)`); err != nil {
+		t.Fatalf("seed idx: %v", err)
+	}
+
+	// 跑两遍：第二遍才暴露「本次重建、下次才删」这类顺序问题。
+	for i := 0; i < 2; i++ {
+		if err := Migrate(ctx, pool); err != nil {
+			t.Fatalf("migrate #%d: %v", i+1, err)
+		}
+	}
+
+	var dsGroup *string
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.ds_group')::text`).Scan(&dsGroup); err != nil {
+		t.Fatalf("probe ds_group: %v", err)
+	}
+	if dsGroup != nil {
+		t.Errorf("ds_group still exists (%s): 0025 不应再建它，0026 也不应被删除", *dsGroup)
+	}
+
+	var groupIdx *string
+	if err := pool.QueryRow(ctx,
+		`SELECT to_regclass('public.idx_datasource_group_id')::text`).Scan(&groupIdx); err != nil {
+		t.Fatalf("probe idx: %v", err)
+	}
+	if groupIdx != nil {
+		t.Errorf("idx_datasource_group_id still exists (%s)", *groupIdx)
+	}
+
+	var cols int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM information_schema.columns
+		  WHERE table_schema='public' AND table_name='datasource' AND column_name='group_id'`,
+	).Scan(&cols); err != nil {
+		t.Fatalf("probe column: %v", err)
+	}
+	if cols != 0 {
+		t.Errorf("datasource.group_id still exists: 取消实例组后不应再有这一列")
+	}
+
+	// 反向确认环境列还在：0026 只该删 group_id，不该连带把 env_id 也删掉。
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM information_schema.columns
+		  WHERE table_schema='public' AND table_name='datasource' AND column_name='env_id'`,
+	).Scan(&cols); err != nil {
+		t.Fatalf("probe env column: %v", err)
+	}
+	if cols != 1 {
+		t.Errorf("datasource.env_id missing: 环境标签必须保留")
+	}
+}
+
 // TestMigrate_ConcurrentIsSafe 模拟多个实例同时启动：
 // advisory lock 应让迁移串行执行，不出现 DDL 死锁。
 func TestMigrate_ConcurrentIsSafe(t *testing.T) {

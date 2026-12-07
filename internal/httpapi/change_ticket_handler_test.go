@@ -58,10 +58,18 @@ type memTickets struct {
 	// 不能直接往 promotions 里塞原单：那会让原单的 promoted_to 立刻有值，
 	// 请求在建单前的便宜检查里就被劝退，走不到补偿逻辑。
 	lockOnCreate int64
-	// lockStatus 是占位时把新单推到的状态。零值当 pending。
-	// 取 executing 时要顺手把子单也推过去：`executing` 是 Cancel 撤不掉的档，
-	// 用它才能区分「该用 Discard」与「Discard 也撤不掉」两种结局。
+	// lockStatus 是占位时把新单父单推到的状态。零值当 pending。
+	//
+	// **子单不跟着父单走**，一律留 pending：真实执行链是「父单先置 executing，
+	// 再逐条把子单推过去」，所以「父单 executing + 子单 pending」是真实可达的
+	// 窄窗口，也正是 Cancel 与 Discard 判定相反的唯一档位——
+	//   Cancel：只看父单状态，executing 一律拒；
+	//   Discard：看子单有没有跑过，子单还 pending 就放行。
+	// 只有这一档能把「实现成 Cancel 别名」的替身钉出来。
 	lockStatus model.ChangeTicketStatus
+	// lockItemStatus 单独指定子单状态；空则与 lockStatus 一致
+	// （保留「父单子单同状态」这种真实形态，例如都是 executing）。
+	lockItemStatus model.ChangeTicketStatus
 }
 
 func newMemTickets() *memTickets {
@@ -187,9 +195,13 @@ func (m *memTickets) CreateTicket(_ context.Context, t *model.ChangeTicket) (int
 		if st == "" {
 			st = model.TicketPending
 		}
+		ist := m.lockItemStatus
+		if ist == "" {
+			ist = st
+		}
 		cp.Status = st
 		for i := range cp.Items {
-			cp.Items[i].Status = st
+			cp.Items[i].Status = ist
 		}
 		m.items[t.ID] = &cp
 		m.lockOnCreate = 0

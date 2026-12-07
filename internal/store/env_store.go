@@ -158,8 +158,8 @@ func (s *EnvStore) Delete(ctx context.Context, id int64) error {
 
 // isNoRows 判断是否为「查不到行」。
 //
-// 抽出来是因为本文件与 ds_group_store.go 都要用：两处各写一遍
-// errors.Is(err, pgx.ErrNoRows) 不算错，但漏写一处就变成
+// 抽出来是为了让「查不到」与「真出错」在每个 store 方法里都分得干净：
+// 直接写 errors.Is(err, pgx.ErrNoRows) 不算错，但漏写一处就变成
 // 「环境不存在」返回 500。
 func isNoRows(err error) bool {
 	return errors.Is(err, pgx.ErrNoRows)

@@ -38,9 +38,7 @@ func (m *memUsers) FindByUsername(ctx context.Context, username string) (int64, 
 // memDatasources 是内存数据源存储。
 type memDatasources struct {
 	items []model.Datasource
-	// groupTypeErr 非 nil 时 GroupTypeCheck 钩子恒返回它，用来测「组内类型冲突 → 409」。
 	// 真实实现是 store.CheckGroupType，替身只模拟它的结果，不重写判定逻辑。
-	groupTypeErr error
 }
 
 func (m *memDatasources) List(ctx context.Context) ([]model.Datasource, error) {

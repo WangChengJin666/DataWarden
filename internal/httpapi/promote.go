@@ -73,7 +73,8 @@ func (o *promoteOutcome) ticketResult() *BuildTicketResult {
 	}
 }
 
-// Promote 把一张已执行成功的工单流转到同一实例组的另一个环境，生成待审批的新工单。
+// Promote 把一张已执行成功的工单流转到另一个数据源，生成待审批的新工单。
+// 目标可以是任意**同类型**的数据源，不要求同组、同应用或任何配对关系。
 //
 // 权限是「申请人本人或 DBA」（与 Get 同口径），**不是** DBA 专属：
 // 流转目标由操作人自选、新单走完整审批，所以申请人自己发起一单生产变更
@@ -163,8 +164,12 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 // 不把流转塞进 createTicket：它是网页与 MCP 共用的建单函数，给它加一条
 // 「原单」语义会让普通提交与流转提交在每个分支里都分叉一次。
 //
-// 校验顺序刻意把便宜的放前面：状态 → 回滚 → 已流转 → 类型 → 建单
+// 校验顺序刻意把便宜的放前面：回滚 → 状态 → 已流转 → 类型 → 建单
 // （这一步才连目标库、采快照）。建单失败时**不留流转记录**，原单可再流转。
+//
+// 「回滚」排在「状态」之前是故意的：已回滚的单状态是 rolled_back，
+// 若先判状态，提示会是「只有执行成功的工单才能流转」——而用户明明成功过，
+// 只是又把变更撤回了，这句话会让人以为是另一回事。
 func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, sourceID int64, req PromoteRequest) (*promoteOutcome, error) {
 	if h.Service == nil {
 		return nil, fmt.Errorf("change service not configured")
@@ -400,7 +405,7 @@ func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor 
 // writePromoteError 把流转编排的错误映射成状态码。
 //
 // 业务性拒绝一律 409：客户端对 403 会清会话跳登录，
-// 把「不在同一个实例组」报成 403 等于把人踢下线。
+// 把「目标类型不一致」这类业务原因报成 403 等于把人踢下线。
 // 只有「工单不存在」用 404，与 Get 同口径。
 func writePromoteError(c *gin.Context, err error) {
 	if errors.Is(err, ErrAuthzNotConfigured) {

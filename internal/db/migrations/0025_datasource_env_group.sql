@@ -1,14 +1,16 @@
--- 数据源环境标识 + 实例组 + 跨环境工单流转
+-- 数据源环境标识 + 跨环境工单流转
 --
--- 三件事：
+-- 两件事：
 --   1) 环境（datasource_env）：测试 / 预发 / 生产…，值自定义，由 DBA 维护。
 --      sort 只决定下拉与列表排序，**不参与任何校验**——流转目标由操作人自选，
 --      平台不判断「哪个环境更该先上」。把它当权限或流程判断用是错的。
---   2) 实例组（ds_group）：表达「同一个应用库的多个环境」。组内数据源必须是
---      同一个 DatasourceType（校验在 store.CheckGroupType），这是跨环境流转的前提：
---      把 MySQL 的变更语句流转到 PostgreSQL 目标库，语法与回滚形态都不同。
---   3) 流转记录（change_ticket_promotion）：一张单只能流转一次，
---      source_ticket_id 上的 UNIQUE 是这件事的唯一事实（见 Backend 的 promoteTicket）。
+--   2) 流转记录（change_ticket_promotion）：一张单只能流转一次，
+--      source_ticket_id 上的 UNIQUE 是这件事的唯一事实（见 httpapi 的 promoteTicket）。
+--
+-- 历史：本脚本原本还建了实例组（ds_group）与 datasource.group_id，用来表达
+-- 「同一个应用库的多个环境」并作为流转的前置校验。那层抽象后来被取消了
+-- （流转只判数据源类型相同），建表语句已从本脚本删除，由 0026 负责把
+-- 已升级库上的残留 drop 掉。**不要再把这两样加回来**。
 --
 -- ⚠ db.Migrate 没有版本表，每次启动都会重跑本脚本，所以：
 --   * 全部语句幂等（IF NOT EXISTS / ON CONFLICT / WHERE 条件）；
@@ -28,15 +30,7 @@ CREATE TABLE IF NOT EXISTS datasource_env (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS ds_group (
-    id          BIGSERIAL PRIMARY KEY,
-    name        TEXT        NOT NULL UNIQUE,
-    description TEXT        NOT NULL DEFAULT '',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
 ALTER TABLE datasource ADD COLUMN IF NOT EXISTS env_id BIGINT REFERENCES datasource_env(id);
-ALTER TABLE datasource ADD COLUMN IF NOT EXISTS group_id BIGINT REFERENCES ds_group(id);
 
 INSERT INTO datasource_env (name, sort, builtin)
 VALUES ('未分类', 0, true)
@@ -47,7 +41,6 @@ UPDATE datasource
  WHERE env_id IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_datasource_env_id ON datasource (env_id);
-CREATE INDEX IF NOT EXISTS idx_datasource_group_id ON datasource (group_id);
 
 CREATE TABLE IF NOT EXISTS change_ticket_promotion (
     id               BIGSERIAL PRIMARY KEY,
@@ -70,9 +63,7 @@ CREATE INDEX IF NOT EXISTS idx_change_ticket_promoted_from
 COMMENT ON TABLE datasource_env IS '数据源的环境标签（测试 / 预发 / 生产…），值由 DBA 自定义。';
 COMMENT ON COLUMN datasource_env.sort IS '下拉与列表排序用，不参与任何校验。';
 COMMENT ON COLUMN datasource_env.builtin IS '内置兜底行（未分类）：不可改名、不可删除。存量数据源由迁移回填到它。';
-COMMENT ON TABLE ds_group IS '实例组：同一个应用库的多个环境。组内数据源类型必须一致。';
 COMMENT ON COLUMN datasource.env_id IS '环境标签。迁移后不存在 NULL（未分类兜底）；允许 NULL 只是为了兼容手工改库。';
-COMMENT ON COLUMN datasource.group_id IS '实例组。NULL 表示不参与跨环境配对。';
 COMMENT ON TABLE change_ticket_promotion IS '跨环境流转记录：一张工单只能被流转一次（source_ticket_id UNIQUE）。';
 COMMENT ON COLUMN change_ticket_promotion.from_env_name IS '环境名快照：环境后来被改名，历史记录仍保留当时的名字。';
 COMMENT ON COLUMN change_ticket.promoted_from_ticket_id IS '非空表示这张单是从别环境的工单流转来的。';

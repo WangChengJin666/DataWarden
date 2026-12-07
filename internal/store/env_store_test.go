@@ -119,7 +119,7 @@ func TestEnvStore_InUseRejected(t *testing.T) {
 		t.Fatalf("create env: %v", err)
 	}
 	// 这里刻意不依赖 DatasourceStore.Create 会不会写 env_id（那是数据源接口那一环的
-	// 职责，见「数据源接口接受 env_id / group_id」）：本测试只验证「被引用就不能删」，
+	// 职责）：本测试只验证「被引用就不能删」，
 	// 所以直接建一行再把 env_id 挂上去。用 Create 的话，它此刻还不认识 EnvID，
 	// 建出来的行 env_id 是 NULL，删除会「成功」——测试会以一种看似正确的原因失败。
 	dsID, err := ds.Create(ctx, &model.Datasource{
