@@ -60,8 +60,12 @@ type memTickets struct {
 	finishTicketExecCalls int
 	refreshCalls          int
 	recoverItemCalls      int
-	// getErrAfter > 0 时，第 N 次 Get 起开始失败（模拟「取锁后重读」这一步故障，
-	// 第 1 次读取必须成功，否则 handler 在 itemOf 就退出了）。
+	// getErrAfter 记的是**允许成功的 Get 次数**，之后全部失败
+	// （判定条件是 `getCount > getErrAfter`，所以实际从第 getErrAfter+1 次开始报错）。
+	// 用来模拟「取锁后重读」这一步故障，第 1 次读取必须成功，
+	// 否则 handler 在 itemOf 就退出了。
+	// 第 15 轮复核 L3：原注释写「第 N 次起开始失败」，把这个 off-by-one
+	// 藏了起来——按它去构造「第 3 次失败」的夹具会实际从第 4 次才失败。
 	getErrAfter int
 	getCount    int
 	// lockOnCreate 非 0 时，下一张新建的工单建好的瞬间就在 promotions 里

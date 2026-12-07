@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -137,7 +138,6 @@ func newAdminFixture(t *testing.T, role string, deps Deps) (*auth.TokenIssuer, f
 // 把「环境还被数据源引用」报成 403 会把 DBA 踢下线。
 func TestEnvHandler_BusinessRejectionsAre409(t *testing.T) {
 	envs, do := newEnvFixture(t, string(model.RoleDBA))
-	envs.inUse[1] = 3 // 未分类被 3 个数据源引用，但它首先会因为 builtin 被拒
 
 	code, body := do("DELETE", "/api/v1/datasource-envs/1", "")
 	if code != 409 {
@@ -158,6 +158,35 @@ func TestEnvHandler_BusinessRejectionsAre409(t *testing.T) {
 	if code != 404 {
 		t.Fatalf("delete missing: code = %d body = %v, want 404", code, body)
 	}
+
+	// 「环境还被数据源引用」这条 409 必须**单独**验证（第 15 轮复核 M1）。
+	//
+	// 原来这里只有一句 `envs.inUse[1] = 3`，注释说「它首先会因为 builtin 被拒」
+	// ——那句话把问题说破了却没被当回事：Delete 里 builtin 判定在前，
+	// 这一行是死设置，ErrEnvInUse → 409 的分支从来没被执行过。
+	// 实测把 writeEnvStoreError 的 StatusConflict 改成 StatusForbidden，
+	// 整个 httpapi 包照样全绿——而 403 正是这条注释上面说的「会把 DBA 踢下线」。
+	//
+	// 所以造一个**非内置**且 inUse > 0 的环境：先建，再把它标成被引用。
+	code, body = do("POST", "/api/v1/datasource-envs", `{"name":"预发","sort":20}`)
+	if code != 201 {
+		t.Fatalf("create env: code = %d body = %v, want 201", code, body)
+	}
+	var createdID int64
+	for _, it := range envs.items {
+		if it.Name == "预发" {
+			createdID = it.ID
+		}
+	}
+	if createdID == 0 {
+		t.Fatal("新建的环境没有出现在替身里，无法继续")
+	}
+	envs.inUse[createdID] = 2
+	code, body = do("DELETE", fmt.Sprintf("/api/v1/datasource-envs/%d", createdID), "")
+	if code != 409 {
+		t.Fatalf("delete in-use env: code = %d body = %v, want 409"+
+			"（403 会让前端 clearSession 跳登录）", code, body)
+	}
 }
 
 func TestEnvHandler_CreateAndList(t *testing.T) {
@@ -177,8 +206,15 @@ func TestEnvHandler_CreateAndList(t *testing.T) {
 	}
 }
 
-// 开发者不该能改环境配置：它能决定数据源的「环境」标签，
-// 而标签是流转审批的依据（审批人按环境判断风险）。
+// 开发者不该能改环境配置。
+//
+// 理由**不是**「环境影响流转判定」——本功能的口径恰好相反：环境只是展示与
+// 配色的标签，不参与任何校验或管控（见 env_store.go 头注释、0025 迁移注释、
+// promote.go 的类型校验），流转只看数据源类型是否一致。
+// 真正的理由是：环境是 DBA 维护的归类，开发者改它会让所有人列表里的
+// 环境归属失真，进而让「测试单流转到生产」这类操作选错目标。
+// 这处注释原来写的是「标签是流转审批的依据」，与需求明确否定的东西相反，
+// 会误导下一次改动按它去加校验（第 15 轮复核 M3）。
 //
 // 这里用 403 是对的：/datasources 那片也是 403，前端拦 403 的行为是
 // 清会话跳登录——角色在别处被改过时，这正是想要的结果。

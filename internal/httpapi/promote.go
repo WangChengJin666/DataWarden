@@ -505,6 +505,43 @@ func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor 
 // 而前端只按状态码分流。现在由 inputError.notFound 字段决定。
 const msgTicketNotFound = "工单不存在"
 
+// promoteAbortKind 把「请求为什么中断」分出来。
+//
+// 不是为了状态码（那由 writePromoteError 管），而是为了审计与日志：
+//   - 都不落 change.promote_denied：一个用户没看见，一个是没等到结果，
+//     记成「被拒」会让事后按 reason 检索捞出一堆假故障；
+//   - 但日志必须分得开。合并成 `Canceled || DeadlineExceeded` 之后，
+//     grep "promote timed out" 再也捞不到超时尝试——「排除平台慢还是有人
+//     手贱点了取消」这件事就失去了证据（第 12 轮复核 High 2 的初衷）。
+//
+// 抽成独立函数是为了**可测**：整条流转链路的用例只能观测到状态码与审计条数，
+// 「超时走了哪个分支」在行为上不可见（两条分支都是不落审计），于是
+// 「把它们合并」这个回归没有任何用例能抓住（第 15 轮复核 M2 实测）。
+// 一张表把分类本身钉住，才不依赖日志字符串去猜。
+type promoteAbortKindValue int
+
+const (
+	// promoteAbortNone 表示不是中断类错误，按正常的「被拒」处理。
+	promoteAbortNone promoteAbortKindValue = iota
+	// promoteAbortCancelled：调用方主动放弃（关页面、切页面、客户端超时断开）。
+	promoteAbortCancelled
+	// promoteAbortTimedOut：平台自己等了太久，结果未知。
+	promoteAbortTimedOut
+)
+
+// promoteAbortKind 只用 errors.Is，顺序无关：context.Canceled 与
+// context.DeadlineExceeded 是两个不同哨兵，不会互相命中。
+func promoteAbortKind(cause error) promoteAbortKindValue {
+	switch {
+	case errors.Is(cause, context.Canceled):
+		return promoteAbortCancelled
+	case errors.Is(cause, context.DeadlineExceeded):
+		return promoteAbortTimedOut
+	default:
+		return promoteAbortNone
+	}
+}
+
 // auditPromoteDenied 记一条「流转被拒」的审计。
 //
 // 动作名用 change.promote_denied 而不是复用 change.promote：后者在审计里
@@ -521,33 +558,38 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 	// 事后按 reason 检索会捞出一堆假故障。与 writeStoreError 那边
 	// 「客户端取消不记 5xx」是同一个口径。
 	//
-	// **只判 context.Canceled，不判 DeadlineExceeded**（第 12 轮复核 High 2）：
-	// 两者语义完全不同。Canceled 是「调用方主动放弃」，结果对被拒这件事没有
-	// 意义；DeadlineExceeded 是「等了这么久还没结果」，落在流转路径上几乎
-	// 必然是目标库或平台库慢，**结果未知**——把它当业务拒绝抹掉，事后既
+	// 取消与超时**都不能**当作「被拒」记下来，但两者的理由不同（第 12 轮复核 High 2）：
+	// Canceled 是「调用方主动放弃」，结果对被拒这件事没有意义；
+	// DeadlineExceeded 是「等了这么久还没结果」——落在流转路径上几乎必然是
+	// 目标库或平台库慢，**结果未知**——把它当业务拒绝抹掉，事后既
 	// 查不到「有人试过但超时了」，也没法区分「真的被规则拒了」。它应该按
-	// 故障处理（见 writePromoteError：504 + 不落 denied 审计）。
+	// 故障处理：状态码见 writePromoteError（504）；「不落 denied 审计」是本节
+	// 下面那个 switch 的职责，不在 writePromoteError 里（第 15 轮复核 L2：
+	// 原来两句并成一句引用，读到的人会去 writePromoteError 找跳审计的分支）。
 	//
 	// 注意 stdlib 的 http 请求 ctx 是 *http.cancelCtx：关页面只关 Done()
-	// 通道、Errors() 仍为 nil，所以这条分支在「关页面」场景下本来就很少命中；
+	// 通道、Errors() 仍为 nil，所以这条分支在「关页面」场景下本来就很少命中
+	// （补充：HTTP/2 下 server 同样用 cancelCtx 包装，但取消原因会进 Errors()，
+	// context.Cause 能拿到 http2errRequestCanceled——那是「取消原因」不是
+	// 「取消与否」，errors.Is(cause, Canceled) 对两者的判定结果一致，不影响本分支）。
 	// 真正会命中它的是被包装了取消语义的 error（如某天查询改成跟随请求 ctx）。
-	if errors.Is(cause, context.Canceled) {
+	// 取消与超时各走一条**独立**分支，不是 `Canceled || DeadlineExceeded`
+	// 合成一个——合并之后事后按日志再也分不清「有人取消」与「平台超时」，
+	// 而那正是第 12 轮想补救的事情（grep "promote timed out" 要捞得到）。
+	// 分类逻辑抽在 promoteAbortKind 里，以便用表驱动单测直接钉住这个区分，
+	// 不必依赖整条链路的日志输出（第 15 轮复核 M2）。
+	switch promoteAbortKind(cause) {
+	case promoteAbortCancelled:
 		// 留一行日志：不落审计就没有任何痕迹，反复被中断的流转尝试
 		// 事后零证据（第 12 轮复核 Low）。
 		log.Printf("promote cancelled: actor=%d/%s source=%d target=%d",
 			actor.UserID, actor.Username, sourceID, req.TargetDatasourceID)
 		return
-	}
-	// 超时同样不落「被拒」：它不是一个判定结果，而是「没等到结果」。
-	// 上面那段注释说了「按故障处理」，这里必须真的把它挡掉——
-	// 只写注释不写分支，结果就是超时仍然落一条 reason=internal error，
-	// 与注释所说相反。这个缺口在第 12 轮复核时发现并修复（提交 a0a0430），
-	// 由 TestPromote_TimeoutIsNotDenied 守住——那条用例是先写的，
-	// 写完当场就红，证明它锁的确实是这个分支。
-	// 与 Canceled 的区别：Canceled 是调用方放弃（用户都没看见），
-	// 超时是平台自己等了太久（有人真的在等，结果未知），两者都要
-	// 有条日志，但都不该出现在「被拒绝」的检索结果里。
-	if errors.Is(cause, context.DeadlineExceeded) {
+	case promoteAbortTimedOut:
+		// 超时同样不落「被拒」：它不是判定结果，而是「没等到结果」。
+		// 与 Canceled 的区别：Canceled 是调用方放弃（用户都没看见），
+		// 超时是平台自己等了太久（有人真的在等，结果未知）。两者都不该
+		// 出现在「被拒绝」的检索结果里，但日志必须能分开。
 		log.Printf("promote timed out: actor=%d/%s source=%d target=%d",
 			actor.UserID, actor.Username, sourceID, req.TargetDatasourceID)
 		return

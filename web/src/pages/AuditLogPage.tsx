@@ -89,10 +89,15 @@ const actionMeta: Record<string, ActionMeta> = {
   // 模板里**不给这两个键留独占段**（不写成 `{ticket_id} · {target_ticket_id}`）：
   // 独占段会走 summaryPrefix 套上「工单 #」，结果是「工单 #12 · 工单 #24」，
   // 而这里要区分的是「源单」与「新单」，套同一个前缀反而读不出来。
-  'change.promote': { label: '流转到其他数据源', color: 'cyan', summary: '源单 {ticket_id} → 新单 {target_ticket_id} · 库 {database}' },
+  // 模板里的 `#` 必须与后端 summaryTemplates 逐字一致（后端 logger.go 那边
+  // 也是手写的 `#{...}`）。历史记录 summary 为空、走前端模板重算时，
+  // 少了 `#` 就会显示成「源单 12 → 新单 24」，而同列表里新记录是
+  // 「源单 #12 → 新单 #24」——同一行两种口径（第 15 轮复核 High 2）。
+  // badgePrefix 只有 target_user / datasource_id，管不到工单号。
+  'change.promote': { label: '流转到其他数据源', color: 'cyan', summary: '源单 #{ticket_id} → 新单 #{target_ticket_id} · 库 {database}' },
   // 被拒的流转尝试与成功的流转分开成两个动作：混在一起会让
   // 「按动作统计流转次数」失真。摘要只给主题，理由在详情里。
-  'change.promote_denied': { label: '流转被拒', color: 'orange', summary: '工单 {ticket_id} · {reason}' },
+  'change.promote_denied': { label: '流转被拒', color: 'orange', summary: '工单 #{ticket_id} · {reason}' },
   'change.approve': { label: '审批通过工单', color: 'green', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
   'change.approve_deferred': { label: '审批通过（待执行）', color: 'green', summary: '工单 {ticket_id}' },
   'change.reject': { label: '驳回工单', color: 'orange', summary: '工单 {ticket_id}' },
@@ -701,6 +706,13 @@ function detailRows(detail: Record<string, unknown>): DetailRow[] {
  *
  * 与后端 internal/audit/logger.go 的 summaryVariant 是**同一套规则**，
  * 两边必须同步改：一处改了另一处不改，现象是「同一行两处显示不一致」。
+ *
+ * 这里返回的模板**必须与后端一字不差，包括手写的 `#`**。注意它与下面
+ * actionMeta 那批的口径不同：actionMeta 是更早的兜底模板，惯例不写 `#`
+ * （靠 renderSummary 的 badgePrefix 补），但 badgePrefix 只有
+ * target_user / datasource_id，**管不到工单号**——所以本函数的模板不写
+ * `#` 时，历史记录显示「源单 12 → 新单 24」，而同列表里新记录是
+ * 「源单 #12 → 新单 #24」（第 15 轮复核 High 2，实测）。别照抄 actionMeta。
  */
 /**
  * 一个值能不能被渲染出来——与后端 `valueText` 同一口径。
@@ -726,18 +738,18 @@ function summaryVariantOf(action: string, detail: Record<string, unknown>): stri
   if (detail.duplicate_of_promotion === true) {
     // 正文必须与后端 summaryTemplates 逐字一致，否则同一行在列表（用
     // r.summary）与「后端没落 summary」两种情况下会显示成两句话。
-    return '源单 {ticket_id} → 重复单 {target_ticket_id}（撤除未果） · 库 {database}'
+    return '源单 #{ticket_id} → 重复单 #{target_ticket_id}（撤除未果） · 库 {database}'
   }
   // 写流转记录失败：新单建出来了，但关系没落库。主模板读起来像成功，
   // 摘要必须自己带失败痕迹（与后端 summaryVariant 同一条）。
   if (detail.promotion_recorded === false) {
-    return '源单 {ticket_id} → 新单 {target_ticket_id} · 库 {database} · 流转记录未写入'
+    return '源单 #{ticket_id} → 新单 #{target_ticket_id} · 库 {database} · 流转记录未写入'
   }
   // 历史记录只有 source_ticket_id、没有 target_ticket_id，而那时 ticket_id
   // 记的是**新单**。主模板缺 target_ticket_id 会整段丢，摘要只剩「库 xxx」，
   // 看着像记录坏了。与后端 summaryVariant 同一条规则，且用同一口径判定。
   if (renderable(detail.source_ticket_id) && !renderable(detail.target_ticket_id)) {
-    return '源单 {source_ticket_id} → 新单 {ticket_id} · 库 {database}'
+    return '源单 #{source_ticket_id} → 新单 #{ticket_id} · 库 {database}'
   }
   return null
 }

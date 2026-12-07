@@ -147,7 +147,11 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		if !isDatasourceMissing(err) {
 			return nil, fmt.Errorf("读取数据源失败: %w", err)
 		}
-		return nil, &inputError{msg: "数据源不存在"}
+		// notFound 标记让路由层回 404 而不是 400：400 读作「你填的请求有问题」，
+		// 用户会去翻表单；404 才读作「这个数据源不在了」，对应「核对数据源」这个
+		// 正确处置。它同时是测试的抓手——状态码不分叉，断言就无从下手
+		// （第 15 轮复核 High 1：把哨兵判定删掉、%w 改 %v，httpapi 包照样全绿）。
+		return nil, &inputError{msg: "数据源不存在", notFound: true}
 	}
 	if !ChangeTypeSupported(ds.Type) {
 		return nil, &inputError{msg: "该数据源类型不支持数据更新工单"}

@@ -1040,6 +1040,49 @@ func TestPromote_SourceMissingSaysSourceNotFound(t *testing.T) {
 // 单子是不是已经建出来了。记成「被拒」还会让事后按 reason 检索捞出一堆
 // 假故障。第 12 轮复核实测：早先 DeadlineExceeded 照样落一条
 // reason=internal error，与代码注释所说相反。
+// 超时与取消必须是**两种**分类，不能合并成「中断」一种（第 15 轮复核 M2）。
+//
+// 这条用例存在的理由很具体：整条流转链路上的用例只能观测到「状态码」与
+// 「有没有 denied 审计」，而这两件事对「超时走独立分支」和「超时并进取消
+// 分支」**完全一样**。实测（第 15 轮）把 auditPromoteDenied 改成
+// `if errors.Is(cause, Canceled) || errors.Is(cause, DeadlineExceeded)`，
+// TestPromote_TimeoutIsNotDenied 与整个 httpapi 包全绿。
+//
+// 影响是运维面的：合并之后日志里只有 "promote cancelled"，
+// `grep "promote timed out"` 再也捞不到超时尝试，「是平台慢还是有人点了
+// 取消」就无从区分——正是第 12 轮 High 2 要补救的场景。
+//
+// 断言分类本身，才不依赖日志字符串去猜。
+func TestPromoteAbortKind_SeparatesTimeoutFromCancel(t *testing.T) {
+	cases := []struct {
+		name  string
+		cause error
+		want  promoteAbortKindValue
+	}{
+		{"客户端取消", context.Canceled, promoteAbortCancelled},
+		{"请求超时", context.DeadlineExceeded, promoteAbortTimedOut},
+		// 包装过的也要认：查询会把父 ctx 的取消原因再包一层。
+		{"包装后的取消", fmt.Errorf("lookup: %w", context.Canceled), promoteAbortCancelled},
+		{"包装后的超时", fmt.Errorf("lookup: %w", context.DeadlineExceeded), promoteAbortTimedOut},
+		// 普通业务错误不能被误分类，否则「业务拒绝」会被静默吞掉、审计也不落。
+		{"普通错误", errors.New("目标数据源不存在"), promoteAbortNone},
+		{"nil", nil, promoteAbortNone},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := promoteAbortKind(c.cause); got != c.want {
+				t.Fatalf("promoteAbortKind(%v) = %d, want %d", c.cause, got, c.want)
+			}
+		})
+	}
+	// 显式钉住「两者不相等」：上面每条各自断言已经隐含了，但这一行是
+	// 给「有人把两个常量合并成一个」的改动准备的——那种改动会让两条
+	// 子用例同时变成同一个期望值，看起来还能过（若有人连期望一起改）。
+	if promoteAbortCancelled == promoteAbortTimedOut {
+		t.Fatal("取消与超时必须是不同的分类值，否则日志再也分不开")
+	}
+}
+
 func TestPromote_TimeoutIsNotDenied(t *testing.T) {
 	f := promoteFixture(t, string(model.RoleDBA))
 	token, _ := loginChange(t, f)
@@ -1145,14 +1188,22 @@ func TestCreate_MissingDatasourceStillSaysMissing(t *testing.T) {
 	body := `{"datasource_id":999,"database":"shop","description":"上线","statements":[` +
 		strings.Join(mapStatements([]string{"UPDATE users SET name = 'x' WHERE id = 1"}), ",") + `]}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
-	// **必须是 4xx，且文案整串相等**。
+	// **必须是 404，且文案整串相等**。
 	//
-	// 原来写的是 `code != 500` + `Contains("不存在")`：把 `%w` 改成 `%v`
-	// 之后哨兵断链、真不存在被当成内部故障回 500，而 `"读取数据源失败: ...
-	// not found"` 里**碰巧含「不存在」**——用例照样绿（第 14 轮复核实测）。
-	// 断言写成整串相等才能挡住这一类。
-	if code == http.StatusInternalServerError {
-		t.Fatalf("code = %d body = %v，真不存在不该回 500（错误链断了？）", code, resp)
+	// 这条断言的历史值得留着，因为它两次都写成了弱形式：
+	//   1) 最初是 `code != 500` + `Contains("不存在")`——把 `%w` 改成 `%v`
+	//      之后哨兵断链、真不存在被当成内部故障回 500，而
+	//      `"读取数据源失败: ... not found"` 里**碰巧含「不存在」**，照样绿
+	//      （第 14 轮复核实测）。
+	//   2) 第 14 轮收紧成「不等于 500」，看着进步了，其实还是空的：建单入口
+	//      当时对一切 inputError 只回 400，createTicket 的「不存在」分支对外
+	//      没有可观测痕迹，把判定整个删掉也会得到 400——第 15 轮复核实测
+	//      该变异让 httpapi 包全绿（High 1）。
+	//
+	// 所以先让状态码真的分叉（change_ticket_handler.go 按 ie.notFound 回 404），
+	// 断言才有东西可打。写成精确的 404 + 整串相等。
+	if code != http.StatusNotFound {
+		t.Fatalf("code = %d body = %v，want 404（真不存在；500/400 都说明错误链断了）", code, resp)
 	}
 	if msg, _ := resp["error"].(string); msg != "数据源不存在" {
 		t.Errorf("error = %q，want 数据源不存在", msg)

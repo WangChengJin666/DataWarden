@@ -276,9 +276,18 @@ var summaryTemplates = map[string]string{
 	// 而它真正记录的是「源单被复制成了另一张单」。
 	//
 	// 这里的 `#` 是**手写在模板里**的：fillPart 只对「整段就是一个占位符」的
-	// 情况补 partLabels 前缀，嵌在句子里的 {ticket_id} 只替换值。
-	// （前端 AuditLogPage 的模板不写 `#`，因为那边由 badgePrefix 统一处理，
-	// 两份模板的写法本来就不同，改一处时别照抄另一处。）
+	// 情况补 partLabels 前缀，嵌在句子里的 {ticket_id} 只替换值——不会自己
+	// 长出 `#`，不写就是「源单 12 → 新单 24」。
+	//
+	// ⚠ 别照抄前端写模板的习惯（第 15 轮复核 High 2 的由来）：
+	//   - 前端 `actionMeta.summary` 那批是**更早的兜底模板**，惯例不写 `#`，
+	//     靠 renderSummary 的 badgePrefix 补——但 badgePrefix 里只有
+	//     target_user / datasource_id，**管不到 ticket_id / request_id / grant_id**。
+	//     那是既有偏差，不在本功能范围内，别为它去改后端模板。
+	//   - 前端 `summaryVariantOf` 那批（本功能的三种流转形态）是**按后端
+	//     逐字复刻**的，必须与这里一字不差，包括 `#`。同一行在两处显示成
+	//     两种样子的代价是：只看列表的人以为单号丢了。
+	// 判断标准只有一个：**这段模板是谁的兜底，就以谁的口径为准**。
 
 	// 被拒与成功分开两个 action：混用会让「按动作统计流转次数」把被拒的
 	// 也算进去。这条模板必须存在——BuildSummary 查不到模板就返回空串，

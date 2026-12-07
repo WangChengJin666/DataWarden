@@ -217,6 +217,23 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		}
 		var ie *inputError
 		if errors.As(err, &ie) {
+			// 「要操作的对象不存在」用 404，与 writePromoteError 同口径。
+			//
+			// 早先这里对一切 inputError 都回 400，于是 createTicket 里
+			// 「数据源不存在」那个分支对外**永远**是 400，测试也只能断言
+			// 一个模糊的「非 500」——第 15 轮复核实测：把 createTicket 的
+			// 哨兵判定整个删掉、`%w` 改成 `%v`，httpapi 包照样全绿。
+			// 也就是说第 12 轮那个 High（平台库瞬断 → 「数据源不存在」）
+			// 在本入口上可以被无声改回去。要让断言有区分力，先得有区分力
+			// 的状态码。
+			//
+			// 400 与 404 的差别对人也是实的：400 读作「你填的请求有问题」，
+			// 用户会去翻表单；404 才读作「这个数据源不在了」，对应
+			// 「核对数据源 / 找管理员」这个正确处置。
+			if ie.notFound {
+				c.JSON(http.StatusNotFound, gin.H{"error": ie.Error()})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": ie.Error()})
 			return
 		}
