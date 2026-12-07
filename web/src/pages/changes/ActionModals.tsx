@@ -372,12 +372,12 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
   // 拉取候选列表。抽成函数是因为「列表失败」的告警里也要有「重新加载」，
   // 两处逐字重复十行的话，改一处忘一处就会走岔（例如只在一处清 sourcesFailed）。
   //
-  // reqSeq 是「只认最后一次请求」的序号：
-  //   - 打开 A → 立刻关掉 → 打开 B：A 的响应后到，会把 A 的列表与
-  //     sourcesFailed 写进 B 的弹窗（列表内容相同倒无妨，但 A 若失败、
-  //     B 若成功，B 就会显示「加载失败」而其实是 A 失败了）。
-  //   - 连点两次「重新加载」：先发的后到，用旧结果盖掉新结果。
-  // 只要挂载期间 reqSeq 变了，前面那些响应一律丢弃。
+  // reqSeq 是「只认最后一次请求」的序号。三种场景都靠它：
+  //   - 连点两次「重新加载」：先发的后到，会用旧结果盖掉新结果。
+  //   - 打开 A → 关掉 → 打开 B：A 的在飞请求会在弹窗关闭时被作废
+  //     （见下面 effect 的关闭分支：那里也 ++reqSeq），否则它会把 A 的
+  //     sourcesFailed 写进来，B 一打开就先显示 A 的「加载失败」。
+  //   - 打开 A → 关掉 → 再打开 A：同理，A 的那次请求已被作废，会重新发。
   const reqSeq = useRef(0)
   const reload = useCallback(() => {
     const seq = ++reqSeq.current
@@ -415,6 +415,13 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
       // 而用户以为看到的是原单的库名——点下去就改了目标库。
       setTargetDS(undefined)
       setDatabase('')
+      // 关闭时也要作废在飞的请求。不做的话「打开 A → 关掉 → A 的响应到达」
+      // 这条链路上 seq 没变过，A 的数据（包括 sourcesFailed）会照写进来；
+      // 紧接着打开 B 时，B 的弹窗在它自己的请求回来之前会先显示 A 的状态。
+      // 递增一下就行：没人会再读这几个 state，直到下一次 reload 重新赋值。
+      reqSeq.current++
+      setLoadingSources(false)
+      setSourcesFailed(false)
       return
     }
     setTargetDS(undefined)
@@ -532,7 +539,13 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
             description="语句与变更说明（含来源行）会照搬到新单上；回滚语句会在目标库上重新采集生成。新单仍需审批通过才会执行。"
           />
           <Text type="secondary">
-            当前：{srcDS?.env_name || '未设置环境'} · {promoteTarget.datasource_name} /{' '}
+            {/* 环境名只有**确实取到了**才敢说「未设置环境」：
+                列表拉失败时 srcDS 是 undefined，那时写「未设置环境」是在
+                断言一件我们不知道的事，而下方 Alert 正说着「列表加载失败」，
+                两句话会互相打脸。这种情况用「—」占位，把原因交给 Alert。 */}
+            当前：
+            {sourcesFailed ? '—' : srcDS?.env_name || '未设置环境'} ·{' '}
+            {promoteTarget.datasource_name} /{' '}
             <Text code>{promoteTarget.database}</Text>
           </Text>
           {srcUnknown ? (

@@ -25,7 +25,7 @@ import (
 type ChangeTicketStore interface {
 	// CreateTicket 建出一张父单与它的全部子单（单事务），返回父单 id。
 	CreateTicket(ctx context.Context, t *model.ChangeTicket) (int64, error)
-	// CreatePromotion / GetPromotionBySource 是跨环境流转记录的读写。
+	// CreatePromotion / GetPromotionBySource 是跨数据源流转（旧名「跨环境流转」）记录的读写。
 	//
 	// 防重复流转**不能**靠「先 GetPromotionBySource 再 CreatePromotion」：
 	// 两步之间有竞态窗口，两个人同时点会双双查到「没流转过」，

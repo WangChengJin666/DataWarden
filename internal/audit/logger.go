@@ -217,21 +217,32 @@ var summaryTemplates = map[string]string{
 	"grant.cancel":                "申请单 #{request_id}",
 	"grant.revoke":                "授权 #{grant_id} · 对象 {target_user} · {scope}",
 	"grant.set_export":            "授权 #{grant_id} · 对象 {target_user} · {can_export}",
-	"change.submit":               "工单 #{ticket_id} · 库 {database} · {statements}",
-	"change.approve":              "工单 #{ticket_id} · 库 {database} · {statements}",
-	"change.approve_deferred":     "工单 #{ticket_id}",
-	"change.reject":               "工单 #{ticket_id}",
-	"change.cancel":               "工单 #{ticket_id}",
-	"change.execute":              "工单 #{ticket_id} · 库 {database} · 第 {seq} 条 · 影响 {affected_rows} · 耗时 {elapsed_ms}",
-	"change.executed":             "工单 #{ticket_id} · 第 {seq} 条 · 影响 {affected_rows}",
-	"change.failed":               "工单 #{ticket_id} · 库 {database} · 第 {seq} 条",
-	"change.partial_failed":       "工单 #{ticket_id}",
-	"change.rollback":             "工单 #{ticket_id} · 库 {database} · 第 {seq} 条 · 影响 {affected_rows}",
-	"change.rolled_back":          "工单 #{ticket_id} · 第 {seq} 条 · 影响 {affected_rows}",
-	"change.rollback_failed":      "工单 #{ticket_id} · 第 {seq} 条",
-	"change.recover":              "工单 #{ticket_id} · 第 {seq} 条",
-	"change.skip_rollback":        "工单 #{ticket_id} · 第 {seq} 条",
-	"datasource.create":           "「{name}」· {type} · {host}",
+
+	// 流转：一条记录把「源单 → 新单」串起来。两个号都必须写——
+	// 只写 ticket_id（= 源单）的话，查审计的人会把这条读成「源单被提交了一次」，
+	// 而它真正记录的是「源单被复制成了另一张单」。
+	//
+	// 这里的 `#` 是**手写在模板里**的：fillPart 只对「整段就是一个占位符」的
+	// 情况补 partLabels 前缀，嵌在句子里的 {ticket_id} 只替换值。
+	// （前端 AuditLogPage 的模板不写 `#`，因为那边由 badgePrefix 统一处理，
+	// 两份模板的写法本来就不同，改一处时别照抄另一处。）
+
+	"change.submit":           "工单 #{ticket_id} · 库 {database} · {statements}",
+	"change.promote":          "源单 #{ticket_id} → 新单 #{target_ticket_id} · 库 {database}",
+	"change.approve":          "工单 #{ticket_id} · 库 {database} · {statements}",
+	"change.approve_deferred": "工单 #{ticket_id}",
+	"change.reject":           "工单 #{ticket_id}",
+	"change.cancel":           "工单 #{ticket_id}",
+	"change.execute":          "工单 #{ticket_id} · 库 {database} · 第 {seq} 条 · 影响 {affected_rows} · 耗时 {elapsed_ms}",
+	"change.executed":         "工单 #{ticket_id} · 第 {seq} 条 · 影响 {affected_rows}",
+	"change.failed":           "工单 #{ticket_id} · 库 {database} · 第 {seq} 条",
+	"change.partial_failed":   "工单 #{ticket_id}",
+	"change.rollback":         "工单 #{ticket_id} · 库 {database} · 第 {seq} 条 · 影响 {affected_rows}",
+	"change.rolled_back":      "工单 #{ticket_id} · 第 {seq} 条 · 影响 {affected_rows}",
+	"change.rollback_failed":  "工单 #{ticket_id} · 第 {seq} 条",
+	"change.recover":          "工单 #{ticket_id} · 第 {seq} 条",
+	"change.skip_rollback":    "工单 #{ticket_id} · 第 {seq} 条",
+	"datasource.create":       "「{name}」· {type} · {host}",
 	// password_reset=false 时那一段会消失，此时摘要只剩名字——
 	// 这是合理的（「改了什么」只能靠详情看），但不能变成空串，
 	// 否则列表里这一行会显示成「—」，看起来像记录坏了。
@@ -256,7 +267,7 @@ var summaryTemplates = map[string]string{
 	"token.delete":  "「{name}」· {prefix}",
 	"token.disable": "「{name}」· {prefix}",
 	"token.enable":  "「{name}」· {prefix}",
-	"mcp.call":     "{tool} · {ok} · 耗时 {elapsed_ms}",
+	"mcp.call":      "{tool} · {ok} · 耗时 {elapsed_ms}",
 }
 
 // partLabels 是单占位符段落的前缀（如 {days} → 「有效期 7 天」）。

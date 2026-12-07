@@ -227,28 +227,28 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
     setBusy(true)
     try {
       const res = await promoteChangeTicket(src.id, payload)
-      if (res.promotion_recorded === false) {
-        Modal.warning({
-          title: `已创建工单 #${res.id}，但流转记录没有写入`,
-          content:
-            res.warning ??
-            '请到「我的工单」确认这张新单；如果原工单仍显示可以流转，请不要重复操作，并联系管理员。',
-        })
-      } else if (res.duplicate) {
-        // 并发撞车没能撤掉：这张单**确实建成了**，但另一路已经把同一张原单
-        // 流转成功。用 warning 而不是 success——当成功报的话人会以为「一切正常」，
-        // 而它实际上需要立刻核实。（通知正文与审计里也有同一件事的告警，
-        // 但群消息会被划过去，这里是有意重复。）
+      // duplicate 必须**先于** promotion_recorded 判。
+      //
+      // 并发撞车且撤不掉时，后端两个字段同时为真（Recorded=false + Duplicate=true）：
+      // 「本次没写成记录」是真的，但库里**有**指向源单的记录（另一路写的）。
+      // 先判 promotion_recorded 会弹出「流转记录没有写入」——这句话在撞车场景
+      // 是错的，而且会把人的注意力引向「记录丢了、原单还能再流转」，
+      // 真正的处置是「去把那张重复单撤掉」。
+      if (res.duplicate) {
         Modal.warning({
           title: `工单 #${res.id} 已创建，但可能是一张重复单`,
-          // res.warning 是后端给的、更贴近实际处置的说明（例如「流转记录没写入」
-          // 与「重复单」同时发生时，那句更具体）。丢掉它只留前端硬编码文案，
-          // 就等于把后端专门拼好的上下文扔了——与上面那条分支的写法保持一致。
           content:
             res.warning ??
             `这张工单刚刚已被另一个人流转过；本次误建的 #${res.id} 未能自动撤销` +
               `（它可能已经在目标库执行过）。请立刻到工单列表核实：` +
               `#${res.id} 与那张已成功的流转单只能保留一张。`,
+        })
+      } else if (res.promotion_recorded === false) {
+        Modal.warning({
+          title: `已创建工单 #${res.id}，但流转记录没有写入`,
+          content:
+            res.warning ??
+            '请到「我的工单」确认这张新单；如果原工单仍显示可以流转，请不要重复操作，并联系管理员。',
         })
       } else {
         message.success(

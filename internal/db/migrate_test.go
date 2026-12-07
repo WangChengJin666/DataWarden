@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -177,12 +176,12 @@ func TestMigrate_DropMigrationsStayDropped(t *testing.T) {
 // 判断谓词对不对，形状不对才重建（见 0024）。这里直接把规则钉成断言，
 // 免得后人为了省事又退回两条平铺语句。
 func TestMigrate_NoUnconditionalDropIndex(t *testing.T) {
-	// 先自校验规则本身还能用，再看真实迁移文件。
+	// 先自校验词法本身还能用，再看真实迁移文件。
 	//
-	// 不加这一步的话，「把 dollar-quote 标签一起吃掉 → 所有 DO 块都识别不了」
-	// 这种 bug 会让规则静默退化成「文件里出现 DROP INDEX 就报错」，而真实迁移里
-	// 恰好有几条注释含这个字样撑门面，测试照绿。实测踩过一次。
-	assertDropIndexRule(t)
+	// 不加这一步的话，「dollar-quote 标签被吃 → 所有 DO 块都识别不了」这类 bug
+	// 会让规则静默退化，而真实迁移里恰好有几条注释含 DROP INDEX 字样撑门面，
+	// 测试照绿。历史上这么栽过三次（标签被吃、END 被吃、END 被多算）。
+	t.Run("规则自检", TestScanSQL_KeywordLexing)
 
 	files, err := filepath.Glob(filepath.Join("migrations", "*.sql"))
 	if err != nil {
@@ -196,8 +195,9 @@ func TestMigrate_NoUnconditionalDropIndex(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", f, err)
 		}
-		// 判定逻辑在 dropIndexViolations 里，与 assertDropIndexRule 共用一份：
-		// 样例守着一份、真实扫描另写一份，规则坏了就没人发现（实测踩过）。
+		// 判定逻辑只在 dropIndexViolations / scanSQL 一处：
+		// 词法扫描的样例（TestScanSQL_KeywordLexing）与真实迁移扫描共用同一份实现，
+		// 否则「样例守着另一份逻辑、真实规则坏了却没人发现」（实测踩过）。
 		for _, v := range dropIndexViolations(string(raw)) {
 			if v.Violation {
 				t.Errorf("%s: 顶格的 DROP INDEX 会让索引每次启动都重建；"+
@@ -404,179 +404,376 @@ func TestMigrate_CancelsPrivilegedPendingRequests(t *testing.T) {
 	}
 }
 
-// endClauseRe 匹配 END，以及它后面可能跟的从句关键字。
+// sqlToken 是词法扫描吐出的一枚标记。
 //
-// 两个坑：
-//   - 用 strings.Count(inner, "END") 会把 WEEKEND / APPEND / DEPEND 里的 END
-//     也算一次。多出来的 `END $` 让 depth 提前见底再涨，块后的裸 DROP INDEX
-//     就被放行了——新增迁移里随手写一句 'WEEKEND' 就能静默关掉整个守卫。
-//   - PL/pgSQL 的 `CASE ... END CASE` / `IF ... END IF` / `LOOP ... END LOOP`
-//     都不结束 BEGIN...END 块（只有裸 END 才结束）。把它们当收块同样会把
-//     depth 提前归零，块后的裸 DROP INDEX 一样被放行。
-//
-// 前后用「非标识符字符」限定；从句关键字单独成组，由调用方判第 1 组。
-// Go 的 regexp 是 RE2，不支持负向前瞻，所以只能这样分组再筛。
-var endClauseRe = regexp.MustCompile(`(?i)(?:^|[^[:alnum:]_$])END(?:[[:space:]]+(CASE|IF|LOOP))?(?:[^[:alnum:]_$]|$)`)
+// 不走「先把字符串正文换成空格、再按分号切、再统计关键字」那条路：
+// 那条路每一环都在猜结构，一轮复核补一个洞，下一轮又冒新的
+// （dollar 标签被吃 → 块认不出；END 被吃 → 收块永不命中；END 被多算 →
+// depth 提前归零；`--` 注释不认 → 整段被当字符串吞掉；`DROP  INDEX`
+// 双空格 → 认不出）。改成单遍扫描：注释、字符串、dollar-quote 与关键字
+// **在同一处**判定，没有「剥出来的中间态」可以被误解。
+type sqlToken struct {
+	kind string // "drop_index"（块外无条件删除）/ "do_open" / "do_close"
+	pos  int    // 原文偏移，报告违规时用来截取上下文
+}
 
-// stripSQLStringBodies 去掉字符串字面量与 dollar-quote 的**内容**，
-// 只留 SQL 的词法骨架。
-//
-// ⚠ dollar-quote 的**开合标签必须保留**（`$$` / `$dw$` 原样写回），只吃掉
-// 标签之间的正文。早先这里把整段（含标签）换成一个空格，结果是
-// `DO $dw$ ... $dw$;` 变成 `DO  ;` —— 规则里找 `DO $` 的开块判定再也命中不了，
-// 于是**所有 DO 块都不被识别**，depth 恒为 0，规则退化成「文件里出现
-// DROP INDEX 就报错」。当时还是绿的，纯粹因为 0024/0026 的注释行里恰好
-// 各有一个 DROP INDEX 字样凑数。
-//
-// 现在由两处钉住：
-//   - TestMigrate_NoUnconditionalDropIndex 开头的 assertDropIndexRule（规则本身，
-//     12 条样例：块内放行、块外必报、WEEKEND、END CASE/IF/LOOP、多层 END IF、
-//     内层 dollar-quote……）
-//   - TestStripSQLStringBodies_DoesNotSwallowCode 末尾的标签保留断言
-//     （`DO $dw$` / `END $dw$` 必须还在剥离结果里）
-//
-// 用途只有一个：让 TestMigrate_NoUnconditionalDropIndex 判 DROP INDEX 时
-// 不会把 `COMMENT ON ... IS '... DROP INDEX ...'` 这类正文当成真语句。
-// 它不是 SQL 解析器，也不打算变成解析器——迁移脚本的形态很固定
-// （注释与正文分开、没有嵌套的异构引号），覆盖这几种引号就够了。
-//
-// 已知边界（真实迁移里都不出现，遇到再补）：
-//   - PostgreSQL 的 `E'...'` 反斜杠转义：这里按「反斜杠不转义」处理，
-//     对 E 前缀字符串里转义的单引号会提前闭合。方向偏保守（多切一段 → 可能误报）。
-//   - MySQL 的反引号标识符：不在这里处理（迁移只用 PostgreSQL 方言）。
-func stripSQLStringBodies(src string) string {
-	var b strings.Builder
-	b.Grow(len(src))
-	for i := 0; i < len(src); {
+// isWordByte 判断 c 是否属于标识符/关键字（含 $，因为它可以是词的一部分）。
+func isWordByte(c byte) bool {
+	return c == '_' || c == '$' ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9')
+}
+
+// nextWord 从 i 起跳过空白与注释，读下一个词；读不到返回 ok=false。
+func nextWord(src string, i int) (string, bool) {
+	i = skipSpaceAndComments(src, i)
+	if i >= len(src) || !isWordByte(src[i]) {
+		return "", false
+	}
+	j := i
+	for j < len(src) && isWordByte(src[j]) {
+		j++
+	}
+	return src[i:j], true
+}
+
+// skipSpaceAndComments 跳过空白、`--` 行注释与 `/* */` 块注释（可嵌套）。
+// 关键字之间夹注释是合法的（`END /*c*/ $$`），不跳就会误判成「不是收块」。
+func skipSpaceAndComments(src string, i int) int {
+	for i < len(src) {
 		c := src[i]
-		// 单引号字符串：'' 是转义的单引号，继续在同一串里。
-		if c == '\'' {
-			b.WriteByte(c)
-			j := i + 1
-			for j < len(src) {
-				if src[j] == '\'' {
-					if j+1 < len(src) && src[j+1] == '\'' {
-						j += 2
-						continue
-					}
-					j++
-					break
-				}
-				j++
-			}
-			b.WriteByte(' ')
-			i = j
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			i++
 			continue
 		}
-		// dollar-quote：$tag$ ... $tag$
-		//
-		// 标签写回、正文换成空格，**但正文里有两类东西必须留下**：
-		//
-		//  1. 独立的 `END` 单词。`DO $$ ... END $$` 里 END 属于正文，吃掉它
-		//     之后剥出来就是 `DO $$ $$`——规则的收块判定（找 `END $`）再也
-		//     命中不了，depth 只增不减，块外的 DROP INDEX 反被当块内放行。
-		//  2. 内层的 dollar-quote 标签。`DO $$ ... $q$ ... $q$ ... $$` 里
-		//     `EXECUTE $q$DROP INDEX ...$q$` 是真会执行 DDL 的写法，整段吃掉
-		//     就是漏报；留标签让规则能看见它，至于它在不在块内由 depth 判。
-		//
-		// 「独立的」不能省：用 strings.Count(inner, "END") 会把 WEEKEND /
-		// APPEND / DEPEND 里的 END 也算一次，多出来的 `END $` 让 depth 提前
-		// 见底再涨，后面块外的裸 DROP INDEX 就被放行了。新增迁移里随手写一句
-		// 'WEEKEND' 就能静默关掉整个守卫。
-		if c == '$' && isDollarQuoteStart(src, i) {
-			tag := dollarTagAt(src, i)
-			if tag != "" {
-				b.WriteString(tag)
-				b.WriteString(" ")
-				rest := src[i+len(tag):]
-				end := strings.Index(rest, tag)
-				var inner string
-				if end < 0 {
-					inner = rest
-					i = len(src)
-				} else {
-					inner = rest[:end]
-					i = i + len(tag) + end + len(tag)
+		if c == '-' && i+1 < len(src) && src[i+1] == '-' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+			nest := 1
+			i += 2
+			for i < len(src) && nest > 0 {
+				switch {
+				case strings.HasPrefix(src[i:], "/*"):
+					nest++
+					i += 2
+				case strings.HasPrefix(src[i:], "*/"):
+					nest--
+					i += 2
+				default:
+					i++
 				}
-				b.WriteString(dollarBodySkeleton(inner, tag))
+			}
+			continue
+		}
+		break
+	}
+	return i
+}
+
+// skipString 跳过从 i 处（必须指向开头的单引号）开始的一段字符串。
+// 两个连续单引号是同一串里的转义；反斜杠也当转义（PG 只在 E 前缀串里这么算，
+// 保守方向是「多跳过一段」→ 顶多多吞一段注释，不会把真语句当字符串——
+// 等等，方向反了，见下面注释）。
+func skipString(src string, i int) int {
+	i++
+	for i < len(src) {
+		if src[i] == '\'' {
+			if i+1 < len(src) && src[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return len(src)
+}
+
+// skipDollarQuote 跳过从 i 处（指向标签起始的 $）开始的整个 dollar-quote。
+//
+// 找闭合标签时必须**先跳过字符串与注释**：正文里的
+// `PERFORM 'has $$ inside'` 中那个 `$$` 不是闭合标签，直接 HasPrefix 会
+// 提前截断，把后面的 `END $$` 当成块外内容——块内的 DROP INDEX 就漏报了。
+//
+// 内层出现**别的标签**时递归跳过：`EXECUTE $q$ ... $q$` 是块内的字符串，
+// 但 `$q$` 里可能还有 `$$`，不递归同样会配错。
+//
+// 返回：标签之后的偏移、内层的标记、内层是否真的闭合。
+func skipDollarQuote(src string, i int) (int, []sqlToken, bool) {
+	tag := dollarTagAt(src, i)
+	if tag == "" {
+		return i, nil, false
+	}
+	body := i + len(tag)
+	var inner []sqlToken
+	for body < len(src) {
+		if src[body] == '\'' {
+			body = skipString(src, body)
+			continue
+		}
+		if body+1 < len(src) && src[body] == '-' && src[body+1] == '-' {
+			for body < len(src) && src[body] != '\n' {
+				body++
+			}
+			continue
+		}
+		if body+1 < len(src) && src[body] == '/' && src[body+1] == '*' {
+			nest := 1
+			body += 2
+			for body < len(src) && nest > 0 {
+				switch {
+				case strings.HasPrefix(src[body:], "/*"):
+					nest++
+					body += 2
+				case strings.HasPrefix(src[body:], "*/"):
+					nest--
+					body += 2
+				default:
+					body++
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(src[body:], tag) {
+			return body + len(tag), inner, true
+		}
+		if src[body] == '$' && isDollarQuoteStart(src, body) {
+			if next := dollarTagAt(src, body); next != "" && next != tag {
+				stop, sub, _ := skipDollarQuote(src, body)
+				inner = append(inner, sub...)
+				body = stop
 				continue
 			}
 		}
-		b.WriteByte(c)
-		i++
+		body++
 	}
-	return b.String()
+	return len(src), inner, false
 }
 
-// dollarBodySkeleton 把 dollar-quote 的正文压成「等长空格 + 关键骨架」。
+// dollarKeywords 扫描 dollar-quote 的**正文**，返回其中属于 PL/pgSQL 结构的关键字。
 //
-// 骨架只有两种：独立的 END 单词、内层其它标签的 dollar-quote（连标签带正文一起，
-// 正文再压成空格）。**顺序按原位置保留**——把骨架挪到末尾会打散块内语句，
-// depth 的语义随之失真。
-func dollarBodySkeleton(inner, tag string) string {
-	upper := strings.ToUpper(inner)
-	type keep struct {
-		at, end int
-		text    string
-	}
-	var keeps []keep
-	for _, loc := range endClauseRe.FindAllStringSubmatchIndex(upper, -1) {
-		// loc 布局：[全匹配 start, end, 组1 start, end]。
-		// 组 1 命中 = END CASE / END IF / END LOOP，它们不结束 BEGIN...END 块，跳过。
-		if loc[2] >= 0 {
+// 正文里的 `DROP INDEX` 是数据还是代码，取决于它有没有被这个块包住：
+//   - `EXECUTE 'DROP INDEX x'` —— 字符串里的数据，块内执行；
+//   - `EXECUTE $q$DROP INDEX x$q$` —— 同样是块内执行。
+//
+// 两者都受「块内」保护，所以正文里出现的 DROP INDEX 一律不报（深度 > 0），
+// 不需要在这里判。这里只找**收块标记**与**更深一层的块**。
+//
+// 为什么收块标记要从正文里找：`END` 本身就在 `$tag$ ... $tag$` 的正文区间里
+// （`DO $$ BEGIN ... END $$` 的正文是 ` BEGIN ... END `）。外层扫描器按
+// 「见到 $tag$ 就跳到闭合标签之后」的方式工作，永远看不到正文里的 END，
+// 于是必须在这里一并识别。
+//
+// 返回：正文里是否有收块用 END；正文里出现的开块（DO $tag$）数量。
+func dollarKeywords(body string) (hasClose bool, nestedOpens int) {
+	// 正文里也可能嵌着别的 dollar-quote（`EXECUTE $q$ ... $q$`），
+	// 那一段里的 END 属于内层字符串，不算本块的收块标记。
+	//
+	// 注意 `$$` 也是合法标签：`'has $$ inside'` 里那个 `$$` 在字符串中，
+	// dollarTagAt 会认出它是标签并要求配一个 `$$`，一路找下去会把后面的
+	// 「END 」也包进内层区间——于是本块真正的收块被 inInner 拦掉。
+	// 所以先跳过字符串与注释再收集内层区间。
+	var inner [][2]int
+	for i := 0; i < len(body); {
+		c := body[i]
+		if c == '\'' {
+			i = skipString(body, i)
 			continue
 		}
-		// 模式会把 END 前后的分隔符一起吃掉，这里只写回 END + 标签。
-		// 必须补上外层标签：规则的收块判定找的是 `END $`，只留裸 END
-		// 会剥出 `END;`，depth 永不回落——比吃掉 END 更糟（块后全放行）。
-		keeps = append(keeps, keep{at: loc[0], end: loc[1], text: "END " + tag})
-	}
-	// 内层 dollar-quote：标签原样保留，正文压成空格。
-	for i := 0; i < len(inner); {
-		if inner[i] == '$' && isDollarQuoteStart(inner, i) {
-			tag := dollarTagAt(inner, i)
-			if tag != "" {
-				rest := inner[i+len(tag):]
-				end := strings.Index(rest, tag)
-				stop := len(inner)
-				if end >= 0 {
-					stop = i + len(tag) + end + len(tag)
+		if c == '-' && i+1 < len(body) && body[i+1] == '-' {
+			for i < len(body) && body[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(body) && body[i+1] == '*' {
+			nest := 1
+			i += 2
+			for i < len(body) && nest > 0 {
+				switch {
+				case strings.HasPrefix(body[i:], "/*"):
+					nest++
+					i += 2
+				case strings.HasPrefix(body[i:], "*/"):
+					nest--
+					i += 2
+				default:
+					i++
 				}
-				keeps = append(keeps, keep{at: i, end: stop, text: tag + " " + tag})
+			}
+			continue
+		}
+		if c == '$' && isDollarQuoteStart(body, i) {
+			if tag := dollarTagAt(body, i); tag != "" {
+				stop := len(body)
+				if k := strings.Index(body[i+len(tag):], tag); k >= 0 {
+					stop = i + len(tag) + k + len(tag)
+				}
+				inner = append(inner, [2]int{i, stop})
 				i = stop
 				continue
 			}
 		}
 		i++
 	}
-	if len(keeps) == 0 {
-		return strings.Repeat(" ", len(inner))
-	}
-	var b strings.Builder
-	b.Grow(len(inner) + 16)
-	cursor := 0
-	for _, k := range keeps {
-		if k.at < cursor {
-			continue // 被外层区间吃掉（例如 END 落在内层字符串里）
-		}
-		for n := cursor; n < k.at; n++ {
-			if inner[n] == '\n' || inner[n] == '\r' || inner[n] == '\t' {
-				b.WriteByte(inner[n]) // 换行必须留：规则的按语句切分靠分号，不是换行，但留着重叠更安全
-				continue
+	inInner := func(p int) bool {
+		for _, s := range inner {
+			if p >= s[0] && p < s[1] {
+				return true
 			}
-			b.WriteByte(' ')
 		}
-		b.WriteString(k.text)
-		cursor = k.end
+		return false
 	}
-	for n := cursor; n < len(inner); n++ {
-		if inner[n] == '\n' || inner[n] == '\r' || inner[n] == '\t' {
-			b.WriteByte(inner[n])
+	for i := 0; i < len(body); {
+		c := body[i]
+		if c == '-' && i+1 < len(body) && body[i+1] == '-' {
+			for i < len(body) && body[i] != '\n' {
+				i++
+			}
 			continue
 		}
-		b.WriteByte(' ')
+		if c == '/' && i+1 < len(body) && body[i+1] == '*' {
+			nest := 1
+			i += 2
+			for i < len(body) && nest > 0 {
+				switch {
+				case strings.HasPrefix(body[i:], "/*"):
+					nest++
+					i += 2
+				case strings.HasPrefix(body[i:], "*/"):
+					nest--
+					i += 2
+				default:
+					i++
+				}
+			}
+			continue
+		}
+		if c == '\'' {
+			i = skipString(body, i)
+			continue
+		}
+		if !isWordByte(c) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(body) && isWordByte(body[j]) {
+			j++
+		}
+		word := strings.ToUpper(body[i:j])
+		if !inInner(i) {
+			switch word {
+			case "END":
+				// 裸 END 才收块：END CASE / END IF / END LOOP 不是。
+				if nw, ok := nextWord(body, j); !ok || !isEndClauseWord(nw) {
+					hasClose = true
+				}
+			case "DO":
+				k := skipSpaceAndComments(body, j)
+				if k < len(body) && body[k] == '$' && isDollarQuoteStart(body, k) &&
+					dollarTagAt(body, k) != "" {
+					nestedOpens++
+				}
+			}
+		}
+		i = j
 	}
-	return b.String()
+	return hasClose, nestedOpens
+}
+
+// scanSQL 单遍扫描，只关心三件事：块外的无条件 DROP INDEX、DO 块的进出。
+//
+// 词法按 PostgreSQL 处理：`--` 行注释、`/* */`（可嵌套）、`'...'`、
+// `$tag$ ... $tag$`；其余按词扫描并用词边界判关键字，所以
+// `WEEKEND` / `APPEND` / `TODO $$` 这类「长得像」的写法不会被误当成结构。
+//
+// 每个 dollar-quote 只在**两种身份**下被看待：
+//   - 紧跟在 `DO` 后面 → 它是一个块，正文交给 dollarKeywords 找进出；
+//   - 其他位置（字符串、单个 `$x$...$x$` 值）→ 整体跳过，里面什么都不算。
+func scanSQL(src string) []sqlToken {
+	var out []sqlToken
+	depth := 0
+	i := 0
+	for i < len(src) {
+		c := src[i]
+		if c == '-' && i+1 < len(src) && src[i+1] == '-' {
+			i = skipSpaceAndComments(src, i)
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+			i = skipSpaceAndComments(src, i)
+			continue
+		}
+		if c == '\'' {
+			i = skipString(src, i)
+			continue
+		}
+		// 不以 DO 开头的 dollar-quote：整段跳过（含内层），里面什么都不算
+		if c == '$' && isDollarQuoteStart(src, i) {
+			if tag := dollarTagAt(src, i); tag != "" {
+				stop, _, _ := skipDollarQuote(src, i)
+				i = stop
+				continue
+			}
+		}
+		if !isWordByte(c) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(src) && isWordByte(src[j]) {
+			j++
+		}
+		word := strings.ToUpper(src[i:j])
+		switch word {
+		case "DROP":
+			// `DROP  INDEX` / `DROP\nINDEX` / `DROP /*c*/ INDEX` 都要认出来。
+			if nw, ok := nextWord(src, j); ok && strings.EqualFold(nw, "INDEX") && depth == 0 {
+				out = append(out, sqlToken{kind: "drop_index", pos: i})
+			}
+		case "DO":
+			k := skipSpaceAndComments(src, j)
+			if k < len(src) && src[k] == '$' && isDollarQuoteStart(src, k) {
+				if tag := dollarTagAt(src, k); tag != "" {
+					stop, _, _ := skipDollarQuote(src, k)
+					// 这里要把正文的**内容**交给 dollarKeywords 看：
+					// skipDollarQuote 只给了区间，正文得自己截。
+					bodyStart := k + len(tag)
+					bodyEnd := stop - len(tag)
+					if bodyEnd < bodyStart {
+						bodyEnd = bodyStart
+					}
+					hasClose, nestedOpens := dollarKeywords(src[bodyStart:bodyEnd])
+					out = append(out, sqlToken{kind: "do_open", pos: i})
+					depth++
+					if nestedOpens > 0 {
+						depth += nestedOpens
+					}
+					if hasClose && depth > 0 {
+						depth--
+					}
+					i = stop
+					continue
+				}
+			}
+		}
+		i = j
+	}
+	return out
+}
+
+// isEndClauseWord 判断 END 后面的词是否表示「这是从句的 END 而不是块的 END」。
+func isEndClauseWord(w string) bool {
+	switch strings.ToUpper(w) {
+	case "CASE", "IF", "LOOP":
+		return true
+	}
+	return false
 }
 
 // dollarTagAt 返回从 i 开始的 dollar-quote 标签（含首尾的 $），不是标签则返回空。
@@ -613,315 +810,147 @@ func isDollarQuoteStart(src string, i int) bool {
 	return !isIdent
 }
 
-// 规则本身的单元校验：这几条样例覆盖「该报的报、该放行的放行」。
+// scanSQL 的词法单元校验：这几条样例覆盖「该报的报、该放行的放行」。
 // 依赖真实迁移文件的话，规则松了也不会有人发现（现状恰好没有反例）。
-func TestStripSQLStringBodies_DoesNotSwallowCode(t *testing.T) {
+//
+// 名字不再是 StripSQLStringBodies：那个函数已经在第 9 轮复核后删掉了
+// （它那条路一轮补一个洞）。现在判定的唯一入口是 scanSQL。
+func TestScanSQL_KeywordLexing(t *testing.T) {
 	cases := []struct {
 		name     string
 		sql      string
-		contains bool // 剥离后是否还应看到 DROP INDEX
+		wantViol bool
 	}{
-		{
-			name:     "注释正文里的 DROP INDEX 不算",
-			sql:      `COMMENT ON TABLE t IS 'never DROP INDEX here'`,
-			contains: false,
-		},
-		{
-			name:     "字符串常量里的 DROP INDEX 不算",
-			sql:      `SELECT 'DROP INDEX x'`,
-			contains: false,
-		},
-		{
-			name:     "真语句必须留下",
-			sql:      `DROP INDEX x`,
-			contains: true,
-		},
-		{
-			name:     "dollar-quote 里的内容不算",
-			sql:      `DO $dw$ BEGIN RAISE NOTICE 'DROP INDEX hidden'; END $dw$`,
-			contains: false,
-		},
-		{
-			name:     "dollar-quote 外的真语句必须留下",
-			sql:      `DO $$ BEGIN END $$; DROP INDEX x`,
-			contains: true,
-		},
-		{
-			name:     "两个相邻的字符串字面量不会吃掉中间的真语句",
-			sql:      `SELECT 'a''b', 'c'; DROP INDEX x`,
-			contains: true,
-		},
-		{
-			// 块内 EXECUTE 的是普通字符串，正文属于「程序里的数据」，
-			// 不算顶层语句——放行是正确行为。
-			name:     "块内 EXECUTE 字符串里的 DROP INDEX 不放行到外面",
-			sql:      `DO $$ BEGIN EXECUTE 'DROP INDEX x'; END $$;`,
-			contains: false,
-		},
-		{
-			// 内层 $q$ 也是 dollar-quote，正文同样不算。这条守的是
-			// 「递归/骨架化之后内层正文没有被漏到外层」。
-			name:     "内层 dollar-quote 的正文也不算",
-			sql:      `DO $$ BEGIN EXECUTE $q$DROP INDEX x$q$; END $$;`,
-			contains: false,
-		},
-		{
-			name:     "块内出现 WEEKEND/APPEND 不影响外面的真语句",
-			sql:      "DO $$ BEGIN EXECUTE 'WEEKEND APPEND'; END $$;\nDROP INDEX x",
-			contains: true,
-		},
+		// ---- 字符串与注释里的字样不算 ----
+		{"字符串常量里的 DROP INDEX 不算", `SELECT 'DROP INDEX x'`, false},
+		{"行注释里的 DROP INDEX 不算", "-- DROP INDEX x\nSELECT 1", false},
+		{"块注释里的 DROP INDEX 不算", "/* DROP INDEX x */\nSELECT 1", false},
+		{"注释里的 DO $$ 不能吞掉后面的真语句",
+			"CREATE TABLE t (a int); -- DO $$ x\nDROP INDEX x;", true},
+		{"块注释里的 DO $$ 同理",
+			"CREATE TABLE t (a int); /* DO $$ x */ DROP INDEX x;", true},
+
+		// ---- 真正的语句必须报 ----
+		{"真语句必须报", `DROP INDEX x`, true},
+		{"双空格的 DROP  INDEX 也要报", `DROP  INDEX x`, true},
+		{"换行的 DROP\\nINDEX 也要报", "DROP\nINDEX x", true},
+		{"制表符的 DROP\\tINDEX 也要报", "DROP\tINDEX x", true},
+		{"夹块注释的 DROP /*c*/ INDEX 也要报", `DROP /*c*/ INDEX x`, true},
+		{"小写 drop index 也要报", `drop index x`, true},
+
+		// ---- 块内放行 ----
+		{"块内的 DROP INDEX 放行",
+			`DO $$ BEGIN DROP INDEX x; END $$;`, false},
+		{"块内 EXECUTE 字符串里的 DROP INDEX 放行",
+			`DO $$ BEGIN EXECUTE 'DROP INDEX x'; END $$;`, false},
+		{"块内 EXECUTE $q$ 里的 DROP INDEX 放行",
+			`DO $$ BEGIN EXECUTE $q$DROP INDEX x$q$; END $$;`, false},
+		{"块内 RAISE NOTICE 字符串里的 DROP INDEX 放行",
+			`DO $dw$ BEGIN RAISE NOTICE 'DROP INDEX hidden'; END $dw$`, false},
+
+		// ---- 块没了就得报 ----
+		{"块外的真语句必须报",
+			`DO $$ BEGIN END $$; DROP INDEX x`, true},
+		{"块跨句之后仍要报",
+			"DO $$\nBEGIN\n  PERFORM 1;\nEND\n$$;\nDROP INDEX x;", true},
+		{"相邻两个块之后的裸 DROP 要报",
+			`DO $a$ BEGIN PERFORM 1; END $a$; DO $$ BEGIN PERFORM 2; END $$; DROP INDEX x;`, true},
+		{"跨句关块不会误报（END $$ 单独成句）",
+			"DO $$\nBEGIN\n  PERFORM 1;\nEND\n$$;", false},
+
+		// ---- 「长得像」的写法不能被当成结构 ----
+		{"WEEKEND / APPEND 不能影响块的开合",
+			"DO $$ BEGIN EXECUTE 'WEEKEND APPEND'; END $$;\nDROP INDEX x", true},
+		{"TODO $$ 不是开块",
+			`SELECT TODO $$x$$; DROP INDEX y`, true},
+		{"块内字符串 END 不能冒充收块",
+			`DO $$ BEGIN PERFORM 'END'; END $$; DROP INDEX x;`, true},
+		{"块内 $q$ 里的 END 不能冒充收块",
+			`DO $$ BEGIN EXECUTE $q$SELECT 'END'$q$; END $$; DROP INDEX x;`, true},
+		{"END CASE / END IF / END LOOP 不收块",
+			`DO $$ BEGIN CASE WHEN true THEN NULL; END CASE; IF true THEN NULL; END IF; LOOP EXIT; END LOOP; END $$; DROP INDEX x;`, true},
+		{"多层 END IF 时块外的 DROP 仍要报",
+			"DO $$\nBEGIN\n  IF EXISTS (SELECT 1) THEN\n    IF EXISTS (SELECT 2) THEN\n      PERFORM 1;\n    END IF;\n  END IF;\nEND $$;\nDROP INDEX x;", true},
+		{"END 与标签之间夹注释也算收块",
+			"DO $$\nBEGIN\n  PERFORM 1;\nEND /*c*/ $$;\nDROP INDEX x;", true},
+		{"END$$ 紧贴标签也算收块",
+			"DO $$\nBEGIN\n  PERFORM 1;\nEND$$;\nDROP INDEX x;", true},
+
+		// ---- 嵌套 dollar-quote ----
+		{"两层嵌套后块仍正确闭合",
+			`DO $$ BEGIN EXECUTE $a$ PERFORM 1; $a$; END $$; DROP INDEX x;`, true},
+		{"三层嵌套后块仍正确闭合",
+			`DO $$ BEGIN EXECUTE $a$ EXECUTE $b$ PERFORM 1; $b$; $a$; END $$; DROP INDEX x;`, true},
+		{"块内字符串里的 $$ 不打断标签配对",
+			`DO $$ BEGIN PERFORM 'has $$ inside'; END $$; DROP INDEX x;`, true},
+
+		// ---- 空/无语句 ----
+		{"完全没有 DROP INDEX", `CREATE TABLE IF NOT EXISTS t (id BIGSERIAL PRIMARY KEY);`, false},
+		{"空文件", ``, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := strings.Contains(strings.ToUpper(stripSQLStringBodies(c.sql)), "DROP INDEX")
-			if got != c.contains {
-				t.Fatalf("strip(%q) contains DROP INDEX = %v, want %v (got %q)",
-					c.sql, got, c.contains, stripSQLStringBodies(c.sql))
+			got := countViolations(c.sql)
+			if (got > 0) != c.wantViol {
+				t.Fatalf("违规=%v（%d 条），want 违规=%v\nsql: %s",
+					got > 0, got, c.wantViol, c.sql)
 			}
 		})
 	}
+}
 
-	// dollar-quote 的**标签必须保留**：规则的「开块 / 收块」判定全靠它。
-	// 早先这里把整段（含标签）换成一个空格，`DO $dw$ ... $dw$` 变成 `DO  ;`，
-	// 所有 DO 块都识别不了，规则静默退化成「出现 DROP INDEX 就报错」。
-	for _, c := range []struct{ sql, want string }{
-		{`DO $$ BEGIN END $$;`, "DO $$"},
-		{`DO $dw$ BEGIN END $dw$;`, "DO $dw$"},
-		{`DO $a$ BEGIN END $a$;`, "END $a$"},
-	} {
-		got := stripSQLStringBodies(c.sql)
-		if !strings.Contains(got, c.want) {
-			t.Errorf("strip(%q) = %q，缺少 %q（标签被吃掉了）", c.sql, got, c.want)
+// countViolations 数 dropIndexViolations 里的违规条数。
+func countViolations(sql string) int {
+	n := 0
+	for _, v := range dropIndexViolations(sql) {
+		if v.Violation {
+			n++
 		}
 	}
+	return n
 }
 
 // dropIndexViolations 是实现「顶格 DROP INDEX」判定的**唯一一份逻辑**。
 // TestMigrate_NoUnconditionalDropIndex 用它扫真实迁移，
-// assertDropIndexRule 用它跑人工构造的样例。两处共用一份，
+// TestScanSQL_KeywordLexing 用它跑人工构造的样例。两处共用一份，
 // 避免「样例守着另一份逻辑、真实规则坏了却没人发现」。
 //
 // 返回每条违规语句的 (语句, 是否违规)。
 func dropIndexViolations(sql string) []dropIndexFinding {
+	// scanSQL 已经按块深度只吐出**块外**的 drop_index 标记，
+	// 所以这里不再需要 depth / opens / closes 那套事后统计——
+	// 那套统计正是历次漏报的来源（见 sqlToken 的注释）。
 	var out []dropIndexFinding
-	depth := 0
-	// 先剥引号内容再按分号切：否则 dollar-quote 里的分号会切断 DO 块。
-	for _, stmt := range strings.Split(stripSQLStringBodies(sql), ";") {
-		code := strings.TrimSpace(stmt)
-		// 去掉行注释后再判断，避免注释里的字样干扰
-		var lines []string
-		for _, ln := range strings.Split(code, "\n") {
-			if t := strings.TrimSpace(ln); strings.HasPrefix(t, "--") {
-				continue
-			}
-			lines = append(lines, ln)
+	for _, tk := range scanSQL(sql) {
+		if tk.kind != "drop_index" {
+			continue
 		}
-		body := strings.Join(lines, "\n")
-		upper := strings.ToUpper(body)
-
-		// 一条语句里可能同时开块与收块（`DO $$ BEGIN ... END $$` 被分号切出来
-		// 的那一段末尾就带着 `END $$`），所以**三个判定必须都算**，
-		// 不能写成 `opensBlock := 有 DO $ && !有 END $`——那样开块永远判成 false。
-		//
-		// 判定用 `DO $`（剥离函数保留了标签），不能用 `DO $$`：
-		// 带标签的 `DO $dw$` 也是块，写成 `DO $$` 会漏掉 0024 那种写法。
-		opens := strings.Count(upper, "DO $")
-		closes := strings.Count(upper, "END $")
-
-		// DROP INDEX 只要出现在**本条语句开头时**已经身处块内，就受保护。
-		// 同一条语句里既开块又有 DROP 的情况（单行 DO 块）同样受保护。
-		bad := strings.Contains(upper, "DROP INDEX") && depth == 0 && opens == 0
-		out = append(out, dropIndexFinding{Stmt: code, Violation: bad})
-
-		// 块深度必须**只由结构决定**：一行里既开又收是正常的（单行 DO 块），
-		// 但 closes 多于 opens 只可能来自「把不该算的东西算成了收块」——
-		// 例如把正文里 WEEKEND 的 END、或 END CASE 的 END 数进来。
-		// 不显式拦的话，clamp 会把多算的损失悄悄吞掉，后续块的 depth 就偏了，
-		// 而表现只是「某条本该报的语句没报」——静默失明。
-		// 剥离后的骨架必须**每个块只留一条收块标记**：一个 `DO $` 只配一个
-		// `END $`。当一条语句里 closes 多于 opens，说明正文里的 END 被多折算
-		// 了（多层 END IF、END CASE、WEEKEND 里的 END……），depth 会因此提前
-		// 归零，块后的顶格 DROP INDEX 就被放行——这是静默漏报，必须报出来。
-		if closes != opens {
-			out = append(out, dropIndexFinding{
-				Stmt:      code,
-				Violation: true,
-			})
-		}
-
-		depth += opens - closes
-		if depth < 0 {
-			depth = 0
-		}
+		out = append(out, dropIndexFinding{
+			Stmt:      stmtContext(sql, tk.pos),
+			Violation: true,
+		})
 	}
 	return out
+}
+
+// stmtContext 从 pos 所在语句的开头截到该语句的分号，供报错时显示。
+//
+// 报错文本要能让人直接定位到那一行，所以截一段而不是给全文；
+// 找不到分号就截到文件尾（迁移脚本通常一条语句一行）。
+func stmtContext(sql string, pos int) string {
+	s := pos
+	for s > 0 && sql[s-1] != ';' && sql[s-1] != '\n' {
+		s--
+	}
+	e := pos
+	for e < len(sql) && sql[e] != ';' && sql[e] != '\n' {
+		e++
+	}
+	return strings.TrimSpace(sql[s:e])
 }
 
 // dropIndexFinding 是 dropIndexViolations 的一条结果。
 type dropIndexFinding struct {
 	Stmt      string
 	Violation bool
-}
-
-// assertDropIndexRule 校验 dropIndexViolations 本身在人工构造的样例上
-// 报的报、放的放。
-//
-// 这几条样例是规则的**规格**：注释与字符串里的字样不算（误报会让人加
-// t.Skip）、块内的条件删除放行（0015 的真实形态）、块外的必须报。
-// 缺了它，规则被改坏时真实迁移文件很可能仍然全绿（实测踩过）。
-func assertDropIndexRule(t *testing.T) {
-	t.Helper()
-	cases := []struct {
-		name string
-		sql  string
-		want int // 期望的违规条数
-	}{
-		{
-			name: "块内条件删除放行（0015 的真实形态）",
-			sql: `DO $$
-BEGIN
-    IF EXISTS (SELECT 1 FROM information_schema.columns
-                WHERE table_name = 'change_ticket' AND column_name = 'batch_id') THEN
-        DROP INDEX IF EXISTS idx_change_ticket_status;
-    END IF;
-END $$;`,
-			want: 0,
-		},
-		{
-			name: "带标签的 DO 块同样识别（0024 的真实形态）",
-			sql: `DO $dw$
-BEGIN
-    IF EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'x') THEN
-        DROP INDEX x;
-    END IF;
-END
-$dw$;`,
-			want: 0,
-		},
-		{
-			name: "块外的顶格 DROP INDEX 必须报（0024 曾经那样）",
-			sql: `DROP INDEX IF EXISTS idx_access_token_user;
-CREATE INDEX IF NOT EXISTS idx_access_token_user ON access_token (user_id);`,
-			want: 1,
-		},
-		{
-			name: "块内放行、块外的照报",
-			sql: `DO $$
-BEGIN
-    IF EXISTS (SELECT 1) THEN
-        DROP INDEX a;
-    END IF;
-END $$;
-DROP INDEX b;`,
-			want: 1,
-		},
-		{
-			name: "注释里的字样不算（否则会误报）",
-			sql: `-- 不能写成无条件的 DROP INDEX + CREATE INDEX
-CREATE INDEX IF NOT EXISTS x ON t (a);`,
-			want: 0,
-		},
-		{
-			name: "字符串常量里的字样不算",
-			sql:  `COMMENT ON TABLE t IS 'never DROP INDEX here';`,
-			want: 0,
-		},
-		{
-			// 块内出现 WEEKEND / APPEND 时，若把其中的 END 也算作收块，
-			// depth 会提前归零，块后的裸 DROP INDEX 就被放行。
-			name: "块内 WEEKEND / APPEND 里的 END 不算收块",
-			sql: `DO $$
-BEGIN
-    EXECUTE 'SELECT 1 WEEKEND APPEND';
-END $$;
-DROP INDEX bad;`,
-			want: 1,
-		},
-		{
-			// CASE / IF / LOOP 的 END 都不结束 BEGIN...END 块，同样不能算收块。
-			name: "END CASE / END IF / END LOOP 不算收块",
-			sql: `DO $$
-BEGIN
-    CASE WHEN true THEN NULL; END CASE;
-    IF true THEN NULL; END IF;
-    LOOP EXIT; END LOOP;
-END $$;
-DROP INDEX bad;`,
-			want: 1,
-		},
-		{
-			// 块内是 EXECUTE '...'（普通单引号字符串），DDL 在字符串里，
-			// 由 depth>0 放行——这是 0015 那类迁移的正常形态。
-			name: "块内 EXECUTE 字符串里的 DROP INDEX 放行",
-			sql: `DO $$
-BEGIN
-    EXECUTE 'DROP INDEX idx_x';
-END $$;`,
-			want: 0,
-		},
-		{
-			name: "内层 dollar-quote 不会把外层的收块吞掉",
-			sql: `DO $$
-BEGIN
-    EXECUTE $q$SELECT 1$q$;
-END $$;
-DROP INDEX bad;`,
-			want: 1,
-		},
-		{
-			name: "块内真的裸写 DROP INDEX 也放行（0015 就是这样写的）",
-			sql: `DO $$
-BEGIN
-    IF EXISTS (SELECT 1) THEN
-        DROP INDEX IF EXISTS idx_real;
-    END IF;
-END $$;`,
-			want: 0,
-		},
-		{
-			// 一个 DO 块里可能有多层 IF，正文里就有多个 END，而块只有一个。
-			// 若把它们都折算成 `END $`，closes 会多于 opens，depth 提前归零，
-			// 块外的顶格 DROP INDEX 就被放行了。收块永远只折算一次。
-			name: "块内多层 END IF 时块外的顶格 DROP INDEX 仍要报",
-			sql: `DO $$
-BEGIN
-    IF EXISTS (SELECT 1) THEN
-        IF EXISTS (SELECT 2) THEN
-            PERFORM 1;
-        END IF;
-    END IF;
-END $$;
-DROP INDEX bad;`,
-			want: 1,
-		},
-		{
-			name: "块内多句 CASE/IF/LOOP 叠加，块外顶格 DROP INDEX 仍要报",
-			sql: `DO $$
-BEGIN
-    CASE WHEN true THEN NULL; END CASE;
-    IF true THEN NULL; END IF;
-    LOOP EXIT; END LOOP;
-END $$;
-DROP INDEX bad;`,
-			want: 1,
-		},
-		{
-			name: "完全没有 DROP INDEX",
-			sql:  `CREATE TABLE IF NOT EXISTS t (id BIGSERIAL PRIMARY KEY);`,
-			want: 0,
-		},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := 0
-			for _, v := range dropIndexViolations(c.sql) {
-				if v.Violation {
-					got++
-				}
-			}
-			if got != c.want {
-				t.Fatalf("违规条数 = %d, want %d（规则在样例上失真了）\nsql:/n%s", got, c.want, c.sql)
-			}
-		})
-	}
 }

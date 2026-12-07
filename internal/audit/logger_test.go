@@ -171,6 +171,22 @@ func TestBuildSummary(t *testing.T) {
 			"工单 #42 · 库 shop · 第 1 条 · 影响 3 行 · 耗时 41 ms",
 		},
 		{
+			// 流转：源单与新单两个号都要在。只写 ticket_id 会让人读成
+			// 「源单被提交了一次」，而这条记录说的是「源单被复制成了另一张单」。
+			// 两个号的 `#` 都得手写：它们嵌在句子里，走不到 partLabels 的前缀逻辑。
+			"change.promote",
+			map[string]any{"ticket_id": int64(12), "target_ticket_id": int64(24), "database": "shop"},
+			"源单 #12 → 新单 #24 · 库 shop",
+		},
+		{
+			// 撞车残留：detail 里还有 duplicate_of_promotion / warning，
+			// 摘要不该把它们拼进来（模板只挑该给人看的字段）。
+			"change.promote",
+			map[string]any{"ticket_id": int64(12), "target_ticket_id": int64(24), "database": "shop",
+				"duplicate_of_promotion": true, "warning": "某段很长的话"},
+			"源单 #12 → 新单 #24 · 库 shop",
+		},
+		{
 			// 失败的执行没有 affected_rows / elapsed_ms：中间两段必须消失，
 			// 不能拼出「影响  行 · 耗时  ms」
 			"change.failed",

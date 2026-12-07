@@ -85,6 +85,10 @@ const actionMeta: Record<string, ActionMeta> = {
   // 流转：一张单被复制到另一个同类型数据源上。审计里 object 仍是**源单**
   // （auditObjectFor 取 ticket_id），所以摘要以源单号打头，再点出目标单号——
   // 只看 {ticket_id} 的话，人会把这张新单当成原单的又一次提交。
+  //
+  // 模板里**不给这两个键留独占段**（不写成 `{ticket_id} · {target_ticket_id}`）：
+  // 独占段会走 summaryPrefix 套上「工单 #」，结果是「工单 #12 · 工单 #24」，
+  // 而这里要区分的是「源单」与「新单」，套同一个前缀反而读不出来。
   'change.promote': { label: '流转到其他数据源', color: 'cyan', summary: '源单 {ticket_id} → 新单 {target_ticket_id} · 库 {database}' },
   'change.approve': { label: '审批通过工单', color: 'green', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
   'change.approve_deferred': { label: '审批通过（待执行）', color: 'green', summary: '工单 {ticket_id}' },
@@ -473,6 +477,14 @@ function friendlyBool(key: string, v: boolean): string {
       return v ? '允许申请' : '不允许申请'
     case 'truncated':
       return v ? '已截断' : ''
+    // 流转的两个布尔：v=false 时返回空串让整条消失，而不是读成「否」——
+    // 「已落流转记录 否」在详情表里还能读，但同一页其它条目都是
+    // 「允许导出」「已清空凭据」这种只描述「发生了什么」的写法，
+    // 混进一个是/否会让读者以为这两条是状态字段。
+    case 'promotion_recorded':
+      return v ? '已落流转记录' : ''
+    case 'duplicate_of_promotion':
+      return v ? '重复流转残留（另一路已成功）' : ''
     case 'outcome_unknown':
       return v ? '执行结果未定' : ''
     case 'persist_failed':
@@ -557,7 +569,11 @@ const detailOrder = [
   'statements', 'sql', 'sql_list', 'args', 'query',
   'row_count', 'affected_rows', 'truncated', 'row_limit', 'elapsed_ms', 'bytes',
   'key', 'keys', 'pattern', 'db', 'count',
-  'event', 'ok', 'result', 'error',
+  // 流转的「结果」段：已落记录 / 重复残留 属于结果，warning 属于告警，
+  // 与下面的 event/ok/result/error 一路收尾。不登记的话它们会被末尾兜底
+  // 追加到最末，读起来像「主体 → 内容 → 错误 → 结果」——顺序反了。
+  'promotion_recorded', 'duplicate_of_promotion',
+  'event', 'ok', 'result', 'warning', 'error',
 ]
 
 /**

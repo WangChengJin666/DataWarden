@@ -149,7 +149,7 @@ type DatasourceEnv struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
-// ChangeTicketPromotion 是一次跨环境流转的记录。
+// ChangeTicketPromotion 是一次跨数据源流转（旧名「跨环境流转」）的记录。
 //
 // 一张工单只能被流转一次（source_ticket_id UNIQUE）。这个唯一约束是防重复
 // 流转的**唯一事实**：先查再插有竞态窗口，两个人同时点（或一个人双击），

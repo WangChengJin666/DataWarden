@@ -48,8 +48,13 @@ type PromoteResult struct {
 	TicketID       int64
 	DatasourceName string
 	EnvName        string
-	// Recorded 为 false 表示新单建成了，但流转记录没写进去。
+	// Recorded 为 false 表示新单建成了，但**本次**的流转记录没写进去。
 	// 这是有意接受的残留：见 promoteTicket 末尾的说明。
+	//
+	// ⚠ 它**不表示「库里没有指向源单的记录」**：并发撞车那条路径上，记录其实
+	// 已被另一路写成功（正因为 source_ticket_id 唯一才拒了本次），那里的
+	// Recorded 也是 false。所以前端要按 Duplicate 优先判——单看 Recorded 会把
+	// 「多出一张重复单」显示成「流转记录没写入」，两句话指向完全不同的处置。
 	Recorded bool
 	// Warning 非空时要随 201 一起下发给前端（前端用 warning 弹窗，
 	// 不是 success —— 当成功报的话人会再点一次，那就是第二张生产单）。
@@ -362,6 +367,10 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 				// 这一张单是**残留的重复单**：必须让通知正文带上告警，
 				// 否则生产群里收到的消息与正常流转单逐字相同，
 				// DBA 顺手一通过就是在生产库上把同一段变更又放行一次。
+				// Recorded 保持 false（本次没写成记录），但**必须同时置 Duplicate**：
+				// 单独看 Recorded 会把这条读成「流转记录丢了、原单看起来仍可流转」，
+				// 而真相是「记录在另一路手里，本次多建了一张撤不掉的单」。
+				// 前端按 Duplicate 优先判，才不会把标题写成「记录没有写入」。
 				out.Recorded = false
 				out.Duplicate = true
 				out.Warning = fmt.Sprintf("这张工单刚刚已被其他人流转过；本次误建的工单 #%d 未能自动撤销"+
@@ -454,10 +463,9 @@ func promoteDescription(src *model.ChangeTicket, srcDS *model.Datasource, actor 
 
 // msgTicketNotFound 是「单据不存在」的统一文案。
 //
-// 抽成常量而不是散落的字面量：writePromoteError 用 == 精确匹配这句话
-// 来决定回 404 还是 409。任何一处改了文案（或新增一处同义但不同的写法），
-// 那条错误就会静默从 404 变成 409 —— 前端把 409 当业务拒绝塞进弹窗，
-// 「单据不存在」被当成「操作被拒绝」显示，排查方向会完全错。
+// 只作文案用，**不再参与状态码判定**：早先 writePromoteError 写的是
+// `ie.Error() == msgTicketNotFound`，改一次标点就会让所有 404 静默变 409，
+// 而前端只按状态码分流。现在由 inputError.notFound 字段决定。
 const msgTicketNotFound = "工单不存在"
 
 // writePromoteError 把流转编排的错误映射成状态码。

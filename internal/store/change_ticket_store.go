@@ -429,7 +429,7 @@ func (s *ChangeTicketStore) Cancel(ctx context.Context, id, userID int64) error 
 // 与 Cancel 的分工：Cancel 是**申请人**在界面上撤销自己的单，只认
 // pending / approved —— 那是从用户体验出发的口径（执行中的单不该被撤走）。
 // Discard 是**平台自己的补偿手段**：建单成功之后才发现必须回滚这次操作
-// （目前唯一调用点是跨环境流转撞上并发，见 httpapi/promote.go），
+// （目前唯一调用点是跨数据源流转撞上并发，见 httpapi/promote.go），
 // 此时新单可能已经被自动执行链路推过了 approved，甚至已经完成 ——
 // 用 Cancel 撤必然拿到 ErrTicketState，于是「撤销失败」的残留单留在库里没人知道。
 //
@@ -1184,7 +1184,7 @@ func (s *ChangeTicketStore) stateErrItem(ctx context.Context, id int64) error {
 	return ErrTicketState
 }
 
-// CreatePromotion 写入一条跨环境流转记录，并回填 p.ID。
+// CreatePromotion 写入一条跨数据源流转（旧名「跨环境流转」）记录，并回填 p.ID。
 //
 // source_ticket_id / target_ticket_id 上各有 UNIQUE：前者是「一张单只能流转一次」
 // 的最终防线（先查再插有竞态窗口），后者防止同一张新单被两条记录指向。

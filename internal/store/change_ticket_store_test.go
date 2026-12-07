@@ -1426,7 +1426,7 @@ func TestListByUser_CarriesDatasourceType(t *testing.T) {
 	}
 }
 
-// ---------- 跨环境流转 ----------
+// ---------- 跨数据源流转（旧名「跨环境流转」） ----------
 
 // 流转记录：一张单只能流转一次。靠 source_ticket_id 上的 UNIQUE 保证——
 // 先查再插有竞态窗口，两个人同时点会建出两张相同的生产单。
@@ -1533,7 +1533,7 @@ func TestGetPromotionBySource_NotFoundReturnsNil(t *testing.T) {
 
 // Discard 与 Cancel 的边界：Discard 不按状态判，只认「建单人 + 没有执行证据」。
 //
-// 这是跨环境流转撞并发时的补偿手段（httpapi/promote.go）。用它而不是 Cancel 的
+// 这是跨数据源流转撞并发时的补偿手段（httpapi/promote.go）。用它而不是 Cancel 的
 // 原因就在这个用例里：新单在撞上 UNIQUE 时可能已经被审批通过、甚至已经执行完，
 // 而 Cancel 只认 pending / approved —— 用它撤必然 ErrTicketState，
 // 于是「已自动撤销」变成谎话，残留一张没人知道的生产待审批单。
