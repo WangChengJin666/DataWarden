@@ -185,10 +185,29 @@ func TestBuildSummary(t *testing.T) {
 			// 这一张是那次操作建出来的、又撤不掉的重复单。
 			// 写成「源单 #12 → 新单 #24」会被读成「流转成功了」，
 			// 而 detail 里明明是 promotion_recorded=false + duplicate_of_promotion=true。
+			//
+			// **这条同时锁住两个变体的优先级**：撞车记录一定带着
+			// promotion_recorded=false（记录没写进去才撞的车），所以
+			// 「写记录失败」那条变体绝不能排在它前面——否则撞车单会显示成
+			// 「流转记录未写入」，读起来像「本次流转建了单但没记账」，
+			// 而事实是「这张单是别人那次操作留下的、撤不掉」。
 			"change.promote",
 			map[string]any{"ticket_id": int64(12), "target_ticket_id": int64(24), "database": "shop",
-				"duplicate_of_promotion": true, "warning": "某段很长的话"},
+				"promotion_recorded": false, "duplicate_of_promotion": true, "warning": "某段很长的话"},
 			"源单 #12 → 重复单 #24（撤除未果） · 库 shop",
+		},
+		{
+			// 写流转记录失败（非撞车）：新单**建出来了**，但「源单已流转到它」
+			// 这层关系没落库。主模板读起来是「流转成功了」，而列表只认
+			// summary（前端 rowSummary 优先用 r.summary）——详情里那条
+			// warning 没人看得见。摘要必须自己带上失败痕迹。
+			//
+			// 没有这条用例时，删掉 summaryVariant 里那个分支，
+			// ./internal/audit/ 与 ./internal/httpapi/ 全绿（第 13 轮复核实测）。
+			"change.promote",
+			map[string]any{"ticket_id": int64(12), "target_ticket_id": int64(24), "database": "shop",
+				"promotion_recorded": false, "warning": "流转记录没有写入"},
+			"源单 #12 → 新单 #24 · 库 shop · 流转记录未写入",
 		},
 		{
 			// 被拒的流转尝试。

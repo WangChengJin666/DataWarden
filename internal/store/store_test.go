@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -177,11 +178,21 @@ func TestDatasourceStore_CreateAndList(t *testing.T) {
 	}
 }
 
+// 「查不到」必须回哨兵 ErrDatasourceNotFound——HTTP 层靠 errors.Is 区分它
+// 与其他错误（平台库瞬断），再决定回 409「不存在」还是 5xx。
+//
+// **原来这条只断言 err != nil**，于是把哨兵换回普通 error 全绿：上层随即
+// 把「读不出来」也当成「不存在」，用户看到「数据源不存在」被引去重建
+// 数据源，而真相是数据库连不上（第 13 轮复核：上一轮修的 bug 可以无声回滚）。
 func TestDatasourceStore_GetMissing(t *testing.T) {
 	pool := setupPool(t)
 	s := NewDatasourceStore(pool)
-	if _, err := s.Get(context.Background(), 999999); err == nil {
+	_, err := s.Get(context.Background(), 999999)
+	if err == nil {
 		t.Fatal("expected error for missing datasource")
+	}
+	if !errors.Is(err, ErrDatasourceNotFound) {
+		t.Fatalf("err = %v，查不到必须回 ErrDatasourceNotFound（上层靠它区分「不存在」与「读失败」）", err)
 	}
 }
 

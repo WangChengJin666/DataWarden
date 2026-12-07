@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -1057,10 +1058,68 @@ func TestPromote_CancelledLeavesNoDeniedAudit(t *testing.T) {
 
 	code, _ := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":3,"target_database":"shop"}`)
-	if code == 0 {
-		t.Fatal("请求应当有响应")
+	// 取消走 c.Abort()，没有响应体——gin 的 httptest 记录里 code 是 200
+	// （默认值）而不是 500。这里断言「不是 5xx」而不是具体的 200：
+	// 要守的是「取消不该被当成服务故障」，不是某个确切的数字。
+	if code >= 500 {
+		t.Errorf("code = %d，客户端取消不该回 5xx（连接已断，写 body 只会产生噪声日志）", code)
+	}
+	// **必须断言工单数**：这条用例原来只查审计，于是「取消时误建一张单」
+	// 完全不会被发现——而建一张没人知道的生产待审批单，比回什么状态码
+	// 严重得多（第 13 轮复核 Medium：假绿）。
+	if n := len(f.tickets.items); n != 1 {
+		t.Errorf("工单数 = %d，取消时不该建单", n)
 	}
 	if n := len(audit.byAction("change.promote_denied")); n != 0 {
 		t.Errorf("取消不该留 denied 审计，得到 %d 条", n)
+	}
+}
+
+// 建单入口的同一个缺陷：数据源**读不出来**不能报成「数据源不存在」。
+//
+// promote 有测试守着，建单入口（createTicket）没有——第 13 轮复核实测：
+// 把 change_create.go 里那三行换成 `_ = store.ErrDatasourceNotFound`，
+// 整个 httpapi 包照样全绿。也就是说上轮修的「同一句话同一后果」只修了
+// 一半、且修的那一半也没被测试看见。
+//
+// 用户可见的差别是一样的：平台库瞬断 → 提交工单时被告知「数据源不存在」，
+// 于是去核对/重建数据源，而真相是数据库连不上。
+func TestCreate_DatasourceReadFailureIsNotMissing(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDeveloper))
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	f.datasrc.getErr = map[int64]error{
+		1: errors.New("connection reset by peer (host=10.1.2.3)"),
+	}
+
+	body := `{"datasource_id":1,"database":"shop","description":"上线","statements":[` +
+		strings.Join(mapStatements([]string{"UPDATE users SET name = 'x' WHERE id = 1"}), ",") + `]}`
+	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("code = %d body = %v, want 500（读失败不是不存在）", code, resp)
+	}
+	if msg, _ := resp["error"].(string); strings.Contains(msg, "不存在") {
+		t.Fatalf("error = %q，不能把读失败说成不存在", msg)
+	}
+	if n := len(f.tickets.items); n != 0 {
+		t.Errorf("工单数 = %d，读失败时不该建单", n)
+	}
+}
+
+// 真的不存在仍要回「数据源不存在」那句人话——不能被上面的改动带成 500。
+func TestCreate_MissingDatasourceStillSaysMissing(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDeveloper))
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+
+	body := `{"datasource_id":999,"database":"shop","description":"上线","statements":[` +
+		strings.Join(mapStatements([]string{"UPDATE users SET name = 'x' WHERE id = 1"}), ",") + `]}`
+	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)
+	if code == http.StatusInternalServerError {
+		t.Fatalf("code = %d body = %v，真不存在不该回 500", code, resp)
+	}
+	if msg, _ := resp["error"].(string); !strings.Contains(msg, "不存在") {
+		t.Errorf("error = %q，应说明数据源不存在", msg)
+	}
+	if n := len(f.tickets.items); n != 0 {
+		t.Errorf("工单数 = %d，数据源不存在时不该建单", n)
 	}
 }

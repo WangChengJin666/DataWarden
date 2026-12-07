@@ -541,9 +541,8 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 	// 超时同样不落「被拒」：它不是一个判定结果，而是「没等到结果」。
 	// 上面那段注释说了「按故障处理」，这里必须真的把它挡掉——
 	// 只写注释不写分支，结果就是超时仍然落一条 reason=internal error，
-	// 与注释所说相反（第 12 轮复核实测；第 13 轮补上这一条时才发现
-	// 注释和代码各说一套，测试一加就红）。
-	//
+	// 与注释所说相反。这个缺口在第 12 轮复核时发现、由本提交补上，
+	// 并由 TestPromote_TimeoutIsNotDenied 守住（先补测试就当场红了）。
 	// 与 Canceled 的区别：Canceled 是调用方放弃（用户都没看见），
 	// 超时是平台自己等了太久（有人真的在等，结果未知），两者都要
 	// 有条日志，但都不该出现在「被拒绝」的检索结果里。
@@ -589,6 +588,17 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 func writePromoteError(c *gin.Context, err error) {
 	if errors.Is(err, ErrAuthzNotConfigured) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "authz not configured"})
+		return
+	}
+	// 客户端主动取消（关标签页、切页面）：用 c.Abort 而不是 c.JSON。
+	// 连接已经断了，写 body 只会产生 "write on hijacked connection" 这类
+	// 噪声日志；与 writeStoreError（audit_helper.go:408）同一口径。
+	//
+	// 不加这条时取消会落到最后的默认分支，回一个 500 `internal error`——
+	// 用户看不到（连接已断），但日志里多一条假故障，且测试里
+	// 「取消回什么状态码」变成了非预期行为（第 13 轮复核 Medium）。
+	if errors.Is(err, context.Canceled) {
+		c.Abort()
 		return
 	}
 	// 超时是**结果未知**，不是业务拒绝（第 12 轮复核 High 2）：
