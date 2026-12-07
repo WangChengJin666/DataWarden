@@ -219,6 +219,55 @@ func TestDatasource_StaleEnvIs409Not500(t *testing.T) {
 	}
 }
 
+// 编辑数据源时**不带 env_id** 不能把已有环境清空。
+//
+// 守的是「nil 表示不改环境」这条接口语义在 handler 层的可达性。
+// 真实 store 用 `env_id = COALESCE($14, env_id)` 实现；前端目前总会带回
+// env_id，但只要有人写脚本或旧客户端漏了这一个字段就会命中。
+//
+// 为什么要有 handler 层这一条（store 层已有 UpdateKeepsEnvWhenNil）：
+// 两层各管一段。store 那条证明 SQL 写对了；这条证明**从 HTTP 进来也能保住**
+// ——中间隔着 toModel、checkEnvExists 的 nil 放行、替身的 Update 语义。
+// 实测：把替身 Update 的「nil 保留旧值」删掉（退回 `m.items[i] = *ds`），
+// 本条红，而 store 那条仍绿。反过来把 SQL 的 COALESCE 删掉，只有 store 那条红。
+func TestDatasource_UpdateWithoutEnvKeepsExisting(t *testing.T) {
+	envID := int64(5)
+	ds := &memDatasources{
+		items: []model.Datasource{{
+			ID: 7, Name: "shop-prod", Type: model.TypeMySQL, Host: "h", Port: 3306,
+			EnvID: &envID,
+		}},
+	}
+	r := buildRouterWithStoreAndEnvs(t, ds, string(model.RoleDBA), map[int64]bool{5: true})
+	token := loginAndGetToken(t, r, "alice", "correct")
+
+	// 不带 env_id 的 PUT：只有其余字段。
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/datasources/7",
+		strings.NewReader(`{"name":"shop-prod","type":"mysql","host":"h2","port":3306}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("code = %d body = %s，want 200", w.Code, w.Body.String())
+	}
+
+	got, err := ds.Get(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.EnvID == nil {
+		t.Fatalf("env_id 被清成 nil 了——不带 env_id 必须表示「不改环境」")
+	}
+	if *got.EnvID != envID {
+		t.Fatalf("env_id = %d，want %d（不该被改动）", *got.EnvID, envID)
+	}
+	// 其余字段仍应被更新，别把整条记录都当成「不改」。
+	if got.Host != "h2" {
+		t.Errorf("host = %q，want h2（其余字段仍要更新）", got.Host)
+	}
+}
+
 // L2：handler 的环境预检**放过**之后，store 侧的外键错误仍必须变成 409。
 //
 // 守的是 writeDatasourceStoreError 里的 ErrEnvNotFound 分支。

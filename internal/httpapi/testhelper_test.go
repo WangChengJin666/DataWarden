@@ -146,6 +146,13 @@ func (m *memDatasources) Update(ctx context.Context, ds *model.Datasource) error
 			if ds.Password == "" {
 				ds.Password = m.items[i].Password
 			}
+			// env_id 为 nil 表示「不改环境」，与真实 store 的
+			// `env_id = COALESCE($14, env_id)` 同语义。
+			// 替身若直接 `m.items[i] = *ds`，这条规则在 handler 层就永远测不到
+			// ——真 store 那行改回 `$14` 时，httpapi 包会全绿（实测）。
+			if ds.EnvID == nil {
+				ds.EnvID = m.items[i].EnvID
+			}
 			m.items[i] = *ds
 			return nil
 		}

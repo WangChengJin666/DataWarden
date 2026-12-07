@@ -45,8 +45,13 @@ var ErrDatasourceInUse = errors.New("datasource is still referenced")
 // 但「只有 23503 就够」是个**会过期的假设**——将来给这张表加第二个外键，
 // 或者某张引用它的表改成 ON DELETE CASCADE / RESTRICT，同一个 SQLSTATE
 // 就会被翻译成「请重新选择一个环境」，把用户引向错误的处置方向。
-// 约束名是建表时写死的，不会漂；对不上就返回通用错误（500 + 日志），
-// 宁可报「内部错误」也不要报一个确定的错答案。
+// 对不上就返回通用错误（500 + 日志），宁可报「内部错误」也不要报一个确定的错答案。
+//
+// 注意这个名字**不是**建表时写死的：迁移 0025 用的是未命名的
+// `ADD COLUMN ... REFERENCES datasource_env(id)`，名字由 PG 按
+// `<表>_<列>_fkey` 默认生成。所以本常量与真实约束名的一致性由
+// `TestDatasourceStore_EnvForeignKeyNameMatchesSchema` 守着——将来若有人
+// 显式命名或删除重建该外键，那条用例会先红，改常量即可。
 const envIDForeignKey = "datasource_env_id_fkey"
 
 type DatasourceStore struct {
@@ -97,10 +102,13 @@ func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int
 // 两处「缺省表示不改」的字段，语义刻意一致：
 //   - 密码为空 → 保留原值。前端编辑时没重填密码，不能把已设置的密码清空。
 //   - EnvID 为 nil → 保留原值。**不能**把 nil 写成 NULL：迁移 0025 之后
-//     库里的 env_id 不存在 NULL（未分类兜底），写进 NULL 要么被下次启动的
-//     回填 UPDATE 悄悄改回未分类、要么（若将来放开可空）留下一条没有环境
-//     的数据源。转成 nil 的路径是存在的——客户端不带 env_id 字段发 PUT。
+//     库里的 env_id 靠启动时的回填 UPDATE 维持在未分类，**列上并没有
+//     NOT NULL 约束**（那是运行时软约束）。写进 NULL 要么被下次启动的回填
+//     悄悄改回未分类、要么（若将来放开可空）留下一条没有环境的数据源。
+//     转成 nil 的路径是存在的——客户端不带 env_id 字段发 PUT。
 //     想真正清空环境，只能由 DBA 手工操作，不是本接口的语义。
+//     等哪天 0025 补了 SET NOT NULL，这里的 COALESCE 会从「防语义漂移」
+//     升级成「防约束冲突」，语义不变。
 func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) error {
 	scopes, err := json.Marshal(orEmptyScopes(ds.ApplyScopes))
 	if err != nil {

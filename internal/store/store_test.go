@@ -252,6 +252,49 @@ func TestDatasourceStore_NameTakenTranslated(t *testing.T) {
 	}
 }
 
+// 常量 envIDForeignKey 必须与数据库里真实的约束名一致。
+//
+// 守的是本轮引入的新失败模式：Create/Update 的 23503 翻译靠**约束名**比对
+// （`isForeignKeyViolationOn(err, envIDForeignKey)`）。约束名是字符串常量，
+// 没有任何编译期校验，写错了（或将来外键被删重建、PG 生成了别的默认名）
+// 就永远比不中，翻译静默失效。
+//
+// `TestDatasourceStore_EnvForeignKeyTranslated` 会因此变红，但它的报错是
+// 「want ErrEnvNotFound」，读的人会去查翻译逻辑而不是查常量；本条用例的
+// 报错直接打印真实约束名，把原因指出来。两条各管一段，都留着。
+func TestDatasourceStore_EnvForeignKeyNameMatchesSchema(t *testing.T) {
+	pool := setupPool(t)
+
+	rows, err := pool.Query(context.Background(), `
+		SELECT conname
+		  FROM pg_constraint
+		 WHERE contype = 'f' AND conrelid = 'datasource'::regclass`)
+	if err != nil {
+		t.Fatalf("query pg_constraint: %v", err)
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		names = append(names, n)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate constraints: %v", err)
+	}
+
+	for _, n := range names {
+		if n == envIDForeignKey {
+			return
+		}
+	}
+	t.Fatalf("常量 envIDForeignKey = %q 在 datasource 上找不到对应外键（真实约束：%v）。"+
+		"名字对不上会让 Create/Update 的 23503 翻译静默失效", envIDForeignKey, names)
+}
+
 // Update 时 EnvID 为 nil 表示「不改环境」，不能把已有环境清成 NULL。
 //
 // 这条守的是 SQL 里的 `env_id = COALESCE($14, env_id)`。写回 `env_id = $14`
@@ -307,7 +350,51 @@ func TestDatasourceStore_UpdateKeepsEnvWhenNil(t *testing.T) {
 	}
 }
 
+// 只有**历史工单**在引用时，Delete 也必须回 ErrDatasourceInUse。
+//
+// 为什么单独一条：grant 那条（上一条）已经有了，但工单是**另一条 UUID 完全
+// 独立**的引用路径，而它比授权更麻烦——生产代码里没有任何删除工单的路径，
+// 工单历史永久保留，所以「提交过一次工单的数据源从此删不掉」。
+// 如果这条外键被人删掉（比如为了「让删数据源更顺利」），平台会允许删除
+// 一个还有生产变更历史的数据源，审计链上留下孤儿引用；这条用例先红。
+//
+// 变异哨兵：删掉 change_ticket.datasource_id 的外键 → Delete 成功 → 本条红（实测）。
+func TestDatasourceStore_DeleteBlockedByTicketHistory(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+
+	users := NewUserStore(pool)
+	uid, err := users.Create(ctx, &model.User{
+		Username: "tickethist", PasswordHash: "x", Role: model.RoleDeveloper,
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	dss := NewDatasourceStore(pool)
+	dsID, err := dss.Create(ctx, &model.Datasource{
+		Name: "ds-ticket-hist", Type: model.TypeMySQL, Host: "h", Port: 3306,
+	})
+	if err != nil {
+		t.Fatalf("create ds: %v", err)
+	}
+	// 建一条最小工单（0015 之后 change_ticket 是父单表，没有 rollback_sql 列）。
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO change_ticket
+		   (user_id, datasource_id, database, title, sql_text)
+		 VALUES ($1, $2, 'shop', 'hist', 'UPDATE t SET a=1 WHERE id=1')`,
+		uid, dsID,
+	); err != nil {
+		t.Fatalf("create ticket: %v", err)
+	}
+
+	if err := dss.Delete(ctx, dsID); !errors.Is(err, ErrDatasourceInUse) {
+		t.Fatalf("Delete err = %v，want ErrDatasourceInUse"+
+			"（工单历史引用也必须翻译成业务拒绝）", err)
+	}
+}
+
 // 数据源被授权引用时，Delete 必须回 ErrDatasourceInUse（而不是裸的 23503）。
+//
 // 这条用真实的 grant_record 引用关系触发外键，不靠 mock：
 // 一旦迁移里的外键被去掉，这条用例会先红，而不是等到线上删出孤儿授权。
 func TestDatasourceStore_DeleteInUseTranslated(t *testing.T) {

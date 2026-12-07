@@ -321,12 +321,21 @@ func (h *DatasourceHandler) Delete(c *gin.Context) {
 	}
 
 	if err := h.Store.Delete(c.Request.Context(), id); err != nil {
-		// 这里原本是一律 409 + err.Error()：被授权/申请引用时数据库会返回
+		// 这里原本是一律 409 + err.Error()：被引用时数据库会返回
 		// 「violates foreign key constraint ...」，那是英文且暴露了表名——
 		// 用户只需要知道「还有东西在引用它」以及该去处理什么。
+		//
+		// 文案**不能只提「授权或申请」**：引用 datasource 的表有四张
+		// （grant_record、grant_request、change_ticket、change_ticket_item），
+		// 后两张是**工单历史**，而生产代码里没有任何删除工单的路径——
+		// 也就是说「提交过一次工单的数据源，从此删不掉」。只提授权/申请会让
+		// 用户在授权页反复找一个根本不存在的引用（第 18 轮复核实测）。
+		// 这里不按约束名分流成两句话：用户能做的处置是一样的
+		// （找管理员处理，或该数据源就不该删），而平台也没有提供
+		// 「按数据源反查工单」的入口去引导他。
 		if errors.Is(err, store.ErrDatasourceInUse) {
 			c.JSON(http.StatusConflict, gin.H{
-				"error": "这个数据源还有授权或申请在引用，不能删除。请先撤销相关授权并处理未完成的申请",
+				"error": "这个数据源还有授权、申请或工单记录在引用，不能删除。请先撤销相关授权并处理未完成的申请；若只剩历史工单，需要由管理员处理",
 			})
 			return
 		}

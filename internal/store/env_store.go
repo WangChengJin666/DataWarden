@@ -160,7 +160,8 @@ func (s *EnvStore) Delete(ctx context.Context, id int64) error {
 		// 还有 change_ticket_promotion.from_env_id / to_env_id（迁移 0025）：
 		// 只要存在一条流转记录指着本环境，count 就是 0、DELETE 却撞外键。
 		// 所以这条分支**不需要并发就能命中**，handler 那句「还有数据源在用」
-		// 也就可能名不副实——文案已改成「仍被引用」，不点名是哪一种。
+		// 也就可能名不副实——env_handler.go 的 writeEnvStoreError 已把文案改成
+		// 「还有数据源或流转记录在用这个环境，请先把它们改到别的环境」，不点名是哪一种。
 		// 这里刻意不按约束名分流成两条文案：无论谁在引用，用户要做的事都是
 		// 「找出引用方并改走」，而平台目前也没有提供按环境反查流转记录的界面。
 		if isForeignKeyViolation(err) {
