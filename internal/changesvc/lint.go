@@ -109,13 +109,16 @@ func scanSQLSyntax(sqlText string, d Dialect) *SyntaxIssue {
 	afterCommaIdent := ""
 	afterCommaCommaPos := -1
 	afterCommaIdentDepth := 0
-	// wordEndsComma 标记「最近那个标识符后面紧跟逗号」：`SELECT id, name, FROM t`
-	// 里 name 后面是逗号，而 FROM 后面是 t，两者都能被识别。
-	// 它只在逗号处置位、在标识符结束时取用并复位，所以与词的先后无关。
-	wordEndsComma := false
-	// commaPosPending 是「尚未被后面那个标识符取用」的逗号位置，
-	// 供报错时把光标停在逗号上。
-	commaPosPending := -1
+	// commaPending 是「刚刚遇到、还没有被后面的 token 消费」的逗号位置。
+	//
+	// 它取代了早期版本里的 wordEndsComma 布尔标记：那个标记要在**每一种**能构成
+	// 操作数的分支里手工复位（引号、数字、美元引用、`*`、括号……），漏一处就会
+	// 把合法语句判成「逗号后面缺内容」。实测漏掉后 `SELECT a, 'x' FROM t`、
+	// `SELECT a, 1 FROM t`、`UPDATE t SET a='x', b=2` 全部误报。
+	//
+	// 改成「位置 + 只在真正遇到 token 时消费」后，漏复位的风险只剩一处：
+	// 消费点统一在下面 `if commaPending >= 0` 那一段。
+	commaPending := -1
 	// 括号深度：FROM / VALUES 这类关键字只在 0 层表示「列表结束」，
 	// 括号里的 `(1, 2)` 后面跟 VALUES 是正常写法。
 	depth := 0
@@ -156,6 +159,7 @@ func scanSQLSyntax(sqlText string, d Dialect) *SyntaxIssue {
 			}
 			i = j
 			lastComma = -1
+			commaPending = -1
 			continue
 
 		// ---- 美元引用（仅 PG）：$tag$ ... $tag$ ----
@@ -172,26 +176,32 @@ func scanSQLSyntax(sqlText string, d Dialect) *SyntaxIssue {
 					}
 					i = i + len(tag) + end + len(tag)
 					lastComma = -1
+					commaPending = -1
 					continue
 				}
 			}
 			i++
 
 		// ---- 括号 ----
-		case c == '(' || c == '[' || c == '{':
+		//
+		// 只在 `(` / `)` 上做配对。`[` `]` `{` `}` 不参与：PostgreSQL 的数组下标
+		// `arr[1]`、数组字面量 `'{1,2}'::int[]`、JSON 路径、以及 MySQL 的
+		// `col->'$.a'` 里它们都不是括号组，压栈会立刻误报「多了一个 ]」，
+		// 那是把一条完全合法的语句挡在门外——误报的代价远大于漏报。
+		case c == '(':
 			stack = append(stack, openBracket{ch: c, pos: i})
 			depth++
 			// 左括号本身就是一个操作数，逗号在这里被消费（`f(g()),` 里的第一个逗号）
 			lastComma = -1
 			// 括号内的逗号不能与括号外的关键字串联：`coalesce(a, b, 0) FROM t`
 			// 里 `0)` 之后的 FROM 不是「逗号右边」的那个词。
-			wordEndsComma = false
+			commaPending = -1
 			i++
 
-		case c == ')' || c == ']' || c == '}':
+		case c == ')':
 			if len(stack) == 0 {
 				return &SyntaxIssue{
-					Message: fmt.Sprintf("多了一个 %c", c),
+					Message: "多了一个 )",
 					Offset:  i,
 					Hint:    "检查前面的左括号是不是漏写了",
 				}
@@ -215,14 +225,22 @@ func scanSQLSyntax(sqlText string, d Dialect) *SyntaxIssue {
 			stack = stack[:len(stack)-1]
 			depth--
 			// 同上：`f(a, b)` 后面的词不是「逗号右边」的那个词。
-			wordEndsComma = false
+			commaPending = -1
 			i++
 
 		// ---- 逗号：记录位置，之后若什么都没接上就报错 ----
 		case c == ',':
+			// 连续两个逗号（`SELECT a,, b`）：上一个逗号还没被任何东西消费，
+			// 说明中间那一项是空的。数据库必然报语法错误，属于「必然错」形态。
+			if commaPending >= 0 {
+				return &SyntaxIssue{
+					Message: "连续出现两个逗号，中间少了一项",
+					Offset:  i,
+					Hint:    "删掉多余的逗号，或补上缺的这一项",
+				}
+			}
 			lastComma = i
-			wordEndsComma = true
-			commaPosPending = i
+			commaPending = i
 			i++
 
 		// ---- 空白 / 换行：不影响判定 ----
@@ -230,7 +248,16 @@ func scanSQLSyntax(sqlText string, d Dialect) *SyntaxIssue {
 			i++
 
 		default:
+			// 非标识符的代码字符（数字、`*`、运算符……）本身就是「逗号后面的内容」，
+			// 在这里消费掉待定的逗号。
+			//
+			// **标识符首字符不能在这里清**：一个词的结束要等下一位不是标识符字节时
+			// 才能确认（见下面的记录块），此时清掉就再也判不到
+			// 「逗号后直接跟子句关键字」，那正是整条判据的核心。
 			lastComma = -1
+			if !isIdentByte(c) {
+				commaPending = -1
+			}
 			i++
 		}
 		// 记下最后一个「非空白代码字符」的标识符起点：判 `FROM` / `WHERE` 之后是否还有内容
@@ -240,12 +267,22 @@ func scanSQLSyntax(sqlText string, d Dialect) *SyntaxIssue {
 			if j := identStartBefore(sqlText, i); j >= 0 {
 				lastIdent = sqlText[j:i]
 				lastIdentPos = j
-				if wordEndsComma && depth == 0 {
-					afterCommaIdent = lastIdent
-					afterCommaIdentDepth = depth
-					afterCommaCommaPos = commaPosPending
-					wordEndsComma = false
+				if commaPending >= 0 {
+					// 逗号右边的第一个词：只记最外层那一个（括号内的是函数参数 / 子查询）。
+					if depth == 0 {
+						afterCommaIdent = lastIdent
+						afterCommaIdentDepth = depth
+						afterCommaCommaPos = commaPending
+					}
+					commaPending = -1
 				}
+			} else if segStart := identRunStart(sqlText, i); segStart >= 0 && isDigitByteAt(sqlText, segStart) {
+				// 以数字开头的字面量段（`1`、`1.5`、`0x1F`）不是标识符
+				// （identStartBefore 对这类返回 -1），但它确实是逗号后面的内容。
+				// 判据要看**整段回溯出来的起点**是否属于数字：只看末位字符时
+				// `0x1F` 的末位是 F，会被当成普通标识符，commaPending 就残留下来，
+				// 于是 `SELECT a, 0x1F FROM t` 被误报「FROM 前面多了逗号」。
+				commaPending = -1
 			}
 		}
 	}
@@ -333,6 +370,26 @@ func identStartBefore(s string, end int) int {
 		return -1
 	}
 	return i
+}
+
+// identRunStart 返回 end 处「标识符字节连续段」的起点，不判它是不是一个词。
+//
+// 与 identStartBefore 的差别：它对纯数字段也返回起点，让调用方能判断
+// 「这一段是不是以数字开头」（数字字面量在 SQL 里算操作数，但不是词）。
+func identRunStart(s string, end int) int {
+	i := end
+	for i > 0 && isIdentByte(s[i-1]) {
+		i--
+	}
+	if i == end {
+		return -1
+	}
+	return i
+}
+
+// isDigitByteAt 报告 s[i] 是否是十进制数字（i 越界时为 false）。
+func isDigitByteAt(s string, i int) bool {
+	return i >= 0 && i < len(s) && s[i] >= '0' && s[i] <= '9'
 }
 
 // scanQuoted 从 start（引号位置）扫到配对的闭合引号，返回闭合后的下一个下标。

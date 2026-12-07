@@ -56,10 +56,12 @@ func TestCheckSQLSyntax_Reports(tt *testing.T) {
 			offset: true,
 		},
 		{
-			name:   "括号类型不配对",
+			// `[` `]` 不参与配对（PG 数组下标 / 类型后缀是合法写法），
+			// 所以 `f(a]` 落到「括号没有闭合」——仍然报错，只是措辞不同。
+			name:   "左括号没有闭合",
 			sql:    `SELECT f(a] FROM t`,
 			d:      DialectGeneric,
-			want:   "括号不配对",
+			want:   "括号没有闭合",
 			offset: true,
 		},
 		{
@@ -70,6 +72,23 @@ func TestCheckSQLSyntax_Reports(tt *testing.T) {
 			offset: true,
 		},
 		// ---- 逗号（哨兵）----
+		{
+			// 连续两个逗号：数据库必然报语法错，属于「必然错」形态。
+			// 早期版本漏报（第一个逗号被第二个覆盖，扫描结束只剩最后那个位置）。
+			name:   "连续两个逗号",
+			sql:    `SELECT a,, b FROM t`,
+			d:      DialectGeneric,
+			want:   "连续出现两个逗号",
+			offset: true,
+		},
+		{
+			// 中间夹注释也算连续：注释不构成操作数。
+			name:   "两个逗号之间夹块注释",
+			sql:    `SELECT a, /* 空 */ , b FROM t`,
+			d:      DialectGeneric,
+			want:   "连续出现两个逗号",
+			offset: true,
+		},
 		{
 			name:   "SELECT 列表以逗号结尾",
 			sql:    `SELECT id, name, FROM app_user`,
@@ -148,6 +167,28 @@ func TestCheckSQLSyntax_Reports(tt *testing.T) {
 // 报出来就是挡住了正常操作。每条都对应一个真实出现过的形态。
 func TestCheckSQLSyntax_Accepts(t *testing.T) {
 	cases := []struct{ name, sql string; d Dialect }{
+		// ---- 逗号后面跟字面量 / 数字 / 运算符（曾经全部误报成「FROM 前面多了逗号」）----
+		//
+		// 这些是**回归保护**：逗号判据依赖「逗号后第一个 token」的记录，
+		// 早期版本用布尔标记 wordEndsComma，漏在引号 / 数字分支复位，
+		// 于是下面每一条都被判成「逗号后面缺少内容」。
+		{"逗号后跟字符串", `SELECT a, 'x' FROM t`, DialectGeneric},
+		{"逗号后跟整数", `SELECT a, 1 FROM t`, DialectGeneric},
+		{"逗号后跟负数", `SELECT a, -1 FROM t`, DialectGeneric},
+		{"逗号后跟小数", `SELECT a, 1.5 FROM t`, DialectGeneric},
+		{"逗号后跟十六进制", `SELECT a, 0x1F FROM t`, DialectGeneric},
+		{"逗号后跟星号", `SELECT *, 1 FROM t`, DialectGeneric},
+		{"多个字面量", `SELECT a, 'x', 2 FROM t`, DialectGeneric},
+		{"逗号后跟 TRUE", `SELECT a, TRUE FROM t`, DialectGeneric},
+		{"逗号后跟 NULL", `SELECT a, NULL FROM t`, DialectGeneric},
+		{"聚合后跟字符串", `SELECT count(*), 'x' FROM t`, DialectGeneric},
+		{"SET 里逗号分隔字面量", `UPDATE t SET a = 'x', b = 2`, DialectGeneric},
+		{"SET 双字符串", `UPDATE t SET a = 'x', b = 'y' WHERE id = 1`, DialectMySQL},
+		{"VALUES 多行字面量", `INSERT INTO t (a,b) VALUES ('x','y'),('z','w')`, DialectGeneric},
+		{"逗号后有行尾注释", "SELECT a, 'x' -- tail\nFROM t", DialectGeneric},
+		// ---- PG 数组 / 下标：`[` `]` 不参与括号配对 ----
+		{"PG 数组字面量", `SELECT '{1,2}'::int[]`, DialectGeneric},
+		{"PG 数组下标", `SELECT arr[1] FROM t`, DialectGeneric},
 		// 双写转义
 		{"PG 单引号双写", `UPDATE t SET note = 'it''s ok' WHERE id = 1`, DialectGeneric},
 		// MySQL 的反斜杠是转义：'\'' 是闭合的字符串
@@ -173,6 +214,32 @@ func TestCheckSQLSyntax_Accepts(t *testing.T) {
 		{"结尾有分号", `UPDATE t SET a = 1 WHERE id = 2;`, DialectGeneric},
 		// 数组下标 / 方括号在图里很少见，但不能被当成括号不配对
 		{"方括号自配对", `SELECT arr[1] FROM t`, DialectGeneric},
+		// ---- 多列 / 多表 / 表达式列表（回归保护）----
+		//
+		// 这些是「逗号后第一个 token」的各种真实形态：限定名、类型强转、
+		// 函数调用、子查询、CASE、CAST、数组类型后缀。误报它们等于让用户在
+		// 一条完全正确的语句上被拦住。
+		{"多列", `SELECT a, b, c FROM t`, DialectGeneric},
+		{"限定名", `SELECT t.a, u.b FROM t, u`, DialectGeneric},
+		{"类型强转", `SELECT a::int, b FROM t`, DialectGeneric},
+		{"CTE 里多列", `WITH x AS (SELECT 1, 2) SELECT * FROM x`, DialectGeneric},
+		{"逗号后跟子查询", `SELECT a, (SELECT max(x) FROM u) FROM t`, DialectGeneric},
+		{"DISTINCT 多列", `SELECT DISTINCT a, b FROM t`, DialectGeneric},
+		{"CASE 表达式", `SELECT a, CASE WHEN x THEN 1 ELSE 2 END, b FROM t`, DialectGeneric},
+		{"NULL 带类型", `SELECT a, NULL::text FROM t`, DialectGeneric},
+		{"CAST", `SELECT a, CAST(b AS int) FROM t`, DialectGeneric},
+		{"数组类型后缀", `SELECT a, b::text[] FROM t`, DialectGeneric},
+		{"GROUP BY 多列", `SELECT a, count(*) FROM t GROUP BY a, b`, DialectGeneric},
+		{"IN 列表", `SELECT a FROM t WHERE a IN (1, 2, 3)`, DialectGeneric},
+		{"ALTER 多动作", `ALTER TABLE t ADD COLUMN a int, ADD COLUMN b text`, DialectGeneric},
+		{"CREATE INDEX 多列", `CREATE INDEX i ON t (a, b)`, DialectGeneric},
+		{"逗号中间夹块注释", `SELECT a, /* c */ b FROM t`, DialectGeneric},
+		{"LIMIT 与 ORDER BY 多列", `SELECT a, b FROM t ORDER BY a, b LIMIT 10`, DialectGeneric},
+		{"行构造器 IN", `SELECT a FROM t WHERE (a, b) IN ((1, 2), (3, 4))`, DialectGeneric},
+		{"json 函数多参数", `SELECT json_build_object('a', 1, 'b', 2)`, DialectGeneric},
+		{"MySQL 反引号多列", "SELECT `a`, `b` FROM t", DialectMySQL},
+		{"UNION 两侧都有逗号", `SELECT a, b FROM t UNION SELECT c, d FROM u`, DialectGeneric},
+		{"整条语句带分号", `SELECT a, b FROM t;`, DialectGeneric},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

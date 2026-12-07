@@ -245,6 +245,9 @@ func main() {
 		SQLValidate: &httpapi.SQLValidateHandler{
 			Datasrc: dsStore,
 			Factory: makeAdapterFactory(ctx, dsStore),
+			// 连库校验会让目标库解析语句，报错能区分「表不存在」与「语法错误」——
+			// 不给鉴权就是一个表名/库名探测口子，所以沿用查询页那把闸门。
+			Enforcer: enforcer,
 		},
 		Export: &httpapi.ExportHandler{
 			Service: querySvc,

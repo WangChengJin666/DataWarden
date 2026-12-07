@@ -71,6 +71,11 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   const [datasources, setDatasources] = useState<DatasourceBrief[]>([])
   const [dbOptions, setDbOptions] = useState<{ value: string; label: string }[]>([])
   const [submitting, setSubmitting] = useState(false)
+  // submitLock 是**同步**门闩，配合 submitting 一起用。
+  // setSubmitting 要等下一次渲染才生效，挡不住同一帧里的第二次点击；
+  // 而提交前有一段 await（服务端校验往返），那段时间按钮既没 loading
+  // 也没被 submitting 拦住，连点就会建出两份工单。
+  const submitLock = useRef(false)
   // Redis 的两种输入模式：值编辑（默认）/ 高级命令
   const [redisMode, setRedisMode] = useState<'form' | 'command'>('form')
   const [redisChange, setRedisChange] = useState<RedisChange | null>(null)
@@ -146,7 +151,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   // 交给 SQL 解析器只会得到一串不相关的报错。
   const remote = useSqlValidation(stmts, {
     datasourceId,
-    database: (form.getFieldValue('database') as string | undefined)?.trim(),
+    database: database?.trim(),
     kind: dsType,
     mode: 'change',
   })
@@ -208,7 +213,12 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   const submit = async () => {
     // 校验是异步的，期间按钮还没进入 loading：没有这道门闩，连点会建出两份工单
     // （后端建单不做幂等）。
-    if (submitting) return
+    //
+    // 门闩必须**在 await 之前**就置上。早期版本把 setSubmitting(true) 放在
+    // await remote.checkNow() 之后，于是校验往返的那几百毫秒里按钮既没 loading
+    // 也没被 submitting 拦住，连点两下会并发跑两遍 submit → 两份工单。
+    // 这里用一个 ref 做同步门闩（state 要等下一次渲染才生效，挡不住同一帧的第二次点击）。
+    if (submitLock.current) return
     // 按钮 disabled 只是视觉门闩。命令模式 / 值编辑的一帧延迟都可能让点击穿透，
     // 这里再判一次，给出明确提示而不是默默提交一个空工单。
     if (stmts.length === 0) {
@@ -221,14 +231,38 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     }
     // 按下提交时再同步问一次服务端：按钮的 disabled 可能落后一帧（防抖里的
     // 请求还没回来时按钮是亮的），只靠它会把一条刚改错的语句提交上去。
+    //
+    // 传 stmts 显式覆盖 hook 里的快照：hook 闭包里的是**上一帧**的语句，
+    // 而后面 createChangeTicket 用的是这份 stmts。不传就会出现「校验了 A、
+    // 提交了 B」——用户粘贴一大段后立刻点提交时最容易踩到。
     if (isSQL) {
-      const fresh = await remote.checkNow()
-      if (fresh.some((x) => x.severity === 'error')) {
-        message.error(fresh.find((x) => x.severity === 'error')?.message ?? '语句校验未通过')
+      submitLock.current = true
+      setSubmitting(true)
+      const fresh = await remote.checkNow(stmts)
+      if (fresh.stale) {
+        // 校验期间语句又变了（结果已过期）。不能当「没问题」放行：
+        // 那会提交一份与刚才校验内容无关的语句，而面板显示的是新文本的错。
+        submitLock.current = false
+        setSubmitting(false)
+        message.warning('语句在校验过程中被修改，请确认后再次提交')
         return
       }
+      if (fresh.failed) {
+        // 校验服务故障：放行，由后端在真正建单时兜底（与查询页同口径）。
+        // 不能说「请再次提交」——服务挂着时点多少次都不会成功，
+        // 而那会让用户以为是自己语句的问题。
+        message.warning('语句校验服务暂不可用，本次提交未经数据库校验')
+      }
+      if (fresh.issues?.some((x) => x.severity === 'error')) {
+        submitLock.current = false
+        setSubmitting(false)
+        message.error(fresh.issues.find((x) => x.severity === 'error')?.message ?? '语句校验未通过')
+        return
+      }
+    } else {
+      submitLock.current = true
+      setSubmitting(true)
     }
-    setSubmitting(true)
     const values = await form
       // sql_text 不在这里校验：Redis 值编辑模式下它是空着的（内容在 redisChange 里），
       // 「值编辑有没有改动」由 cannotSubmit 的 stmts.length === 0 兜住。
@@ -238,6 +272,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
         () => null,
       )
     if (!values) {
+      submitLock.current = false
       setSubmitting(false)
       return
     }
@@ -261,6 +296,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     } catch (e) {
       message.error((e as Error).message)
     } finally {
+      submitLock.current = false
       setSubmitting(false)
     }
   }
@@ -587,6 +623,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
           probed={remote.probed}
           probedReason={remote.probedReason}
           hasInput={stmts.length > 0}
+          total={stmts.length}
         />
       ) : null}
 

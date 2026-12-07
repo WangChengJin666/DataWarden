@@ -23,12 +23,20 @@ export function SqlCheckNote({
   probed,
   probedReason,
   hasInput,
+  total = 1,
 }: {
   issues: SqlValidateIssue[]
   checking: boolean
   probed: boolean
   probedReason?: string
   hasInput: boolean
+  /**
+   * 这一批语句的条数，用于给问题加「第 N 条」前缀。
+   *
+   * 提交工单页一次可以有多条，不带前缀时用户只知道「表 x 不存在」，
+   * 不知道是哪一条——而页面上的本地提示是带前缀的，两套文案会对不上。
+   */
+  total?: number
 }) {
   if (!hasInput) return null
 
@@ -37,13 +45,13 @@ export function SqlCheckNote({
 
   if (errors.length > 0) {
     return (
-      <Space direction="vertical" style={{ width: '100%', marginTop: 8 }}>
+      <Space direction="vertical" style={{ width: '100%', marginTop: 8, maxHeight: 240, overflowY: 'auto' }}>
         {errors.map((iss, idx) => (
           <Alert
             key={`e${idx}`}
             type="error"
             showIcon
-            message={`${issuePrefix(iss.index, 1)}${iss.message}`}
+            message={`${issuePrefix(iss.index, total)}${iss.message}`}
             description={iss.detail ? <Text code>{iss.detail}</Text> : undefined}
           />
         ))}
@@ -65,9 +73,9 @@ export function SqlCheckNote({
   }
 
   return (
-    <Space direction="vertical" style={{ width: '100%', marginTop: 8 }}>
+    <Space direction="vertical" style={{ width: '100%', marginTop: 8, maxHeight: 240, overflowY: 'auto' }}>
       {warnings.map((iss, idx) => (
-        <Alert key={`w${idx}`} type="warning" showIcon message={`${issuePrefix(iss.index, 1)}${iss.message}`} />
+        <Alert key={`w${idx}`} type="warning" showIcon message={`${issuePrefix(iss.index, total)}${iss.message}`} />
       ))}
       {probed ? (
         <Space size={6}>

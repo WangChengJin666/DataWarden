@@ -41,11 +41,44 @@ export interface UseSqlValidation {
   probed: boolean
   /** 没做连库校验的原因 */
   probedReason?: string
-  /** 立刻校验一次（提交前点按钮时用，跳过等待） */
-  checkNow: () => Promise<SqlValidateIssue[]>
+  /**
+   * 立刻校验一次（提交前点按钮时用，跳过等待）。
+   *
+   * `override` 用于「校验的必须正是即将执行的那条语句」：编辑器里的光标是
+   * 即时状态，而 hook 里的 statements 是上一帧的快照。用户点完另一条语句
+   * 立刻执行时，两者会不一致——校验了 A、执行了 B。传入 override 让两者同源。
+   *
+   * **返回值必须区分三种情况**（不能一律返回数组）：
+   *   - 有结论（可能有 error）：正常的 `SqlValidateIssue[]`；
+   *   - **结果已过期**：`{ stale: true }`。请求发出后用户又改了语句，
+   *     回来的结论对应旧文本。不能当「没问题」放行——那会执行/提交一份与
+   *     刚才校验内容无关的语句，面板显示的却是新文本的结论。
+   *   - **校验服务故障**：`{ failed: true }`。网络断了 / 500。
+   *     此时**放行**（由后端在真正执行时兜底），与「面板显示校验服务暂不可用」
+   *     一致。早期版本把它也当成过期返回 null，于是用户看到
+   *     「语句已变更，请再次执行」——而问题根本不在语句，点多少次都不会成功。
+   */
+  checkNow: (override?: string[]) => Promise<CheckNowResult>
 }
 
-/** 把服务端问题按语句下标分组，方便在编辑器里定位。 */
+/**
+ * checkNow 的返回值。
+ *
+ * 用对象而不是 `SqlValidateIssue[] | null`：null 无法区分「过期」与「服务故障」，
+ * 而这两者对用户的处置完全相反（一个该重试，一个该放行）。
+ */
+export interface CheckNowResult {
+  /** 有结论时的问题清单（可为空数组 = 没发现问题） */
+  issues?: SqlValidateIssue[]
+  /** 结果已过期：语句在请求期间被改了 */
+  stale?: boolean
+  /** 校验服务故障（网络 / 5xx），结论不可得 */
+  failed?: boolean
+}
+
+/**
+ * 把服务端问题按语句下标分组，方便在编辑器里定位。
+ */
 export function groupIssuesByIndex(issues: SqlValidateIssue[]): Map<number, SqlValidateIssue[]> {
   const map = new Map<number, SqlValidateIssue[]>()
   for (const iss of issues) {
@@ -84,6 +117,18 @@ export function useSqlValidation(
   const delay = options?.delay ?? 600
   const enabled = options?.enabled ?? true
 
+  // 调用方大多直接写字面量数组（`[currentStmt || sql]`），每次渲染都是新引用。
+  // 若把它直接当 effect 依赖，防抖 timer 会被**每帧重建**：用户只是移动光标、
+  // 或任何一个无关 state 变化，都会把已经排好的校验取消掉再重排，
+  // 于是「停下来 600ms 就校验」永远等不到——面板一直转圈或停在旧结论。
+  // 用内容做 key，只有语句真的变了才重排。
+  //
+  // 用 '\u0000' 而不是 '\n' 做分隔：语句里本来就可能有多行，
+  // 用换行拼会把 ["a\nb"] 与 ["a","b"] 混成同一个 key。
+  const stmtsKey = statements.join('\u0000')
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const stableStatements = useMemo(() => statements, [stmtsKey])
+
   const [remoteIssues, setRemoteIssues] = useState<SqlValidateIssue[]>([])
   const [checking, setChecking] = useState(false)
   const [probed, setProbed] = useState(false)
@@ -96,15 +141,18 @@ export function useSqlValidation(
   const timerRef = useRef<number | undefined>(undefined)
 
   // 发起请求的唯一出口。返回这次请求的结果（供 checkNow 同步拿到）。
-  const fire = useCallback(async (): Promise<SqlValidateIssue[]> => {
+  //
+  // 三态返回见 CheckNowResult 的说明。
+  const fire = useCallback(async (override?: string[]): Promise<CheckNowResult> => {
     const seq = ++seqRef.current
-    const payload = statements.map((s) => s).filter((s) => s.trim() !== '')
+    const source = override ?? stableStatements
+    const payload = source.map((s) => s).filter((s) => s.trim() !== '')
     if (payload.length === 0) {
       setRemoteIssues([])
       setChecking(false)
       setProbed(false)
       setProbedReason(undefined)
-      return []
+      return { issues: [] }
     }
     setChecking(true)
     try {
@@ -116,12 +164,12 @@ export function useSqlValidation(
       })
       if (seq !== seqRef.current) {
         // 请求发出后语句又变了：这次结果已经过期，丢掉。
-        return []
+        return { stale: true }
       }
       setRemoteIssues(res.issues ?? [])
       setProbed(res.probed)
       setProbedReason(res.probed_reason)
-      return res.issues ?? []
+      return { issues: res.issues ?? [] }
     } catch {
       if (seq === seqRef.current) {
         // 校验本身失败（网络、500）不能当成「语句有错」：那样用户会去改一条
@@ -130,20 +178,26 @@ export function useSqlValidation(
         setProbed(false)
         setProbedReason('校验服务暂不可用，请在执行 / 提交时再确认')
       }
-      return []
+      // 服务故障返回 failed 而不是 stale：两者对用户的话完全不同。
+      // 报成 stale 会让用户看到「语句已变更，请再次执行」，
+      // 而服务挂着时他点多少次都不会成功。
+      return { failed: true }
     } finally {
       if (seq === seqRef.current) setChecking(false)
     }
-  }, [statements, target.datasourceId, target.database, target.mode])
+  }, [stableStatements, target.datasourceId, target.database, target.mode])
 
   useEffect(() => {
     if (!enabled || target.kind === 'redis' || target.kind === 'mongodb') {
       setRemoteIssues([])
       setProbed(false)
       setProbedReason(undefined)
+      // checking 也要清：切到 Redis / Mongo 后不再有任何请求，留着 true
+      // 会让「正在检查语句…」的转圈一直挂着。
+      setChecking(false)
       return
     }
-    const empty = statements.every((s) => s.trim() === '')
+    const empty = stableStatements.every((s) => s.trim() === '')
     if (empty) {
       setRemoteIssues([])
       setProbed(false)
@@ -156,7 +210,7 @@ export function useSqlValidation(
       void fire()
     }, delay)
     return () => window.clearTimeout(timerRef.current)
-  }, [enabled, statements, delay, fire, target.kind])
+  }, [enabled, stableStatements, delay, fire, target.kind])
 
   const remoteHasError = useMemo(
     () => remoteIssues.some((i) => i.severity === 'error'),

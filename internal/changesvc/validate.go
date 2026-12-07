@@ -146,6 +146,13 @@ func ValidateStatements(ctx context.Context, ad adapter.Adapter, db string, opts
 			res.ProbedReason = "无法连接目标库，数据库校验未执行：" + err.Error()
 			return res
 		}
+		if errors.Is(err, adapter.ErrProbeTimeout) {
+			// 探测超时 / 被取消：同样不是语句错。目标库忙着（等元数据锁）、
+			// 网络慢都会走到这里，报成 error 会让用户改一条正确的语句，
+			// 而且他改多少遍都不会过。
+			res.ProbedReason = "数据库校验未完成（目标库响应超时），只做了基础检查"
+			return res
+		}
 		res.Probed = true
 		if idx < 0 {
 			idx = 0

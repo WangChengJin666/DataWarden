@@ -50,12 +50,16 @@ import type {
   QueryResult,
   RedisKeyValue,
   RedisQueryResult,
-  SqlValidateIssue,
 } from '@/api/types'
 import { buildSchemaMap, buildSqlExtensions, type SchemaMap } from '@/sql/completion'
 import { firstIssueText, useSqlValidation } from './sqlValidate'
 import { SqlCheckNote } from './SqlCheckNote'
-import { attachContextMenu, formatSql, pickStatement, sqlMenuItems } from '@/sql/menu'
+import {
+  attachContextMenu,
+  currentStatement as stmtAtCursor,
+  formatSql,
+  sqlMenuItems,
+} from '@/sql/menu'
 
 const { Text, Paragraph } = Typography
 
@@ -556,8 +560,6 @@ export default function QueryPage() {
   const dialectRef = useRef<SQLDialect>(PostgreSQL)
   // 光标所在语句的快照：校验与执行都只看这一条
   const [currentStmt, setCurrentStmt] = useState('')
-  // 执行时被拦下的问题：面板要显示它们，否则用户只看到一个 toast 就没了
-  const [sqlIssues, setSqlIssues] = useState<SqlValidateIssue[]>([])
 
   const current = datasources.find((d) => d.id === datasourceId)
   const isRedis = current?.type === 'redis'
@@ -576,7 +578,7 @@ export default function QueryPage() {
   dialectRef.current = current?.type === 'mysql' ? MySQL : PostgreSQL
 
   // 只校验「光标所在的那条语句」——执行按钮也只看这一条
-  // （run 里拿的是 pickStatementText()），两者口径必须一致：
+  // （run 里拿的是 statementText()），两者口径必须一致：
   // 若校验整篇，编辑器末尾放一条废弃的错语句会永久禁用执行按钮。
   // currentStmt 由编辑器的 onUpdate 维护（见下方 CodeMirror 的 onUpdate）：
   // 它是「光标所在那条语句」的实时快照。编辑器还没挂载时退化成整篇。
@@ -592,10 +594,10 @@ export default function QueryPage() {
     { enabled: isSQL },
   )
 
-  // 面板显示的问题：优先显示「上次执行被拦下」的那批（用户刚点了执行，
-  // 需要看到为什么没跑）；没有就用实时结论。
-  // 两者不能同时显示：实时结论更新一次就会把拦截原因盖掉，用户看不懂为什么没执行。
-  const displayIssues = sqlIssues.length > 0 ? sqlIssues : validation.remoteIssues
+  // 面板显示的就是实时结论。执行被拦下时不再单独存一份：
+  // checkNow() 内部已经把它写进 remoteIssues，另存一份会产生「改好了但面板还红」的
+  // 双份状态（曾在该处踩过：setSqlIssues 之后没有任何地方清空它）。
+  const displayIssues = validation.remoteIssues
 
   useEffect(() => {
     void (async () => {
@@ -789,11 +791,26 @@ export default function QueryPage() {
     }
   }, [])
 
-  /** 取编辑器里光标所在的语句；编辑器不存在时返回空串（退回整篇文本）。 */
-  const pickStatementText = () => {
+  /**
+   * 取「这次要执行 / 导出 / 校验」的那段 SQL。
+   *
+   * 必须与校验面板用的 currentStatement（第 586 行）是**同一个来源与同一条兜底规则**，
+   * 否则会出现「校验了 A、执行了 B」。
+   *
+   * 为什么不是 `pickStatementText() || sql` 这种写法：那句话看起来就是「光标那条，
+   * 取不到就用整篇」，但 pickStatement 在**光标停在末尾分号之后 / 空文档**时返回空串
+   * （是有意的：那里确实没有语句）。于是 `|| sql` 会改成返回整篇文本，而面板校验的
+   * 是空、显示「无问题」。用户编辑器里明明有两条语句、光标停在最后一行空行，按
+   * Ctrl+Enter 却得到「请输入 SQL」。
+   *
+   * 正确的兜底是「光标那条为空 → 用整篇」，与第 586 行的 `currentStmt || sql` 一致；
+   * 而不是「pickStatement 返回假值 → 用整篇」。
+   */
+  const statementText = (): string => {
+    if (!isSQL) return sql
     const view = editorRef.current
-    if (!view) return ''
-    return pickStatement(view)
+    if (!view) return sql
+    return stmtAtCursor(view).text || sql
   }
 
   /** 格式化编辑器里的当前语句（没有选中也没有语句内容时格式化整篇）。 */
@@ -826,7 +843,7 @@ export default function QueryPage() {
     // 编辑器里有多条语句时只执行光标所在的那一条——
     // 后端只接受单语句（多语句一律拒绝），整篇丢过去必然报错。
     // 这也与 Navicat「Ctrl+Enter 执行当前语句」的行为一致。
-    const effectiveSql = isSQL ? (pickStatementText() || sql) : sql
+    const effectiveSql = statementText()
     if (isMongo) {
       if (!database.trim()) {
         message.warning('请选择库')
@@ -862,10 +879,24 @@ export default function QueryPage() {
       // 这里**同步再问一次**（checkNow）而不是只看已有的结论：
       // 用户可能刚改完就按了 Ctrl+Enter，停顿防抖的请求还没发出去，
       // 拿上一轮的结果判会把改好的语句拦下来。
-      const fresh = await validation.checkNow()
-      if (fresh.some((x) => x.severity === 'error')) {
-        setSqlIssues(fresh)
-        message.warning(firstIssueText(fresh))
+      // 传 effectiveSql：校验的必须**正是**即将执行的这条，
+      // 否则光标刚切到另一条语句时会出现「校验了 A、执行了 B」。
+      const fresh = await validation.checkNow([effectiveSql])
+      if (fresh.stale) {
+        // 校验期间语句又变了：结论对应的是旧文本，不能拿来放行。
+        // 让用户再点一次即可——代价远小于「跑了一条他没看到原文的语句」。
+        message.warning('语句在校验过程中被修改，请确认后再次执行')
+        return
+      }
+      if (fresh.failed) {
+        // 校验服务故障（网络 / 5xx）。放行：结论不可得时由后端在真正执行时兜底，
+        // 与面板上的「校验服务暂不可用」一致。这里**不能**说「请再次执行」——
+        // 服务挂着的时候点多少次都不会成功。
+        // 只提示一句，不打断操作。
+        message.warning('语句校验服务暂不可用，本次执行未经数据库校验')
+      }
+      if (fresh.issues?.some((x) => x.severity === 'error')) {
+        message.warning(firstIssueText(fresh.issues))
         return
       }
     } else {
@@ -992,7 +1023,7 @@ export default function QueryPage() {
 
     // 校验与 run() 保持一致：导出实际上就是"执行 + 落文件"，
     // 允许导出的条件不能比允许查询更松。
-    const effectiveSql = isSQL ? (pickStatementText() || sql) : sql
+    const effectiveSql = statementText()
     let payload: Parameters<typeof exportQuery>[0]
     if (isRedis) {
       // 与 run() 共用同一份校验：能导出的前提是这条输入本身能查。
@@ -1734,15 +1765,22 @@ export default function QueryPage() {
               extensions={extensions}
               onCreateEditor={(view) => {
                 editorRef.current = view
-                setCurrentStmt(pickStatement(view))
+                setCurrentStmt(stmtAtCursor(view).text)
                 detachMenu.current?.()
                 detachMenu.current = attachContextMenu(view, () => sqlMenuItems(() => void runRef.current()))
               }}
               // 光标移动也会切「当前语句」，所以挂在 onUpdate 上：
               // 校验与执行都只看光标所在的那一条。
+              //
+              // 用 setCurrentStmt 的函数式更新做「内容没变就不更新」的短路：
+              // stmtAtCursor 每次都要把整篇 doc 转成字符串再扫一遍（O(n)），
+              // 而 docChanged 在每一个按键上都会触发。不做短路时，每敲一个字
+              // 都会 setState 一次 —— 即便语句文本没变（比如在同一行里按左右键、
+              // 或在语句中间插入字符），整条渲染链都会被重跑，长 SQL 输入发涩。
               onUpdate={(vu) => {
                 if (vu.selectionSet || vu.docChanged) {
-                  setCurrentStmt(pickStatement(vu.view))
+                  const next = stmtAtCursor(vu.view).text
+                  setCurrentStmt((prev) => (prev === next ? prev : next))
                 }
               }}
               height="260px"

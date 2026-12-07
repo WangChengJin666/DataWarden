@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -26,7 +27,16 @@ type SQLValidateHandler struct {
 	//
 	// 连库校验需要真的连一次目标库，所以它是**可选**的：装配里没给工厂时，
 	// 校验退化成本地检查，前端据 probed=false 展示「基础检查通过」。
+	// **每次调用返回的 adapter 归调用方所有，必须 Close。**
 	Factory AdapterFactory
+	// Enforcer 是授权判定，**不可为 nil**（nil 时一律拒绝连库校验）。
+	//
+	// 为什么必须有：连库校验会让目标库解析语句，而数据库的报错能区分
+	// 「表不存在」与「语法错误」。没有鉴权时，任何登录用户只要知道
+	// datasource_id（就是个自增 ID），就能逐个试探某张表、某个库是否存在
+	// ——这是一个表名/库名 oracle，比直接查库还隐蔽，因为它不落业务审计。
+	// 所以连库校验沿用查询页同一把闸门：ds:<id>:<库>:* 的 read 权限。
+	Enforcer querysvcEnforcer
 	// Logf 是日志出口，nil 时走 log.Printf。测试里替换掉，避免污染测试输出。
 	Logf func(format string, args ...any)
 }
@@ -62,6 +72,21 @@ type sqlValidateIssue struct {
 	Offset   int    `json:"offset"`
 }
 
+// maxValidateStatements 是一次校验请求的语句条数上限。
+//
+// 为什么必须有：连库校验是**每条语句一次网络往返 + 一次建连**，
+// 而 handler 里的连接是在 `Factory` 之后由 adapter 自己新建的。
+// 不设上限时，一个请求塞 1000 条语句就等于让服务端去建 1000 次连接
+// ——这既是最容易被利用的放大点（请求体很小，代价很大），
+// 也没有真实用途：工单页一次最多 20 条（changesvc.maxChangeBatch）。
+const maxValidateStatements = 100
+
+// maxValidateStatementLen 是单条语句的长度上限（字符数）。
+//
+// 与工单侧 `maxDescriptionRunes`（2000）无关：这里限制的是**送给数据库解析**
+// 的单条语句长度。超长的语句通常不是手写的，放过去只会让目标库白解析一次。
+const maxValidateStatementLen = 100_000
+
 // Validate 是 POST /api/v1/sql/validate 的入口。
 func (h *SQLValidateHandler) Validate(c *gin.Context) {
 	var req sqlValidateRequest
@@ -71,9 +96,20 @@ func (h *SQLValidateHandler) Validate(c *gin.Context) {
 	}
 	stmts := make([]string, 0, len(req.Statements))
 	for _, s := range req.Statements {
-		if strings.TrimSpace(s) != "" {
-			stmts = append(stmts, s)
+		if strings.TrimSpace(s) == "" {
+			continue
 		}
+		if len(s) > maxValidateStatementLen {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "语句过长，无法校验"})
+			return
+		}
+		stmts = append(stmts, s)
+	}
+	if len(stmts) > maxValidateStatements {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": fmt.Sprintf("一次最多校验 %d 条语句", maxValidateStatements),
+		})
+		return
 	}
 	if len(stmts) == 0 {
 		c.JSON(http.StatusOK, sqlValidateResponse{Issues: []sqlValidateIssue{}})
@@ -113,17 +149,35 @@ func (h *SQLValidateHandler) Validate(c *gin.Context) {
 		opts.Mode = changesvc.ValidateChange
 	}
 
-	// 连库校验只在能拿到连接时做。拿不到连接（没配置工厂 / 构造失败）不影响
-	// 离线结论，只是把 probed 置 false 并说明原因。
+	// 连库校验只在「能拿到连接 **且** 对该库有 read 授权」时做。
+	//
+	// 鉴权放在这里而不是更下层：下层（ValidateStatements）是纯计算 + 探测，
+	// 不掌握调用者身份；把它做成「谁都能调」的库函数、由 handler 决定是否可以
+	// 真正连库，职责最清楚。
+	//
+	// 没有授权时**不报错**，只是降级成本地检查：校验本身是无害的，
+	// 用户没授权时在查询页也只是查不了，不该因为「校验不了」而挡住他打字。
 	var ad adapter.Adapter
 	probeNote := ""
 	if h.Factory != nil && req.DatasourceID > 0 {
-		got, err := h.Factory(req.DatasourceID)
-		if err != nil {
-			probeNote = "无法连接数据源，数据库校验未执行：" + err.Error()
-		} else {
-			ad = got
-			defer got.Close()
+		db := strings.TrimSpace(req.Database)
+		uid, _, _ := currentUser(c)
+		switch {
+		case db == "":
+			probeNote = "未选择库，数据库校验未执行"
+		case h.Enforcer == nil:
+			// 没有装配鉴权一律不连库：宁可少校验，也不能开一个越权探测的口子。
+			probeNote = "数据库校验未启用"
+		case !h.Enforcer.Enforce(SubjectOf(uid), fmt.Sprintf("ds:%d:%s:*", req.DatasourceID, db), "read"):
+			probeNote = "没有该库的查询授权，数据库校验未执行"
+		default:
+			got, err := h.Factory(req.DatasourceID)
+			if err != nil {
+				probeNote = "无法连接数据源，数据库校验未执行：" + err.Error()
+			} else {
+				ad = got
+				defer got.Close()
+			}
 		}
 	}
 	res := changesvc.ValidateStatements(c.Request.Context(), ad, strings.TrimSpace(req.Database), opts)
