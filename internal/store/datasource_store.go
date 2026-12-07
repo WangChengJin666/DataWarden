@@ -3,12 +3,26 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opensourceprj/datawarden/internal/model"
 )
+
+// ErrDatasourceNotFound 是「这行真的不存在」的哨兵。
+//
+// 在此之前 Get 的两种失败都只是一个普通 error：查不到（pgx.ErrNoRows）与
+// 查询本身失败（连接断了、平台库重启）。调用方一律 `err != nil` 就当不存在，
+// 于是**平台库瞬断会被报成「数据源不存在」**——用户看到的是「你选的那台库
+// 被删了」，实际是数据库连不上，按提示去重建数据源只会把事情做错
+// （第 12 轮复核 High）。
+//
+// 现在只有这一种情况回这个哨兵，其余错误都是包装过的底层错误，
+// 调用方用 errors.Is(err, store.ErrDatasourceNotFound) 区分：
+// 是它就回「不存在」，不是就必须回 5xx。
+var ErrDatasourceNotFound = errors.New("datasource not found")
 
 type DatasourceStore struct {
 	pool *pgxpool.Pool
@@ -198,8 +212,8 @@ func (s *DatasourceStore) Get(ctx context.Context, id int64) (*model.Datasource,
 	row := s.pool.QueryRow(ctx, datasourceSelect+` WHERE d.id = $1`, id)
 	d, err := scanDatasource(row)
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, fmt.Errorf("datasource %d not found", id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("datasource %d: %w", id, ErrDatasourceNotFound)
 		}
 		return nil, fmt.Errorf("query datasource: %w", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // Actor 是一次变更的提交人。两条入口（网页 POST /change-tickets 与
@@ -126,6 +127,11 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 	}
 	ds, err := h.Datasrc.Get(ctx, in.DatasourceID)
 	if err != nil {
+		// 读失败 ≠ 不存在：平台库瞬断时不能说「数据源不存在」，
+		// 那会把用户引向重建数据源（第 12 轮复核 High，与 promote 同源）。
+		if !errors.Is(err, store.ErrDatasourceNotFound) {
+			return nil, fmt.Errorf("读取数据源失败: %w", err)
+		}
 		return nil, &inputError{msg: "数据源不存在"}
 	}
 	if !ChangeTypeSupported(ds.Type) {

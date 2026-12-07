@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +41,14 @@ type memDatasources struct {
 	items []model.Datasource
 	// 数据源替身只保存 Create/Update 的结果，不重写任何判定逻辑：
 	// 组类型冲突那套校验已随实例组一起删除（见迁移 0026）。
+	//
+	// getErr 按 id 注入「查询故障」（平台库瞬断、连接被重置这类）。
+	// 它守的是**「读不出来」与「不存在」不能混**：两者混淆时，一次平台库
+	// 抖动会让用户看到「数据源不存在」，然后被引去重建数据源——而真相
+	// 是数据库连不上（第 12 轮复核 High）。真实 store 用
+	// store.ErrDatasourceNotFound 作哨兵区分，替身必须同语义：真不存在
+	// 回哨兵，注入的故障回原始错误。
+	getErr map[int64]error
 }
 
 func (m *memDatasources) List(ctx context.Context) ([]model.Datasource, error) {
@@ -50,13 +59,19 @@ func (m *memDatasources) List(ctx context.Context) ([]model.Datasource, error) {
 }
 
 func (m *memDatasources) Get(ctx context.Context, id int64) (*model.Datasource, error) {
+	// 故障注入优先于「找得到」：要模拟的是「查不到结果」，
+	// 这与「查到了但读失败」在调用方看来都是 err != nil，
+	// 唯一的区别是有没有 store.ErrDatasourceNotFound 这个哨兵。
+	if err, ok := m.getErr[id]; ok {
+		return nil, fmt.Errorf("query datasource: %w", err)
+	}
 	for i := range m.items {
 		if m.items[i].ID == id {
 			d := m.items[i]
 			return &d, nil
 		}
 	}
-	return nil, errors.New("datasource not found")
+	return nil, fmt.Errorf("datasource %d: %w", id, store.ErrDatasourceNotFound)
 }
 
 func (m *memDatasources) Create(ctx context.Context, ds *model.Datasource) (int64, error) {

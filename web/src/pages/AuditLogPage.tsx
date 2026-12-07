@@ -702,18 +702,41 @@ function detailRows(detail: Record<string, unknown>): DetailRow[] {
  * 与后端 internal/audit/logger.go 的 summaryVariant 是**同一套规则**，
  * 两边必须同步改：一处改了另一处不改，现象是「同一行两处显示不一致」。
  */
+/**
+ * 一个值能不能被渲染出来——与后端 `valueText` 同一口径。
+ *
+ * 后端按「能不能渲染」判，不按「键在不在」：JSON round-trip 之后 `null`
+ * 与「键缺失」在 detail 里都读成 null，按 key 存在性判会让两边对同一条
+ * 记录给出不同结论。这里必须跟着一样：`null` / `undefined` / 空串都算
+ * 渲染不出，`0` 也算——`target_ticket_id: 0` 不是合法的工单号，
+ * 渲染成「新单 #0」只会让人以为数据坏了。
+ */
+function renderable(v: unknown): boolean {
+  if (v === null || v === undefined) return false
+  if (typeof v === 'string') return v.trim() !== ''
+  if (typeof v === 'number') return v > 0
+  return true
+}
+
 function summaryVariantOf(action: string, detail: Record<string, unknown>): string | null {
   if (action !== 'change.promote') return null
   // 严格判 `=== true`：后端写的是 bool，而真值判断会把字符串 "false"
   // 也当成真（detail 是自由 JSON，翻旧记录或别的入口写进来时不是不可能）。
   // 后端那边是 `d["duplicate_of_promotion"].(bool)`，类型错了就当没写。
   if (detail.duplicate_of_promotion === true) {
+    // 正文必须与后端 summaryTemplates 逐字一致，否则同一行在列表（用
+    // r.summary）与「后端没落 summary」两种情况下会显示成两句话。
     return '源单 {ticket_id} → 重复单 {target_ticket_id}（撤除未果） · 库 {database}'
+  }
+  // 写流转记录失败：新单建出来了，但关系没落库。主模板读起来像成功，
+  // 摘要必须自己带失败痕迹（与后端 summaryVariant 同一条）。
+  if (detail.promotion_recorded === false) {
+    return '源单 {ticket_id} → 新单 {target_ticket_id} · 库 {database} · 流转记录未写入'
   }
   // 历史记录只有 source_ticket_id、没有 target_ticket_id，而那时 ticket_id
   // 记的是**新单**。主模板缺 target_ticket_id 会整段丢，摘要只剩「库 xxx」，
-  // 看着像记录坏了。与后端 summaryVariant 同一条规则。
-  if (detail.source_ticket_id && detail.target_ticket_id == null) {
+  // 看着像记录坏了。与后端 summaryVariant 同一条规则，且用同一口径判定。
+  if (renderable(detail.source_ticket_id) && !renderable(detail.target_ticket_id)) {
     return '源单 {source_ticket_id} → 新单 {ticket_id} · 库 {database}'
   }
   return null

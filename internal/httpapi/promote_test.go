@@ -931,3 +931,136 @@ func TestPromote_HappyPathNotificationHasNoWarning(t *testing.T) {
 		t.Errorf("normal promotion must not warn: %q", joined)
 	}
 }
+
+// 数据源**读不出来**不能报成「不存在」。
+//
+// 两者的处置方向完全相反：不存在 → 去重建/换一个；读不出来 → 等平台库恢复
+// 再重试。混淆之后，一次连接抖动会让用户以为数据源被删了，而 409 文案还
+// 附带「请选择另一个环境的数据源」这种不可能成立的指引（第 12 轮复核 High）。
+//
+// 判据是 store.ErrDatasourceNotFound 哨兵：只有它回 409「不存在」，
+// 其余一律 5xx。这条用例同时钉住两个数据源的读取（源与目标）。
+func TestPromote_DatasourceReadFailureIsNotNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bad  int64 // 注入故障的数据源 id
+	}{
+		{"目标数据源读失败", 3},
+		{"源数据源读失败", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := promoteFixture(t, string(model.RoleDBA))
+			token, _ := loginChange(t, f)
+			audit := &memAuditRecorder{}
+			installAudit(t, audit)
+
+			id := seedExecuted(t, f, token)
+			f.datasrc.getErr = map[int64]error{
+				tc.bad: errors.New("connection reset by peer (host=10.1.2.3)"),
+			}
+
+			code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+				`{"target_datasource_id":3,"target_database":"shop"}`)
+			if code != 500 {
+				t.Fatalf("code = %d body = %v, want 500（读失败不是不存在）", code, body)
+			}
+			// 对外文案是固定的 `internal error`：底层错误里可能带连接串、
+			// 主机名，不能回给浏览器（writePromoteError 的既有约定）。
+			// 这一条只要求「别说成不存在」——说成不存在就会把人引去重建数据源。
+			msg, _ := body["error"].(string)
+			if strings.Contains(msg, "不存在") {
+				t.Fatalf("error = %q，不能把读失败说成不存在——用户会去重建数据源", msg)
+			}
+			if msg != "internal error" {
+				t.Errorf("error = %q，want internal error（不泄露底层错误）", msg)
+			}
+			// 不能建出单子
+			if n := len(f.tickets.items); n != 1 {
+				t.Errorf("工单数 = %d，读失败时不该建单", n)
+			}
+			// 被拒审计的 reason 必须是「internal error」，不能把底层错误
+			// （含主机名）原样写进审计。
+			denied := audit.byAction("change.promote_denied")
+			if len(denied) != 1 {
+				t.Fatalf("应 1 条 change.promote_denied，得到 %d", len(denied))
+			}
+			if r, _ := denied[0].Detail["reason"].(string); r != "internal error" {
+				t.Errorf("reason = %q，内部故障应记 internal error（不泄露主机名）", r)
+			}
+		})
+	}
+}
+
+// 「真的不存在」仍然要回 409 那句人话，不能被上面的改动带成 5xx。
+// 没有这条，把 errors.Is 判反（或干脆全删）会让所有不存在都变成 500。
+func TestPromote_MissingDatasourceStillSaysNotFound(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seedExecuted(t, f, token)
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":999,"target_database":"shop"}`)
+	if code != 409 {
+		t.Fatalf("code = %d body = %v, want 409", code, body)
+	}
+	if msg, _ := body["error"].(string); msg != "目标数据源不存在" {
+		t.Errorf("error = %q，want 目标数据源不存在", msg)
+	}
+}
+
+// 请求超时不是「被拒」，也不该留一条 denied 审计。
+//
+// 语义差别决定了用户下一步做什么：被拒 → 改参数或换目标；超时 → 刷新看看
+// 单子是不是已经建出来了。记成「被拒」还会让事后按 reason 检索捞出一堆
+// 假故障。第 12 轮复核实测：早先 DeadlineExceeded 照样落一条
+// reason=internal error，与代码注释所说相反。
+func TestPromote_TimeoutIsNotDenied(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	audit := &memAuditRecorder{}
+	installAudit(t, audit)
+
+	id := seedExecuted(t, f, token)
+	f.tickets.mu.Lock()
+	f.tickets.promotionLookupErr = context.DeadlineExceeded
+	f.tickets.mu.Unlock()
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+	if code != 504 {
+		t.Fatalf("code = %d body = %v, want 504（超时=结果未知）", code, body)
+	}
+	if n := len(audit.byAction("change.promote_denied")); n != 0 {
+		t.Errorf("超时不该留 denied 审计，得到 %d 条", n)
+	}
+	// 也不能留下「建了单但没记关系」的半成品
+	if n := len(f.tickets.items); n != 1 {
+		t.Errorf("工单数 = %d，超时时不该建单", n)
+	}
+}
+
+// 客户端取消（Canceled）同样不记 denied 审计——用户自己都没看见这次请求。
+//
+// 与上一条分开：Canceled 是「调用方主动放弃」，DeadlineExceeded 是
+// 「等太久」，实现里刻意只跳过前者。两条用例各自钉住一个方向，
+// 合成一条会让「把两者写成一回事」的回归无感通过。
+func TestPromote_CancelledLeavesNoDeniedAudit(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	audit := &memAuditRecorder{}
+	installAudit(t, audit)
+
+	id := seedExecuted(t, f, token)
+	f.tickets.mu.Lock()
+	f.tickets.promotionLookupErr = context.Canceled
+	f.tickets.mu.Unlock()
+
+	code, _ := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+	if code == 0 {
+		t.Fatal("请求应当有响应")
+	}
+	if n := len(audit.byAction("change.promote_denied")); n != 0 {
+		t.Errorf("取消不该留 denied 审计，得到 %d 条", n)
+	}
+}

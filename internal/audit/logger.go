@@ -193,6 +193,13 @@ var summaryVariant = map[string]func(map[string]any) (string, bool){
 		if v, ok := d["duplicate_of_promotion"].(bool); ok && v {
 			return "源单 #{ticket_id} → 重复单 #{target_ticket_id}（撤除未果） · 库 {database}", true
 		}
+		// 写流转记录失败：新单**建出来了**，但「源单已流转到它」这层关系
+		// 没落库。主模板读起来是「流转成功」，而列表只认 summary，
+		// 光在 detail 里补 warning 没人看得见（第 12 轮复核 Medium）。
+		// 摘要必须自己带上失败痕迹，否则这张单在列表里就是「正常流转」。
+		if v, ok := d["promotion_recorded"].(bool); ok && !v {
+			return "源单 #{ticket_id} → 新单 #{target_ticket_id} · 库 {database} · 流转记录未写入", true
+		}
 		// 历史记录（早期版本）只有 source_ticket_id，没有 target_ticket_id，
 		// 而那时 ticket_id 记的是**新单**。主模板缺 target_ticket_id 会整段
 		// 被 fillPart 丢掉，摘要只剩「库 xxx」——看着像记录坏了。
@@ -202,6 +209,8 @@ var summaryVariant = map[string]func(map[string]any) (string, bool){
 		// `null` 与「键缺失」在 detail 里是两种形态（前端读到的是 null），
 		// 按 key 存在性判，两边会对同一条记录给出不同结论。
 		// valueText 对 nil 返回 ok=false，与 fillPart 同一口径。
+		// 前端 summaryVariantOf 必须用**同一口径**（null 或空串都算渲染不出），
+		// 否则 `0`/`""` 两种历史形态两边会给出不同结论（第 12 轮复核 Medium）。
 		_, targetOK := valueText("target_ticket_id", d["target_ticket_id"], nil)
 		_, srcOK := valueText("source_ticket_id", d["source_ticket_id"], nil)
 		if srcOK && !targetOK {

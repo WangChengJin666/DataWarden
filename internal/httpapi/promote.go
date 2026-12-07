@@ -275,8 +275,14 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 		return nil, &inputError{msg: fmt.Sprintf("这张工单已经流转到 #%d，不能重复流转", existing.TargetTicketID)}
 	}
 
+	// 「真的不存在」与「读不出来」必须分开：平台库瞬断时若照旧报
+	// 「源数据源不存在」，用户会以为数据源被删了去重建，而真相是数据库连不上。
+	// errors.Is 之外的一切错误都往上抛（走 5xx），审计落「internal error」。
 	srcDS, err := h.Datasrc.Get(ctx, src.DatasourceID)
 	if err != nil {
+		if !errors.Is(err, store.ErrDatasourceNotFound) {
+			return nil, fmt.Errorf("读取源数据源失败: %w", err)
+		}
 		return nil, &inputError{msg: "源数据源不存在"}
 	}
 	if req.TargetDatasourceID == src.DatasourceID {
@@ -284,6 +290,9 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	}
 	dstDS, err := h.Datasrc.Get(ctx, req.TargetDatasourceID)
 	if err != nil {
+		if !errors.Is(err, store.ErrDatasourceNotFound) {
+			return nil, fmt.Errorf("读取目标数据源失败: %w", err)
+		}
 		return nil, &inputError{msg: "目标数据源不存在"}
 	}
 	// 唯一的硬约束：源与目标的**数据源类型必须一致**。
@@ -509,9 +518,38 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 	//
 	// 用户点了取消 / 关了页面，请求 ctx 被取消，这里记下来的是「一次用户
 	// 自己都没看见的拒绝」，而且 reason 会落成「internal error」——
-	// 事后按 reason 检索会捞出一堆假故障。
-	// 与 writeStoreError 那边「客户端取消不记 5xx」是同一个口径。
-	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+	// 事后按 reason 检索会捞出一堆假故障。与 writeStoreError 那边
+	// 「客户端取消不记 5xx」是同一个口径。
+	//
+	// **只判 context.Canceled，不判 DeadlineExceeded**（第 12 轮复核 High 2）：
+	// 两者语义完全不同。Canceled 是「调用方主动放弃」，结果对被拒这件事没有
+	// 意义；DeadlineExceeded 是「等了这么久还没结果」，落在流转路径上几乎
+	// 必然是目标库或平台库慢，**结果未知**——把它当业务拒绝抹掉，事后既
+	// 查不到「有人试过但超时了」，也没法区分「真的被规则拒了」。它应该按
+	// 故障处理（见 writePromoteError：504 + 不落 denied 审计）。
+	//
+	// 注意 stdlib 的 http 请求 ctx 是 *http.cancelCtx：关页面只关 Done()
+	// 通道、Errors() 仍为 nil，所以这条分支在「关页面」场景下本来就很少命中；
+	// 真正会命中它的是被包装了取消语义的 error（如某天查询改成跟随请求 ctx）。
+	if errors.Is(cause, context.Canceled) {
+		// 留一行日志：不落审计就没有任何痕迹，反复被中断的流转尝试
+		// 事后零证据（第 12 轮复核 Low）。
+		log.Printf("promote cancelled: actor=%d/%s source=%d target=%d",
+			actor.UserID, actor.Username, sourceID, req.TargetDatasourceID)
+		return
+	}
+	// 超时同样不落「被拒」：它不是一个判定结果，而是「没等到结果」。
+	// 上面那段注释说了「按故障处理」，这里必须真的把它挡掉——
+	// 只写注释不写分支，结果就是超时仍然落一条 reason=internal error，
+	// 与注释所说相反（第 12 轮复核实测；第 13 轮补上这一条时才发现
+	// 注释和代码各说一套，测试一加就红）。
+	//
+	// 与 Canceled 的区别：Canceled 是调用方放弃（用户都没看见），
+	// 超时是平台自己等了太久（有人真的在等，结果未知），两者都要
+	// 有条日志，但都不该出现在「被拒绝」的检索结果里。
+	if errors.Is(cause, context.DeadlineExceeded) {
+		log.Printf("promote timed out: actor=%d/%s source=%d target=%d",
+			actor.UserID, actor.Username, sourceID, req.TargetDatasourceID)
 		return
 	}
 	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
@@ -551,6 +589,15 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 func writePromoteError(c *gin.Context, err error) {
 	if errors.Is(err, ErrAuthzNotConfigured) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "authz not configured"})
+		return
+	}
+	// 超时是**结果未知**，不是业务拒绝（第 12 轮复核 High 2）：
+	// 用户看到「被拒」会以为规则挡住了，实际可能只是库慢、单子已经建出来了。
+	// 504 让前端提示「超时，请刷新确认」。denied 审计已在 auditPromoteDenied
+	// 里主动跳过这个 error，不留「被拒」假记录。
+	if errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("promote timed out: %v", err)
+		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "请求超时，结果未知，请刷新工单列表确认是否已建单"})
 		return
 	}
 	var ie *inputError
