@@ -45,6 +45,12 @@ type memTickets struct {
 	// promoteTicket 必须中止。吞掉这个错误会让一张已经流转过的源单
 	// 被再建一张新单（撞 UNIQUE 之后的补偿也有失败可能）。
 	promotionLookupErr error
+	// createPromotionErr 非 nil 时 CreatePromotion 报错（不含 UNIQUE 撞车）。
+	//
+	// 守的是「写流转记录失败时仍要给 warning」这条降级：不给的话审计摘要
+	// 渲染成「源单 #12 → 新单 #24」，读起来是流转成功了，而原单那边什么
+	// 都没记上、它还显示「可流转」，有人会再点一次。
+	createPromotionErr error
 	runBusy            map[int64]struct{} // LockTicket
 	// failOnce 非 nil 时，落结果的第一次调用失败、第二次成功（模拟 store 的 persistRetry）。
 	failOnce    error
@@ -114,6 +120,9 @@ func (m *memTickets) CreatePromotion(_ context.Context, p *model.ChangeTicketPro
 	defer m.mu.Unlock()
 	if _, ok := m.promotions[p.SourceTicketID]; ok {
 		return store.ErrTicketPromoted
+	}
+	if m.createPromotionErr != nil {
+		return m.createPromotionErr
 	}
 	p.ID = int64(len(m.promotions) + 1)
 	m.promotions[p.SourceTicketID] = p

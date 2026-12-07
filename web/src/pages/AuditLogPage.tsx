@@ -704,8 +704,11 @@ function detailRows(detail: Record<string, unknown>): DetailRow[] {
  */
 function summaryVariantOf(action: string, detail: Record<string, unknown>): string | null {
   if (action !== 'change.promote') return null
-  if (detail.duplicate_of_promotion) {
-    return '源单 {ticket_id} → 重复单 {target_ticket_id}（撤除未果）· 库 {database}'
+  // 严格判 `=== true`：后端写的是 bool，而真值判断会把字符串 "false"
+  // 也当成真（detail 是自由 JSON，翻旧记录或别的入口写进来时不是不可能）。
+  // 后端那边是 `d["duplicate_of_promotion"].(bool)`，类型错了就当没写。
+  if (detail.duplicate_of_promotion === true) {
+    return '源单 {ticket_id} → 重复单 {target_ticket_id}（撤除未果） · 库 {database}'
   }
   // 历史记录只有 source_ticket_id、没有 target_ticket_id，而那时 ticket_id
   // 记的是**新单**。主模板缺 target_ticket_id 会整段丢，摘要只剩「库 xxx」，

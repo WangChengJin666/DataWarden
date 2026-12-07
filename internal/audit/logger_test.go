@@ -191,6 +191,19 @@ func TestBuildSummary(t *testing.T) {
 			"源单 #12 → 重复单 #24（撤除未果） · 库 shop",
 		},
 		{
+			// 被拒的流转尝试。
+			//
+			// 这条模板**必须有**：BuildSummary 查不到模板就返回空串，
+			// 空串被 Record 原样写进 audit_log.summary，而前端 rowSummary
+			// 优先用 r.summary——于是前端的 actionMeta 摘要与
+			// detailLabels.reason 全都用不上，「为什么被拒」在列表和详情里
+			// 一起消失。没有这条用例，漏加模板不会有任何测试报错。
+			"change.promote_denied",
+			map[string]any{"ticket_id": int64(12), "source_ticket_id": int64(12),
+				"target_datasource_id": int64(3), "reason": "这张工单有未成功的语句"},
+			"工单 #12 · 这张工单有未成功的语句",
+		},
+		{
 			// 历史记录：只有 source_ticket_id，没有 target_ticket_id，
 			// 那时 ticket_id 记的是**新单**。主模板缺 target_ticket_id
 			// 会把整段丢掉，摘要只剩「库 shop」，看着像记录坏了。

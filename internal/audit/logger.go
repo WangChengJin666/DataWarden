@@ -197,8 +197,14 @@ var summaryVariant = map[string]func(map[string]any) (string, bool){
 		// 而那时 ticket_id 记的是**新单**。主模板缺 target_ticket_id 会整段
 		// 被 fillPart 丢掉，摘要只剩「库 xxx」——看着像记录坏了。
 		// 这里给它一条能完整读出来的形态。
-		_, hasTarget := d["target_ticket_id"]
-		if _, hasSrc := d["source_ticket_id"]; hasSrc && !hasTarget {
+		//
+		// 判「能不能渲染」而不是「键在不在」：JSON round-trip 之后
+		// `null` 与「键缺失」在 detail 里是两种形态（前端读到的是 null），
+		// 按 key 存在性判，两边会对同一条记录给出不同结论。
+		// valueText 对 nil 返回 ok=false，与 fillPart 同一口径。
+		_, targetOK := valueText("target_ticket_id", d["target_ticket_id"], nil)
+		_, srcOK := valueText("source_ticket_id", d["source_ticket_id"], nil)
+		if srcOK && !targetOK {
 			return "源单 #{source_ticket_id} → 新单 #{ticket_id} · 库 {database}", true
 		}
 		return "", false
@@ -265,8 +271,14 @@ var summaryTemplates = map[string]string{
 	// （前端 AuditLogPage 的模板不写 `#`，因为那边由 badgePrefix 统一处理，
 	// 两份模板的写法本来就不同，改一处时别照抄另一处。）
 
+	// 被拒与成功分开两个 action：混用会让「按动作统计流转次数」把被拒的
+	// 也算进去。这条模板必须存在——BuildSummary 查不到模板就返回空串，
+	// 空串会被 Record 原样写进 audit_log.summary，而前端 rowSummary 优先
+	// 用 r.summary，于是前端的 actionMeta 摘要、detailLabels.reason 全都
+	// 用不上，「为什么被拒」这一整条信息在列表与详情里一起消失。
 	"change.submit":           "工单 #{ticket_id} · 库 {database} · {statements}",
 	"change.promote":          "源单 #{ticket_id} → 新单 #{target_ticket_id} · 库 {database}",
+	"change.promote_denied":   "工单 #{ticket_id} · {reason}",
 	"change.approve":          "工单 #{ticket_id} · 库 {database} · {statements}",
 	"change.approve_deferred": "工单 #{ticket_id}",
 	"change.reject":           "工单 #{ticket_id}",

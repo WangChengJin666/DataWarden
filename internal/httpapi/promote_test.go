@@ -256,6 +256,82 @@ func TestPromote_DeniedIsAudited(t *testing.T) {
 	}
 }
 
+// 写流转记录失败（非撞车）时，**审计**里也要有 warning。
+//
+// 注意判的是审计而不是 HTTP 响应：响应侧 `if !res.Recorded` 本来就会兜一句
+// warning，所以看 body 是测不出这个缺口的。缺口在审计侧——没有 warning 时
+// detail 只剩 promotion_recorded=false，摘要走主模板渲染成
+// 「源单 #12 → 新单 #24」，读起来是流转成功了。
+func TestPromote_RecordFailureWarnsInAudit(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	audit := &memAuditRecorder{}
+	installAudit(t, audit)
+	id := seedExecuted(t, f, token)
+
+	f.tickets.mu.Lock()
+	f.tickets.createPromotionErr = errors.New("platform db: connection reset by peer")
+	f.tickets.mu.Unlock()
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3,"target_database":"shop"}`)
+	// 建单成功就不能报错：回 500 会让人再点一次 → 第二张生产单。
+	if code != 201 {
+		t.Fatalf("code = %d body = %v, want 201（降级不是失败）", code, body)
+	}
+	if dup, _ := body["duplicate"].(bool); dup {
+		t.Error("非撞车的写失败不该标成 duplicate")
+	}
+
+	promoted := audit.byAction("change.promote")
+	if len(promoted) != 1 {
+		t.Fatalf("应 1 条 change.promote 审计，得到 %d", len(promoted))
+	}
+	d := promoted[0].Detail
+	if rec, _ := d["promotion_recorded"].(bool); rec {
+		t.Error("写记录失败了，promotion_recorded 不该是 true")
+	}
+	w, _ := d["warning"].(string)
+	if w == "" {
+		t.Fatal("审计里必须有 warning：否则摘要渲染成「源单 X → 新单 Y」，读起来是流转成功了")
+	}
+	if !strings.Contains(w, "没有写入") {
+		t.Errorf("warning = %q，应说明流转记录没写进去", w)
+	}
+}
+
+// 被拒审计里的目标库名：请求没带库名时不写这个键，而不是写空串。
+//
+// 空串会被 detailRows 整行跳过，「目标库名」这一行直接消失，事后不知道
+// 想推到哪个库；不写这个键，读的人看到的是「没指定」。
+func TestPromote_DeniedAuditOmitsEmptyDatabase(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	audit := &memAuditRecorder{}
+	installAudit(t, audit)
+
+	id := seed(f, t, "UPDATE users SET name = 'x' WHERE id = 1", "UPDATE users SET age = 1 WHERE id = 2")
+	f.tickets.mu.Lock()
+	f.tickets.items[id].Items[0].Status = model.TicketExecuted
+	f.tickets.items[id].Items[1].Status = model.TicketFailed
+	f.tickets.items[id].Status = model.TicketPartialFailed
+	f.tickets.mu.Unlock()
+
+	// 故意不带 target_database
+	code, _ := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3}`)
+	if code != 409 {
+		t.Fatalf("code = %d, want 409", code)
+	}
+	denied := audit.byAction("change.promote_denied")
+	if len(denied) != 1 {
+		t.Fatalf("应 1 条 change.promote_denied，得到 %d", len(denied))
+	}
+	if v, ok := denied[0].Detail["target_database"]; ok {
+		t.Errorf("没带库名时不该写 target_database（会渲染成空行），得到 %v", v)
+	}
+}
+
 // 说明恰好写满上限时也要能流转：promoteDescription 会给来源行预留长度，
 // 否则「平台自己生成了一条超过自己上限的说明」。
 //

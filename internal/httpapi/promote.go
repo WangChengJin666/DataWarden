@@ -408,6 +408,14 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 		// 待审批单」——它无害，最坏是被 DBA 拒掉，不会造成重复执行。
 		log.Printf("change ticket %d promote record: %v", res.TicketID, perr)
 		out.Recorded = false
+		// 同样必须给 warning，不能只把 Recorded 置 false。
+		//
+		// 不给的话：审计 detail 里只有 promotion_recorded=false，没有 warning，
+		// 摘要走主模板渲染成「源单 #12 → 新单 #24」——读起来是流转成功了。
+		// 而实际原单那边什么都没记上，它还显示「可流转」，有人会再点一次。
+		// AGENTS.md 里承诺「两种降级都要留痕」，这里就是另一种。
+		out.Warning = fmt.Sprintf("工单 #%d 已建成，但流转记录没有写入（原单可能仍显示可流转）；"+
+			"请勿重复流转，并到工单列表核实这张新单。", res.TicketID)
 	}
 	return out, nil
 }
@@ -497,6 +505,15 @@ const msgTicketNotFound = "工单不存在"
 // object 挂**源单**（与成功的 change.promote 一致）：DBA 在工单详情页点
 // 「审计」时，被拒的尝试和成功的流转应该出现在同一处。
 func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req PromoteRequest, cause error) {
+	// 客户端已经走了就不记。
+	//
+	// 用户点了取消 / 关了页面，请求 ctx 被取消，这里记下来的是「一次用户
+	// 自己都没看见的拒绝」，而且 reason 会落成「internal error」——
+	// 事后按 reason 检索会捞出一堆假故障。
+	// 与 writeStoreError 那边「客户端取消不记 5xx」是同一个口径。
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return
+	}
 	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
 	defer acancel()
 	// 理由取给人看的那句（inputError 的文案）；内部故障不把底层错误原样写进
@@ -510,14 +527,20 @@ func auditPromoteDenied(c *gin.Context, actor Actor, sourceID int64, req Promote
 	} else if !errors.Is(cause, store.ErrTicketNotFound) {
 		reason = "internal error"
 	}
-	auditEventCtx(actx, c, actor.UserID, actor.Username, "change.promote_denied", sourceID,
-		map[string]any{
-			"ticket_id":            sourceID,
-			"source_ticket_id":     sourceID,
-			"target_datasource_id": req.TargetDatasourceID,
-			"target_database":      req.TargetDatabase,
-			"reason":               reason,
-		})
+	d := map[string]any{
+		"ticket_id":            sourceID,
+		"source_ticket_id":     sourceID,
+		"target_datasource_id": req.TargetDatasourceID,
+		"reason":               reason,
+	}
+	// 请求没带库名时它会继承原单的库，而这一步还没走到——真正落到哪个库
+	// 这时是**未知**的，写个空串进去会让「目标库名」那一行整条消失
+	// （detailRows 会跳过空值），事后不知道想推到哪个库。
+	// 不写这个键，读的人看到的是「没指定」，而不是「指向空库名」。
+	if req.TargetDatabase != "" {
+		d["target_database"] = req.TargetDatabase
+	}
+	auditEventCtx(actx, c, actor.UserID, actor.Username, "change.promote_denied", sourceID, d)
 }
 
 // writePromoteError 把流转编排的错误映射成状态码。
