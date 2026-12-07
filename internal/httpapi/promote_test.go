@@ -619,11 +619,14 @@ func TestChangeTicketSubmitLines_EmptyEnv(t *testing.T) {
 	}
 }
 
-// Suspect 的来源行必须带醒目的重复单告警。
+// Suspect 必须额外多出一条独立的重复单告警行。
 //
 // 这是并发流转撞车的**最坏**结局：另一路已经成功流转过，本次建出来的单
 // 又撤不掉（子单已 executing）。若不告警，群里这条消息与正常流转单逐字相同，
 // DBA 顺手一通过就是在生产库上把同一段变更又放行一次。
+//
+// 告警是**独立一条**而不是拼在来源行里：拼进去的话，频道按换行折卡片时
+// 它会被折进「来源：」那段的视觉从属位置，看着像来源的补充说明。
 func TestChangeTicketSubmitLines_SuspectWarns(t *testing.T) {
 	ok := changeTicketSubmitLines(&BuildTicketResult{
 		TicketID: 13, DatasourceName: "shop-prod", Database: "shop", StatementCount: 1,
@@ -639,17 +642,27 @@ func TestChangeTicketSubmitLines_SuspectWarns(t *testing.T) {
 		TicketID: 13, DatasourceName: "shop-prod", Database: "shop", StatementCount: 1,
 		PromotedFrom: &PromotedFrom{TicketID: 12, EnvName: "测试", ToEnvName: "生产", Suspect: true},
 	})
-	var s string
+	var src, warn string
 	for _, l := range suspect {
-		if strings.Contains(l, "来源") {
-			s = l
+		switch {
+		// 来源行以「来源：」开头，否则前端改过的措辞会把两条都归到同一支
+		case strings.HasPrefix(l, "来源："):
+			src = l
+		case strings.Contains(l, "重复单"):
+			warn = l
 		}
 	}
-	if !strings.Contains(s, "重复单") {
-		t.Errorf("suspect source line must warn about duplicate: %q", s)
+	if src == "" {
+		t.Fatalf("suspect ticket must still carry the source line: %v", suspect)
 	}
-	if !strings.Contains(s, "#12") {
-		t.Errorf("suspect source line must name the source ticket: %q", s)
+	if strings.Contains(src, "重复单") {
+		t.Errorf("warning must be a separate line, not appended to the source line: %q", src)
+	}
+	if warn == "" {
+		t.Fatalf("suspect ticket must carry a separate duplicate warning line: %v", suspect)
+	}
+	if !strings.Contains(warn, "#12") {
+		t.Errorf("warning must name the source ticket: %q", warn)
 	}
 }
 

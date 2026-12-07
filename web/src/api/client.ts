@@ -987,6 +987,13 @@ export interface PromoteTicketResult {
    */
   promotion_recorded?: boolean
   warning?: string
+  /**
+   * true 表示这张单是并发撞车后**没能撤掉**的残留重复单：另一路已经把
+   * 同一张原单流转成功了。它仍然是一张正常的待审批单（库里有记录、能批能执行），
+   * 但批准前必须先核实目标库的实际状态，否则同一段变更会被执行两次。
+   * 前端据此在成功提示里给强警告，而不是普通的 success。
+   */
+  duplicate?: boolean
 }
 
 /**

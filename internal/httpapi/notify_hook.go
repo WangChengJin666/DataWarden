@@ -323,6 +323,13 @@ func changeTicketSubmitLines(res *BuildTicketResult) []string {
 		res.StatementCount, model.TicketPending, 0)
 	if p := res.PromotedFrom; p != nil && p.TicketID > 0 {
 		lines = append(lines, promoteSourceLine(p))
+		if p.Suspect {
+			// 与来源行并列成**独立一条**，不塞进来源行里。
+			// 塞进去的话，频道把单条消息按换行折成卡片 / 一行一个气泡时，
+			// 告警会跟着来源行一起被折进「来源：」那段的视觉从属位置，
+			// 看着像是来源的补充说明，而不是「这张单可能是重复单」这件更要紧的事。
+			lines = append(lines, promoteSuspectLine(p.TicketID))
+		}
 	}
 	return lines
 }
@@ -332,25 +339,31 @@ func changeTicketSubmitLines(res *BuildTicketResult) []string {
 // 空环境名必须换成「未设置环境」再拼：EnvName 是 COALESCE(e.name, 空串) 的
 // 结果，数据源没有环境标签时就是空串（新建数据源允许不选环境）。
 // 原样拼进去会得到「从「」流转到「」」——审批人看到这句话会以为平台坏了。
-//
-// Suspect 为真时追加一行醒目告警：这类单是并发流转撞车后**没能撤掉**的
-// 残留重复单，另一路已经成功流转过。不标出来的话，群里的这条消息与
-// 正常流转单逐字相同，DBA 顺手一通过就是在生产库上把同一段变更再放行一次。
 func promoteSourceLine(p *PromotedFrom) string {
-	line := "来源：由工单 #" + strconv.FormatInt(p.TicketID, 10) +
+	return "来源：由工单 #" + strconv.FormatInt(p.TicketID, 10) +
 		" 从「" + envDisplayName(p.EnvName) + "」流转到「" + envDisplayName(p.ToEnvName) + "」"
-	if p.Suspect {
-		line += "\n⚠ 这是重复单：这张工单可能已经被另一处流转过，" +
-			"通过前请先核对原单 #" + strconv.FormatInt(p.TicketID, 10) +
-			" 与目标库的实际状态，避免同一段变更被执行两次。"
-	}
-	return line
+}
+
+// promoteSuspectLine 是重复单的告警行，只在 Suspect 为真时出现。
+//
+// 这类单是并发流转撞车后**没能撤掉**的残留重复单，另一路已经成功流转过。
+// 不标出来的话，群里的这条消息与正常流转单逐字相同，DBA 顺手一通过
+// 就是在生产库上把同一段变更再放行一次。
+func promoteSuspectLine(sourceTicketID int64) string {
+	return "⚠ 这是重复单：这张工单可能已经被另一处流转过，" +
+		"通过前请先核对原单 #" + strconv.FormatInt(sourceTicketID, 10) +
+		" 与目标库的实际状态，避免同一段变更被执行两次。"
 }
 
 // envDisplayName 把空环境名换成占位说明。
 //
 // 只在**展示**处兜底：数据模型里 EnvName 为空仍是合法状态（没设环境标签），
 // 落到审计与通知里则必须是给人看的话。
+//
+// 判空用 TrimSpace、返回值却是原串（不做 trim）：环境名首尾的空格是 DBA
+// 自己填的，悄悄裁掉会让「我明明存的是 ' 生产 '」和通知里对不上账；
+// 而全是空格的串在展示上等价于没填，必须走占位分支，否则会拼出
+// 「从「   」流转到「生产」」。
 func envDisplayName(name string) string {
 	if strings.TrimSpace(name) == "" {
 		return "未设置环境"

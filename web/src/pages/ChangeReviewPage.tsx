@@ -175,7 +175,7 @@ export default function ChangeReviewPage() {
                 setPromoteTarget(r)
               }}
             >
-              流转到其他环境
+              流转到其他数据源
             </Button>
           )}
           {r.promoted_to_ticket_id && (

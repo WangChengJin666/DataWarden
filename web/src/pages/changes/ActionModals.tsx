@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Collapse, Form, Input, Modal, Select, Table, Typography } from 'antd'
 import dayjs from 'dayjs'
 import { listMyDatasources } from '@/api/client'
@@ -108,7 +108,7 @@ export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
                 ops.setPromoteTarget(ticket)
               }}
             >
-              流转到其他环境
+              流转到其他数据源
             </Button>
           ) : null}
           {ticket.promoted_from_ticket_id ? (
@@ -369,6 +369,26 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
   // 两者的处置完全不同（找 DBA / 刷新重试），不能共用一句提示。
   const [sourcesFailed, setSourcesFailed] = useState(false)
 
+  // 拉取候选列表。抽成函数是因为「列表失败」的告警里也要有「重新加载」，
+  // 两处逐字重复十行的话，改一处忘一处就会走岔（例如只在一处清 sourcesFailed）。
+  const reload = useCallback(() => {
+    setLoadingSources(true)
+    setSourcesFailed(false)
+    void listMyDatasources()
+      .then((list) => {
+        setSources(list)
+        setSourcesFailed(false)
+      })
+      .catch(() => {
+        // 静默清空会让下面的「看不到原单的数据源」变成一句**谎**：
+        // 那句话说的是「已被删除或授权被收回」，而真相可能是网络抖了一下。
+        // 两条错误指向完全不同的下一步（找 DBA / 重新加载），必须分开说。
+        setSources([])
+        setSourcesFailed(true)
+      })
+      .finally(() => setLoadingSources(false))
+  }, [])
+
   // 只在「打开的那张单」变化时重置：上一次选的目标不该带到下一条工单上，
   // 但每次渲染都重置会让下拉自己弹回去。
   const openId = promoteTarget?.id
@@ -383,18 +403,7 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
     }
     setTargetDS(undefined)
     setDatabase(promoteTarget.database)
-    setLoadingSources(true)
-    setSourcesFailed(false)
-    void listMyDatasources()
-      .then(setSources)
-      .catch(() => {
-        // 静默清空会让下面的「看不到原单的数据源」变成一句**谎**：
-        // 那句话说的是「已被删除或授权被收回」，而真相可能是网络抖了一下。
-        // 两条错误指向完全不同的下一步（找 DBA / 刷新），必须分开说。
-        setSources([])
-        setSourcesFailed(true)
-      })
-      .finally(() => setLoadingSources(false))
+    reload()
     // promoteTarget.database 只用于初始化输入框，不随每次渲染重跑
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openId])
@@ -525,28 +534,20 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
               }
               description={
                 sourcesFailed
-                  ? '可能是网络或服务异常，点「重试」再试一次；仍然失败请联系 DBA。'
-                  : '它可能已被删除，或者你对它的授权已被收回。请刷新重试；仍不行请联系 DBA。'
+                  ? '可能是网络或服务异常，点「重新加载」再试一次；仍然失败请联系 DBA。'
+                  : '它可能已被删除，或者你对它的授权已被收回。点「重新加载」再试一次；仍然不行请联系 DBA。'
               }
               action={
-                sourcesFailed ? (
-                  <Button
-                    size="small"
-                    onClick={() => {
-                      setLoadingSources(true)
-                      setSourcesFailed(false)
-                      void listMyDatasources()
-                        .then(setSources)
-                        .catch(() => {
-                          setSources([])
-                          setSourcesFailed(true)
-                        })
-                        .finally(() => setLoadingSources(false))
-                    }}
-                  >
-                    重试
-                  </Button>
-                ) : null
+                // 两支都给按钮：原来只有「列表失败」那支有，另一支却叫人「刷新重试」——
+                // 而弹窗里根本没有刷新入口，人只能关掉重开。列表失败与授权被收回
+                // 恰恰都可能是一次性的（网络抖动 / 授权刚补上），都值得再试一次。
+                <Button
+                  size="small"
+                  loading={loadingSources}
+                  onClick={reload}
+                >
+                  重新加载
+                </Button>
               }
             />
           ) : null}
@@ -564,12 +565,15 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
                 // 不分组的话下拉里一大片灰项排在同类型项前面，人要滚很远才找到能选的。
                 options={optionGroups}
                 notFoundContent={
-                  // 第三支（!srcDS）不写：那种情况下方已有 Alert 说明原因，
-                  // 下拉里再塞一句会更含糊。AntD 在 options 为空时显示这句，
-                  // 而此时 srcDS 必然存在。
-                  loadingSources
-                    ? '加载中…'
-                    : '没有可流转的目标数据源：可能还没登记同类数据源，或你对它们没有授权'
+                  // srcUnknown 时下拉里什么都不说：那时候选为空是因为**列表里没有
+                  // 原单的数据源**，而「没有可流转的目标数据源」这句话是错的
+                  // （目标可能有一堆，只是我们判断不了类型是否一致）。
+                  // 原因已由上方 Alert 说明，这里再塞一句只会互相矛盾。
+                  srcUnknown
+                    ? null
+                    : loadingSources
+                      ? '加载中…'
+                      : '没有可流转的目标数据源：可能还没登记同类数据源，或你对它们没有授权'
                 }
               />
             </Form.Item>

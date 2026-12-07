@@ -141,7 +141,7 @@ export function envTag(envName: string | undefined | null, envs: { name: string;
 }
 
 /**
- * 可以流转到其他环境：全部语句执行成功、没有任何子单回滚过、
+ * 可以流转到其他数据源：全部语句执行成功、没有任何子单回滚过、
  * 且这张单还没流转出去。
  *
  * 与后端 promoteTicket 的前置校验一一对应，但**前端不参与判定**：

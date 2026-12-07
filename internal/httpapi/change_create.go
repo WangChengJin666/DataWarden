@@ -32,12 +32,15 @@ type CreateTicketInput struct {
 	Database     string
 	Description  string
 	Statements   []string
-	// PromotedFrom 非空表示这次建单是「跨环境流转」产生的。
+	// PromotedFrom 非空表示这次建单是「流转」产生的。
 	//
 	// 只用于生成说明前缀、通知正文与落库的来源标记，**不参与任何校验**：
-	// 流转的前置校验（原单状态、是否已流转、目标是否同组同类型）全在
-	// promoteTicket 里。建单函数保持「给什么建什么」，不要在写路径上
-	// 再加一份会分叉的规则。
+	// 流转的前置校验（原单全部语句执行成功、没有回滚过、还没流转过、
+	// 目标与源**类型相同**）全在 promoteTicket 里。
+	// 建单函数保持「给什么建什么」，不要在写路径上再加一份会分叉的规则。
+	//
+	// 注意：Suspect 只影响通知正文的告警行，**不影响落库**——
+	// 残留单仍要写 promoted_from_ticket_id（溯源是对的，删了就找不到原单）。
 	PromotedFrom *PromotedFrom
 }
 

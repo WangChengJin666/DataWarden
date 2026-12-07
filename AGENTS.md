@@ -69,7 +69,7 @@ internal/
   audit/                  # 审计落库
   httpapi/                # Gin handler + middleware + router，每类 handler 配同名 _test.go
   httpapi/env_handler.go  # 环境管理接口（仅 DBA）
-  httpapi/promote.go      # 跨环境工单流转（复用 createTicket）
+  httpapi/promote.go      # 跨数据源工单流转（旧名「跨环境流转」；复用 createTicket）
   testutil/
 web/src/
   api/client.ts           # axios 实例、token 存取、全部接口封装

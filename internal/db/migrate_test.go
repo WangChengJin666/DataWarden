@@ -176,6 +176,13 @@ func TestMigrate_DropMigrationsStayDropped(t *testing.T) {
 // 判断谓词对不对，形状不对才重建（见 0024）。这里直接把规则钉成断言，
 // 免得后人为了省事又退回两条平铺语句。
 func TestMigrate_NoUnconditionalDropIndex(t *testing.T) {
+	// 先自校验规则本身还能用，再看真实迁移文件。
+	//
+	// 不加这一步的话，「把 dollar-quote 标签一起吃掉 → 所有 DO 块都识别不了」
+	// 这种 bug 会让规则静默退化成「文件里出现 DROP INDEX 就报错」，而真实迁移里
+	// 恰好有几条注释含这个字样撑门面，测试照绿。实测踩过一次。
+	assertDropIndexRule(t)
+
 	files, err := filepath.Glob(filepath.Join("migrations", "*.sql"))
 	if err != nil {
 		t.Fatalf("list migrations: %v", err)
@@ -188,54 +195,13 @@ func TestMigrate_NoUnconditionalDropIndex(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", f, err)
 		}
-		// 判定方式：按分号切分（`DO $...$` / `IF ... THEN` 块内的分号不算切点），
-		// 对每条含 DROP INDEX 的语句看它是否**落在条件块里**——块内的只在旧形态
-		// 表上执行，合理；块外的每次启动都会执行。
-		//
-		// ⚠ 不能直接 `strings.Split(sql, ";")`：dollar-quote 里的分号会把一个
-		// DO 块切成碎片，"块已开启"的状态随之丢失，于是 0015 里那三条合法的
-		// 条件 DROP INDEX 会被误报成顶格语句（实测过）。切分必须先剥引号内容。
-		//
-		// 这么做而不是做完整的 SQL 解析：迁移脚本的形态很固定（块内一律缩进），
-		// 而真正的反例（0024 曾经那样）是顶格写的两条平铺语句。宁可规则简单可读，
-		// 也不要为了精确而引入一个完整的 SQL 词法分析器。
-		depth := 0
-		// 先剥引号内容再按分号切：否则 dollar-quote 里的分号会切断 DO 块。
-		for _, stmt := range strings.Split(stripSQLStringBodies(string(raw)), ";") {
-			code := strings.TrimSpace(stmt)
-			// 去掉行注释后再判断，避免注释里的字样干扰
-			var lines []string
-			for _, ln := range strings.Split(code, "\n") {
-				if t := strings.TrimSpace(ln); strings.HasPrefix(t, "--") {
-					continue
-				}
-				lines = append(lines, ln)
-			}
-			body := strings.Join(lines, "\n")
-			// 剥引号内容的作用有两个：让上面的分号切分不被 dollar-quote 里的
-			// 分号误导，以及不把 `COMMENT ON ... IS '不再 DROP INDEX 重建'`
-			// 这类正文当成真语句（后者只是误报，方向安全，但一条永远红着的
-			// 测试会被人加 t.Skip 跳过，那才是真正的损失）。
-			upper := strings.ToUpper(body)
-
-			// 先看这条语句本身是否在开块（DO/IF ... THEN）或收块。
-			opensBlock := strings.Contains(upper, "DO $") && !strings.Contains(upper, "END $$") &&
-				!strings.Contains(upper, "END $")
-			closesBlock := strings.Contains(upper, "END $$") || strings.Contains(upper, "END $")
-
-			if strings.Contains(upper, "DROP INDEX") && depth == 0 && !opensBlock {
+		// 判定逻辑在 dropIndexViolations 里，与 assertDropIndexRule 共用一份：
+		// 样例守着一份、真实扫描另写一份，规则坏了就没人发现（实测踩过）。
+		for _, v := range dropIndexViolations(string(raw)) {
+			if v.Violation {
 				t.Errorf("%s: 顶格的 DROP INDEX 会让索引每次启动都重建；"+
 					"请包进 IF 判断（先看 pg_get_indexdef 的形状）再重建：\n%s",
-					filepath.Base(f), code)
-			}
-
-			if opensBlock {
-				depth++
-			} else if closesBlock {
-				depth--
-				if depth < 0 {
-					depth = 0
-				}
+					filepath.Base(f), v.Stmt)
 			}
 		}
 	}
@@ -438,7 +404,17 @@ func TestMigrate_CancelsPrivilegedPendingRequests(t *testing.T) {
 }
 
 // stripSQLStringBodies 去掉字符串字面量与 dollar-quote 的**内容**，
-// 只留 SQL 的词法骨架（引号保留，内容换成一个空格）。
+// 只留 SQL 的词法骨架。
+//
+// ⚠ dollar-quote 的**开合标签必须保留**（`$$` / `$dw$` 原样写回），只吃掉
+// 标签之间的正文。早先这里把整段（含标签）换成一个空格，结果是
+// `DO $dw$ ... $dw$;` 变成 `DO  ;` —— 规则里找 `DO $` 的开块判定再也命中不了，
+// 于是**所有 DO 块都不被识别**，depth 恒为 0，规则退化成「文件里出现
+// DROP INDEX 就报错」。当时还是绿的，纯粹因为 0024/0026 的注释行里恰好
+// 各有一个 DROP INDEX 字样凑数。
+//
+// 现在由 TestMigrate_NoUnconditionalDropIndex_RuleSelfCheck（规则本身）与
+// TestStripSQLStringBodies_DoesNotSwallowCode 的第 7 条（标签保留）双重钉住。
 //
 // 用途只有一个：让 TestMigrate_NoUnconditionalDropIndex 判 DROP INDEX 时
 // 不会把 `COMMENT ON ... IS '... DROP INDEX ...'` 这类正文当成真语句。
@@ -452,8 +428,6 @@ func TestMigrate_CancelsPrivilegedPendingRequests(t *testing.T) {
 func stripSQLStringBodies(src string) string {
 	var b strings.Builder
 	b.Grow(len(src))
-	// dollar-quote 标签：`$$` / `$dw$` / `$body$`。
-	// 只在词首（前一个非空白字符不是标识符字符）时当引号开——`a$b$` 不是引号。
 	for i := 0; i < len(src); {
 		c := src[i]
 		// 单引号字符串：'' 是转义的单引号，继续在同一串里。
@@ -476,15 +450,33 @@ func stripSQLStringBodies(src string) string {
 			continue
 		}
 		// dollar-quote：$tag$ ... $tag$
+		//
+		// 标签写回、正文换成空格。⚠ **`END` 这个词必须留下**：
+		// `DO $$ ... END $$` 里 `END` 属于正文，吃掉它之后剥出来就是
+		// `DO $$ $$` —— 规则的收块判定（找 `END $`）再也命中不了，
+		// depth 只增不减，块外的 DROP INDEX 反而被当成块内放行（漏报）。
+		// 早先这里两种错都犯过：标签被吃 → 误报；END 被吃 → 漏报。
 		if c == '$' && isDollarQuoteStart(src, i) {
 			tag := dollarTagAt(src, i)
 			if tag != "" {
-				end := strings.Index(src[i+len(tag):], tag)
+				b.WriteString(tag)
 				b.WriteString(" ")
+				rest := src[i+len(tag):]
+				end := strings.Index(rest, tag)
+				var inner string
 				if end < 0 {
-					i = len(src) // 未闭合：整段当内容吃掉
+					inner = rest
+					i = len(src)
 				} else {
+					inner = rest[:end]
 					i = i + len(tag) + end + len(tag)
+				}
+				// 只保留 END：它是块结构的唯一痕迹。每个 END 后面补一个标签，
+				// 让 `END $` 这个组合仍然成立（规则据此判收块）。
+				for n := 0; n < strings.Count(strings.ToUpper(inner), "END"); n++ {
+					b.WriteString("END ")
+					b.WriteString(tag)
+					b.WriteString(" ")
 				}
 				continue
 			}
@@ -578,3 +570,139 @@ func TestStripSQLStringBodies_DoesNotSwallowCode(t *testing.T) {
 		})
 	}
 }
+
+// dropIndexViolations 是实现「顶格 DROP INDEX」判定的**唯一一份逻辑**。
+// TestMigrate_NoUnconditionalDropIndex 用它扫真实迁移，
+// assertDropIndexRule 用它跑人工构造的样例。两处共用一份，
+// 避免「样例守着另一份逻辑、真实规则坏了却没人发现」。
+//
+// 返回每条违规语句的 (语句, 是否违规)。
+func dropIndexViolations(sql string) []dropIndexFinding {
+	var out []dropIndexFinding
+	depth := 0
+	// 先剥引号内容再按分号切：否则 dollar-quote 里的分号会切断 DO 块。
+	for _, stmt := range strings.Split(stripSQLStringBodies(sql), ";") {
+		code := strings.TrimSpace(stmt)
+		// 去掉行注释后再判断，避免注释里的字样干扰
+		var lines []string
+		for _, ln := range strings.Split(code, "\n") {
+			if t := strings.TrimSpace(ln); strings.HasPrefix(t, "--") {
+				continue
+			}
+			lines = append(lines, ln)
+		}
+		body := strings.Join(lines, "\n")
+		upper := strings.ToUpper(body)
+
+		// 一条语句里可能同时开块与收块（`DO $$ BEGIN ... END $$` 被分号切出来
+		// 的那一段末尾就带着 `END $$`），所以**三个判定必须都算**，
+		// 不能写成 `opensBlock := 有 DO $ && !有 END $`——那样开块永远判成 false。
+		//
+		// 判定用 `DO $`（剥离函数保留了标签），不能用 `DO $$`：
+		// 带标签的 `DO $dw$` 也是块，写成 `DO $$` 会漏掉 0024 那种写法。
+		opens := strings.Count(upper, "DO $")
+		closes := strings.Count(upper, "END $")
+
+		// DROP INDEX 只要出现在**本条语句开头时**已经身处块内，就受保护。
+		// 同一条语句里既开块又有 DROP 的情况（单行 DO 块）同样受保护。
+		bad := strings.Contains(upper, "DROP INDEX") && depth == 0 && opens == 0
+		out = append(out, dropIndexFinding{Stmt: code, Violation: bad})
+
+		depth += opens - closes
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	return out
+}
+
+// dropIndexFinding 是 dropIndexViolations 的一条结果。
+type dropIndexFinding struct {
+	Stmt      string
+	Violation bool
+}
+
+// assertDropIndexRule 校验 dropIndexViolations 本身在人工构造的样例上
+// 报的报、放的放。
+//
+// 这几条样例是规则的**规格**：注释与字符串里的字样不算（误报会让人加
+// t.Skip）、块内的条件删除放行（0015 的真实形态）、块外的必须报。
+// 缺了它，规则被改坏时真实迁移文件很可能仍然全绿（实测踩过）。
+func assertDropIndexRule(t *testing.T) {
+	t.Helper()
+	cases := []struct {
+		name string
+		sql  string
+		want int // 期望的违规条数
+	}{
+		{
+			name: "块内条件删除放行（0015 的真实形态）",
+			sql: `DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'change_ticket' AND column_name = 'batch_id') THEN
+        DROP INDEX IF EXISTS idx_change_ticket_status;
+    END IF;
+END $$;`,
+			want: 0,
+		},
+		{
+			name: "带标签的 DO 块同样识别（0024 的真实形态）",
+			sql: `DO $dw$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'x') THEN
+        DROP INDEX x;
+    END IF;
+END
+$dw$;`,
+			want: 0,
+		},
+		{
+			name: "块外的顶格 DROP INDEX 必须报（0024 曾经那样）",
+			sql: `DROP INDEX IF EXISTS idx_access_token_user;
+CREATE INDEX IF NOT EXISTS idx_access_token_user ON access_token (user_id);`,
+			want: 1,
+		},
+		{
+			name: "块内放行、块外的照报",
+			sql: `DO $$
+BEGIN
+    IF EXISTS (SELECT 1) THEN
+        DROP INDEX a;
+    END IF;
+END $$;
+DROP INDEX b;`,
+			want: 1,
+		},
+		{
+			name: "注释里的字样不算（否则会误报）",
+			sql: `-- 不能写成无条件的 DROP INDEX + CREATE INDEX
+CREATE INDEX IF NOT EXISTS x ON t (a);`,
+			want: 0,
+		},
+		{
+			name: "字符串常量里的字样不算",
+			sql: `COMMENT ON TABLE t IS 'never DROP INDEX here';`,
+			want: 0,
+		},
+		{
+			name: "完全没有 DROP INDEX",
+			sql: `CREATE TABLE IF NOT EXISTS t (id BIGSERIAL PRIMARY KEY);`,
+			want: 0,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := 0
+			for _, v := range dropIndexViolations(c.sql) {
+				if v.Violation {
+					got++
+				}
+			}
+			if got != c.want {
+				t.Fatalf("违规条数 = %d, want %d（规则在样例上失真了）\nsql:/n%s", got, c.want, c.sql)
+			}
+		})
+	}
+}
+

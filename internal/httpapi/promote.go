@@ -122,8 +122,13 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 	// 又会看到一条「在它自己身上发生的流转」（新单从没被流转过，读起来矛盾）。
 	// 新单号单独用 target_ticket_id 记，两边都能串起来。
 	auditDetail := map[string]any{
-		"ticket_id":          id,
-		"target_ticket_id":   res.TicketID,
+		"ticket_id":        id,
+		"target_ticket_id": res.TicketID,
+		// source_ticket_id 与 ticket_id 同值，**不是冗余**：审计按 detail 存自由
+		// JSON，历史记录的 change.promote 只有 source_ticket_id 而没有
+		// target_ticket_id（那时 ticket_id 记的是新单）。新旧两批记录要能用
+		// 同一套字段读出来，所以两个键都写。
+		"source_ticket_id":   id,
 		"from_env":           res.FromEnvName,
 		"to_env":             res.EnvName,
 		"database":           res.Database,
@@ -175,13 +180,19 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 		out["promotion_recorded"] = false
 		out["warning"] = warning
 	}
+	if res.Duplicate {
+		// 告诉前端「这张单是重复单」。通知与审计里已经有告警，但**审批人真正
+		// 做决定的地方是工单详情/审批页**，不是群消息（群消息会被划过去、
+		// 换班的人看不到）。不往回带这个标记的话，它就只能靠人回忆。
+		out["duplicate"] = true
+	}
 	c.JSON(http.StatusCreated, out)
 }
 
 // promoteTicket 是流转的完整编排。
 //
 // 与 createTicket 的分工：createTicket 只管「按入参建单」；这里负责
-// 「读原单 → 校验配对 → 拼说明 → 调 createTicket → 落流转记录」。
+// 「读原单 → 校验前置条件 → 拼说明 → 调 createTicket → 落流转记录」。
 // 不把流转塞进 createTicket：它是网页与 MCP 共用的建单函数，给它加一条
 // 「原单」语义会让普通提交与流转提交在每个分支里都分叉一次。
 //
@@ -226,7 +237,7 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	// 更糟的是 partial_failed 里还可能有 exec_unknown（结果未定）的子单：
 	// 它在测试环境到底做了什么没人知道，把它再往生产发一遍是纯赌博。
 	if src.Status != model.TicketExecuted {
-		return nil, &inputError{"只有全部语句执行成功的工单才能流转到其他环境；" +
+		return nil, &inputError{"只有全部语句执行成功的工单才能流转到其他数据源；" +
 			"这张工单有未成功的语句，请先处理（继续执行或回滚）后再流转"}
 	}
 	if src.PromotedToTicketID != nil {
