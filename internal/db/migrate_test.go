@@ -565,9 +565,10 @@ func skipDollarQuote(src string, i int) (int, bool) {
 //
 // 早先的实现把「正文里有没有裸 END」当收块信号，于是必须区分
 // `END IF` / `END CASE` / `END LOOP`、必须处理嵌套 DO 的开合、必须配平
-// depth——每一处都在猜，一轮复核补一个洞（第 10 轮 H1 就是「内层块只记开块
-// 不记收块，depth 永久 +1，后面所有顶格 DROP INDEX 静默放行」）。
-// 现在只要「DO 后面那个 dollar-quote 整段跳过」，块内外自然分明。
+// 嵌套层级——每一处都在猜，一轮复核补一个洞（第 10 轮 H1 就是「内层块只记开块
+// 不记收块，层级计数永久 +1，后面所有顶格 DROP INDEX 静默放行」）。
+// 现在只要「DO 后面那个 dollar-quote 整段跳过」，块内外自然分明：
+// 实现里既没有层级计数，也没有递归，`sqlToken` 只有 drop_index 一种。
 //
 // ## 唯一的取舍：末尾的块
 //
@@ -608,7 +609,14 @@ func scanSQL(src string) []sqlToken {
 				out = append(out, sqlToken{kind: "drop_index", pos: i})
 			}
 		case "DO":
-			// `DO` 后面跟 dollar-quote 就是一整个块：正文整段跳过。
+			// 这个分支**只为「缺闭合」兜底**，闭合路径与 default 完全等价
+			// （$tag$ 落到 default 也是整段跳过）。两处都写，是为了让
+			// 「撞上 DO 就走这里」这件事显式可见，而不依赖 default 的兜底顺序。
+			//
+			// 区分力全在缺闭合那半条：`DO $$ BEGIN` 少了收标签时到这里把
+			// 开标签本身跳掉，后面按块外继续扫。删掉整个分支则这类输入
+			// 退回 default、行为相同；但把「缺闭合」改成吞到文件尾，
+			// 「DO 块缺收标签之后仍要报」那一组样例立刻变红。
 			k := skipSpaceAndComments(src, j)
 			if k < len(src) && src[k] == '$' && isDollarQuoteStart(src, k) {
 				if tag := dollarTagAt(src, k); tag != "" {
@@ -640,7 +648,12 @@ func scanSQL(src string) []sqlToken {
 }
 
 // dollarTagAt 返回从 i 开始的 dollar-quote 标签（含首尾的 $），不是标签则返回空。
-// 标签文法：$ [A-Za-z_][A-Za-z0-9_]* $ 或 $$ 。
+// 标签文法：$ [A-Za-z_\200-\377][A-Za-z_\200-\3770-9]* $ 或 $$ 。
+//
+// 首字符**不能是数字**：`$1$` 在 PG 里是「第 1 个参数占位符」，不是标签。
+// 把它当标签会认出一个假的美元引用段，把后面的内容整段吞掉（第 11 轮复核 M2）。
+// 非 ASCII 字节（≥0x80）在 PG 里算标识符字符，所以允许——但那只是「不误判为
+// 标签起点」，中文标签本身也不合法，两者都会走到「配不上就整段不吞」的兜底。
 func dollarTagAt(src string, i int) string {
 	if i >= len(src) || src[i] != '$' {
 		return ""
@@ -649,11 +662,18 @@ func dollarTagAt(src string, i int) string {
 	for j < len(src) {
 		c := src[j]
 		if c == '$' {
+			if j == i+1 {
+				return "$$"
+			}
 			return src[i : j+1]
 		}
-		isLetter := c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9')
-		if !isLetter {
+		if j == i+1 {
+			// 首字符：字母 / 下划线 / 非 ASCII；数字与其它一律不是标签。
+			if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80) {
+				return ""
+			}
+		} else if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c >= 0x80) {
 			return ""
 		}
 		j++
@@ -663,13 +683,17 @@ func dollarTagAt(src string, i int) string {
 
 // isDollarQuoteStart 判断 i 处的 $ 是否可能开启 dollar-quote：
 // 前一个字符不能是标识符字符或另一个 $（那样它是标识符的一部分）。
+//
+// 标识符字符要按**字节**判，非 ASCII（≥0x80）也算：PG 里 `中文` 是合法标识符，
+// `中$q$` 整体就是一个标识符，不该被切开当标签起点（第 11 轮复核 M3）。
+// 反过来把 ≥0x80 当分隔符，会让 `SELECT 中$q$…$q$` 认出一个假标签段。
 func isDollarQuoteStart(src string, i int) bool {
 	if i == 0 {
 		return true
 	}
 	p := src[i-1]
 	isIdent := p == '_' || p == '$' || (p >= 'a' && p <= 'z') ||
-		(p >= 'A' && p <= 'Z') || (p >= '0' && p <= '9')
+		(p >= 'A' && p <= 'Z') || (p >= '0' && p <= '9') || p >= 0x80
 	return !isIdent
 }
 
@@ -678,6 +702,17 @@ func isDollarQuoteStart(src string, i int) bool {
 //
 // 名字不再是 StripSQLStringBodies：那个函数已经在第 9 轮复核后删掉了
 // （它那条路一轮补一个洞）。现在判定的唯一入口是 scanSQL。
+//
+// ## 样例分两类，别混着看
+//
+// **变异哨兵**：改坏对应实现后**会变红**。写新规则时优先补这类——
+// 没有哨兵的规则等于没人守。纯等价样例在复核里会被判「空转」。
+//
+// **回归保护**：锁的是「某段历史逻辑删掉之后，判定结果不许变」。这类
+// 样例变异不红是**正常的**（对应实现已不存在，无从变异），但它们仍然
+// 挡住「将来有人把 dollar-quote 改回按 END 收块」这一类回归。例如
+// END IF / END CASE / END LOOP 那几条：块边界早已只由 $tag$ 决定，它们
+// 锁的是「这些词不能冒充收块」这个结果，不是某一行的实现。
 func TestScanSQL_KeywordLexing(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -692,6 +727,13 @@ func TestScanSQL_KeywordLexing(t *testing.T) {
 			"CREATE TABLE t (a int); -- DO $$ x\nDROP INDEX x;", true},
 		{"块注释里的 DO $$ 同理",
 			"CREATE TABLE t (a int); /* DO $$ x */ DROP INDEX x;", true},
+		// PG 的块注释**可嵌套**。下面第一条若不认嵌套，内层 `*/` 会提前收掉
+		// 外层注释，于是 `DROP INDEX x */` 被当成块外语句 → 误报 1；
+		// 认嵌套则是 0（外层一直开到文件尾）。第二条是嵌套正常收尾的对照。
+		{"嵌套块注释里的 DROP INDEX 不算",
+			"/* /* */ DROP INDEX x */ SELECT 1", false},
+		{"嵌套块注释正常收尾后的真语句要报",
+			"/* /* */ */ DROP INDEX x", true},
 
 		// ---- 真正的语句必须报 ----
 		{"真语句必须报", `DROP INDEX x`, true},
@@ -756,7 +798,7 @@ func TestScanSQL_KeywordLexing(t *testing.T) {
 		// ---- 嵌套 DO 块（第 10 轮 H1）----
 		//
 		// 早先的实现靠「正文里有没有裸 END」判收块，内层 DO 的 END 被当成
-		// 内层字符串而拦掉，于是内层块只记开块、不记收块，depth 永久 +1，
+		// 内层字符串而拦掉，于是内层块只记开块、不记收块，层级计数永久 +1，
 		// 之后所有块外 DROP INDEX 静默放行。
 		// 现在块边界只由 $tag$ 决定，DO 后面那个 dollar-quote 整段跳过，
 		// 嵌套层数不参与判定。
@@ -790,23 +832,71 @@ func TestScanSQL_KeywordLexing(t *testing.T) {
 			`DO $$ BEGIN PERFORM E'a\'b'; END $$; DROP INDEX x;`, true},
 		{"E 前缀串里的反斜杠转义换行",
 			`DO $$ BEGIN PERFORM E'a\nb'; END $$; DROP INDEX x;`, true},
+		// 下面两条是 E 前缀判定的**双向哨兵**，形态要带尾随串才有效：
+		// 只写 `E'a\'b'; DROP INDEX x` 时，无论认不认反斜杠，那个 DROP 都
+		// 碰巧落在块外（未闭合兜底只跳过开引号，后面照扫），判断不出差别。
+		// 加上 `; SELECT 'z'` 之后，「误吞」才能真的跨过 DROP 撞上闭合引号：
+		//   - 变异成「E 前缀不认反斜杠」→ 0（漏报）
+		//   - 变异成「非 E 也认反斜杠」 → 下面第 4 条从 0 变 1（误报）
+		{"E 前缀必须认反斜杠，否则会漏掉后面的 DROP",
+			`SELECT E'a\'b'; DROP INDEX x; SELECT 'z'`, true},
 		{"非 E 前缀串不认反斜杠转义",
-			`SELECT 'a\' ; DROP INDEX x;`, true},
+			`SELECT 'a\'b'; DROP INDEX x; SELECT 'z'`, false},
 
 		// ---- 未闭合的串 / 标签不能让守卫失明（第 10 轮 M2）----
 		{"未闭合的单引号之后仍要报",
 			"SELECT 'a;\nDROP INDEX x;", true},
 		{"未闭合的 dollar-quote 值之后仍要报",
 			"SELECT $q$ abc;\nDROP INDEX x;", true},
-		// 下面三条走的是 DO 分支（`DO` + 配不上的标签），是「块未闭合时
-		// 不能把余下内容整体当块内」的**唯一**区分力：若改成吞到文件尾，
-		// 三条都会变成 0（实测）。
+		// 下面四条走的是 DO 分支的「缺闭合」那半条，是「块未闭合时不能把
+		// 余下内容整体当块内」的**唯一**区分力：把 `i = k + len(tag)` 改成
+		// 吞到文件尾，四条都会变成 0（实测）。
+		//
+		// 顺带说明 DO 分支的另一半：闭合路径与 default 等价（实跑变异
+		// 「DO 分支永不命中」时样例全绿）。所以 DO 分支**不是死代码**，
+		// 但它的价值只在这四条上——删掉 DO 分支行为不变，改坏它的
+		// 缺闭合兜底则立刻变红。
 		{"DO 块缺收标签之后仍要报",
 			"DO $$ BEGIN PERFORM 1;\nDROP INDEX x;", true},
 		{"DO 块只有开头的缺标签形态",
 			"DO $$ BEGIN\nDROP INDEX x;", true},
 		{"DO 块用命名标签时缺收标签仍要报",
 			"DO $q$ BEGIN SELECT 'a';\nDROP INDEX x;", true},
+		{"DO 后夹注释再缺收标签仍要报",
+			"DO /*c*/ $$ BEGIN PERFORM 1;\nDROP INDEX x;", true},
+
+		// ---- 数字开头的 $1$ 不是 dollar-quote 标签（第 11 轮复核 M2）----
+		//
+		// PG 里 `$1` 是参数占位符，`$1$` 不是标签。早先的 dollarTagAt 认它，
+		// 于是 `DO $1$ … $1$` 被当成一整块吞掉，后面真正的 DROP INDEX 漏报。
+		// 这条是唯一有区分力的形态：两个 `$1$` 中间恰好夹着裸 DROP INDEX。
+		// 把 `$1$` 当标签会认出「$1$ DROP INDEX x $1$」一整段并吞掉 → 0；
+		// 正确拒绝数字开头后是 1（实测两态）。
+		{"$1$ 不是标签，夹在它中间的 DROP INDEX 必须报",
+			`SELECT $1$ DROP INDEX x $1$; SELECT 1`, true},
+		// 下面两条是**等价样例**：`$1$abc$1$` / `DO $1$ … $1$` 即使误认 `$1$`
+		// 为标签，跳过去也不影响后面那条真语句的判定，变异不红。
+		// 留着是为了锁「不会被误当块吞掉整份文件」这个更弱但更常见的性质。
+		{"DO 后跟 $1$ 不算标签，块外的 DROP 仍要报",
+			`DO $1$ BEGIN END $1$; DROP INDEX x`, true},
+		{"$1$ 不算标签，后面的真语句必须报",
+			`SELECT $1$abc$1$; DROP INDEX x`, true},
+		{"正常标签仍要认（对照）",
+			`DO $a1$ BEGIN END $a1$; DROP INDEX x`, true},
+		// 标签**后续**字符可以是数字（`$a1$` 合法）。把数字从标签字符里
+		// 排除掉，`$a1$` 不再被认成标签 → 块不被跳过 → 块内 DROP 被误报。
+		// 这条锁的就是那个方向（实测：变异后 0 → 1）。
+		{"标签含数字的 $a1$ 要认，块内的 DROP 放行",
+			`DO $a1$ BEGIN DROP INDEX x; END $a1$;`, false},
+
+		// ---- 非 ASCII 是标识符字符（第 11 轮复核 M3）----
+		//
+		// `中$q$` 在 PG 里是一个标识符，不是「标识符 + 标签」。把它切开会让
+		// 后面那个 $q$ 被当成闭合标签，从而把中间那段整段当引用正文吞掉。
+		// 形态必须是「中文紧贴标签 + 中间夹裸语句 + 后面再有同名标签」：
+		// 变异掉 0x80 判定后这条从 1 变 0（实测），是唯一有区分力的写法。
+		{"中文紧贴 $q$ 不算标签起点，夹在中间的 DROP INDEX 必须报",
+			`SELECT 中$q$ DROP INDEX x $q$;`, true},
 
 		// ---- 几个「不该报」的表达式形态 ----
 		{"DROP_INDEX 是一个标识符，不是 DROP INDEX", `DROP_INDEX x;`, false},
@@ -815,6 +905,16 @@ func TestScanSQL_KeywordLexing(t *testing.T) {
 			`DO $$ BEGIN IF true THEN DROP INDEX x; END IF; END $$;`, false},
 		{"块内 END LOOP 之后仍放行",
 			`DO $$ BEGIN LOOP EXIT; END LOOP; DROP INDEX x; END $$;`, false},
+
+		// ---- 空/无语句 ----
+		// ---- 不在 DO 里的 dollar-quote 是普通值 ----
+		//
+		// 值里的 `DROP INDEX` 只是文本，不该报。default 分支不做这个跳过，
+		// 前两条会从 0 变 1（实测），所以它们是该分支的哨兵。
+		{"普通值 $q$ 里的 DROP INDEX 不算",
+			`SELECT $q$ DROP INDEX x $q$`, false},
+		{"INSERT 值 $q$ 里的 DROP INDEX 不算",
+			`INSERT INTO t VALUES ($q$ DROP INDEX x $q$)`, false},
 
 		// ---- 空/无语句 ----
 		{"完全没有 DROP INDEX", `CREATE TABLE IF NOT EXISTS t (id BIGSERIAL PRIMARY KEY);`, false},
@@ -849,9 +949,9 @@ func countViolations(sql string) int {
 //
 // 返回每条违规语句的 (语句, 是否违规)。
 func dropIndexViolations(sql string) []dropIndexFinding {
-	// scanSQL 已经按块深度只吐出**块外**的 drop_index 标记，
-	// 所以这里不再需要 depth / opens / closes 那套事后统计——
-	// 那套统计正是历次漏报的来源（见 sqlToken 的注释）。
+	// scanSQL 已经只吐出**块外**的 drop_index 标记，所以这里不再需要
+	// 事后统计「开块数 / 收块数」那一套——那套统计正是历次漏报的来源
+	// （见 sqlToken 的注释）。
 	var out []dropIndexFinding
 	for _, tk := range scanSQL(sql) {
 		if tk.kind != "drop_index" {
@@ -870,6 +970,12 @@ func dropIndexViolations(sql string) []dropIndexFinding {
 // **只按分号切，不按换行切**：`DROP\nINDEX x` 这种跨行写法按行切只剩
 // 「DROP」，运维拿着这条报错找不到是哪一行（第 10 轮复核 L1）。
 func stmtContext(sql string, pos int) string {
+	// 两头都夹一下：pos 越界会让后面的 sql[s-1] / sql[e] 直接 panic。
+	// 生产路径 pos 来自 scanSQL 的扫描位置，恒在 [0, len) 内；测试或未来
+	// 复用时不该因为一个错误的下标把整个守卫打成崩溃（第 11 轮复核 Low4）。
+	if pos < 0 {
+		pos = 0
+	}
 	if pos > len(sql) {
 		pos = len(sql)
 	}
