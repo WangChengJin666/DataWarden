@@ -325,9 +325,10 @@ func (h *DatasourceHandler) Delete(c *gin.Context) {
 		// 「violates foreign key constraint ...」，那是英文且暴露了表名——
 		// 用户只需要知道「还有东西在引用它」以及该去处理什么。
 		//
-		// 文案**不能只提「授权或申请」**：引用 datasource 的表有四张
-		// （grant_record、grant_request、change_ticket、change_ticket_item），
-		// 后两张是**工单历史**，而生产代码里没有任何删除工单的路径——
+		// 文案**不能只提「授权或申请」**：引用 datasource 的表有三张
+		// （grant_record、grant_request、change_ticket——已连库查 pg_constraint 核实；
+		// change_ticket_item 不带 datasource_id，0015 已把它 DROP 掉），
+		// 其中 change_ticket 是**工单历史**，而生产代码里没有任何删除工单的路径——
 		// 也就是说「提交过一次工单的数据源，从此删不掉」。只提授权/申请会让
 		// 用户在授权页反复找一个根本不存在的引用（第 18 轮复核实测）。
 		// 这里不按约束名分流成两句话：用户能做的处置是一样的

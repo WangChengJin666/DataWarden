@@ -151,10 +151,13 @@ func isForeignKeyViolation(err error) bool {
 // 分不清是哪一个撞了，翻译出来的哨兵就可能指向错误的业务事实
 // ——用户会照着错的方向去处置（「请重新选择一个环境」，而真相是别的引用）。
 //
-// 判据是 ConstraintName 而不是 TableName：约束名由建表语句固定
-// （migrations 里写死的 `datasource_env_id_fkey` 之类），PG 不会改名；
-// 而 TableName 在分区表、视图改写等场景下可能不是直觉的那张表。
-// 约束名对不上时返回 false，让调用方走通用分支（500 + 日志），
+// 为什么要按约束名：约束名在库内唯一且稳定（改名需要显式 ALTER），
+// 比 SQLSTATE 精确、比 TableName 可靠（分区表、视图改写时后者可能不是直觉的那张表）。
+// 注意它**不是**建表时写死的常量：迁移里大多用未命名的 `REFERENCES`，
+// 名字由 PG 按 `<表>_<列>_fkey` 默认生成，所以传进来的字符串必须与真实库一致；
+// 本仓用 `TestDatasourceStore_EnvForeignKeyNameMatchesSchema` 这类用例把它钉住。
+//
+// 名字对不上时返回 false，让调用方走通用分支（500 + 日志），
 // 宁可报「内部错误」也不要报一个**确定的错答案**。
 func isForeignKeyViolationOn(err error, constraint string) bool {
 	var pgErr *pgconn.PgError

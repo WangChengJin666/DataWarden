@@ -352,13 +352,18 @@ func TestDatasourceStore_UpdateKeepsEnvWhenNil(t *testing.T) {
 
 // 只有**历史工单**在引用时，Delete 也必须回 ErrDatasourceInUse。
 //
-// 为什么单独一条：grant 那条（上一条）已经有了，但工单是**另一条 UUID 完全
-// 独立**的引用路径，而它比授权更麻烦——生产代码里没有任何删除工单的路径，
+// 为什么单独一条：grant 那条（上一条）已经有了，但工单是**另一条完全独立**的
+// 引用路径，而它比授权更麻烦——生产代码里没有任何删除工单的路径，
 // 工单历史永久保留，所以「提交过一次工单的数据源从此删不掉」。
-// 如果这条外键被人删掉（比如为了「让删数据源更顺利」），平台会允许删除
+// 如果这条外键被人去掉（比如为了「让删数据源更顺利」），平台会允许删除
 // 一个还有生产变更历史的数据源，审计链上留下孤儿引用；这条用例先红。
 //
-// 变异哨兵：删掉 change_ticket.datasource_id 的外键 → Delete 成功 → 本条红（实测）。
+// ⚠ 关于「怎么验证它有效」：本仓的测试库是**长期复用**的，迁移里删掉外键
+// 并不会真正从已有库里 DROP 掉它（`CREATE TABLE IF NOT EXISTS` 与
+// `ADD CONSTRAINT IF NOT EXISTS` 都跳过），所以「改迁移 → 本条应红」这种
+// 变异在本仓不可复现。要验证它有效，正确做法是在测试库里手工
+// `ALTER TABLE change_ticket DROP CONSTRAINT change_ticket_datasource_id_fkey`
+// 再跑（会红），跑完重建约束。
 func TestDatasourceStore_DeleteBlockedByTicketHistory(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
