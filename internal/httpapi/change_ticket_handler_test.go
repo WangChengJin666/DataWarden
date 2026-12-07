@@ -58,6 +58,10 @@ type memTickets struct {
 	// 不能直接往 promotions 里塞原单：那会让原单的 promoted_to 立刻有值，
 	// 请求在建单前的便宜检查里就被劝退，走不到补偿逻辑。
 	lockOnCreate int64
+	// lockStatus 是占位时把新单推到的状态。零值当 pending。
+	// 取 executing 时要顺手把子单也推过去：`executing` 是 Cancel 撤不掉的档，
+	// 用它才能区分「该用 Discard」与「Discard 也撤不掉」两种结局。
+	lockStatus model.ChangeTicketStatus
 }
 
 func newMemTickets() *memTickets {
@@ -170,11 +174,23 @@ func (m *memTickets) CreateTicket(_ context.Context, t *model.ChangeTicket) (int
 	m.items[t.ID] = &cp
 	if m.lockOnCreate != 0 {
 		// 假装另一路已经把这单作为流转目标写进了记录（UNIQUE 从此拒第二次写），
-		// 并且这单已经被审批链路推到 approved —— 真实并发下这一步随时可能发生，
-		// 而 Cancel 只认 pending/approved，Discard 必须连它一起能撤。
+		// 并且审批通过即执行已经把它推到了 executing。
+		//
+		// **状态必须取 executing 或更后，不能停在 approved**：Cancel 也认 approved，
+		// 那样这个夹具就区分不了 Discard 与 Cancel —— 实测把 promote.go 的 Discard
+		// 换回 Cancel 用例照样 PASS，等于没测到「为什么非 Discard 不可」。
+		// executing 是 Cancel 明确撤不掉的那一档，也正是撞 UNIQUE 时最危险的一档
+		// （语句已经在目标库上跑起来了）。
 		m.promotions[m.lockOnCreate] = &model.ChangeTicketPromotion{
 			SourceTicketID: m.lockOnCreate, TargetTicketID: t.ID}
-		cp.Status = model.TicketApproved
+		st := m.lockStatus
+		if st == "" {
+			st = model.TicketPending
+		}
+		cp.Status = st
+		for i := range cp.Items {
+			cp.Items[i].Status = st
+		}
 		m.items[t.ID] = &cp
 		m.lockOnCreate = 0
 	}

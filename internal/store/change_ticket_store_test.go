@@ -1591,8 +1591,15 @@ func TestChangeTicketStore_Discard(t *testing.T) {
 	if err := s.Discard(ctx, idExec, tExec.UserID); !errors.Is(err, ErrTicketState) {
 		t.Fatalf("discard while an item is executing = %v, want ErrTicketState", err)
 	}
-	if got := mustGet(t, s, idExec); got.Items[0].Status != model.TicketExecuting {
-		t.Fatalf("item 1 status = %s, want executing (discard must not touch it)", got.Items[0].Status)
+	gotExec := mustGet(t, s, idExec)
+	if gotExec.Items[0].Status != model.TicketExecuting {
+		t.Fatalf("item 1 status = %s, want executing (discard must not touch it)", gotExec.Items[0].Status)
+	}
+	// 父单也必须是 executing：只断言子单不够 —— 曾经在这里漏过一条，
+	// 当时若子单条件被放宽，父单已被改成 canceled 而子单仍是 executing，
+	// 执行线程随后 FinishItemExecute 会命中 0 行、结果悬空，人却以为单子撤干净了。
+	if gotExec.Status != model.TicketExecuting {
+		t.Fatalf("parent status = %s, want executing (discard must not cancel a running ticket)", gotExec.Status)
 	}
 
 	// 3) 已经有语句真的执行过 → 不能作废：作废等于把「改过什么」抹掉
