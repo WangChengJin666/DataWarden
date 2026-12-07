@@ -55,10 +55,9 @@ func main() {
 	// 依赖装配
 	userStore := store.NewUserStore(pool)
 	dsStore := store.NewDatasourceStore(pool)
-	// 环境与实例组是数据源的两个分类维度：环境决定「这是哪套」，实例组表达
-	// 「同一个应用库的多个环境」。两者都只用于展示与配对，不承载权限。
+	// 环境是数据源的分类维度：只用于展示与配色，不承载权限、
+	// 也不参与流转判定（流转只校验数据源类型一致）。
 	envStore := store.NewEnvStore(pool)
-	dsGroupStore := store.NewDSGroupStore(pool)
 	grantStore := store.NewGrantStore(pool)
 	grantReqStore := store.NewGrantRequestStore(pool)
 	groupStore := store.NewGroupStore(pool)
@@ -234,13 +233,9 @@ func main() {
 		Datasource: &httpapi.DatasourceHandler{
 			Store:  dsStore,
 			Tester: adapterProbe{},
-			// 组内类型一致性校验：handler 在装配缺失时会静默放行，
-			// 而这条约束是跨环境流转的前提——所以这里必须显式接上。
-			GroupTypeCheck: dsStore.CheckGroupType,
 		},
-		// 环境与实例组：数据源的两个分类维度，仅 DBA 维护。
+		// 环境标签：仅 DBA 维护，只用于展示与配色。
 		DatasourceEnv: &httpapi.DatasourceEnvHandler{Store: envStore},
-		DSGroup:       &httpapi.DSGroupHandler{Store: dsGroupStore},
 		Query:         queryHandler,
 		Export: &httpapi.ExportHandler{
 			Service: querySvc,

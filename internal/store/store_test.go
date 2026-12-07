@@ -46,7 +46,6 @@ func setupPool(t *testing.T) *pgxpool.Pool {
 		"DELETE FROM grant_request",
 		"DELETE FROM grant_record",
 		"DELETE FROM datasource",
-		"DELETE FROM ds_group",
 		"DELETE FROM app_user",
 		"DELETE FROM datasource_env WHERE builtin = false",
 	} {

@@ -8,7 +8,6 @@ import ChangesNewPage from './pages/ChangesNewPage'
 import ChangeReviewPage from './pages/ChangeReviewPage'
 import DatasourcePage from './pages/DatasourcePage'
 import EnvPage from './pages/EnvPage'
-import DSGroupPage from './pages/DSGroupPage'
 import ReviewPage from './pages/ReviewPage'
 import GrantsPage from './pages/GrantsPage'
 import GroupsPage from './pages/GroupsPage'
@@ -130,21 +129,13 @@ export default function App() {
             </RequireDBA>
           }
         />
-        {/* 环境与实例组是数据源的分类维度（先有环境与组，才能在数据源上选），
+        {/* 环境标签是数据源的分类维度（先有环境，才能在数据源上选），
             权限档与数据源管理相同：仅 DBA / 超管。 */}
         <Route
           path="envs"
           element={
             <RequireDBA>
               <EnvPage />
-            </RequireDBA>
-          }
-        />
-        <Route
-          path="ds-groups"
-          element={
-            <RequireDBA>
-              <DSGroupPage />
             </RequireDBA>
           }
         />

@@ -35,7 +35,6 @@ import {
   isPrivilegedRole,
   listDatasourceEnvs,
   listDatasources,
-  listDSGroups,
   testDatasourceConnection,
   updateDatasource,
 } from '@/api/client'
@@ -44,7 +43,6 @@ import type {
   DatasourceEnv,
   DatasourceInput,
   DatasourceType,
-  DSGroup,
   TestConnResult,
 } from '@/api/types'
 
@@ -247,12 +245,11 @@ export default function DatasourcePage() {
   const [loading, setLoading] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState<Datasource | null>(null)
-  // 环境与实例组下拉的候选。两个接口都是 DBA 专属，而这一页本来就只给 DBA
+  // 环境下拉的候选。这个接口是 DBA 专属，而这一页本来就只给 DBA
   // （菜单隐藏 + 路由守卫），不必再按角色判断要不要请求。
   //
   // 拉不到时静默降级成空数组：那只影响下拉可选项，不该让整页报错。
   const [envs, setEnvs] = useState<DatasourceEnv[]>([])
-  const [groups, setGroups] = useState<DSGroup[]>([])
   // 测试连接的状态：结果只用于展示，不写入任何持久化状态
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<TestConnResult | null>(null)
@@ -284,9 +281,6 @@ export default function DatasourcePage() {
     void listDatasourceEnvs()
       .then(setEnvs)
       .catch(() => setEnvs([]))
-    void listDSGroups()
-      .then(setGroups)
-      .catch(() => setGroups([]))
   }, [])
 
   const openCreate = () => {
@@ -307,8 +301,6 @@ export default function DatasourcePage() {
       // 按环境筛选，界面不该替人做这个决定。没有自建环境时回落到第一个；
       // 一个环境都没有时留空，必填校验会提示先去「环境管理」建。
       env_id: (envs.find((e) => !e.builtin) ?? envs[0])?.id,
-      // 实例组默认不选：只有需要跨环境流转的库才进组
-      group_id: undefined,
     })
     setModalOpen(true)
   }
@@ -333,10 +325,8 @@ export default function DatasourcePage() {
       apply_enabled: record.apply_enabled,
       max_apply_days: record.max_apply_days,
       description: record.description,
-      // 环境与实例组必须一起带回表单，否则保存时会被 undefined 覆盖成
-      // 「未分类 / 不进组」——一次无关的编辑就把数据源踢出了流转配对。
+      // 环境必须带回表单，否则保存时会被 undefined 覆盖成「未分类」。
       env_id: record.env_id,
-      group_id: record.group_id,
     })
     setModalOpen(true)
     // 详情接口返回明文密码，直接填进密码框，省去管理员去翻密码本的步骤。
@@ -354,22 +344,6 @@ export default function DatasourcePage() {
   const submit = async () => {
     try {
       const values = await form.validateFields()
-      // 组内类型一致性先在本地拦一次：后端也会拒（409），但让用户在这里
-      // 就看到「这个组里是 mysql，你选了 postgresql」，比提交后看一条
-      // toast 更清楚，也省掉一次往返。**这只是提前提示**，判定仍在后端。
-      //
-      // 用 types.includes 而不是「组里第一个类型」：组里若已是脏数据
-      // （历史遗留多类型），只要目标类型不在其中就拦——那是必然失败的流转。
-      const chosenGroup = groups.find((g) => g.id === values.group_id)
-      // types 兜空数组：后端固定返回 [] 而不是 null，但这一步抛错会被下面的
-      // catch 当作「提交失败」吞成一条无意义的 toast，用户只会看到按钮没反应。
-      const chosenTypes = chosenGroup?.types ?? []
-      if (chosenGroup && chosenTypes.length > 0 && !chosenTypes.includes(values.type)) {
-        message.error(
-          `实例组「${chosenGroup.name}」里已经是 ${chosenTypes.join('/')}，不能再放 ${values.type} 的数据源。请换一个组，或先解除那个数据源的归属。`,
-        )
-        return
-      }
       // 不再提交 apply_scopes：可申请范围由数据源整体决定，
       // 登记时不填 = 该数据源下的库和表都可以申请。
       const input: DatasourceInput = {
@@ -493,13 +467,6 @@ export default function DatasourcePage() {
       // 有人把环境叫 PROD、有人叫 prod，按名字判断一定漏。
       // 需要「越靠后越危险」的着色时用 shared.tsx 的 envTag（它按 sort 位置取色）。
       render: (v: string) => (v ? <Tag color="cyan">{v}</Tag> : <Text type="secondary">—</Text>),
-    },
-    {
-      title: '实例组',
-      dataIndex: 'group_name',
-      width: 110,
-      // 没进组的数据源不参与跨环境流转，显示 — 而不是空
-      render: (v: string) => (v ? <Text>{v}</Text> : <Text type="secondary">—</Text>),
     },
     {
       title: '地址',
@@ -687,9 +654,9 @@ export default function DatasourcePage() {
         columns={columns}
         dataSource={items}
         loading={loading}
-        // 新增「环境」「实例组」两列后总宽多了 210，横向滚动宽度跟着加，
+        // 新增「环境」列后总宽多了 100，横向滚动宽度跟着加，
         // 否则表格会把「操作」列挤到看不见的位置
-        scroll={{ x: 1430 }}
+        scroll={{ x: 1330 }}
         pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }}
       />
 
@@ -779,9 +746,9 @@ export default function DatasourcePage() {
             </Form.Item>
           </Space>
 
-          {/* 环境与实例组放在「名称 / 类型」之后、「连接信息」之前：
-              它们是这个数据源的**归类**，与连接无关，但必须在填连接信息前
-              就想清楚——环境决定了它会不会被当成生产库，组决定了它能不能流转。 */}
+          {/* 环境放在「名称 / 类型」之后、「连接信息」之前：
+              它是这个数据源的**归类**，与连接无关，但必须在填连接信息前就想清楚——
+              它是审批人判断风险、以及工单列表配色的依据。 */}
           <Space size="middle" style={{ display: 'flex', alignItems: 'flex-start' }}>
             <Form.Item
               name="env_id"
@@ -794,24 +761,6 @@ export default function DatasourcePage() {
                 placeholder="选择环境"
                 options={envs.map((e) => ({ value: e.id, label: e.name }))}
                 notFoundContent="还没有环境，先去「环境管理」新建一个"
-              />
-            </Form.Item>
-            <Form.Item
-              name="group_id"
-              label="实例组（可选）"
-              // 空表示不参与跨环境配对：只有需要「测试 → 生产」流转的库才进组。
-              // 显示组内已有类型，是为了让人在选择时就看到约束，而不是提交后被拒。
-              extra="同一个应用库的多个环境放进同一个组，才能互相流转；组内必须是同一种数据库类型"
-              style={{ flex: 1 }}
-            >
-              <Select
-                allowClear
-                placeholder="不参与流转就不填"
-                options={groups.map((g) => ({
-                  value: g.id,
-                  label: g.types.length ? `${g.name}（${g.types.join('/')}）` : `${g.name}（空组）`,
-                }))}
-                notFoundContent="还没有实例组，先去「实例组管理」新建一个"
               />
             </Form.Item>
           </Space>

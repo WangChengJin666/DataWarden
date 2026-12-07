@@ -345,11 +345,14 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
 }
 
 /**
- * 流转到其他环境的确认弹窗。
+ * 流转到其他数据源的确认弹窗。
  *
- * 目标候选只来自「**同一实例组**里的其他数据源」：这是「同一个应用库的不同环境」
- * 的唯一依据。不用环境名相似、也不用库名相同去推断——一个环境里有两个同名库
- * 是常态，按名字配对会把 order 库的测试单流转到另一个团队的 order 生产库。
+ * 目标候选是「除源数据源之外的全部数据源」，唯一硬约束是**类型一致**：
+ * 把 MySQL 的语句和平台生成的 MySQL 形态回滚发到 PostgreSQL 目标库，
+ * 语法与回滚形态都跑不通。除此之外不预设任何配对规则——不按实例组、
+ * 不按环境名相似、也不按库名相同去推断。一个环境里有两个同名库是常态，
+ * 按名字配对会把 order 库的测试单流转到另一个团队的 order 生产库；
+ * 「该不该往那台库走」由操作人判断、由审批人把关，平台不代替谁去猜。
  *
  * 候选取自 `listMyDatasources()`（开发者看得见的那些），而不是
  * `listDatasources()`（仅 DBA）：发起流转的人**必须是能看见目标环境的人**，
@@ -392,13 +395,17 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
   )
 
   const candidates = useMemo(() => {
-    const gid = srcDS?.group_id
-    if (!gid || !promoteTarget) return []
-    // 同组 + 不同类型也一并列出来，但看得到、选不了：
-    // 直接过滤掉的话，人会以为「这个组里没有别的数据源」，而真相是
-    // 「有，但类型不对」——后者要去找谁改，是完全不同的下一步。
-    return sources.filter((d) => d.group_id === gid && d.id !== promoteTarget.datasource_id)
-  }, [sources, srcDS, promoteTarget])
+    if (!promoteTarget) return []
+    // 候选就是「除源数据源之外的全部数据源」，不再按实例组过滤。
+    //
+    // 流转的唯一硬约束是**类型一致**（后端也这么判）：把 MySQL 的语句发到
+    // PostgreSQL 目标库，语法与回滚形态都不同，必然失败。至于「要不要流转到
+    // 那台库」属于操作人与审批人的判断，平台不预设归类。
+    //
+    // 类型不一致的项**照列但不让选**：直接过滤掉的话，人会以为「没有别的数据源」，
+    // 而真相是「有，但类型不对」——后者要去找谁改，是完全不同的下一步。
+    return sources.filter((d) => d.id !== promoteTarget.datasource_id)
+  }, [sources, promoteTarget])
 
   const picked = candidates.find((d) => d.id === targetDS)
   const typeMismatch = !!picked && !!srcDS && picked.type !== srcDS.type
@@ -448,38 +455,20 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
           {!loadingSources && !srcDS ? (
             // 源数据源读不到（被删掉，或当前账号对它的授权已收回——
             // listMyDatasources 只返回有授权的数据源）。不单独说明的话，
-            // 用户会看到「同实例组里没有可选的数据源」而去改实例组配置，
+            // 用户会看到「没有可选的数据源」而去反复刷新，
             // 而真正的原因是权限/数据源本身没了。
             <Alert
               type="warning"
               showIcon
               style={{ margin: '12px 0' }}
-              message="看不到原单的数据源，无法选择同组的目标环境。"
+              message="看不到原单的数据源。"
               description="它可能已被删除，或者你对它的授权已被收回。请刷新重试；仍不行请联系 DBA。"
-            />
-          ) : null}
-          {!loadingSources && srcDS && !srcDS.group_id ? (
-            <Alert
-              type="warning"
-              showIcon
-              style={{ margin: '12px 0' }}
-              message="这个数据源还没有归入实例组，无法流转。"
-              description="请先到「数据源管理」把它和它的其他环境放进同一个实例组（组内必须同一种数据库类型）。"
-            />
-          ) : null}
-          {!loadingSources && srcDS?.group_id && candidates.length === 0 ? (
-            <Alert
-              type="warning"
-              showIcon
-              style={{ margin: '12px 0' }}
-              message="这个实例组里还没有别的环境的数据源，或者你没有它们的权限。"
-              description="需要 DBA 把另一个环境的数据源也放进同一个实例组；如果你没有那个数据源的授权，同样看不到它。"
             />
           ) : null}
           <Form layout="vertical" style={{ marginTop: 12 }}>
             <Form.Item label="目标数据源" required>
               <Select
-                placeholder="选择目标环境的数据源"
+                placeholder="选择目标数据源"
                 value={targetDS}
                 loading={loadingSources}
                 onChange={(v) => {
@@ -491,7 +480,9 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
                   label: `${d.env_name || '未设置环境'} · ${d.name}（${d.type}）`,
                   disabled: !!srcDS && d.type !== srcDS.type,
                 }))}
-                notFoundContent={loadingSources ? '加载中…' : '同实例组里没有可选的数据源'}
+                notFoundContent={
+                  loadingSources ? '加载中…' : '没有其它数据源；需要 DBA 先登记目标数据源并授权给你'
+                }
               />
             </Form.Item>
             {typeMismatch ? (

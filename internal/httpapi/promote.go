@@ -163,7 +163,7 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 // 不把流转塞进 createTicket：它是网页与 MCP 共用的建单函数，给它加一条
 // 「原单」语义会让普通提交与流转提交在每个分支里都分叉一次。
 //
-// 校验顺序刻意把便宜的放前面：状态 → 回滚 → 已流转 → 组与类型 → 建单
+// 校验顺序刻意把便宜的放前面：状态 → 回滚 → 已流转 → 类型 → 建单
 // （这一步才连目标库、采快照）。建单失败时**不留流转记录**，原单可再流转。
 func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, sourceID int64, req PromoteRequest) (*promoteOutcome, error) {
 	if h.Service == nil {
@@ -224,16 +224,16 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	if err != nil {
 		return nil, &inputError{"目标数据源不存在"}
 	}
-	// 同组校验：这是「同一个应用库的不同环境」的唯一依据。
+	// 唯一的硬约束：源与目标的**数据源类型必须一致**。
 	//
-	// 不用「环境名相似」「库名相同」这类推断——一个环境里有两套同名库是常态，
-	// 按名字配对会把 order 库的测试单流转到另一个团队的 order 生产库。
-	if srcDS.GroupID == nil || dstDS.GroupID == nil || *srcDS.GroupID != *dstDS.GroupID {
-		return nil, &inputError{"目标数据源与源数据源不在同一个实例组里，无法流转"}
-	}
-	// 类型再判一次：组内一致性由 CheckGroupType 在写入时保证，但手工改库、
-	// 迁移历史数据都可能留下不一致的行。这里判的是「这次流转实际要做的事」，
-	// 不依赖别处的不变量——把 MySQL 的语句发到 PostgreSQL 必然失败。
+	// 为什么不按「环境名相似」「库名相同」「实例组」去配对：
+	//   1) 一个环境里有两套同名库是常态，按名字配对会把 order 库的测试单
+	//      流转到另一个团队的 order 生产库——这是纯粹的误伤；
+	//   2) 类型是唯一「必然导致失败」的事实：把 MySQL 的语句与平台生成的
+	//      MySQL 形态回滚发到 PostgreSQL 目标库，语法与回滚都跑不通。
+	//      环境、组、库名是否「该配到一起」属于操作人与审批人的判断，
+	//      平台用一个必须提前维护准确的归类去代替判断，维护不到位就卡住流转。
+	// 因此这里只判类型；其余一切（要不要流转到那台库）交给审批环节。
 	if dstDS.Type != srcDS.Type {
 		return nil, &inputError{fmt.Sprintf("目标数据源是 %s，源数据源是 %s，类型不同无法流转",
 			dstDS.Type, srcDS.Type)}

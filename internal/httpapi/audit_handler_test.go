@@ -361,7 +361,7 @@ func TestAuditObjectFor(t *testing.T) {
 		{
 			name:       "datasource update keeps the datasource object",
 			datasource: 5,
-			detail:     map[string]any{"env_id": int64(3), "group_id": int64(7)},
+			detail:     map[string]any{"env_id": int64(3)},
 			wantObject: "datasource:5", wantType: "datasource", wantID: 5,
 		},
 		{
@@ -369,12 +369,6 @@ func TestAuditObjectFor(t *testing.T) {
 			datasource: 0,
 			detail:     map[string]any{"env_id": int64(3)},
 			wantObject: "datasource_env:3", wantType: "datasource_env", wantID: 3,
-		},
-		{
-			name:       "group action owns the object",
-			datasource: 0,
-			detail:     map[string]any{"group_id": int64(7)},
-			wantObject: "ds_group:7", wantType: "ds_group", wantID: 7,
 		},
 		{
 			name:       "ticket beats datasource on the object type",

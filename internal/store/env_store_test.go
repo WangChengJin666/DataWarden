@@ -9,22 +9,21 @@ import (
 	"github.com/opensourceprj/datawarden/internal/model"
 )
 
-// cleanupEnvsAndGroups 清空环境与实例组表，供测试自行调用。
+// cleanupEnvs 清空环境表与流转记录，供测试自行调用。
 //
 // 传池而不是自己开：多个测试文件都要清这两张表，各开一个池会让
 // TEST_DATABASE_URL 的连接数随用例数线性增长，跑全量时容易打满。
 // 更重要的一点是——自己开池再 Close，会把调用者正在用的池关掉。
 //
-// 顺序不能变：datasource 先把引用置空，否则删环境 / 组会被外键挡住；
+// 顺序不能变：datasource 先把引用置空，否则删环境会被外键挡住；
 // change_ticket_promotion 必须在 change_ticket 之前删（setupPool 里有那一半）。
-func cleanupEnvsAndGroups(t *testing.T, pool *pgxpool.Pool) {
+func cleanupEnvs(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
 	for _, stmt := range []string{
-		"UPDATE datasource SET env_id = NULL, group_id = NULL",
+		"UPDATE datasource SET env_id = NULL",
 		"DELETE FROM change_ticket_promotion",
 		"DELETE FROM datasource_env WHERE builtin = false",
-		"DELETE FROM ds_group",
 	} {
 		if _, err := pool.Exec(ctx, stmt); err != nil {
 			t.Fatalf("clean fixture (%s): %v", stmt, err)
@@ -36,7 +35,7 @@ func TestEnvStore_CreateListUpdateDelete(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
 	s := NewEnvStore(pool)
-	cleanupEnvsAndGroups(t, pool)
+	cleanupEnvs(t, pool)
 
 	id, err := s.Create(ctx, &model.DatasourceEnv{Name: "测试", Sort: 10})
 	if err != nil {
@@ -73,7 +72,7 @@ func TestEnvStore_DuplicateNameRejected(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
 	s := NewEnvStore(pool)
-	cleanupEnvsAndGroups(t, pool)
+	cleanupEnvs(t, pool)
 
 	if _, err := s.Create(ctx, &model.DatasourceEnv{Name: "生产", Sort: 30}); err != nil {
 		t.Fatalf("first create: %v", err)
@@ -89,7 +88,7 @@ func TestEnvStore_BuiltinProtected(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
 	s := NewEnvStore(pool)
-	cleanupEnvsAndGroups(t, pool)
+	cleanupEnvs(t, pool)
 
 	items, _ := s.List(ctx)
 	if len(items) == 0 || !items[0].Builtin {
@@ -113,7 +112,7 @@ func TestEnvStore_InUseRejected(t *testing.T) {
 	ctx := context.Background()
 	s := NewEnvStore(pool)
 	ds := NewDatasourceStore(pool)
-	cleanupEnvsAndGroups(t, pool)
+	cleanupEnvs(t, pool)
 
 	envID, err := s.Create(ctx, &model.DatasourceEnv{Name: "预发", Sort: 20})
 	if err != nil {

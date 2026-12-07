@@ -22,13 +22,14 @@ func promoteFixture(t *testing.T, role string) *changeFixture {
 	t.Helper()
 	f := newChangeFixture(t, role, false)
 	envQA, envProd := int64(1), int64(2)
-	gid, other := int64(7), int64(8)
+	// 夹具刻意包含「不同应用、没有环境标签」的数据源：流转只按类型判，
+	// 它们都必须可选——这正是取消实例组之后的行为，用例要把它钉住。
 	f.datasrc.items = []model.Datasource{
-		{ID: 1, Name: "shop-qa", Type: model.TypeMySQL, EnvID: &envQA, EnvName: "测试", GroupID: &gid, GroupName: "shop"},
+		{ID: 1, Name: "shop-qa", Type: model.TypeMySQL, EnvID: &envQA, EnvName: "测试"},
 		{ID: 2, Name: "redis", Type: model.TypeRedis},
-		{ID: 3, Name: "shop-prod", Type: model.TypeMySQL, EnvID: &envProd, EnvName: "生产", GroupID: &gid, GroupName: "shop"},
-		{ID: 4, Name: "crm-test", Type: model.TypeMySQL, GroupID: &other, GroupName: "crm"},
-		{ID: 5, Name: "shop-pg", Type: model.TypePostgreSQL, GroupID: &gid, GroupName: "shop"},
+		{ID: 3, Name: "shop-prod", Type: model.TypeMySQL, EnvID: &envProd, EnvName: "生产"},
+		{ID: 4, Name: "crm-test", Type: model.TypeMySQL},
+		{ID: 5, Name: "shop-pg", Type: model.TypePostgreSQL},
 	}
 	return f
 }
@@ -212,25 +213,35 @@ func TestPromote_LongDescriptionStaysWithinLimit(t *testing.T) {
 //
 // 本次建出来的那张单必须被撤销并按 409 返回——「409 + 留一张没人知道的生产待审批单」
 // 比两者都糟：操作人以为什么都没发生，列表里却躺着两张来源相同的单。
-// 并发流转：另一路在**本次建单与写记录之间**抢先写进了流转记录。
+// 并发流转的两种结局，各一条用例。
 //
 // 构造方式必须精确：若像早先那样直接往 `promotions[原单id]` 塞一条，
 // memTickets 的 withPromotedTo 会让原单的 promoted_to_ticket_id 立刻有值，
-// promoteTicket 在**建单之前**的便宜检查里就 return 了 409 ——
-// 请求根本走不到 CreatePromotion 与补偿逻辑，这条用例就成了空跑
+// promoteTicket 在**建单之前**的便宜检查里就 return 409 ——
+// 请求根本走不到 CreatePromotion 与补偿逻辑，用例就成了空跑
 // （实测：把补偿分支整个禁用，它照样 PASS）。
 //
 // 真实竞态窗口是：两路都通过了前置检查（此时都没有记录），
 // 各自建出一张新单，先写记录的那路成功，后写的那路撞 UNIQUE。
-// 所以这里用 lockOnCreate 标记「下一张建成的新单占住 source 位」，
+// 所以用 lockOnCreate 标记「下一张建成的新单占住 source 位」，
 // 让冲突发生在 CreatePromotion 而不是前置检查。
+//
+// 两种结局的区别全在新单此刻走到哪一步（见 memTickets.lockOnCreate 的注释）：
+//
+//   - pending：语句一条都没跑 → 能干净撤掉 → 409「本次未重复流转 + 已撤销」；
+//   - executing：语句已经在目标库上跑起来了 → **撤不掉** → 201 + warning。
+//
+// 后者不能报 409：那张单真的可能存在且已经在改生产数据，说「没成功」
+// 会让操作人以为可以再点一次。这一档也正是 Cancel 做不到、Discard 也做不到
+// 的极限——所以用例必须分别钉住，否则「为什么非 Discard 不可」就没有证据。
 func TestPromote_ConcurrentConflictDiscardsDuplicate(t *testing.T) {
 	f := promoteFixture(t, string(model.RoleDBA))
 	token, _ := loginChange(t, f)
 	id := seedExecuted(t, f, token)
 
-	// 建单时占位：新单 id 在 CreateTicket 里才产生，所以只能等到那一刻。
+	// 占位时新单仍是 pending（建单默认态）：这一档应该被干净撤销。
 	f.tickets.lockOnCreate = id
+	f.tickets.lockStatus = model.TicketPending
 
 	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
 		`{"target_datasource_id":3}`)
@@ -241,14 +252,13 @@ func TestPromote_ConcurrentConflictDiscardsDuplicate(t *testing.T) {
 	if !strings.Contains(msg, "流转") {
 		t.Errorf("error = %q, want it to describe the conflict", msg)
 	}
-	// 文案不许说「已自动撤销」而实际没撤 —— 断言里带单号，能被人工追溯
+	// 文案必须说清「已撤销」——这是本档唯一可接受的结局
 	if !strings.Contains(msg, "已撤销") {
 		t.Errorf("error = %q, want it to state the duplicate was discarded", msg)
 	}
 
 	f.tickets.mu.Lock()
 	defer f.tickets.mu.Unlock()
-	// 必须只剩原单：误建的那张既不能停在 pending/approved，也不能停在 executed
 	var leftovers []*model.ChangeTicket
 	for _, tk := range f.tickets.items {
 		if tk.ID != id && tk.PromotedFromTicketID != nil {
@@ -256,11 +266,59 @@ func TestPromote_ConcurrentConflictDiscardsDuplicate(t *testing.T) {
 		}
 	}
 	if len(leftovers) != 1 {
-		t.Fatalf("want exactly one (discarded) duplicate ticket, got %d", len(leftovers))
+		t.Fatalf("want exactly one duplicate ticket, got %d", len(leftovers))
 	}
 	if st := leftovers[0].Status; st != model.TicketCanceled {
 		t.Fatalf("duplicate ticket %d status = %s, want canceled", leftovers[0].ID, st)
 	}
+}
+
+// 新单已经进了 executing：Cancel **和** Discard 都撤不掉，必须如实回 201，
+// 且 warning 里不许出现「已撤销」。
+//
+// 这条用例的意义是把 Discard 的能力边界钉死：它不是万能的，
+// 「已经跑起来的单」只能靠人去核实。同时它反向证明了
+// TestPromote_ConcurrentConflictDiscardsDuplicate 里的 pending 档
+// 确实是被 Discard 撤掉的（那一档若换成 Cancel 也能过，所以两档必须都在）。
+func TestPromote_ConcurrentConflictRunningTicketKeepsWarning(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seedExecuted(t, f, token)
+
+	f.tickets.lockOnCreate = id
+	f.tickets.lockStatus = model.TicketExecuting
+
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":3}`)
+	if code != 201 {
+		t.Fatalf("code = %d body = %v, want 201 (the duplicate exists and may be running)", code, body)
+	}
+	if rec, _ := body["promotion_recorded"].(bool); rec {
+		t.Errorf("promotion_recorded = %v, want false", body["promotion_recorded"])
+	}
+	warn, _ := body["warning"].(string)
+	if warn == "" {
+		t.Fatal("warning must be present when the duplicate could not be discarded")
+	}
+	if strings.Contains(warn, "已撤销") {
+		t.Errorf("warning = %q, must NOT claim the ticket was discarded", warn)
+	}
+	if !strings.Contains(warn, "#") {
+		t.Errorf("warning = %q, must name the duplicate ticket so it can be found", warn)
+	}
+
+	// 那张单必须还在（不能假装撤掉了），状态保持 executing
+	f.tickets.mu.Lock()
+	defer f.tickets.mu.Unlock()
+	for _, tk := range f.tickets.items {
+		if tk.ID != id && tk.PromotedFromTicketID != nil {
+			if tk.Status != model.TicketExecuting {
+				t.Fatalf("duplicate %d status = %s, want executing (still running)", tk.ID, tk.Status)
+			}
+			return
+		}
+	}
+	t.Fatal("duplicate ticket disappeared; it cannot be discarded while executing")
 }
 
 // 六条拒绝路径。全部必须是 409（业务拒绝），只有「不存在」是 404。
@@ -290,14 +348,6 @@ func TestPromote_Rejects(t *testing.T) {
 			wantSub: "回滚",
 		},
 		{
-			name: "different group",
-			body: `{"target_datasource_id":4}`,
-			prepare: func(t *testing.T, f *changeFixture, token string, id int64) {
-				execTicket(t, f, token, id)
-			},
-			wantSub: "实例组",
-		},
-		{
 			name: "type mismatch",
 			body: `{"target_datasource_id":5}`,
 			prepare: func(t *testing.T, f *changeFixture, token string, id int64) {
@@ -312,14 +362,6 @@ func TestPromote_Rejects(t *testing.T) {
 				execTicket(t, f, token, id)
 			},
 			wantSub: "同一个",
-		},
-		{
-			name: "target not in any group",
-			body: `{"target_datasource_id":2}`,
-			prepare: func(t *testing.T, f *changeFixture, token string, id int64) {
-				execTicket(t, f, token, id)
-			},
-			wantSub: "实例组",
 		},
 	}
 	for _, c := range cases {
@@ -402,6 +444,24 @@ func TestPromote_DBA_CanPromoteOthersTicket(t *testing.T) {
 		`{"target_datasource_id":3}`)
 	if code != 201 {
 		t.Fatalf("dba promote others: code = %d body = %v, want 201", code, body)
+	}
+}
+
+// 流转只按**数据源类型**判，不要求「同一个应用」或「打了环境标签」。
+//
+// 这条用例钉的是取消实例组之后的语义：crm-test 与源库 shop-qa 属于不同应用、
+// 且没有任何环境标签，只要类型都是 MySQL 就必须能流转。
+// 谁若把「同组」「同应用」「必须有环境」重新加回校验，这条会立刻红。
+func TestPromote_AnySameTypeDatasource(t *testing.T) {
+	f := promoteFixture(t, string(model.RoleDBA))
+	token, _ := loginChange(t, f)
+	id := seedExecuted(t, f, token)
+
+	// 4 = crm-test：MySQL，无环境标签，与源数据源不属于同一个应用。
+	code, body := f.do(t, token, "POST", fmt.Sprintf("/api/v1/change-tickets/%d/promote", id),
+		`{"target_datasource_id":4}`)
+	if code != 201 {
+		t.Fatalf("promote cross-app same-type: code = %d body = %v, want 201", code, body)
 	}
 }
 

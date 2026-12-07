@@ -99,74 +99,7 @@ func (m *memEnvs) Delete(_ context.Context, id int64) error {
 	return store.ErrEnvNotFound
 }
 
-// memGroups 是实例组的内存替身，语义与 store 对齐。
-type memGroups struct {
-	items []model.DSGroup
-	next  int64
-	inUse map[int64]int
-	types map[int64][]model.DatasourceType
-}
-
-func newMemGroups() *memGroups {
-	return &memGroups{next: 1, inUse: map[int64]int{}, types: map[int64][]model.DatasourceType{}}
-}
-
-func (m *memGroups) List(context.Context) ([]model.DSGroup, error) {
-	out := make([]model.DSGroup, 0, len(m.items))
-	for _, g := range m.items {
-		g.DatasourceCount = m.inUse[g.ID]
-		g.Types = append([]model.DatasourceType{}, m.types[g.ID]...)
-		if g.Types == nil {
-			g.Types = []model.DatasourceType{}
-		}
-		out = append(out, g)
-	}
-	return out, nil
-}
-
-func (m *memGroups) Create(_ context.Context, g *model.DSGroup) (int64, error) {
-	for _, it := range m.items {
-		if it.Name == g.Name {
-			return 0, store.ErrDSGroupNameTaken
-		}
-	}
-	g.ID = m.next
-	m.next++
-	m.items = append(m.items, *g)
-	return g.ID, nil
-}
-
-func (m *memGroups) Update(_ context.Context, id int64, name, description string) error {
-	for i := range m.items {
-		if m.items[i].ID != id {
-			continue
-		}
-		for _, other := range m.items {
-			if other.ID != id && other.Name == name {
-				return store.ErrDSGroupNameTaken
-			}
-		}
-		m.items[i].Name, m.items[i].Description = name, description
-		return nil
-	}
-	return store.ErrDSGroupNotFound
-}
-
-func (m *memGroups) Delete(_ context.Context, id int64) error {
-	for i := range m.items {
-		if m.items[i].ID != id {
-			continue
-		}
-		if m.inUse[id] > 0 {
-			return store.ErrDSGroupInUse
-		}
-		m.items = append(m.items[:i], m.items[i+1:]...)
-		return nil
-	}
-	return store.ErrDSGroupNotFound
-}
-
-// newAdminFixture 起一个只挂环境 / 实例组 handler 的路由，
+// newAdminFixture 起一个只挂环境 handler 的路由，
 // 返回 do(method, path, body)。与 changeFixture.do 同形状，
 // 但不依赖工单的替身（这一课只测配置页接口）。
 func newAdminFixture(t *testing.T, role string, deps Deps) (*auth.TokenIssuer, func(method, path, body string) (int, map[string]any)) {
@@ -281,40 +214,8 @@ func TestEnvHandler_EmptyNameRejected(t *testing.T) {
 func newEnvFixture(t *testing.T, role string) (*memEnvs, func(method, path, body string) (int, map[string]any)) {
 	t.Helper()
 	envs := newMemEnvs()
-	groups := newMemGroups()
 	_, do := newAdminFixture(t, role, Deps{
 		DatasourceEnv: &DatasourceEnvHandler{Store: envs},
-		DSGroup:       &DSGroupHandler{Store: groups},
 	})
 	return envs, do
-}
-
-func TestDSGroupHandler_CreateListAnd409(t *testing.T) {
-	groups := newMemGroups()
-	_, do := newAdminFixture(t, string(model.RoleDBA), Deps{
-		DSGroup: &DSGroupHandler{Store: groups},
-	})
-
-	code, body := do("POST", "/api/v1/ds-groups", `{"name":"shop","description":"商城"}`)
-	if code != 201 {
-		t.Fatalf("create: code = %d body = %v", code, body)
-	}
-	code, body = do("POST", "/api/v1/ds-groups", `{"name":"shop"}`)
-	if code != 409 {
-		t.Fatalf("duplicate: code = %d body = %v, want 409", code, body)
-	}
-	code, body = do("GET", "/api/v1/ds-groups", "")
-	if code != 200 {
-		t.Fatalf("list: code = %d body = %v", code, body)
-	}
-	items, _ := body["items"].([]any)
-	if len(items) != 1 {
-		t.Fatalf("items = %v, want 1", items)
-	}
-
-	groups.inUse[1] = 2
-	code, body = do("DELETE", "/api/v1/ds-groups/1", "")
-	if code != 409 {
-		t.Fatalf("delete in-use: code = %d body = %v, want 409", code, body)
-	}
 }

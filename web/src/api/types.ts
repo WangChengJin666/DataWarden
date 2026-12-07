@@ -53,10 +53,6 @@ export interface Datasource {
   env_id?: number
   /** 环境名，后端联表带出；空串表示未设置（前端不显示这一段）。 */
   env_name: string
-  /** 实例组 id。null / 缺省表示不参与跨环境配对。 */
-  group_id?: number
-  /** 实例组名，后端联表带出。 */
-  group_name: string
 }
 
 /** 数据源的环境标签（测试 / 预发 / 生产…），值由 DBA 自定义。 */
@@ -72,23 +68,6 @@ export interface DatasourceEnv {
   builtin: boolean
   /** 有多少个数据源在用（列表接口填充），删除前提示用。 */
   datasource_count: number
-  created_at: string
-}
-
-/**
- * 实例组：同一个应用库的多个环境（如 shop 的测试库与生产库）。
- *
- * 跨环境流转只允许在组内进行，且组内数据源必须是同一类型——
- * MySQL 的变更语句流转到 PostgreSQL 目标库，语法与回滚形态都不同，必然失败。
- */
-export interface DSGroup {
-  id: number
-  name: string
-  description: string
-  /** 组内数据源个数（列表接口填充） */
-  datasource_count: number
-  /** 组内数据源的类型（空组为空数组），用于在列表里标出「shop（mysql）」 */
-  types: DatasourceType[]
   created_at: string
 }
 
@@ -131,8 +110,6 @@ export interface DatasourceInput {
    * 但那意味着「这张单以后不能按环境筛选」，等于白录）。
    */
   env_id?: number
-  /** 实例组 id，可空：不进组的数据源不参与跨环境流转。 */
-  group_id?: number
 }
 
 export type GrantRequestStatus = 'pending' | 'approved' | 'rejected' | 'canceled'
@@ -189,16 +166,6 @@ export interface DatasourceBrief {
   /** 环境名：查询页与提交页的下拉要标出来，避免把测试库当生产库查 */
   env_id?: number
   env_name: string
-  /**
-   * 实例组 id：流转弹窗靠它筛出「同组」的目标数据源。
-   *
-   * 放在这里而不是单开一条「给我这个组的其它数据源」接口：数据源列表本来
-   * 就一次全给，再开一条等于两处都要维护「谁能看哪些数据源」的过滤规则，
-   * 漏一处就是「点流转没有目标可选」。
-   *
-   * null / 缺省表示没进组，这类数据源不能作为流转目标也不能作为来源。
-   */
-  group_id?: number
   /** 我在这个数据源上的授权范围（已结构化，无需再 split） */
   scopes: ScopeView[]
   /**

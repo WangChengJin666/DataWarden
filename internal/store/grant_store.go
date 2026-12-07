@@ -151,7 +151,7 @@ func (s *GrantStore) ListActive(ctx context.Context, limit int) ([]model.GrantVi
 func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.DatasourceBrief, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT d.id, d.name, d.type, d.description, d.db_name,
-		        d.env_id, COALESCE(e.name, ''), d.group_id,
+		        d.env_id, COALESCE(e.name, ''),
 		        array_agg(g.scope ORDER BY g.scope) AS scopes,
 		        bool_or(g.can_export) AS can_export
 		 FROM grant_record g
@@ -162,7 +162,7 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 		   AND g.revoked_at IS NULL
 		   AND g.expires_at > now()
 		   AND u.status <> $2
-		 GROUP BY d.id, d.name, d.type, d.description, d.db_name, d.env_id, e.name, d.group_id
+		 GROUP BY d.id, d.name, d.type, d.description, d.db_name, d.env_id, e.name
 		 ORDER BY d.name`, userID, string(model.StatusDeleted))
 	if err != nil {
 		return nil, fmt.Errorf("query my datasources: %w", err)
@@ -175,7 +175,7 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 		var typ string
 		var rawScopes []string
 		if err := rows.Scan(&b.ID, &b.Name, &typ, &b.Description,
-			&b.Database, &b.EnvID, &b.EnvName, &b.GroupID, &rawScopes, &b.CanExport); err != nil {
+			&b.Database, &b.EnvID, &b.EnvName, &rawScopes, &b.CanExport); err != nil {
 			return nil, fmt.Errorf("scan my datasource: %w", err)
 		}
 		b.Type = model.DatasourceType(typ)
@@ -202,7 +202,7 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 func (s *GrantStore) AllDatasources(ctx context.Context) ([]model.DatasourceBrief, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT d.id, d.name, d.type, d.description, d.db_name,
-		        d.env_id, COALESCE(e.name, ''), d.group_id
+		        d.env_id, COALESCE(e.name, '')
 		 FROM datasource d
 		 LEFT JOIN datasource_env e ON e.id = d.env_id
 		 ORDER BY d.name`)
@@ -218,7 +218,7 @@ func (s *GrantStore) AllDatasources(ctx context.Context) ([]model.DatasourceBrie
 			typ string
 		)
 		if err := rows.Scan(&b.ID, &b.Name, &typ, &b.Description, &b.Database,
-			&b.EnvID, &b.EnvName, &b.GroupID); err != nil {
+			&b.EnvID, &b.EnvName); err != nil {
 			return nil, fmt.Errorf("scan datasource brief: %w", err)
 		}
 		b.Type = model.DatasourceType(typ)

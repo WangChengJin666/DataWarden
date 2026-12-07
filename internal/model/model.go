@@ -149,22 +149,6 @@ type DatasourceEnv struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
-// DSGroup 是「同一个应用库的多个环境」的分组（实例组）。
-//
-// 组内所有数据源必须是同一 DatasourceType：这是跨环境流转的前提——把 MySQL 的
-// 变更语句流转到 PostgreSQL 目标库，语法与回滚形态都不同，必然失败。
-// 校验在写数据源时做（store.CheckGroupType），数据源类型一旦进组就被组钉住。
-type DSGroup struct {
-	ID          int64  `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	// DatasourceCount / Types 只在列表接口填充：
-	// 前端要显示「shop（mysql）」这样的提示，且空组要显示「—」。
-	DatasourceCount int              `json:"datasource_count"`
-	Types           []DatasourceType `json:"types"`
-	CreatedAt       time.Time        `json:"created_at"`
-}
-
 // ChangeTicketPromotion 是一次跨环境流转的记录。
 //
 // 一张工单只能被流转一次（source_ticket_id UNIQUE）。这个唯一约束是防重复
@@ -212,10 +196,6 @@ type Datasource struct {
 	EnvID *int64 `json:"env_id"`
 	// EnvName 是联表取出的环境名，非表字段。为空表示未设置（前端不显示后半段）。
 	EnvName string `json:"env_name"`
-	// GroupID 是实例组 id，nil 表示不参与跨环境配对。
-	GroupID *int64 `json:"group_id"`
-	// GroupName 是联表取出的组名，非表字段。
-	GroupName string `json:"group_name"`
 
 	// 连接目标库使用的账号。每个数据源独立配置，便于按库分配最小权限账号。
 	Username string `json:"username"`
@@ -358,12 +338,6 @@ type DatasourceBrief struct {
 	EnvID   *int64 `json:"env_id"`
 	EnvName string `json:"env_name"`
 
-	// GroupID 用于流转弹窗筛出「同组」的目标数据源。
-	// 放在这里而不是新开一条「给我这个组的其他数据源」接口：数据源列表本来就
-	// 一次全给，再开一条意味着两处都要维护「谁能看哪些数据源」的过滤规则
-	// （MyDatasources 与 AllDatasources 是两套 SQL），漏一处就是
-	// 「开发者点流转没有目标可选」。
-	GroupID *int64 `json:"group_id"`
 	// Database 是数据源配置的默认库，用于帮用户预填查询表单。
 	// 对 Redis 而言它是 db 号。
 	Database string `json:"database"`

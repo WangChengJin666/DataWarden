@@ -14,7 +14,6 @@ import type {
   DatasourceEnv,
   DatasourceInput,
   DatasourceType,
-  DSGroup,
   GrantRequest,
   GrantView,
   LoginResponse,
@@ -234,29 +233,6 @@ export async function updateDatasourceEnv(
  */
 export async function deleteDatasourceEnv(id: number): Promise<void> {
   await http.delete(`/datasource-envs/${id}`)
-}
-
-/** 实例组列表（带组内类型与数据源个数）。 */
-export async function listDSGroups(): Promise<DSGroup[]> {
-  const { data } = await http.get<{ items: DSGroup[] }>('/ds-groups')
-  return data.items ?? []
-}
-
-export async function createDSGroup(payload: { name: string; description: string }): Promise<number> {
-  const { data } = await http.post<{ id: number }>('/ds-groups', payload)
-  return data.id
-}
-
-export async function updateDSGroup(
-  id: number,
-  payload: { name: string; description: string },
-): Promise<void> {
-  await http.put(`/ds-groups/${id}`, payload)
-}
-
-/** 删除实例组。组里还有数据源时后端返回 409。 */
-export async function deleteDSGroup(id: number): Promise<void> {
-  await http.delete(`/ds-groups/${id}`)
 }
 
 // ---------- 授权申请 ----------
@@ -754,7 +730,6 @@ export async function changeOwnPassword(oldPassword: string, newPassword: string
 export async function deleteUser(id: number): Promise<void> {
   await http.delete(`/users/${id}`)
 }
-
 
 // ---------- 数据更新工单 ----------
 

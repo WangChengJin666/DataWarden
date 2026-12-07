@@ -11,10 +11,9 @@ type Deps struct {
 	Issuer      *auth.TokenIssuer
 	AuthHandler *AuthHandler
 	Datasource  *DatasourceHandler
-	// DatasourceEnv / DSGroup 是数据源的环境与实例组配置，仅 DBA 可维护。
-	// 两者都是「数据源的分类维度」，与 Datasource 同权限档。
+	// DatasourceEnv 是数据源的环境标签配置，仅 DBA 可维护。
+	// 与 Datasource 同权限档；只用于展示与配色，不参与任何判定。
 	DatasourceEnv *DatasourceEnvHandler
-	DSGroup       *DSGroupHandler
 	// Query 负责 SQL / Mongo / Redis 查询；Export 负责把结果导出成 Excel，
 	// 两者共用同一个 querysvc.Service（导出多一道权限闸门）。
 	Query    *QueryHandler
@@ -109,12 +108,6 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.POST("/datasource-envs", requireDBAMiddleware(), d.DatasourceEnv.Create)
 			authed.PUT("/datasource-envs/:id", requireDBAMiddleware(), d.DatasourceEnv.Update)
 			authed.DELETE("/datasource-envs/:id", requireDBAMiddleware(), d.DatasourceEnv.Delete)
-		}
-		if d.DSGroup != nil {
-			authed.GET("/ds-groups", requireDBAMiddleware(), d.DSGroup.List)
-			authed.POST("/ds-groups", requireDBAMiddleware(), d.DSGroup.Create)
-			authed.PUT("/ds-groups/:id", requireDBAMiddleware(), d.DSGroup.Update)
-			authed.DELETE("/ds-groups/:id", requireDBAMiddleware(), d.DSGroup.Delete)
 		}
 
 		// 查询

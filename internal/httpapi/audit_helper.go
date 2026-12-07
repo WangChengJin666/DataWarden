@@ -108,25 +108,22 @@ func auditObjectFor(datasourceID int64, detail map[string]any) (object, objectTy
 	if tid := detailInt64(detail, "ticket_id"); tid > 0 {
 		objectType, objectID = "ticket", tid
 	}
-	// 环境与实例组是「配置类对象」，不带数据源 id。它们**不能**借用
-	// datasourceID 这个参数传：那会落成 `datasource:5`，而 5 号数据源
-	// 是另一条记录——审计页按对象查会串到完全无关的数据源上，
-	// 而且这种错误是静默的（审计从不报错）。
+	// 环境是「配置类对象」，不带数据源 id。它**不能**借用 datasourceID
+	// 这个参数传：那会落成 `datasource:5`，而 5 号数据源是另一条记录——
+	// 审计页按对象查会串到完全无关的数据源上，而且这种错误是静默的
+	// （审计从不报错）。
 	//
 	// 判定顺序放在 ticket 之后、与 datasource 并列：一个动作只会是其中一类，
 	// 真的同时出现（理论上不该有）也以更具体的业务主体为准。
 	//
 	// **必须加 datasourceID == 0 这个前提**：datasource.create / update 的细节里
-	// 本来就带 env_id / group_id（那是「这条数据源被设成了哪个环境/组」的记录），
+	// 本来就带 env_id（那是「这条数据源被设成了哪个环境」的记录），
 	// 不加前提会把 `datasource.update` 的 object 改写成 `datasource_env:3`——
 	// 审计页按数据源查历史会静默少一条，按环境查又会多出一条「设置环境」。
 	// 这种回归没有任何地方会报错，只能靠这里的前提挡住。
 	if datasourceID == 0 {
 		if eid := detailInt64(detail, "env_id"); eid > 0 {
 			object, objectType, objectID = "datasource_env:"+itoaInt64(eid), "datasource_env", eid
-		}
-		if gid := detailInt64(detail, "group_id"); gid > 0 {
-			object, objectType, objectID = "ds_group:"+itoaInt64(gid), "ds_group", gid
 		}
 	}
 	return object, objectType, objectID
