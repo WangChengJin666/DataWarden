@@ -237,6 +237,34 @@ func TestMigrate_ScheduleColumnsAndIndexExist(t *testing.T) {
 	}
 }
 
+// scheduled_fired_at 的列注释必须说清它承载两种结论。
+//
+// 0027 的注释只写了「平台认领的时刻」，但 MarkScheduleMissed 也写这一列
+// （写哨兵 scheduled_at + 24h + 1 秒）。查库的人按旧注释理解，会把漏跑单
+// 读成「正在执行」，于是白等一个不会来的执行结果。
+//
+// 迁移只增不改，0027 已在生产执行过，所以由 0028 单独覆盖注释。
+//
+// 变异哨兵：删掉 0028 文件、或把它的 COMMENT 改回「平台认领的时刻」
+// → 本用例红。
+func TestMigrate_ScheduleFiredAtCommentExplainsBothMeanings(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("migrations", "0028_schedule_fired_at_comment.sql"))
+	if err != nil {
+		t.Fatalf("read 0028 migration: %v", err)
+	}
+	sql := string(raw)
+	// 幂等形态：迁移无版本表、每次启动重跑全部。
+	for _, want := range []string{
+		"COMMENT ON COLUMN change_ticket.scheduled_fired_at IS",
+		"认领",
+		"漏跑",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("0028 迁移缺少 %q：漏跑单会被读成「正在执行」", want)
+		}
+	}
+}
+
 // TestMigrate_ConcurrentIsSafe 模拟多个实例同时启动：
 // advisory lock 应让迁移串行执行，不出现 DDL 死锁。
 func TestMigrate_ConcurrentIsSafe(t *testing.T) {
