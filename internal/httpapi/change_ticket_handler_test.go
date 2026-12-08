@@ -3580,6 +3580,43 @@ func TestDeferredReasonLine_PastDueAsksOperator(t *testing.T) {
 	}
 }
 
+// 已认领的定时单在「已通过但没执行」这条群消息里也不能被催着点执行。
+//
+// 变异哨兵：把这处分支改回「只判 ScheduledAt.After(now)」→ 前两个子用例红。
+//
+// 为什么现在才补：这条分支在审批路径上不可达（Approve 会提前 return），
+// 但 notifyDeferred 本身是普通路径，一旦将来有人把定时单接到这里，
+// 对一张已认领的单说「请手动点执行」，点下去就撞执行占位回 409。
+func TestDeferredReasonLine_ClaimedScheduled(t *testing.T) {
+	now := time.Now()
+	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
+
+	// 已认领、仍在窗口内：平台已接管，不能给手动指引。
+	recent := now.Add(-time.Hour)
+	fired := now.Add(-time.Minute)
+	got := deferredReasonLine(&model.ChangeTicket{ScheduledAt: &recent, ScheduledFiredAt: &fired}, "定时", now)
+	if guideToExec.MatchString(got) {
+		t.Fatalf("已认领的定时单不该给手动执行指引, got %q", got)
+	}
+	if !strings.Contains(got, "已接管") {
+		t.Fatalf("已认领应说明平台已接管, got %q", got)
+	}
+
+	// 已认领但早已出窗（fired_at 是漏跑标记）：必须请人手动执行。
+	longPast := now.Add(-30 * time.Hour)
+	got = deferredReasonLine(&model.ChangeTicket{ScheduledAt: &longPast, ScheduledFiredAt: &fired}, "定时", now)
+	if !guideToExec.MatchString(got) {
+		t.Fatalf("漏跑的定时单必须请人手动执行, got %q", got)
+	}
+
+	// 未到点：等平台，同样不给手动指引。
+	future := now.Add(3 * time.Hour)
+	got = deferredReasonLine(&model.ChangeTicket{ScheduledAt: &future}, "定时", now)
+	if guideToExec.MatchString(got) {
+		t.Fatalf("未到点的定时单不该给手动执行指引, got %q", got)
+	}
+}
+
 
 // 审批定时单的群消息必须写明「执行时间」与「到点自动执行」。
 //

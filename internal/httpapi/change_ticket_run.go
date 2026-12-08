@@ -783,10 +783,20 @@ func deferredReasonLine(t *model.ChangeTicket, why string, now time.Time) string
 	case strings.Contains(why, "被别人改动"):
 		return "原因：工单状态刚被别人改动"
 	case t != nil && t.ScheduledAt != nil:
-		if t.ScheduledAt.After(now) {
+		// 与 Approve / 群消息共用 approveScheduledBranch，不在这里再判一次时间：
+		// 单独判时间会对一张**已认领**的单说「需要手动点执行」，而点了必然
+		// 撞上执行占位。当前这条分支在审批路径上不可达（Approve 已提前 return），
+		// 但一旦将来普通路径接到定时单，就是同一类错误指引。
+		switch approveScheduledBranch(t, now) {
+		case approveBranchClaimed:
+			return "原因：平台已接管这张定时单，不需要手动操作"
+		case approveBranchClaimedExpired:
+			return "原因：这张定时单已超过 24 小时补跑窗口，平台不会自动执行，需要手动点「执行」"
+		case approveBranchFuture:
 			return "原因：这张工单设置了定时执行，平台会在到点后自动执行，不需要手动操作"
+		default:
+			return "原因：计划执行时间已过，平台不会自动执行，需要手动点「执行」"
 		}
-		return "原因：计划执行时间已过，平台不会自动执行，需要手动点「执行」"
 	default:
 		return "原因：自动执行没有开始，请在工单里手动点「执行」"
 	}
