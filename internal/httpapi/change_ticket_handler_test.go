@@ -3344,3 +3344,38 @@ func TestChangeTicket_ApproveImmediateStillRuns(t *testing.T) {
 		t.Fatalf("status = %d, body = %v", code, body)
 	}
 }
+
+
+// deferred 通知的原因行：对还没到点的定时单，绝不能出现「请手动点执行」。
+//
+// 这条消息发到群里就撤不回来。若定时单落到兜底文案，看到的人会去点
+// 「执行」，语句就在计划时间之前跑了生产库——这比消息难看严重得多。
+func TestDeferredReasonLine(t *testing.T) {
+	past := time.Now().Add(-time.Hour)
+	future := time.Now().Add(time.Hour)
+
+	cases := []struct {
+		name     string
+		ticket   *model.ChangeTicket
+		why      string
+		contains string
+		forbid   string
+	}{
+		{"定时未到点", &model.ChangeTicket{ScheduledAt: &future}, "定时", "到点后自动执行", "手动点"},
+		{"定时已过点", &model.ChangeTicket{ScheduledAt: &past}, "定时", "计划执行时间已过", ""},
+		{"状态竞争优先于定时", &model.ChangeTicket{ScheduledAt: &future}, "该工单正在执行或回滚", "正在被执行或回滚", "定时"},
+		{"被改动优先于定时", &model.ChangeTicket{ScheduledAt: &future}, "工单状态刚被别人改动", "刚被别人改动", "定时"},
+		{"普通单兜底", &model.ChangeTicket{}, "自动执行没有开始", "手动点「执行」", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := deferredReasonLine(c.ticket, c.why, time.Now())
+			if !strings.Contains(got, c.contains) {
+				t.Fatalf("got %q, want contains %q", got, c.contains)
+			}
+			if c.forbid != "" && strings.Contains(got, c.forbid) {
+				t.Fatalf("got %q, 不该包含 %q", got, c.forbid)
+			}
+		})
+	}
+}

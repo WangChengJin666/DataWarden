@@ -698,14 +698,32 @@ func (h *ChangeTicketHandler) notifyDeferred(c *gin.Context, t *model.ChangeTick
 		"目标库：" + t.Database,
 		"状态：已通过待执行（本次没有执行任何语句）",
 	}
-	if strings.Contains(why, "正在执行或回滚") {
-		lines = append(lines, "原因：该工单正在被执行或回滚")
-	} else if strings.Contains(why, "被别人改动") {
-		lines = append(lines, "原因：工单状态刚被别人改动")
-	} else {
-		lines = append(lines, "原因：自动执行没有开始，请在工单里手动点「执行」")
-	}
+	lines = append(lines, deferredReasonLine(t, why, time.Now()))
 	h.notifyChange(c, "change.approve_deferred", t, lines)
+}
+
+// deferredReasonLine 给出「已通过但没执行」的那一行原因。
+//
+// 抽成纯函数是为了能直接断言文案：这条消息发到群里就撤不回来，
+// 而它最要紧的性质是**不能给错操作指引**——对一张还没到点的定时单
+// 说「请手动点执行」，看到的人会去点，语句就提前跑了。
+//
+// 顺序不能调：`why` 里的两种状态竞争先判，它们说明「本想执行却没跑成」；
+// 定时单是「本来就不该现在跑」，必须排在它们之后、兜底之前。
+func deferredReasonLine(t *model.ChangeTicket, why string, now time.Time) string {
+	switch {
+	case strings.Contains(why, "正在执行或回滚"):
+		return "原因：该工单正在被执行或回滚"
+	case strings.Contains(why, "被别人改动"):
+		return "原因：工单状态刚被别人改动"
+	case t != nil && t.ScheduledAt != nil:
+		if t.ScheduledAt.After(now) {
+			return "原因：这张工单设置了定时执行，平台会在到点后自动执行，不需要手动操作"
+		}
+		return "原因：计划执行时间已过，平台不会自动执行，需要手动点「执行」"
+	default:
+		return "原因：自动执行没有开始，请在工单里手动点「执行」"
+	}
 }
 
 const (
