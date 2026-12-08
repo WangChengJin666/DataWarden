@@ -165,7 +165,9 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
           await rejectChangeTicket(ticket.id, comment)
           message.success('已驳回')
         } else {
-          // 通过即自动执行全部语句：请求会等到跑完为止，超时按「单条上限 × 条数」给
+          // 立即执行的单「通过即自动执行全部语句」：请求会等到跑完为止，
+          // 超时按「单条上限 × 条数」给。定时单不会等——后端审批完就返回
+          // deferred，语句要到计划时间才由调度器跑。
           const res = await approveChangeTicket(ticket.id, comment, count)
           showRunResult(ticket.scheduled_at ? '审批通过（定时）' : '审批通过并执行', res)
         }

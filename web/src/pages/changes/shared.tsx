@@ -142,7 +142,12 @@ export function statusTag(status: ChangeTicketStatus, unknown?: boolean, schedul
       // 「确认漏跑、再也不跑」。分界就是后端的 24 小时窗口
       // （store.DueScheduled / MissedScheduled 的左开右闭），这里必须按同一口径分流，
       // 否则漏跑的单会显示成「执行中」，DBA 会一直等下去。
-      const missed = at.isBefore(dayjs().subtract(24, 'hour'))
+      //
+      // 用 `!isAfter` 而不是 `isBefore`：后端 MissedScheduled 的条件是
+      // `scheduled_at <= now-24h`（闭区间），`isBefore` 是严格小于，
+      // 恰好 24 小时那一刹那两边会分到不同的档——而这一档的后果是
+      // 「显示执行中」和「已经没人管了」的区别。
+      const missed = !at.isAfter(dayjs().subtract(24, 'hour'))
       return missed
         ? <Tag color="orange">定时已漏跑（{label}）</Tag>
         : <Tag color="geekblue">定时执行中（{label}）</Tag>

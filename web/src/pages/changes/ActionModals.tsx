@@ -57,12 +57,19 @@ export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
           />
           {/* 定时单的计划时间必须在详情里能看到：列表标签只给状态，
               「什么时候动生产库」要看这里。已触发但还没开跑时单独说明，
-              免得 DBA 以为还没到点又去点「执行」。 */}
+              免得 DBA 以为还没到点又去点「执行」。
+              已触发还要再分两档：fired_at 非空既可能是「认领成功、正要跑」，
+              也可能是 MarkScheduleMissed 写的「确认漏跑」。一律说「正在执行」
+              会把漏跑单说成在跑，DBA 就坐着等一个永远不会来的结果。 */}
           {ticket.scheduled_at ? (
             <p style={{ margin: '8px 0' }}>
               <Text type="secondary">执行时间：</Text>
               定时 {dayjs(ticket.scheduled_at).format('YYYY-MM-DD HH:mm')}
-              {ticket.scheduled_fired_at ? '（已触发，正在执行或等待执行权）' : ''}
+              {ticket.scheduled_fired_at
+                ? !dayjs(ticket.scheduled_at).isAfter(dayjs().subtract(24, 'hour'))
+                  ? '（已过 24 小时补跑窗口，平台不会再自动执行）'
+                  : '（已触发，正在执行或等待执行权）'
+                : ''}
             </p>
           ) : null}
           {ticket.review_comment ? <p>审批意见：{ticket.review_comment}</p> : null}
