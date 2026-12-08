@@ -1772,17 +1772,54 @@ func TestChangeTicketStore_DueScheduled(t *testing.T) {
 }
 
 // 认领只有一次：第二次必须失败，状态不对 / 已被认领也不许认领。
+// 认领与「标记漏跑」必须互斥：已出窗的单不许被认领。
+//
+// 回归哨兵（H1）：早先 ClaimScheduled 只有 `fired_at IS NULL` 一个条件，
+// 没有窗口校验。调度器一轮 tick 里先取 DueScheduled / MissedScheduled
+// （同一份快照），再逐个 Claim。若计划时间恰在两条语句之间跨过 24h 边界，
+// 一张被 MissedScheduled 判定出窗的单仍能被认领成功，紧接着
+// MarkScheduleMissed 又会把它覆盖成漏跑哨兵 —— 平台永远不跑它，
+// 还发一条假的「漏跑」告警；审批人重读到的也是哨兵，会被告知
+// 「平台已放弃」，与真实的「已认领」相反。
+//
+// 修法：认领与 DueScheduled 同口径（`scheduled_at > now - 窗口`），
+// 两条 UPDATE 的谓词因此互斥，谁先谁后都不会双写。
+//
+// 变异哨兵：把 ClaimScheduled 的窗口条件删掉 → 本用例红。
+func TestChangeTicketStore_ClaimRefusesExpired(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// 恰在窗口外（与 DueScheduled 的 `>` 左开互补）。
+	expired := seedScheduled(t, pool, s, now.Add(-ScheduledCatchUpWindow), true)
+	if ok, err := s.ClaimScheduled(ctx, expired, now); err != nil || ok {
+		t.Fatalf("已出窗的单不该被认领 = %v, %v", ok, err)
+	}
+	if got := mustGet(t, s, expired); got.ScheduledFiredAt != nil {
+		t.Fatal("认领失败却写入了 fired_at")
+	}
+
+	// 窗口内仍然可认领（不能为了防覆盖把正常路径也堵死）。
+	fresh := seedScheduled(t, pool, s, now.Add(-time.Minute), true)
+	if ok, err := s.ClaimScheduled(ctx, fresh, now); err != nil || !ok {
+		t.Fatalf("窗口内的单必须能认领 = %v, %v", ok, err)
+	}
+}
+
 func TestChangeTicketStore_ClaimScheduledOnce(t *testing.T) {
 	pool := setupPool(t)
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
-	id := seedScheduled(t, pool, s, time.Now().Add(-time.Minute), true)
+	now := time.Now()
+	id := seedScheduled(t, pool, s, now.Add(-time.Minute), true)
 
-	ok, err := s.ClaimScheduled(ctx, id)
+	ok, err := s.ClaimScheduled(ctx, id, now)
 	if err != nil || !ok {
 		t.Fatalf("first ClaimScheduled = %v, %v", ok, err)
 	}
-	ok, err = s.ClaimScheduled(ctx, id)
+	ok, err = s.ClaimScheduled(ctx, id, now)
 	if err != nil || ok {
 		t.Fatalf("second ClaimScheduled = %v, %v (must fail)", ok, err)
 	}
@@ -1791,8 +1828,8 @@ func TestChangeTicketStore_ClaimScheduledOnce(t *testing.T) {
 	}
 
 	// 没审批的单不许认领
-	other := seedScheduled(t, pool, s, time.Now().Add(-time.Minute), false)
-	if ok, err := s.ClaimScheduled(ctx, other); err != nil || ok {
+	other := seedScheduled(t, pool, s, now.Add(-time.Minute), false)
+	if ok, err := s.ClaimScheduled(ctx, other, now); err != nil || ok {
 		t.Fatalf("claim unapproved = %v, %v (must fail)", ok, err)
 	}
 }
@@ -1813,12 +1850,12 @@ func TestChangeTicketStore_ReleaseStaleClaims(t *testing.T) {
 
 	// ① 认领后卡住（刚认领，还没超过 grace）→ 不许动：它可能正在正常开跑。
 	fresh := seedScheduled(t, pool, s, now.Add(-time.Minute), true)
-	if ok, err := s.ClaimScheduled(ctx, fresh); err != nil || !ok {
+	if ok, err := s.ClaimScheduled(ctx, fresh, now); err != nil || !ok {
 		t.Fatalf("claim fresh: %v, %v", ok, err)
 	}
 	// ② 认领后卡住很久 → 必须释放。
 	stale := seedScheduled(t, pool, s, now.Add(-2*time.Minute), true)
-	if ok, err := s.ClaimScheduled(ctx, stale); err != nil || !ok {
+	if ok, err := s.ClaimScheduled(ctx, stale, now); err != nil || !ok {
 		t.Fatalf("claim stale: %v, %v", ok, err)
 	}
 	// 把它的 fired_at 往回拨到 grace 之外：模拟「认领后进程被杀」。
@@ -1859,7 +1896,7 @@ func TestChangeTicketStore_ReleaseStaleClaims(t *testing.T) {
 	// ③ 已经跑到 executing 的单即使 fired_at 很旧也不许释放：
 	// 那是真在跑（或 RecoverStuck 的活），抢回来会让语句再跑一遍。
 	running := seedScheduled(t, pool, s, now.Add(-3*time.Minute), true)
-	if ok, err := s.ClaimScheduled(ctx, running); err != nil || !ok {
+	if ok, err := s.ClaimScheduled(ctx, running, now); err != nil || !ok {
 		t.Fatalf("claim running: %v, %v", ok, err)
 	}
 	if _, err := pool.Exec(ctx,
@@ -2347,8 +2384,12 @@ func TestChangeTicketStore_MissedScheduled(t *testing.T) {
 	within := seedScheduled(t, pool, s, now.Add(-time.Minute), true)
 	plain := seedTicket(t, pool, s, nextSeq(t), "UPDATE a SET x = 1")
 
-	if ok, err := s.ClaimScheduled(ctx, claimed); err != nil || !ok {
-		t.Fatalf("claim: %v, %v", ok, err)
+	// 直接写 fired_at 而不是走 ClaimScheduled：认领现在带「仍在补跑窗口内」
+	// 的条件（否则会与 MarkScheduleMissed 抢同一行），而这张单计划时间
+	// 已出窗，走认领必然失败。这里要的是「历史上有过结论」这个状态本身。
+	if _, err := pool.Exec(ctx,
+		`UPDATE change_ticket SET scheduled_fired_at = now() WHERE id = $1`, claimed); err != nil {
+		t.Fatalf("seed claimed fired_at: %v", err)
 	}
 
 	ids, err := s.MissedScheduled(ctx, now, 100)

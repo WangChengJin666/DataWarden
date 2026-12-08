@@ -218,13 +218,27 @@ func (s *ChangeTicketStore) DueScheduled(ctx context.Context, now time.Time, lim
 //
 // 这是**多实例 / 多轮**之间「谁负责这张单」的唯一事实：条件更新，
 // RowsAffected == 1 才算抢到。不要在调用方用「先查再改」代替它。
-func (s *ChangeTicketStore) ClaimScheduled(ctx context.Context, id int64) (bool, error) {
+// 认领必须带**窗口内**这个条件，与 DueScheduled 同口径。
+//
+// 不加会有一个真实的覆盖缺陷：DueScheduled 与 ClaimScheduled 是两条语句，
+// 两者之间计划时间可能刚好跨过 24h 边界；而同一轮 tick 里
+// MissedScheduled 拿到的是**同一份**「已出窗」快照，于是
+// MarkScheduleMissed 会对这张**刚被认领**的单也执行成功——
+// fired_at 被覆盖成漏跑哨兵，平台永远不会再跑它，还发出一条假的
+// 「漏跑」告警。审批人随后重读到的也是哨兵，会被告知「平台已放弃」，
+// 与真实的「已认领」相反。
+//
+// 加上窗口条件之后两条 UPDATE 的谓词互斥（`scheduled_at > now-窗口` vs
+// `<= now-窗口`），谁先谁后都不会双写。
+func (s *ChangeTicketStore) ClaimScheduled(ctx context.Context, id int64, now time.Time) (bool, error) {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket SET scheduled_fired_at = now()
 		  WHERE id = $1
 		    AND scheduled_fired_at IS NULL
 		    AND status = 'approved'
-		    AND scheduled_at IS NOT NULL`, id)
+		    AND scheduled_at IS NOT NULL
+		    AND scheduled_at > $2::timestamptz - $3::interval`,
+		id, now, ScheduledCatchUpWindow.String())
 	if err != nil {
 		return false, wrapTicketErr("claim scheduled", err)
 	}

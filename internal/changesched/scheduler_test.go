@@ -35,6 +35,9 @@ type fakeStore struct {
 	// 跨机偏移会让「选中了但写不进」，于是每 tick 重试一次。
 	missedNow     time.Time
 	missedListNow time.Time
+	// claimNow 记录 ClaimScheduled 收到的 now：它必须与本轮 DueScheduled 的
+	// 值相同，认领才带得上「仍在补跑窗口内」的条件。
+	claimNow time.Time
 }
 
 func (f *fakeStore) DueScheduled(_ context.Context, _ time.Time, limit int) ([]int64, error) {
@@ -59,7 +62,8 @@ func (f *fakeStore) MissedScheduled(_ context.Context, now time.Time, limit int)
 	return f.missed, nil
 }
 
-func (f *fakeStore) ClaimScheduled(_ context.Context, id int64) (bool, error) {
+func (f *fakeStore) ClaimScheduled(_ context.Context, id int64, now time.Time) (bool, error) {
+	f.claimNow = now
 	f.claimCalls = append(f.claimCalls, id)
 	if f.claimErr != nil {
 		return false, f.claimErr

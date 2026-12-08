@@ -21,7 +21,11 @@ type Store interface {
 	// MissedScheduled 返回已过窗口、不再自动执行的定时单 id。
 	MissedScheduled(ctx context.Context, now time.Time, limit int) ([]int64, error)
 	// ClaimScheduled 认领，返回是否抢到。
-	ClaimScheduled(ctx context.Context, id int64) (bool, error)
+	//
+	// now 必须与本轮 DueScheduled 用同一个值：认领要带「仍在补跑窗口内」
+	// 的条件，否则它可能抢下 MissedScheduled 同一轮已判定出窗的单，
+	// 而随后的 MarkScheduleMissed 会把这次认领覆盖成漏跑标记。
+	ClaimScheduled(ctx context.Context, id int64, now time.Time) (bool, error)
 	// MarkScheduleMissed 标记漏跑（同样只写一次）。
 	//
 	// now 必须与选中它的 MissedScheduled 用同一个值：两处各取一次时钟时，
@@ -148,7 +152,7 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 			if ctx.Err() != nil {
 				return
 			}
-			ok, cerr := s.Store.ClaimScheduled(ctx, id)
+			ok, cerr := s.Store.ClaimScheduled(ctx, id, now)
 			if cerr != nil {
 				log.Printf("changesched: claim %d: %v", id, cerr)
 				continue
