@@ -291,6 +291,25 @@ const (
 	runAfterApprove
 	// runRollback：整单回滚。
 	runRollback
+	// runScheduled：后台调度器到点触发的执行。**没有 gin 上下文**，
+	// 操作人是系统身份（uid=0 / "system:scheduler"）。
+	//
+	// 与 runAfterApprove 的区别：没人守在页面上等结果，所以占位失败时
+	// 不能走 deferred 那一套「审批人请这样继续」的口径——那是在对一个
+	// 不存在的页面说话。唯一的上游是调度器，它只需要知道「本次有没有执行」，
+	// 所以没抢到锁一律按请求级错误返回（code 非 0）。
+	runScheduled
+)
+
+// 定时执行的操作人身份。uid=0 不是任何真实用户，避免把系统动作
+// 记到某个 DBA 头上（事后追责时那个人会一脸茫然）。
+//
+// 0 是安全的：app_user.id 是 BIGSERIAL，从 1 起分配；审计表的
+// actor_id 是 BIGINT NOT NULL DEFAULT 0 且**不挂外键**（见 0001 / 0021），
+// 工单子表也不记录执行人 id（只有 rollback_by，定时路径不会写）。
+const (
+	scheduledActorID   int64 = 0
+	scheduledActorName       = "system:scheduler"
 )
 
 // runTicket 是工单级编排：父单占位 → 按 seq（回滚为逆序）逐条调 runItem → 父单落结果。
@@ -305,8 +324,20 @@ const (
 //
 // 自动回滚只对「确定执行失败」的子单做：占位没确认、状态没记上这两种情况下子单在表里
 // 可能仍是 executing，回滚会被顺序约束挡住，照旧停下并提示手动整单回滚 / 重置。
+//
+// **c 可以为 nil**（runScheduled 路径）：所有写审计 / 通知的调用都走
+// auditEventCtx / notifyEventAs，两者都已显式判空 c。新增任何读 c 的代码
+// 时必须在 nil 分支下也成立。
 func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username string, t *model.ChangeTicket, mode runMode) ticketOutcome {
 	rollback := mode == runRollback
+	// 定时路径没有 gin 上下文，用系统身份填 uid / username。
+	// 这两项会落进审计的 actor（与通知的 actor：notifyChange 传 c=nil 时
+	// actorIDOf/actorNameOf 也回落成 0 / 空串，这里再补一次是为了让
+	// change.execute 审计的 actor 对得上），出现「操作人 0」是预期的，
+	// 靠审计 detail 里的 trigger 解释来源。
+	if mode == runScheduled {
+		uid, username = scheduledActorID, scheduledActorName
+	}
 	if h.Service == nil || h.Factory == nil {
 		return ticketOutcome{code: http.StatusServiceUnavailable, msg: "change ticket service not configured"}
 	}
@@ -318,6 +349,8 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 			// 审批已经落库：说实话，并告诉审批人怎么继续。
 			return h.deferredTicket(c, t, deferredTicketBusy)
 		}
+		// 定时路径与 runExecute 同口径：回 code 非 0，RunScheduled 据此返回 error。
+		// 不能走 deferred——deferred 的 code 是 0，调度器会把「没抢到」当成「跑完了」。
 		return ticketOutcome{code: http.StatusConflict, msg: "该工单正在执行或回滚，请等它结束后再试"}
 	}
 	defer h.Tickets.UnlockTicket(t.ID)
@@ -516,6 +549,13 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 		// 通知 DBA 群的**最终结果**：执行是危险动作，做完了必须有人说一句。
 		// 放在 freshGet 之后：只有真正落定的状态才值得通知，「落定失败」那条
 		// 已经在 stoppedMsg 里让人去页面看，群里发一个「状态未知」只是噪音。
+		//
+		// 定时路径单独发一条并写明触发方式：群里看到「已执行」时，值班人需要
+		// 知道这是平台按计划跑的，不是谁半夜点的。立即执行与审批后自动执行
+		// 不重复发——它们本来就在人的注视下发生。
+		if mode == runScheduled {
+			h.notifyScheduledRun(fin, total)
+		}
 		h.notifyRunResult(c, fin, total)
 	}
 	return ticketOutcome{body: body}
@@ -549,6 +589,28 @@ func (h *ChangeTicketHandler) notifyRunResult(c *gin.Context, t *model.ChangeTic
 	}
 	h.notifyChange(c, typ, t,
 		changeNotifyLines(t.ID, t.DatasourceName, t.Database, len(t.Items), t.Status, total))
+}
+
+// notifyScheduledRun 是定时执行结束的群消息：在常规结果行上补一句触发方式，
+// 并用系统身份投递（c 为 nil，走 notifyEventAs）。
+//
+// 为什么不用 notifyRunResult：它内部走 notifyChange(c, ...)，actor 取自 c；
+// c 为 nil 时 actor 会落成空串，而这条消息的来源恰恰是该说清楚的那件事。
+// 状态没有结论（极少见）时什么都不发，与 notifyRunResult 同口径——不发比
+// 发一条「无类型」的记录好。
+func (h *ChangeTicketHandler) notifyScheduledRun(t *model.ChangeTicket, total int64) {
+	typ, ok := notifyChangeTypeFor(t.Status)
+	if !ok {
+		return
+	}
+	dsName := datasourceNameForNotify(h.Datasrc, t.DatasourceID, t.DatasourceName)
+	lines := changeNotifyLines(t.ID, dsName, t.Database, len(t.Items), t.Status, total)
+	lines = append(lines, "触发方式：定时任务")
+	// trigger 同时进审计 detail：事后按 action=notify.send 查到这条时可以
+	// 直接区分它与「有人手动执行后」的那条结果通知。
+	notifyEventAs(nil, scheduledActorID, scheduledActorName, "change", typ, lines,
+		"/changes/review", map[string]string{"ticket": itoaInt64(t.ID)},
+		map[string]any{"ticket_id": t.ID, "datasource_id": t.DatasourceID, "trigger": "scheduled"})
 }
 
 // itemRow / itemErr / itemResultRow 把子单与结果拼成响应里的一行。
@@ -1033,6 +1095,11 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	if want, use := execOut.IndexUsed(); use != "" && want != use {
 		ev["index_want"] = want
 		ev["index_used"] = use
+	}
+	// 定时触发的子单审计标出来源：actor 是 system:scheduler（uid=0），
+	// 光看 actor 说不清是「谁点的」还是「平台按计划跑的」，这一项补上后者。
+	if mode == runScheduled {
+		ev["trigger"] = "scheduled"
 	}
 	auditEventCtx(actx, c, uid, username, action, t.DatasourceID, ev)
 	return runOutcome{body: gin.H{

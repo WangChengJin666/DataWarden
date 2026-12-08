@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/opensourceprj/datawarden/internal/model"
 )
 
 // maxScheduleAheadDays 是定时执行时间的最远提前量（天）。
@@ -50,4 +53,43 @@ func parseScheduledAt(raw string, now time.Time) (*time.Time, error) {
 		return nil, fmt.Errorf("定时执行时间不能超过 %d 天", maxScheduleAheadDays)
 	}
 	return &at, nil
+}
+
+// RunScheduled 执行一张已被调度器认领的定时工单。
+//
+// 认领（scheduled_fired_at）由调度器在调用前完成，这里不再判一次：
+// 重复认领的防线在 store 的条件更新上，多一层判断只会多一个分叉。
+//
+// 返回 error 的含义是「本次没能执行」，**不只是**请求级错误：
+//
+//   - 返回非 nil：工单读不到、没抢到执行权 / 状态不符（ticketOutcome.code 非 0，
+//     语句一条都没跑）、或者语句执行失败（状态落在 failed / partial_failed /
+//     rollback_failed）。调度器只记日志、不重试——单子已不是 approved 时下一轮
+//     自然不会再选中它，而真正执行失败（语句报错）已经在 runTicket 里落库并
+//     通知了群里。
+//   - 返回 nil：工单是终态且不是失败态（executed / rolled_back）。
+//
+// 注意 ticketOutcome.code 的零值是 0，表示「没有请求级错误」——这在
+// runAfterApprove 下等于「成功或走了 deferred」，但定时路径不会走 deferred
+// （runTicket 里 runScheduled 分支在没抢到锁时直接回 code 非 0），所以这里
+// code == 0 一定是真的跑完了。
+func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) (ticketOutcome, error) {
+	t, err := h.Tickets.Get(ctx, ticketID)
+	if err != nil {
+		return ticketOutcome{}, err
+	}
+	o := h.runTicket(nil, scheduledActorID, scheduledActorName, t, runScheduled)
+	if o.code != 0 {
+		return o, fmt.Errorf("run scheduled ticket %d: %s", ticketID, o.msg)
+	}
+	// 语句级的失败不是 code 非 0：runTicket 把失败体现在 body.status 上并通过
+	// finish 落库。调度器需要知道「这次跑完了但结果不好」，否则日志里只会有
+	// 一条「成功」，而群里已经发了「执行失败」。
+	if st, ok := o.body["status"].(string); ok && st != "" {
+		if _, terminalOK := notifyChangeTypeFor(model.ChangeTicketStatus(st)); terminalOK &&
+			st != string(model.TicketExecuted) && st != string(model.TicketRolledBack) {
+			return o, fmt.Errorf("run scheduled ticket %d: finished with status %s", ticketID, st)
+		}
+	}
+	return o, nil
 }

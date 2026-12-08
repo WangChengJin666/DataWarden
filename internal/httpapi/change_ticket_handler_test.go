@@ -3444,3 +3444,126 @@ func TestChangeApproveScheduledLines(t *testing.T) {
 		t.Fatalf("已过点的定时单必须说明不会自动执行并请人执行:\n%s", joined)
 	}
 }
+
+// 定时触发路径没有 gin 上下文：RunScheduled 必须能把单子从头跑到尾，
+// 不 panic，且审计带上 trigger=scheduled。
+func TestChangeTicket_RunScheduledRunsWithoutGinContext(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	rec := &ctxCheckAuditor{}
+	SetAuditor(rec)
+	t.Cleanup(func() { SetAuditor(nil) })
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	// 先审批（此时已过点，平台不会自动执行），模拟「审批人压了半小时」。
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+
+	if _, err := f.handler.RunScheduled(context.Background(), id); err != nil {
+		t.Fatalf("RunScheduled: %v", err)
+	}
+	if len(f.stub.got) != 2 {
+		t.Fatalf("executed %d statements, want 2: %v", len(f.stub.got), f.stub.got)
+	}
+	if tk := f.tickets.items[id]; tk.Status != model.TicketExecuted {
+		t.Fatalf("status = %s, want executed", tk.Status)
+	}
+	// 操作人必须是系统身份而不是申请人 / 审批人：定时路径没有任何人在
+	// 页面上操作，审计的 actor 落到 1 或 2 就是把机器动作记到人头上。
+	// 断言落在这里而不是子单列上：executed_by 在当前 schema 里不存在，
+	// 判别力只有审计的 actor + detail.trigger 这一处。
+	execs := 0
+	for _, e := range rec.events {
+		if e.Action != "change.execute" {
+			continue
+		}
+		execs++
+		if e.ActorID != scheduledActorID || e.ActorName != scheduledActorName {
+			t.Fatalf("change.execute actor = %d/%q, want %d/%q",
+				e.ActorID, e.ActorName, scheduledActorID, scheduledActorName)
+		}
+		if e.Detail["trigger"] != "scheduled" {
+			t.Fatalf("change.execute detail.trigger = %v, want scheduled (detail=%v)", e.Detail["trigger"], e.Detail)
+		}
+	}
+	if execs != 2 {
+		t.Fatalf("change.execute 审计 %d 条, want 2", execs)
+	}
+}
+
+// 调度器已经认领过（scheduled_fired_at 非空）的单，RunScheduled 仍要不 panic 地跑完：
+// 认领只是写入触发时刻，真正的执行权由父单占位（BeginTicketExecute）决定。
+//
+// 这条守的是 Task 5 装配时的顺序：调度器先 Claim 再 Run，若 RunScheduled 因
+// fired_at 已被写过而拒绝执行，所有到点的单都会永远停在 approved。
+func TestChangeTicket_RunScheduledAfterClaim(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	f.tickets.mu.Lock()
+	fired := time.Now().UTC()
+	f.tickets.items[id].ScheduledFiredAt = &fired
+	f.tickets.mu.Unlock()
+
+	if _, err := f.handler.RunScheduled(context.Background(), id); err != nil {
+		t.Fatalf("RunScheduled after claim: %v", err)
+	}
+	if len(f.stub.got) != 2 || f.tickets.items[id].Status != model.TicketExecuted {
+		t.Fatalf("executed = %v, status = %s", f.stub.got, f.tickets.items[id].Status)
+	}
+}
+
+// RunScheduled 对一张已被别人执行过的单必须是幂等的（返回 nil 或错误都行，
+// 但**不能**再执行一遍）。这里断言「不会第二次连库」。
+func TestChangeTicket_RunScheduledIsIdempotent(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := f.handler.RunScheduled(context.Background(), id); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	n := len(f.stub.got)
+	if _, err := f.handler.RunScheduled(context.Background(), id); err == nil {
+		t.Fatal("second RunScheduled must report an error (ticket is no longer approved)")
+	}
+	if len(f.stub.got) != n {
+		t.Fatalf("second run executed %d more statements", len(f.stub.got)-n)
+	}
+}
+
+// 「没抢到锁」在定时路径上必须显式报错，不能静默成功。
+//
+// 与 runAfterApprove 的区别：那条路径要回 200 + deferred 是因为页面上有人
+// 等着审批结果；定时路径没人等，唯一的上游是调度器，它据此判断「本次没能执行」。
+// 若这里回 nil，调度器会把一张其实没跑的单当作已执行。
+func TestChangeTicket_RunScheduledLockBusyReportsError(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if !f.tickets.LockTicket(id) {
+		t.Fatal("lock ticket")
+	}
+	if _, err := f.handler.RunScheduled(context.Background(), id); err == nil {
+		t.Fatal("RunScheduled must report an error when the ticket is busy")
+	}
+	f.tickets.UnlockTicket(id)
+	if len(f.stub.got) != 0 {
+		t.Fatalf("executed sql = %v, want none", f.stub.got)
+	}
+	if tk := f.tickets.items[id]; tk.Status != model.TicketApproved {
+		t.Fatalf("status = %s, want approved", tk.Status)
+	}
+}
