@@ -63,7 +63,8 @@ const changeTicketSelect = `
 	       t.description, t.sql_text, t.status,
 	       t.reviewer_id, t.review_comment, t.reviewed_at,
 	       t.rollback_at, t.rollback_by, COALESCE(t.rollback_affected_rows, 0), t.rollback_error,
-	       t.created_at, t.promoted_from_ticket_id, COALESCE(e.name, '')
+	       t.created_at, t.promoted_from_ticket_id, COALESCE(e.name, ''),
+	       t.scheduled_at, t.scheduled_fired_at
 	FROM change_ticket t
 	JOIN app_user u ON u.id = t.user_id
 	JOIN datasource d ON d.id = t.datasource_id
@@ -86,6 +87,7 @@ func scanChangeTicket(row interface{ Scan(dest ...any) error }) (*model.ChangeTi
 		&t.ReviewerID, &t.ReviewComment, &t.ReviewedAt,
 		&t.RollbackAt, &t.RollbackBy, &t.RollbackAffectedRows, &t.RollbackError,
 		&t.CreatedAt, &t.PromotedFromTicketID, &t.EnvName,
+		&t.ScheduledAt, &t.ScheduledFiredAt,
 	)
 	if err != nil {
 		return nil, err
@@ -127,9 +129,9 @@ func (s *ChangeTicketStore) CreateTicket(ctx context.Context, t *model.ChangeTic
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO change_ticket (user_id, datasource_id, database, description, sql_text, status)
-		 VALUES ($1, $2, $3, $4, $5, 'pending') RETURNING id`,
-		t.UserID, t.DatasourceID, t.Database, t.Description, t.SQLText,
+		`INSERT INTO change_ticket (user_id, datasource_id, database, description, sql_text, status, scheduled_at)
+		 VALUES ($1, $2, $3, $4, $5, 'pending', $6) RETURNING id`,
+		t.UserID, t.DatasourceID, t.Database, t.Description, t.SQLText, t.ScheduledAt,
 	).Scan(&t.ID); err != nil {
 		return 0, fmt.Errorf("insert change ticket: %w", err)
 	}
@@ -154,6 +156,113 @@ func (s *ChangeTicketStore) CreateTicket(ctx context.Context, t *model.ChangeTic
 		return 0, fmt.Errorf("commit: %w", err)
 	}
 	return t.ID, nil
+}
+
+// DueScheduled 返回「该跑的定时单」id，按计划时间升序。
+//
+// 判据四条，缺一条就会出事：
+//   - status = 'approved'：没审批的不跑（审批仍是人工动作）；
+//   - scheduled_fired_at IS NULL：没人认领过的才跑，防重复；
+//   - scheduled_at <= now：还没到点的不跑；
+//   - scheduled_at > now - 24h：**超过 24 小时的漏跑不自动补**。
+//     服务停了三天后一开机就把三天前的意图全跑一遍，风险高于不跑——
+//     那些改动的前提（业务数据状态、关联变更）可能早就变了。
+//
+// limit 是每批上限：一张单可能跑几分钟，取太多会让这一轮无限拉长。
+func (s *ChangeTicketStore) DueScheduled(ctx context.Context, now time.Time, limit int) ([]int64, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT id FROM change_ticket
+		  WHERE status = 'approved'
+		    AND scheduled_at IS NOT NULL
+		    AND scheduled_fired_at IS NULL
+		    AND scheduled_at <= $1
+		    AND scheduled_at > $1 - interval '24 hours'
+		  ORDER BY scheduled_at
+		  LIMIT $2`, now, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query due scheduled tickets: %w", err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan due scheduled id: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ClaimScheduled 认领一张定时单的执行权。返回是否认领成功。
+//
+// 这是**多实例 / 多轮**之间「谁负责这张单」的唯一事实：条件更新，
+// RowsAffected == 1 才算抢到。不要在调用方用「先查再改」代替它。
+func (s *ChangeTicketStore) ClaimScheduled(ctx context.Context, id int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE change_ticket SET scheduled_fired_at = now()
+		  WHERE id = $1
+		    AND scheduled_fired_at IS NULL
+		    AND status = 'approved'
+		    AND scheduled_at IS NOT NULL`, id)
+	if err != nil {
+		return false, wrapTicketErr("claim scheduled", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// MarkScheduleMissed 标记一张「漏跑了、不再自动执行」的定时单。
+//
+// 只写 scheduled_fired_at（不执行任何语句），返回是否是本次标记成功。
+// 复用同一个列是因为语义一致：它表达的是「这张单的定时执行已经有结论了」，
+// 只是结论是「不做」。**不改状态**——工单仍停在 approved，
+// DBA 仍可以手动点「执行」。
+func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE change_ticket SET scheduled_fired_at = now()
+		  WHERE id = $1
+		    AND scheduled_fired_at IS NULL
+		    AND status = 'approved'
+		    AND scheduled_at IS NOT NULL
+		    AND scheduled_at <= now() - interval '24 hours'`, id)
+	if err != nil {
+		return false, wrapTicketErr("mark schedule missed", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// MissedScheduled 返回「已过 24 小时、还没被处理」的定时单 id。
+//
+// 取数与 DueScheduled 正好互斥（一个是窗口内、一个是窗口外）：
+// 两者合起来覆盖全部「该看但没人看」的单子。
+func (s *ChangeTicketStore) MissedScheduled(ctx context.Context, now time.Time, limit int) ([]int64, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT id FROM change_ticket
+		  WHERE status = 'approved'
+		    AND scheduled_at IS NOT NULL
+		    AND scheduled_fired_at IS NULL
+		    AND scheduled_at <= $1 - interval '24 hours'
+		  ORDER BY scheduled_at
+		  LIMIT $2`, now, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query missed scheduled tickets: %w", err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan missed scheduled id: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // rollbackSourceOrDefault 给空值兜默认值：老调用方（测试替身）不带这个字段。

@@ -510,6 +510,14 @@ type ChangeTicket struct {
 	// 已流转的工单还显示「流转」按钮，点下去才吃 409）。
 	PromotedToTicketID *int64 `json:"promoted_to_ticket_id,omitempty"`
 
+	// ScheduledAt 非空表示这张单是定时执行的：审批通过后由后台调度器到点执行。
+	// NULL 表示立即执行（存量单全部为 NULL）。
+	ScheduledAt *time.Time `json:"scheduled_at,omitempty"`
+	// ScheduledFiredAt 非空表示平台已经认领了这次定时执行（不论结果成败）。
+	// 前端据此在「已认领但还没开跑」的窗口里显示「定时执行已触发」，
+	// 避免 DBA 以为还没到点而重复点执行。
+	ScheduledFiredAt *time.Time `json:"scheduled_fired_at,omitempty"`
+
 	// Items 是子单（按 Seq 升序）。列表与详情都带；Snapshot 不序列化。
 	Items []ChangeTicketItem `json:"items"`
 }

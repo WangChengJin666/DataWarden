@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opensourceprj/datawarden/internal/model"
@@ -44,6 +45,56 @@ func seedTicket(t *testing.T, pool *pgxpool.Pool, s *ChangeTicketStore, n int, s
 	id, err := s.CreateTicket(ctx, tk)
 	if err != nil {
 		t.Fatalf("create ticket: %v", err)
+	}
+	return id
+}
+
+// mustUID / mustDSID 从已有工单反查 user / datasource：
+// seedTicket 会把它们用完就丢，而构造带额外字段的工单需要它们。
+func mustUID(t *testing.T, pool *pgxpool.Pool, ticketID int64) int64 {
+	t.Helper()
+	var uid int64
+	if err := pool.QueryRow(context.Background(),
+		`SELECT user_id FROM change_ticket WHERE id = $1`, ticketID).Scan(&uid); err != nil {
+		t.Fatalf("lookup uid: %v", err)
+	}
+	return uid
+}
+
+func mustDSID(t *testing.T, pool *pgxpool.Pool, ticketID int64) int64 {
+	t.Helper()
+	var id int64
+	if err := pool.QueryRow(context.Background(),
+		`SELECT datasource_id FROM change_ticket WHERE id = $1`, ticketID).Scan(&id); err != nil {
+		t.Fatalf("lookup datasource id: %v", err)
+	}
+	return id
+}
+
+// seedSeq 是 seedScheduled 用的计数器。
+//
+// seedTicket 的 n 参数决定用户名与数据源名后缀，重复会撞唯一键。
+// 已有用例用了 0..9，这里从 1000 起编号，避开它们。
+var seedSeq int
+
+func nextSeq(t *testing.T) int {
+	t.Helper()
+	seedSeq++
+	return 1000 + seedSeq
+}
+
+// seedScheduled 建一张带计划时间的工单；approve 为真时同时审批通过（推到 approved）。
+func seedScheduled(t *testing.T, pool *pgxpool.Pool, s *ChangeTicketStore, at time.Time, approve bool) int64 {
+	t.Helper()
+	ctx := context.Background()
+	id := seedTicket(t, pool, s, nextSeq(t), "UPDATE a SET x = 1")
+	if _, err := pool.Exec(ctx, `UPDATE change_ticket SET scheduled_at = $2 WHERE id = $1`, id, at.UTC()); err != nil {
+		t.Fatalf("set scheduled_at: %v", err)
+	}
+	if approve {
+		if err := s.Approve(ctx, id, 1, "ok"); err != nil {
+			t.Fatalf("approve scheduled ticket: %v", err)
+		}
 	}
 	return id
 }
@@ -1651,5 +1702,115 @@ func TestChangeTicketStore_Discard(t *testing.T) {
 	// 结果没被抹掉：那条子单仍是 executed
 	if got := mustGet(t, s, id3); got.Items[0].Status != model.TicketExecuted {
 		t.Fatalf("item 1 status = %s, want executed (discard must not touch it)", got.Items[0].Status)
+	}
+}
+
+// 定时工单的落库与取数：scheduled_at 必须能从父单读回来，
+// NULL 时模型里是 nil（「立即执行」）。
+func TestChangeTicketStore_ScheduledAtRoundTrip(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+
+	// 立即执行：不填，读完必须是 nil
+	plain := seedTicket(t, pool, s, 1)
+	if got := mustGet(t, s, plain); got.ScheduledAt != nil {
+		t.Fatalf("plain ticket ScheduledAt = %v, want nil", got.ScheduledAt)
+	}
+
+	// 定时单：seedTicket 不支持带时间，这里直接建一张
+	at := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	tk := &model.ChangeTicket{
+		UserID: mustUID(t, pool, plain), DatasourceID: mustDSID(t, pool, plain),
+		Database: "shop", Description: "定时", SQLText: "UPDATE a SET x = 1",
+		ScheduledAt: &at,
+		Items:       []model.ChangeTicketItem{{SQLText: "UPDATE a SET x = 1", RollbackSQL: "UPDATE a SET x = 0"}},
+	}
+	id, err := s.CreateTicket(ctx, tk)
+	if err != nil {
+		t.Fatalf("create scheduled ticket: %v", err)
+	}
+	got := mustGet(t, s, id)
+	if got.ScheduledAt == nil || !got.ScheduledAt.Equal(at) {
+		t.Fatalf("ScheduledAt = %v, want %v", got.ScheduledAt, at)
+	}
+	if got.ScheduledFiredAt != nil {
+		t.Fatalf("ScheduledFiredAt = %v, want nil", got.ScheduledFiredAt)
+	}
+}
+
+// 该跑的单：status=approved、有计划时间、没被认领、已到点、且在 24 小时窗口内。
+func TestChangeTicketStore_DueScheduled(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now()
+
+	due := seedScheduled(t, pool, s, now.Add(-time.Minute), true)      // 该跑
+	pending := seedScheduled(t, pool, s, now.Add(-time.Minute), false) // 没审批
+	future := seedScheduled(t, pool, s, now.Add(time.Hour), true)      // 还没到点
+	stale := seedScheduled(t, pool, s, now.Add(-25*time.Hour), true)   // 超过 24 小时
+	plain := seedTicket(t, pool, s, 4)                                 // 没有计划时间
+
+	ids, err := s.DueScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("DueScheduled: %v", err)
+	}
+	set := map[int64]bool{}
+	for _, id := range ids {
+		set[id] = true
+	}
+	if !set[due] {
+		t.Fatalf("due ticket %d missing from %v", due, ids)
+	}
+	for name, id := range map[string]int64{"pending": pending, "future": future, "stale": stale, "plain": plain} {
+		if set[id] {
+			t.Fatalf("%s ticket %d must not be due", name, id)
+		}
+	}
+}
+
+// 认领只有一次：第二次必须失败，状态不对 / 已被认领也不许认领。
+func TestChangeTicketStore_ClaimScheduledOnce(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedScheduled(t, pool, s, time.Now().Add(-time.Minute), true)
+
+	ok, err := s.ClaimScheduled(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("first ClaimScheduled = %v, %v", ok, err)
+	}
+	ok, err = s.ClaimScheduled(ctx, id)
+	if err != nil || ok {
+		t.Fatalf("second ClaimScheduled = %v, %v (must fail)", ok, err)
+	}
+	if got := mustGet(t, s, id); got.ScheduledFiredAt == nil {
+		t.Fatal("ScheduledFiredAt must be set after claim")
+	}
+
+	// 没审批的单不许认领
+	other := seedScheduled(t, pool, s, time.Now().Add(-time.Minute), false)
+	if ok, err := s.ClaimScheduled(ctx, other); err != nil || ok {
+		t.Fatalf("claim unapproved = %v, %v (must fail)", ok, err)
+	}
+}
+
+// 漏跑标记：只对「有计划时间、没被认领、已过点「超 24 小时」」的单生效，且同样只能写一次。
+func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	id := seedScheduled(t, pool, s, time.Now().Add(-48*time.Hour), true)
+
+	ok, err := s.MarkScheduleMissed(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("MarkScheduleMissed = %v, %v", ok, err)
+	}
+	// 第二次必须是 false：这条是「每张单只告警一次」的唯一事实，
+	// 每轮都发一遍会把这个告警变成噪音。
+	ok, err = s.MarkScheduleMissed(ctx, id)
+	if err != nil || ok {
+		t.Fatalf("second MarkScheduleMissed = %v, %v (must fail)", ok, err)
 	}
 }
