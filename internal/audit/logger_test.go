@@ -283,6 +283,20 @@ func TestBuildSummary(t *testing.T) {
 			"事件 change.rolled_back · 发送成功",
 		},
 		{
+			// 定时执行开始：这张单没人点，摘要要说清是哪张单、哪个库。
+			// 回归保护：模板被删掉时 BuildSummary 返回空串，列表那一行显示成「—」。
+			"change.schedule_fired",
+			map[string]any{"ticket_id": int64(31), "database": "shop"},
+			"工单 #31 · 库 shop",
+		},
+		{
+			// 漏跑：必须出现「计划时间已过」，否则读起来跟正常触发一样。
+			// 变异哨兵：删掉「· 计划时间已过」那一段，本用例红。
+			"change.schedule_missed",
+			map[string]any{"ticket_id": int64(32), "database": "shop"},
+			"工单 #32 · 库 shop · 计划时间已过",
+		},
+		{
 			// 未登记的 action：返回空串，交给前端回退。
 			// 若这里改成返回 detail 的 JSON，前端会显示一坨原始结构。
 			"some.future.action",

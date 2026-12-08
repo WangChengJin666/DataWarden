@@ -186,6 +186,48 @@ func TestTick_MissedIsMarkedNotRun(t *testing.T) {
 	}
 }
 
+// 漏跑标记成功才回调 OnMissed；标记失败（RowsAffected 0）不回调。
+//
+// 变异哨兵（两条实测过，见提交说明）：
+//   - 把 `if s.OnMissed != nil { ... }` 整段删掉 → 本用例红（got []，want [9 10]）；
+//   - 把回调挪到 `if ok` 外面（标记失败也回调）→ 本用例红（多出 11）。
+//
+// 为什么「标记失败也回调」必须红：那一轮什么都没改成（单子已被别人标过），
+// 再记一条「漏跑」审计，同一张单在审计里就有两条，事后按行数统计会翻倍。
+// 用独立的 claimed 之外再补一个「标记必然失败」的单（11：claimed 里已有），
+// 它走的是 MarkScheduleMissed 返回 false 的分支，不是取数失败的分支。
+func TestTick_MissedCallsOnMissedOnlyWhenMarked(t *testing.T) {
+	st := &fakeStore{missed: []int64{9, 11}, claimed: map[int64]bool{11: true}}
+	run := &fakeRunner{}
+	var got []int64
+	s := &Scheduler{Store: st, Runner: run, OnMissed: func(_ context.Context, id int64) {
+		got = append(got, id)
+	}}
+
+	s.tick(context.Background(), time.Now())
+
+	if len(got) != 1 || got[0] != 9 {
+		t.Fatalf("OnMissed got %v, want [9] (11 failed to be marked, must not call back)", got)
+	}
+	if !st.claimed[9] {
+		t.Fatal("9 must be marked")
+	}
+}
+
+// OnMissed 为 nil 时漏跑标记照常生效，不 panic。
+//
+// 回归保护：装配方忘了填回调（审计装配失败 / 测试桩）不能让调度器停摆。
+func TestTick_NilOnMissedIsFine(t *testing.T) {
+	st := &fakeStore{missed: []int64{9}, claimed: map[int64]bool{}}
+	s := &Scheduler{Store: st, Runner: &fakeRunner{}}
+
+	s.tick(context.Background(), time.Now())
+
+	if !st.claimed[9] {
+		t.Fatal("missed ticket must be marked even without OnMissed")
+	}
+}
+
 // 同一张单不会被两轮重复执行：第二轮认领失败。
 //
 // 变异哨兵：删掉 `if !ok { continue }` 后第二轮会再跑一次，ran 变成 [1 1]。

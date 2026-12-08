@@ -310,6 +310,13 @@ var summaryTemplates = map[string]string{
 	"change.rollback_failed":  "工单 #{ticket_id} · 第 {seq} 条",
 	"change.recover":          "工单 #{ticket_id} · 第 {seq} 条",
 	"change.skip_rollback":    "工单 #{ticket_id} · 第 {seq} 条",
+	// 定时执行：两条都必须存在。查不到模板时 BuildSummary 返回空串，
+	// 而前端 rowSummary 优先用 r.summary —— 空串会让列表里这一行显示成
+	// 「—」，看起来像记录坏了。missed 那条必须自己带「计划时间已过」，
+	// 否则读起来与正常触发一模一样。
+	// 文案与 web/src/pages/AuditLogPage.tsx 的 actionMeta.summary 逐字一致（含 `#`）。
+	"change.schedule_fired":  "工单 #{ticket_id} · 库 {database}",
+	"change.schedule_missed": "工单 #{ticket_id} · 库 {database} · 计划时间已过",
 	"datasource.create":       "「{name}」· {type} · {host}",
 	// password_reset=false 时那一段会消失，此时摘要只剩名字——
 	// 这是合理的（「改了什么」只能靠详情看），但不能变成空串，

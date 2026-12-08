@@ -211,6 +211,10 @@ func main() {
 			_, err := changeHandler.RunScheduled(ctx, id)
 			return err
 		}),
+		// 漏跑只标记不执行，但「平台把这张单放弃了」必须留痕：否则那张单
+		// 一直停在 approved，事后没人知道平台为什么没跑。审计的形状在
+		// handler 里（AuditScheduleMissed），这里只接线。
+		OnMissed: changeHandler.AuditScheduleMissed,
 	}
 	go sched.Run(ctx, time.Duration(cfg.ChangeScheduleSec)*time.Second)
 	log.Printf("change scheduler: every %ds", cfg.ChangeScheduleSec)

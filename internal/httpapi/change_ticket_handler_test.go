@@ -3747,3 +3747,118 @@ func TestChangeTicket_RunScheduledPanicReportsError(t *testing.T) {
 		t.Fatalf("error = %q, 应说明是执行过程 panic", err)
 	}
 }
+
+// 定时触发必须先留一条 change.schedule_fired，再调 runTicket。
+//
+// 回归保护 + 变异哨兵（整段删掉 / 挪到 runTicket 之后都会红）：
+//   - 删掉：审计里一条 schedule_fired 都没有，事后只看得到操作人是 uid=0 的
+//     change.execute，读起来像「有人用系统账号手工跑了生产库」；
+//   - 挪到 runTicket 之后：执行失败时这条审计就丢了，
+//     「平台到点触发过这张单」这件事没有任何痕迹。
+//
+// 用一张**正常执行**的单钉住两点：失败的定时单在别的用例里已经有覆盖，
+// 那条路径会走自动回滚、审计事件很多，顺序断言反而看不清。
+// 这里断言 fired 只有一条、且在所有 change.execute 之前。
+func TestChangeTicket_RunScheduledAuditsFiredBeforeRun(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	rec := &ctxCheckAuditor{}
+	SetAuditor(rec)
+	t.Cleanup(func() { SetAuditor(nil) })
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+
+	if _, err := f.handler.RunScheduled(context.Background(), id); err != nil {
+		t.Fatalf("RunScheduled: %v", err)
+	}
+
+	firedIdx, firstExecIdx := -1, -1
+	for i, e := range rec.events {
+		switch e.Action {
+		case "change.schedule_fired":
+			if firedIdx >= 0 {
+				t.Fatalf("change.schedule_fired 记了不止一条")
+			}
+			firedIdx = i
+			if e.ActorID != scheduledActorID || e.ActorName != scheduledActorName {
+				t.Fatalf("fired actor = %d/%q, want %d/%q", e.ActorID, e.ActorName, scheduledActorID, scheduledActorName)
+			}
+			if got := e.Detail["ticket_id"]; got != id {
+				t.Fatalf("fired detail.ticket_id = %v, want %d", got, id)
+			}
+			if e.Detail["database"] != "shop" {
+				t.Fatalf("fired detail.database = %v, want shop", e.Detail["database"])
+			}
+			if _, ok := e.Detail["user_id"]; !ok {
+				t.Fatalf("fired detail 缺 user_id（这张单是谁提的）: %v", e.Detail)
+			}
+		case "change.execute":
+			if firstExecIdx < 0 {
+				firstExecIdx = i
+			}
+		}
+	}
+	if firedIdx < 0 {
+		t.Fatal("缺少 change.schedule_fired 审计")
+	}
+	if firstExecIdx < 0 {
+		t.Fatal("缺少 change.execute 审计（顺序断言失去意义）")
+	}
+	if firedIdx > firstExecIdx {
+		t.Fatalf("schedule_fired 必须记在 execute 之前：fired@%d exec@%d", firedIdx, firstExecIdx)
+	}
+}
+
+// AuditScheduleMissed 记一条 schedule_missed，detail 与 fired 同一套字段。
+//
+// 回归保护：这是调度器的回调，形状与 fired 一致才不会让两条定时 action
+// 各长一套字段（前端同一个模板渲染两边的 detail）。
+// handler 没装配好（Tickets 为 nil）时必须安静返回：panic 会顺着回调逃进
+// 调度 goroutine，之后所有定时单都不再执行。
+func TestChangeTicket_AuditScheduleMissed(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	rec := &ctxCheckAuditor{}
+	SetAuditor(rec)
+	t.Cleanup(func() { SetAuditor(nil) })
+	at := time.Now().Add(-30 * time.Hour).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+
+	f.handler.AuditScheduleMissed(context.Background(), id)
+
+	var hit *querysvc.AuditEvent
+	for i := range rec.events {
+		if rec.events[i].Action == "change.schedule_missed" {
+			hit = &rec.events[i]
+		}
+	}
+	if hit == nil {
+		t.Fatal("缺少 change.schedule_missed 审计")
+	}
+	if hit.Detail["ticket_id"] != id || hit.Detail["database"] != "shop" {
+		t.Fatalf("missed detail = %v, want ticket_id %d / database shop", hit.Detail, id)
+	}
+	if _, ok := hit.Detail["user_id"]; !ok {
+		t.Fatalf("missed detail 缺 user_id: %v", hit.Detail)
+	}
+	if hit.ActorID != scheduledActorID || hit.ActorName != scheduledActorName {
+		t.Fatalf("missed actor = %d/%q, want %d/%q", hit.ActorID, hit.ActorName, scheduledActorID, scheduledActorName)
+	}
+
+	// 工单不存在：静默不写，也不 panic。
+	rec.events = nil
+	f.handler.AuditScheduleMissed(context.Background(), 99999)
+	if len(rec.events) != 0 {
+		t.Fatalf("不存在的工单不该写审计: %v", rec.events)
+	}
+
+	// Tickets 为 nil：静默返回，不 panic。
+	h := &ChangeTicketHandler{}
+	h.AuditScheduleMissed(context.Background(), id)
+	if len(rec.events) != 0 {
+		t.Fatalf("Tickets 为 nil 不该写审计: %v", rec.events)
+	}
+}

@@ -110,6 +110,16 @@ func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) 
 	if gerr != nil {
 		return ticketOutcome{}, gerr
 	}
+	// 「定时触发」这件事本身要留痕，且必须在 runTicket **之前**：
+	// 否则事后看审计，这张单只有 execute 记录、操作人是 uid=0 —— 看起来像
+	// 数据损坏，而不是「平台按计划跑的」；而执行失败时连 execute 都不会有，
+	// 「它到点被触发过」这件事就一点痕迹都不剩。
+	auditEventCtx(ctx, nil, scheduledActorID, scheduledActorName, "change.schedule_fired",
+		t.DatasourceID, map[string]any{
+			"ticket_id": t.ID,
+			"database":  t.Database,
+			"user_id":   t.UserID,
+		})
 	o = h.runTicket(nil, scheduledActorID, scheduledActorName, t, runScheduled)
 	if o.code != 0 {
 		return o, fmt.Errorf("run scheduled ticket %d: %s", ticketID, o.msg)
@@ -128,6 +138,30 @@ func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) 
 		return o, fmt.Errorf("run scheduled ticket %d: finished with status %s", ticketID, st)
 	}
 	return o, nil
+}
+
+// AuditScheduleMissed 记一条「定时漏跑」审计。由调度器在标记成功后调用。
+//
+// 单独导出而不是让调用方直接写审计：审计的 action / detail 形状属于
+// httpapi 的领域知识，散到 main 里去写会让两条定时 action 各长一套字段。
+//
+// h.Tickets 为 nil 时直接返回：调度器的回调可能在 handler 还没装配完时被
+// 调用（测试、半初始化的装配），而这里 panic 会顺着回调逃进调度 goroutine，
+// 把之后所有定时单一起带走。auditEventCtx 自带 recover，不再包一层。
+func (h *ChangeTicketHandler) AuditScheduleMissed(ctx context.Context, ticketID int64) {
+	if h == nil || h.Tickets == nil {
+		return
+	}
+	t, err := h.Tickets.Get(ctx, ticketID)
+	if err != nil {
+		return
+	}
+	auditEventCtx(ctx, nil, scheduledActorID, scheduledActorName, "change.schedule_missed",
+		t.DatasourceID, map[string]any{
+			"ticket_id": t.ID,
+			"database":  t.Database,
+			"user_id":   t.UserID,
+		})
 }
 
 // statusOfBody 从 ticketOutcome.body 里取出工单最终状态（没有则返回空串）。

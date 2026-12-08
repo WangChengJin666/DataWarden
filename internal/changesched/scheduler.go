@@ -59,6 +59,12 @@ type Scheduler struct {
 	Batch int
 	// Now 可注入，测试用。nil 取 time.Now。
 	Now func() time.Time
+	// OnMissed 在标记一张漏跑单之后调用，可为 nil。
+	//
+	// 用回调而不是让调度器直接写审计：它不认 model 与 audit，
+	// 保持「只做取数 + 认领 + 调执行」的边界。回调里的 panic 不算
+	// 调度器的职责——写审计的那一侧自己兜（auditEventCtx 有 recover）。
+	OnMissed func(ctx context.Context, ticketID int64)
 }
 
 const defaultBatch = 5
@@ -144,6 +150,11 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 		}
 		if ok {
 			log.Printf("changesched: ticket %d missed its scheduled window (>24h), left for manual run", id)
+			// 只在**标记成功**后回调：标记没生效（RowsAffected 0，说明别人
+			// 已经标过）时再调一次，会在审计里留下两条「漏跑」。
+			if s.OnMissed != nil {
+				s.OnMissed(ctx, id)
+			}
 		}
 	}
 }
