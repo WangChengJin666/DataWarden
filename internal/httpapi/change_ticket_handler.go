@@ -128,6 +128,12 @@ type createChangeTicketReq struct {
 	// 多条写法：按执行顺序给出，每项一条语句。**后端不拆分**；单条写法等价于只有一个元素。
 	// 所有语句属于同一张工单（父单 + N 子单），用户只看到一张单子。
 	Statements []changeStatementReq `json:"statements"`
+	// ScheduledAt 是定时执行的时刻（RFC3339）。空表示立即执行。
+	//
+	// 用字符串而不是 time.Time：格式错误时我们要给一句中文提示
+	// （「定时执行时间格式不正确」），而 time.Time 的 JSON 解码失败
+	// 会被 binding 统一成「请求参数不合法」，用户看不出是哪一项错了。
+	ScheduledAt string `json:"scheduled_at"`
 }
 
 // maxChangeBatch 是一张工单的语句上限。整张工单在一个请求里顺序执行，
@@ -137,6 +143,12 @@ const maxChangeBatch = 20
 // maxDescriptionRunes 是变更说明的字数上限（按字符算，不是字节）。
 // 说明是审批人唯一的判断依据，太短没用、太长没人看。
 const maxDescriptionRunes = 2000
+
+// maxScheduleAhead 是定时执行时间的最远提前量。
+//
+// 30 天是业务约束而不是部署参数，所以写死在这里、不做成环境变量：
+// 做成配置只会让某个环境悄悄放宽成三个月。
+const maxScheduleAhead = 30 * 24 * time.Hour
 
 // mergeTitleReason 把旧接口的 title / reason 拼成一段变更说明。
 //
@@ -190,6 +202,12 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		return
 	}
 
+	scheduledAt, serr := parseScheduledAt(req.ScheduledAt, time.Now())
+	if serr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": serr.Error()})
+		return
+	}
+
 	uid, username, role := currentUser(c)
 	stmts := make([]string, 0, n)
 	for _, s := range req.Statements {
@@ -209,6 +227,7 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		Database:     req.Database,
 		Description:  req.Description,
 		Statements:   stmts,
+		ScheduledAt:  scheduledAt,
 	})
 	if err != nil {
 		if errors.Is(err, ErrAuthzNotConfigured) {

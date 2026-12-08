@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
@@ -43,6 +44,12 @@ type CreateTicketInput struct {
 	// 注意：Suspect 只影响通知正文的告警行，**不影响落库**——
 	// 残留单仍要写 promoted_from_ticket_id（溯源是对的，删了就找不到原单）。
 	PromotedFrom *PromotedFrom
+	// ScheduledAt 是计划执行时刻；nil 表示立即执行。
+	//
+	// 校验**不在这里做**：它属于「用户能改的输入问题」，已经在 HTTP 层的
+	// parseScheduledAt 里挡过一次；MCP 入口本期不开放定时参数。
+	// createTicket 保持「给什么建什么」。
+	ScheduledAt *time.Time
 }
 
 // PromotedFrom 描述「这张单是从哪一张单、从哪个环境流转来的」。
@@ -256,6 +263,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		DatasourceID: in.DatasourceID,
 		Database:     database,
 		Description:  strings.TrimSpace(in.Description),
+		ScheduledAt:  in.ScheduledAt,
 		// 来源标记：详情页据此显示「↑ 来自 #12」，也是「这单是流转来的」在库里
 		// 唯一的一处记录（change_ticket_promotion 那边的 source/target 是双向索引）。
 		PromotedFromTicketID: promotedFromTicketID(in.PromotedFrom),

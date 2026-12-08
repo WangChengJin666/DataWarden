@@ -104,6 +104,8 @@ func newMemTickets() *memTickets {
 func cloneTicket(t *model.ChangeTicket) model.ChangeTicket {
 	cp := *t
 	cp.Items = append([]model.ChangeTicketItem(nil), t.Items...)
+	// ScheduledAt / ScheduledFiredAt 是指针：这里**不深拷贝**，
+	// 因为测试只读不写；真要改时间就重新建一张单。
 	return cp
 }
 
@@ -3187,5 +3189,66 @@ func TestPromotedFromTicketID(t *testing.T) {
 	got := promotedFromTicketID(&PromotedFrom{TicketID: 42})
 	if got == nil || *got != 42 {
 		t.Fatalf("want 42, got %v", got)
+	}
+}
+
+// 定时执行时间的三档校验：格式错、过去、超 30 天都要 400 且文案各自不同，
+// 空值走立即执行。
+func TestChangeTicket_Create_ScheduledAtValidation(t *testing.T) {
+	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	tooFar := time.Now().Add(31 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	ok := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+
+	cases := []struct {
+		name     string
+		sched    string
+		want     int
+		contains string
+	}{
+		{"格式错", `"scheduled_at":"2026-12-09 02:00"`, http.StatusBadRequest, "定时执行时间格式不正确"},
+		{"过去", `"scheduled_at":"` + past + `"`, http.StatusBadRequest, "必须晚于当前时刻"},
+		{"超过 30 天", `"scheduled_at":"` + tooFar + `"`, http.StatusBadRequest, "不能超过 30 天"},
+		{"空串按立即执行", `"scheduled_at":""`, http.StatusCreated, ""},
+		{"两小时后", `"scheduled_at":"` + ok + `"`, http.StatusCreated, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newChangeFixture(t, "developer", false)
+			body := `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1",` + c.sched + `}`
+			code, resp := f.do(t, loginAndGetToken(t, f.engine, "alice", "correct"), http.MethodPost, "/api/v1/change-tickets", body)
+			if code != c.want {
+				t.Fatalf("status = %d, body = %v", code, resp)
+			}
+			if c.contains != "" && !strings.Contains(resp["error"].(string), c.contains) {
+				t.Fatalf("error = %q, want contains %q", resp["error"], c.contains)
+			}
+		})
+	}
+}
+
+// 定时单落库后，父单要带着计划时间；立即执行单必须是 nil。
+// 这条守的是「请求字段真的传到了 CreateTicketInput」——只测状态码会漏掉中间一层。
+func TestChangeTicket_Create_ScheduledAtPersisted(t *testing.T) {
+	at := time.Now().Add(3 * time.Hour).UTC().Truncate(time.Second)
+	f := newChangeFixture(t, "developer", false)
+	body := `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","scheduled_at":"` +
+		at.Format(time.RFC3339) + `"}`
+	code, resp := f.do(t, loginAndGetToken(t, f.engine, "alice", "correct"), http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %v", code, resp)
+	}
+	tk := f.tickets.items[int64(resp["id"].(float64))]
+	if tk.ScheduledAt == nil || !tk.ScheduledAt.Equal(at) {
+		t.Fatalf("ScheduledAt = %v, want %v", tk.ScheduledAt, at)
+	}
+
+	f2 := newChangeFixture(t, "developer", false)
+	code, resp = f2.do(t, loginAndGetToken(t, f2.engine, "alice", "correct"), http.MethodPost,
+		"/api/v1/change-tickets", `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("status = %d", code)
+	}
+	if tk := f2.tickets.items[int64(resp["id"].(float64))]; tk.ScheduledAt != nil {
+		t.Fatalf("plain ticket ScheduledAt = %v, want nil", tk.ScheduledAt)
 	}
 }
