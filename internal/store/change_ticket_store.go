@@ -318,13 +318,15 @@ func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64, no
 //
 // 第 2 步必须与「真正的漏跑标记」区分开，否则漏跑单每过 grace 就被释放、
 // 又被重新标记，告警变成每半小时刷一遍。区分依据是 fired_at 相对
-// scheduled_at 的**位置**：
-//   - 认领只可能发生在 scheduled_at <= now 之后（DueScheduled 的条件），
-//     认领后立刻崩溃 → fired_at 就在 scheduled_at 之后几秒内；
-//   - MarkScheduleMissed 要求 scheduled_at <= now-24h，它写的 fired_at
-//     必然比 scheduled_at 晚 24 小时以上。
-// 留 1 分钟余量而不是精确相等：tick 间隔（默认 30 秒）会让「到点」与
-// 「被认领」差几秒。
+// scheduled_at 的**位置**（本函数第 2 步的谓词
+// `scheduled_fired_at <= scheduled_at + 窗口`）：
+//   - 认领写的是 now()，而 DueScheduled 要求 scheduled_at <= now，
+//     所以认领的 fired_at 不可能晚于 scheduled_at + 窗口；
+//   - MarkScheduleMissed 写的是哨兵 scheduled_at + 窗口 + 1 秒，
+//     必然落在这个判据之外。
+// 不用「1 分钟余量」这类时间差阈值：认领时刻可能比计划时间晚一小时以上
+// （停机恢复后积压、单轮执行耗时数分钟），那种真实认领会漏出判据、永久卡死。
+// 详见下方第 2 步的判据注释。
 func (s *ChangeTicketStore) ReleaseStaleClaims(ctx context.Context, now time.Time, grace time.Duration) (int64, error) {
 	if grace <= 0 {
 		grace = 30 * time.Minute
