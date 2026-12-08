@@ -3198,6 +3198,10 @@ func TestChangeTicket_Create_ScheduledAtValidation(t *testing.T) {
 	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
 	tooFar := time.Now().Add(31 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	ok := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+	// 边界值：恰好 30 天应放行（判据是 `>`），这里留 1 分钟余量，
+	// 因为用例里的 now 在用例定义时就算好，而服务端另有自己的 now——
+	// 两者相差的毫秒会把这个「恰好」推过界。
+	justUnder := time.Now().Add(maxScheduleAhead - time.Minute).UTC().Format(time.RFC3339)
 
 	cases := []struct {
 		name     string
@@ -3208,6 +3212,7 @@ func TestChangeTicket_Create_ScheduledAtValidation(t *testing.T) {
 		{"格式错", `"scheduled_at":"2026-12-09 02:00"`, http.StatusBadRequest, "定时执行时间格式不正确"},
 		{"过去", `"scheduled_at":"` + past + `"`, http.StatusBadRequest, "必须晚于当前时刻"},
 		{"超过 30 天", `"scheduled_at":"` + tooFar + `"`, http.StatusBadRequest, "不能超过 30 天"},
+		{"恰好 30 天内 1 分钟", `"scheduled_at":"` + justUnder + `"`, http.StatusCreated, ""},
 		{"空串按立即执行", `"scheduled_at":""`, http.StatusCreated, ""},
 		{"两小时后", `"scheduled_at":"` + ok + `"`, http.StatusCreated, ""},
 	}
@@ -3223,6 +3228,38 @@ func TestChangeTicket_Create_ScheduledAtValidation(t *testing.T) {
 				t.Fatalf("error = %q, want contains %q", resp["error"], c.contains)
 			}
 		})
+	}
+}
+
+// 30 天上限的边界必须落在「放行」一侧：判据是 `at.Sub(now) > maxScheduleAhead`，
+// 等于不算超过。
+//
+// 这条单独立出来是因为上一条用例里的「恰好 30 天内 1 分钟」留了 1 分钟余量，
+// 把 `>` 改成 `>=` 它仍然绿——余量太大，把边界方向淹掉了。这里把时刻压到
+// 上限下方 1 秒：既远小于任何合理的实现误差，又严格贴着边界，
+// `>=` 与 `>` 的差别在 1 秒这一档会被判出（服务端 now 比这里晚不到 1 秒）。
+func TestChangeTicket_Create_ScheduledAtExactlyAtLimit(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	token := loginAndGetToken(t, f.engine, "alice", "correct")
+
+	// 上限 - 1 秒：请求在 1 秒内到达服务端，服务端看到的差值必然 < 上限，必须 201。
+	at := time.Now().Add(maxScheduleAhead - time.Second).UTC().Format(time.RFC3339)
+	body := `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","scheduled_at":"` + at + `"}`
+	code, resp := f.do(t, token, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusCreated {
+		t.Fatalf("上限内的时刻必须放行，status = %d, body = %v", code, resp)
+	}
+
+	// 对照组：越过上限 1 秒必须 400。两条一起才说明「限在 30 天这个位置」，
+	// 只测一侧的话，上限写成 100 天也能过。
+	over := time.Now().Add(maxScheduleAhead + time.Second).UTC().Format(time.RFC3339)
+	body = `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","scheduled_at":"` + over + `"}`
+	code, resp = f.do(t, token, http.MethodPost, "/api/v1/change-tickets", body)
+	if code != http.StatusBadRequest {
+		t.Fatalf("越过上限必须拒绝，status = %d, body = %v", code, resp)
+	}
+	if !strings.Contains(resp["error"].(string), "不能超过 30 天") {
+		t.Fatalf("error = %q", resp["error"])
 	}
 }
 
