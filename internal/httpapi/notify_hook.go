@@ -331,6 +331,26 @@ func changeTicketSubmitLines(res *BuildTicketResult) []string {
 			lines = append(lines, promoteSuspectLine(p.TicketID))
 		}
 	}
+	// 定时单要在提交通知里就标明执行时间：审批人据此决定先批哪张，
+	// 而「凌晨 2 点执行」与「立即执行」的处理优先级完全不同。
+	if res.ScheduledAt != nil {
+		lines = append(lines, "执行时间：定时 "+res.ScheduledAt.Format("2006-01-02 15:04")+"（审批通过后自动执行）")
+	}
+	return lines
+}
+
+// changeApproveScheduledLines 是「审批通过了一张定时单」的群消息正文。
+//
+// 必须写清「到点才执行」。照搬立即执行那条的正文，群里看到「已通过」会
+// 以为语句已经跑了——而这张单要到几小时后才动生产库。
+func changeApproveScheduledLines(t *model.ChangeTicket) []string {
+	lines := changeNotifyLines(t.ID, t.DatasourceName, t.Database, len(t.Items), model.TicketApproved, 0)
+	at := t.ScheduledAt.Format("2006-01-02 15:04")
+	if t.ScheduledAt.After(time.Now()) {
+		lines = append(lines, "执行时间：定时 "+at+"（到点自动执行）")
+	} else {
+		lines = append(lines, "执行时间：定时 "+at+"（已过，平台不会自动执行，需手动点「执行」）")
+	}
 	return lines
 }
 

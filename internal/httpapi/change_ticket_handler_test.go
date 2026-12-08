@@ -3263,3 +3263,84 @@ func TestChangeTicket_Create_ScheduledAtPersisted(t *testing.T) {
 		t.Fatalf("plain ticket ScheduledAt = %v, want nil", tk.ScheduledAt)
 	}
 }
+// seedDirectScheduled 建一张带计划时间的单（模拟"已提交、待审批"）。
+func seedDirectScheduled(t *testing.T, m *memTickets, uid int64, at time.Time, stmts ...[2]string) int64 {
+	t.Helper()
+	tk := &model.ChangeTicket{
+		UserID: uid, DatasourceID: 1, Database: "shop", Description: "定时",
+		ScheduledAt: &at,
+	}
+	sqls := make([]string, 0, len(stmts))
+	for _, p := range stmts {
+		sqls = append(sqls, p[0])
+		tk.Items = append(tk.Items, model.ChangeTicketItem{SQLText: p[0], RollbackSQL: p[1]})
+	}
+	tk.SQLText = strings.Join(sqls, ";\n")
+	id, err := m.CreateTicket(context.Background(), tk)
+	if err != nil {
+		t.Fatalf("seed scheduled: %v", err)
+	}
+	return id
+}
+
+// 审批一张**还没到点**的定时单：审批生效、一次语句都不执行、
+// 响应带 deferred，工单停在 approved 等调度器。
+//
+// 这条是回归保护：删掉 Approve 里的定时分支，语句会被立刻执行。
+func TestChangeTicket_ApproveScheduledDoesNotRunNow(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	at := time.Now().Add(3 * time.Hour).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"})
+
+	code, body := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{"comment":"到点跑"}`)
+	if code != http.StatusOK {
+		t.Fatalf("approve status = %d, body = %v", code, body)
+	}
+	if body["deferred"] != true {
+		t.Fatalf("body = %v, want deferred", body)
+	}
+	if len(f.stub.got) != 0 {
+		t.Fatalf("executed sql = %v, want none", f.stub.got)
+	}
+	if tk := f.tickets.items[id]; tk.Status != model.TicketApproved {
+		t.Fatalf("status = %s, want approved", tk.Status)
+	}
+	if tk := f.tickets.items[id]; tk.ScheduledFiredAt != nil {
+		t.Fatalf("ScheduledFiredAt = %v, want nil (must not be claimed by approve)", tk.ScheduledFiredAt)
+	}
+	if body["error"].(string) == "" || !strings.Contains(body["error"].(string), "定时") {
+		t.Fatalf("error = %q, want contains 定时", body["error"])
+	}
+}
+
+// 审批一张**已经过点**的定时单：同样不执行，但文案要说明「计划时间已过」，
+// 让人知道该点「执行」而不是等。
+func TestChangeTicket_ApproveScheduledPastDue(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	at := time.Now().Add(-30 * time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"})
+
+	code, body := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{"comment":"压了两天"}`)
+	if code != http.StatusOK || body["deferred"] != true {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	if len(f.stub.got) != 0 {
+		t.Fatalf("executed sql = %v, want none", f.stub.got)
+	}
+	if !strings.Contains(body["error"].(string), "已过") {
+		t.Fatalf("error = %q, want contains 已过", body["error"])
+	}
+}
+
+// 没有计划时间的单仍然「审批通过即执行」——这条守住立即执行的老路径。
+func TestChangeTicket_ApproveImmediateStillRuns(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	id := seedDirect(t, f.tickets, 1, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"})
+	code, body := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{}`)
+	if code != http.StatusOK || body["status"] != string(model.TicketExecuted) {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+}

@@ -407,7 +407,8 @@ func (h *ChangeTicketHandler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, t)
 }
 
-// Approve 审批通过父单并**立即执行**全部语句。
+// Approve 审批通过父单，并按计划时间分流：有计划时间的单只落 approved 等调度器，
+// 没有的**立即执行**全部语句。
 //
 // 先落 approved 再执行：状态提交之后工单就不会因为进程崩溃而丢失；
 // 执行途中崩溃会停在 executing，由启动时 RecoverStuck 按子单重算。
@@ -450,6 +451,25 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		"statements": len(existing.Items),
 		"comment":    req.Comment,
 	})
+
+	// 定时单：审批生效、**不执行**，等调度器到点。
+	//
+	// 这是本功能最要紧的一条分支：漏了它，定时单会在审批瞬间就跑掉。
+	// 必须排在下面「Service / Factory 未配置」之前：定时单本来就不该立刻执行，
+	// 若走到那条分支，会回一句「平台没有启用自动执行」——那是假的，
+	// 会把部署问题诬成「这张单没人管」，而实际它在等计划时间。
+	//
+	// 两种说法：还没到点（等调度器）vs 已经过点（必须人点「执行」）。
+	// 后者不合并进前者，否则 DBA 会以为平台漏跑，反复刷新或重复审批。
+	if existing.ScheduledAt != nil {
+		h.notifyChange(c, "change.approve", existing, changeApproveScheduledLines(existing))
+		if existing.ScheduledAt.After(time.Now()) {
+			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledFuture))
+			return
+		}
+		h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledPast))
+		return
+	}
 
 	// 自动执行。Service / Factory 未配置时停在 approved，由 DBA 手动执行。
 	// 与其它「已审批未执行」的分支同一形状（deferred），前端据此提示「通过成功但未执行」。

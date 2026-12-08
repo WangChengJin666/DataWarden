@@ -89,6 +89,8 @@ type BuildTicketResult struct {
 	Items []model.ChangeTicketItem
 	// PromotedFrom 原样带给调用方（通知正文与审计要用）。
 	PromotedFrom *PromotedFrom
+	// ScheduledAt 原样带给调用方（通知正文与审计要用）。
+	ScheduledAt *time.Time
 }
 
 // ErrAuthzNotConfigured 表示授权判定器没有装配。
@@ -333,6 +335,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		SQLList:        stmts,
 		Items:          parent.Items,
 		PromotedFrom:   in.PromotedFrom,
+		ScheduledAt:    in.ScheduledAt,
 	}, nil
 }
 
