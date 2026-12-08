@@ -34,7 +34,8 @@ const scheduleCatchUpWindow = store.ScheduledCatchUpWindow
 // parseScheduledAt 解析并校验提交时给出的定时执行时间。
 //
 // 空串返回 (nil, nil)：立即执行，与不能定时之前的行为完全一致。
-// 注意 JSON `null` 也会解码成空串（Go 的隐式转换），同样按立即执行处理。
+// 注意 `null` 解到 string 会保持零值（encoding/json 对 string 的 null 是 no-op），
+// 所以 JSON 里的 `null` 也走「立即执行」这一支，不必单独处理。
 //
 // 三条校验，顺序是「格式 → 过去 → 太远」：格式不对时先说格式，
 // 否则用户会看到一个基于零值时间的「必须晚于当前时刻」，更加迷惑。
@@ -54,13 +55,33 @@ func parseScheduledAt(raw string, now time.Time) (*time.Time, error) {
 	if err != nil {
 		return nil, errors.New("定时执行时间格式不正确")
 	}
-	if !at.After(now) {
-		return nil, errors.New("定时执行时间必须晚于当前时刻")
-	}
-	if at.Sub(now) > maxScheduleAhead {
-		return nil, fmt.Errorf("定时执行时间不能超过 %d 天", maxScheduleAheadDays)
+	if err := validateScheduledAt(&at, now); err != nil {
+		return nil, err
 	}
 	return &at, nil
+}
+
+// validateScheduledAt 校验一个**已经解析好**的计划时间。
+//
+// 与 parseScheduledAt 分开，是因为校验必须在两个地方各做一次：
+// 第一次在 HTTP 层（给出针对用户输入的文案），第二次在 createTicket 里
+// （挡住所有非 HTTP 入口）。CreateTicketInput.ScheduledAt 是导出字段，
+// 现在 MCP 不传它，但「靠调用方自觉」不是防线——将来谁把 MCP 的参数接上，
+// 30 天上限与「不能是过去」这两条就会同时失效，而失效的表现是
+// 一张排到明年的工单安静地躺在库里，没有任何测试会红。
+//
+// 判据只写在这里一处，两个入口共用，不会分叉。
+func validateScheduledAt(at *time.Time, now time.Time) error {
+	if at == nil {
+		return nil
+	}
+	if !at.After(now) {
+		return errors.New("定时执行时间必须晚于当前时刻")
+	}
+	if at.Sub(now) > maxScheduleAhead {
+		return fmt.Errorf("定时执行时间不能超过 %d 天", maxScheduleAheadDays)
+	}
+	return nil
 }
 
 // RunScheduled 执行一张已被调度器认领的定时工单。
@@ -140,10 +161,24 @@ func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) 
 		// 结论未知。不能返回 nil。
 		return o, fmt.Errorf("run scheduled ticket %d: 取不到工单的最终状态，结果未知", ticketID)
 	}
-	if st != string(model.TicketExecuted) && st != string(model.TicketRolledBack) {
+	if !scheduledRunSucceeded(st) {
 		return o, fmt.Errorf("run scheduled ticket %d: finished with status %s", ticketID, st)
 	}
 	return o, nil
+}
+
+// scheduledRunSucceeded 判定一个终态是否算「这一轮定时执行成功收尾」。
+//
+// 两个都算：executed（语句按顺序跑完）与 rolled_back（某条失败后平台已自动
+// 回滚到执行前状态）。把 rolled_back 当成失败是错的——它表示「平台做了它该做的
+// 事」；当成成功也不等于「变更生效了」，这只影响调度器日志与返回值的语义，
+// 真正的失败通知由 runTicket 里那条通知发出，不依赖这里。
+//
+// 单独提成函数是为了能直接测这两条终态：判据内联在 RunScheduled 里时，
+// 只能靠「造一个真的回滚失败现场」才能覆盖，而那条路径要拉起整条执行链，
+// 成本高到没人会写——于是删掉 rolled_back 这一支也全绿（实测）。
+func scheduledRunSucceeded(st string) bool {
+	return st == string(model.TicketExecuted) || st == string(model.TicketRolledBack)
 }
 
 // AuditScheduleMissed 记一条「定时漏跑」审计。由调度器在标记成功后调用。

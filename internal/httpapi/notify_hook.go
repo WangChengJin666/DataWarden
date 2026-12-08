@@ -333,10 +333,31 @@ func changeTicketSubmitLines(res *BuildTicketResult) []string {
 	}
 	// 定时单要在提交通知里就标明执行时间：审批人据此决定先批哪张，
 	// 而「凌晨 2 点执行」与「立即执行」的处理优先级完全不同。
+	//
+	// 提交时就已过点的要单独说：平台只补跑 24 小时以内的，更早的单
+	// 审批通过后也不会自动执行。一律写「审批通过后自动执行」的话，
+	// 一张前天提交、今天才被看到的单，群里会告诉审批人「批了就会跑」，
+	// 而真相是批了还得有人点一次「执行」。
 	if res.ScheduledAt != nil {
-		lines = append(lines, "执行时间：定时 "+res.ScheduledAt.Format("2006-01-02 15:04")+"（审批通过后自动执行）")
+		lines = append(lines, scheduledSubmitLine(res.ScheduledAt))
 	}
 	return lines
+}
+
+// scheduledSubmitLine 是提交通知里的「执行时间」行。
+//
+// 按计划时间与 24 小时补跑窗口分两档，与 DueScheduled 的判据同源
+// （窗口值是 store.ScheduledCatchUpWindow，不另抄数字）。
+func scheduledSubmitLine(at *time.Time) string {
+	label := "执行时间：定时 " + at.Format("2006-01-02 15:04")
+	if at.After(time.Now()) {
+		return label + "（审批通过后自动执行）"
+	}
+	if at.After(time.Now().Add(-scheduleCatchUpWindow)) {
+		// 已过点但还在补跑窗口内：审批通过后调度器会立刻补跑。
+		return label + "（审批通过后由平台补跑）"
+	}
+	return label + "（已超过 24 小时补跑窗口，通过后需手动点「执行」）"
 }
 
 // changeApproveScheduledLines 是「审批通过了一张定时单」的群消息正文。

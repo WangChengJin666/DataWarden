@@ -161,10 +161,11 @@ func (s *ChangeTicketStore) CreateTicket(ctx context.Context, t *model.ChangeTic
 // ScheduledCatchUpWindow 是「漏跑补跑窗口」：计划时间过去超过这么久的定时单
 // 不再自动执行，只记一条漏跑。
 //
-// 它直接进 DueScheduled / MissedScheduled 的 SQL（`interval '24 hours'`），
-// 也是 handler 判「这张已认领的单是在跑还是已漏跑」的依据。三处必须是同一个值：
-// 一旦有偏差，会出现「调度器认为已漏跑、审批人告诉用户平台正在跑」这种
-// 两头都对不上的局面。改 SQL 里的字面量时务必同步改这里，反之亦然。
+// 它是**唯一**的窗口值：DueScheduled / MissedScheduled / MarkScheduleMissed /
+// ReleaseStaleClaims 四个查询都把这个常量以 `$n::interval` 传进 SQL，
+// handler 侧再以别名引用它。早先四处各写一份 `interval '24 hours'` 字面量，
+// 结果是改 Go 常量对 SQL 毫无影响，而没有任何测试会发现两边不一致。
+// 不要把它们改回字面量。
 const ScheduledCatchUpWindow = 24 * time.Hour
 
 // DueScheduled 返回「该跑的定时单」id，按计划时间升序。
@@ -195,9 +196,9 @@ func (s *ChangeTicketStore) DueScheduled(ctx context.Context, now time.Time, lim
 		    AND scheduled_at IS NOT NULL
 		    AND scheduled_fired_at IS NULL
 		    AND scheduled_at <= $1::timestamptz
-		    AND scheduled_at > $1::timestamptz - interval '24 hours'
+		    AND scheduled_at > $1::timestamptz - $3::interval
 		  ORDER BY scheduled_at
-		  LIMIT $2`, now, limit)
+		  LIMIT $2`, now, limit, ScheduledCatchUpWindow.String())
 	if err != nil {
 		return nil, fmt.Errorf("query due scheduled tickets: %w", err)
 	}
@@ -243,7 +244,7 @@ func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64) (b
 		    AND scheduled_fired_at IS NULL
 		    AND status = 'approved'
 		    AND scheduled_at IS NOT NULL
-		    AND scheduled_at <= now() - interval '24 hours'`, id)
+		    AND scheduled_at <= now() - $2::interval`, id, ScheduledCatchUpWindow.String())
 	if err != nil {
 		return false, wrapTicketErr("mark schedule missed", err)
 	}
@@ -269,6 +270,13 @@ func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64) (b
 // 认领之后到 BeginTicketExecute 之间根本没有子单状态可看。
 // grace 取一条语句的超时上限，确保不会把一张「正在正常执行」的单抢回来
 // （正常执行时 status 已经是 executing，本方法也只认 approved，所以双重安全）。
+//
+// scheduled_at 的 24 小时判据**不是可选的**：同一个列既记录「认领成功」，
+// 也记录「确认漏跑」（MarkScheduleMissed 写同一列）。漏跑单的计划时间永远
+// 在 24 小时之外，若不排除它，它会被清回未认领、下一轮又被 MissedScheduled
+// 选中、又被标一次——本该只发一次的漏跑告警变成每隔 grace 刷一遍，
+// 直到有人手动处理。这条与 DueScheduled 的窗口用同一个边界：
+// 出窗的单本来就不该再进执行路径，也就不存在「需要救回来」的认领。
 func (s *ChangeTicketStore) ReleaseStaleClaims(ctx context.Context, now time.Time, grace time.Duration) (int64, error) {
 	if grace <= 0 {
 		grace = 30 * time.Minute
@@ -279,7 +287,8 @@ func (s *ChangeTicketStore) ReleaseStaleClaims(ctx context.Context, now time.Tim
 		  WHERE status = 'approved'
 		    AND scheduled_at IS NOT NULL
 		    AND scheduled_fired_at IS NOT NULL
-		    AND scheduled_fired_at <= $1::timestamptz - $2::interval`, now, grace.String())
+		    AND scheduled_at > $1::timestamptz - $3::interval
+		    AND scheduled_fired_at <= $1::timestamptz - $2::interval`, now, grace.String(), ScheduledCatchUpWindow.String())
 	if err != nil {
 		return 0, fmt.Errorf("release stale scheduled claims: %w", err)
 	}
@@ -298,9 +307,9 @@ func (s *ChangeTicketStore) MissedScheduled(ctx context.Context, now time.Time, 
 		  WHERE status = 'approved'
 		    AND scheduled_at IS NOT NULL
 		    AND scheduled_fired_at IS NULL
-		    AND scheduled_at <= $1::timestamptz - interval '24 hours'
+		    AND scheduled_at <= $1::timestamptz - $3::interval
 		  ORDER BY scheduled_at
-		  LIMIT $2`, now, limit)
+		  LIMIT $2`, now, limit, ScheduledCatchUpWindow.String())
 	if err != nil {
 		return nil, fmt.Errorf("query missed scheduled tickets: %w", err)
 	}

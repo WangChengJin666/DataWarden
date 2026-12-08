@@ -3393,8 +3393,10 @@ func TestChangeTicket_ApproveScheduledAlreadyClaimed(t *testing.T) {
 		t.Fatalf("executed sql = %v, want none", f.stub.got)
 	}
 	msg, _ := body["error"].(string)
-	if !strings.Contains(msg, "已经开始处理") {
-		t.Fatalf("error = %q, want contains 已经开始处理", msg)
+	// 断言「已受理/已接管」而不是「正在执行」：认领与开跑之间进程可能崩掉，
+	// 这一档的实情是「平台受理了，结果未知」，说「正在跑」会让人白等半小时。
+	if !strings.Contains(msg, "已经受理") {
+		t.Fatalf("error = %q, want contains 已经受理", msg)
 	}
 	// 已认领的单绝不能请人去点执行——点了必撞占位 409。
 	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)

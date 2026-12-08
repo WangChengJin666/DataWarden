@@ -92,7 +92,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		AuthzRefreshSec:       orDefaultInt(getenv("AUTHZ_REFRESH_SEC"), 60),
 		ChangeExecTimeoutSec:  orDefaultInt(getenv("CHANGE_EXEC_TIMEOUT_SEC"), 300),
 		ChangeSnapshotMaxRows: positiveOrDefault(getenv("CHANGE_SNAPSHOT_MAX_ROWS"), DefaultChangeSnapshotMaxRows),
-		ChangeScheduleSec:     positiveOrDefault(getenv("CHANGE_SCHEDULE_SEC"), 30),
+		ChangeScheduleSec:     atLeastOrDefault(getenv("CHANGE_SCHEDULE_SEC"), 30, minChangeScheduleSec),
 		DingTalkWebhook:       strings.TrimSpace(getenv("DINGTALK_WEBHOOK")),
 		DingTalkSecret:        strings.TrimSpace(getenv("DINGTALK_SECRET")),
 		NotifyBaseURL:         strings.TrimRight(strings.TrimSpace(getenv("NOTIFY_BASE_URL")), "/"),
@@ -246,6 +246,31 @@ func positiveOrDefault(v string, def int) int {
 	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
 		return def
+	}
+	return n
+}
+
+// minChangeScheduleSec 是调度轮询间隔的下限（秒）。
+//
+// 为什么不能只做「正数就收」：一轮 tick 是**串行**跑完整批单（最多 5 张，
+// 一张可能跑几分钟），间隔配成 1 秒等于几乎不停地连库查询，而这些查询
+// 全是「有没有到点的单」——绝大多数时候答案是没有。给一个下限，
+// 让「手滑写成 1」变成 5，而不是变成一台空转的机器。
+//
+// 5 秒仍然远小于业务需要的精度：计划时间是分钟级的。
+const minChangeScheduleSec = 5
+
+// atLeastOrDefault 读一个整数配置，非法或低于下限时回退到 def。
+//
+// 低于下限不报错而是**抬到下限**：配置写错不该让服务起不来，
+// 但也不该原样生效。
+func atLeastOrDefault(v string, def, min int) int {
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	if n < min {
+		return min
 	}
 	return n
 }

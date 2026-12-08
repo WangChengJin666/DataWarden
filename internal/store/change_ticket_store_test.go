@@ -1874,6 +1874,56 @@ func TestChangeTicketStore_ReleaseStaleClaims(t *testing.T) {
 		t.Fatal("executing 的单不许被释放（抢回来会让语句再跑一遍）")
 	}
 }
+
+// 已确认漏跑的单绝不能被 ReleaseStaleClaims 清回未认领。
+//
+// scheduled_fired_at 这一个列承载了两种结论：调度器认领成功，以及
+// MarkScheduleMissed 打的「这一轮不跑了」。ReleaseStaleClaims 只该救前一种
+// （认领后崩溃），救后一种是错的——清回之后它立刻又被 MissedScheduled
+// 选中、又被标一次，于是每隔 grace 就重复写一条「漏跑」审计与通知，
+// 直到有人手动处理为止。一条本该只发一次的告警会变成每半小时刷屏。
+//
+// 变异哨兵：把 ReleaseStaleClaims 的 `AND scheduled_at > $1 - 24h` 去掉 → 本用例红。
+func TestChangeTicketStore_ReleaseStaleClaims_SkipsMissed(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now()
+
+	// 计划时间在 48 小时前：已出 24h 补跑窗口。
+	id := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	ok, err := s.MarkScheduleMissed(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("MarkScheduleMissed = %v, %v", ok, err)
+	}
+	// 把漏跑标记的时间拨到 grace 之外，模拟「标记已过去很久」。
+	if _, err := pool.Exec(ctx,
+		`UPDATE change_ticket SET scheduled_fired_at = $2 WHERE id = $1`,
+		id, now.Add(-2*time.Hour).UTC()); err != nil {
+		t.Fatalf("age fired_at: %v", err)
+	}
+
+	n, err := s.ReleaseStaleClaims(ctx, now, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("ReleaseStaleClaims: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("released %d rows, want 0（漏跑单不该被释放）", n)
+	}
+	if got := mustGet(t, s, id); got.ScheduledFiredAt == nil {
+		t.Fatal("漏跑单的 fired_at 被清空了：它会被再次标记，告警变成每 grace 一次的噪音")
+	}
+	// 也不能重新进入执行路径。
+	due, err := s.DueScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("DueScheduled: %v", err)
+	}
+	for _, d := range due {
+		if d == id {
+			t.Fatalf("漏跑单(%d) 不该出现在 DueScheduled 里", id)
+		}
+	}
+}
 // 漏跑标记：只对「有计划时间、没被认领、已过点且超 24 小时」的单生效，且同样只能写一次。
 func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	pool := setupPool(t)

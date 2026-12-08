@@ -1,9 +1,14 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/opensourceprj/datawarden/internal/model"
 )
 
 // parseScheduledAt 的三档校验与边界。
@@ -81,5 +86,196 @@ func TestParseScheduledAt_TimezoneEquivalence(t *testing.T) {
 	}
 	if local.Sub(now) != utc.Sub(now) {
 		t.Fatalf("Sub 不一致：%v vs %v", local.Sub(now), utc.Sub(now))
+	}
+}
+
+// validateScheduledAt 是「非 HTTP 入口」的兜底校验，必须与 parseScheduledAt 同判据。
+//
+// 为什么单独测它：CreateTicketInput.ScheduledAt 是导出字段，网页入口之外
+// （MCP、内部调用、测试）都能直接塞时间进来。此前这里没有任何校验，
+// 注释写的是「MCP 本期不开放定时参数」——靠调用方自觉不是防线：
+// 谁把参数接上，30 天上限与「不能是过去」就同时失效，而失效的表现是
+// 一张排到明年的工单安静地躺在库里，没有任何测试会红。
+//
+// 变异哨兵：把 createTicket 里那句 validateScheduledAt 调用删掉 →
+// TestCreateTicket_RejectsBadScheduledAt 必须变红（本函数自身的用例不受影响，
+// 它测的是纯函数）。
+func TestValidateScheduledAt(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *time.Time { v := now.Add(d); return &v }
+
+	cases := []struct {
+		name    string
+		at      *time.Time
+		wantErr string // 空表示应当通过
+	}{
+		{"nil 表示立即执行", nil, ""},
+		{"恰好当前时刻", at(0), "必须晚于当前时刻"},
+		{"过去一秒", at(-time.Second), "必须晚于当前时刻"},
+		{"未来一秒", at(time.Second), ""},
+		{"恰好 30 天", at(maxScheduleAhead), ""},
+		{"30 天多一秒", at(maxScheduleAhead + time.Second), "30 天"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := validateScheduledAt(c.at, now)
+			if c.wantErr == "" {
+				if err != nil {
+					t.Fatalf("want pass, got %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("want error contains %q, got nil", c.wantErr)
+			}
+			if !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("err = %q, want contains %q", err.Error(), c.wantErr)
+			}
+		})
+	}
+}
+
+// createTicket 必须自己挡住非法的计划时间——不能只靠 HTTP 层的 parseScheduledAt。
+//
+// 这条用例直接调 createTicket（不经过 HTTP），模拟「将来谁把 MCP 的定时参数
+// 接上」的场景。CreateTicketInput.ScheduledAt 是导出字段，绕开 handler 的
+// 请求解析就没有任何校验了。
+//
+// 变异哨兵：把 createTicket 里那句 validateScheduledAt 调用删掉 → 本用例红
+// （只用 validateScheduledAt 的纯函数用例挡不住这种删除，实测会全绿）。
+func TestCreateTicket_RejectsBadScheduledAt(t *testing.T) {
+	now := time.Now()
+	past := now.Add(-time.Hour)
+	tooFar := now.Add(maxScheduleAhead + 24*time.Hour)
+
+	cases := []struct {
+		name    string
+		at      *time.Time
+		wantErr string
+	}{
+		{"过去的计划时间", &past, "必须晚于当前时刻"},
+		{"超过 30 天", &tooFar, "30 天"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newChangeFixture(t, "dba", false)
+			_, err := f.handler.createTicket(context.Background(),
+				Actor{UserID: 1, Username: "alice", Role: model.RoleDBA},
+				CreateTicketInput{
+					DatasourceID: 1, Database: "shop", Description: "t",
+					Statements:  []string{"UPDATE a SET x = 1"},
+					ScheduledAt: c.at,
+				})
+			if err == nil {
+				t.Fatalf("非法计划时间必须被拒绝，实际建单成功")
+			}
+			if !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("err = %q, want contains %q", err.Error(), c.wantErr)
+			}
+			// 必须回「用户能改的输入问题」，不能是内部故障：
+			// 前者网页回 400，后者回 5xx，排障方向完全不同。
+			var ie *inputError
+			if !errors.As(err, &ie) {
+				t.Fatalf("err 应为 inputError，实际 %T", err)
+			}
+		})
+	}
+
+	// 合法时间不能被误杀——否则上面的「拒绝」可能只是因为它永远拒绝。
+	t.Run("合法的计划时间放行", func(t *testing.T) {
+		f := newChangeFixture(t, "dba", false)
+		ok := now.Add(3 * time.Hour)
+		res, err := f.handler.createTicket(context.Background(),
+			Actor{UserID: 1, Username: "alice", Role: model.RoleDBA},
+			CreateTicketInput{
+				DatasourceID: 1, Database: "shop", Description: "t",
+				Statements:  []string{"UPDATE a SET x = 1"},
+				ScheduledAt: &ok,
+			})
+		if err != nil {
+			t.Fatalf("合法计划时间不该被拒: %v", err)
+		}
+		if res.ScheduledAt == nil || !res.ScheduledAt.Equal(ok) {
+			t.Fatalf("ScheduledAt = %v, want %v", res.ScheduledAt, ok)
+		}
+	})
+}
+
+// 定时执行的「成功终态」必须包含 rolled_back。
+//
+// 某条语句失败后平台自动回滚成功，父单落在 rolled_back——这是平台**做对了**，
+// 不是「这一轮跑失败」。把它判成失败，调度器日志里每张自动回滚过的单都会
+// 留一条假错误，真失败反而被噪音淹没。
+//
+// 变异哨兵：把 scheduledRunSucceeded 里的 rolled_back 去掉 → 本用例红。
+func TestScheduledRunSucceeded(t *testing.T) {
+	cases := []struct {
+		st   model.ChangeTicketStatus
+		want bool
+	}{
+		{model.TicketExecuted, true},
+		{model.TicketRolledBack, true},
+		// 下面这些都不能算成功：它们是「语句级失败」或「还在途」，
+		// RunScheduled 必须返回 error 让调度器记下来。
+		{model.TicketFailed, false},
+		{model.TicketPartialFailed, false},
+		{model.TicketRollbackFailed, false},
+		{model.TicketExecuting, false},
+		{model.TicketApproved, false},
+	}
+	for _, c := range cases {
+		t.Run(string(c.st), func(t *testing.T) {
+			if got := scheduledRunSucceeded(string(c.st)); got != c.want {
+				t.Fatalf("scheduledRunSucceeded(%q) = %v, want %v", c.st, got, c.want)
+			}
+		})
+	}
+	// 空串（取不到结论）绝不能算成功——那是 P1 的老洞。
+	if scheduledRunSucceeded("") {
+		t.Fatal("空状态必须判为失败：语句可能已经执行，结论未知")
+	}
+}
+
+// 提交通知里的「执行时间」行必须按计划时间与 24h 补跑窗口分档。
+//
+// 一律写「审批通过后自动执行」的代价：一张前天提交、今天才被审批人看到的
+// 定时单，群里会告诉他「批了就会跑」，而实际审批通过后平台也不会自动执行
+// （已出补跑窗口），还得有人点一次「执行」。审批人不会去核对时间戳。
+//
+// 变异哨兵：把 scheduledSubmitLine 的窗口分支删掉、只留「自动执行」→ 本用例红。
+func TestScheduledSubmitLine(t *testing.T) {
+	now := time.Now()
+	future := now.Add(3 * time.Hour)
+	recentPast := now.Add(-2 * time.Hour)
+	longPast := now.Add(-30 * time.Hour)
+
+	// 未到点：批了就会自动跑。
+	got := scheduledSubmitLine(&future)
+	if !strings.Contains(got, "自动执行") {
+		t.Fatalf("未到点应为「自动执行」, got %q", got)
+	}
+
+	// 已过点但在补跑窗口内：批了平台会立刻补跑，不能说「需手动」。
+	got = scheduledSubmitLine(&recentPast)
+	if !strings.Contains(got, "补跑") {
+		t.Fatalf("窗口内已过点应为「补跑」, got %q", got)
+	}
+	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
+	if guideToExec.MatchString(got) {
+		t.Fatalf("窗口内的单不该让人手动执行, got %q", got)
+	}
+
+	// 已出窗口：必须说明不会自动执行。
+	got = scheduledSubmitLine(&longPast)
+	if !strings.Contains(got, "需手动") {
+		t.Fatalf("出窗的单必须请人手动执行, got %q", got)
+	}
+	// 断言到具体措辞而不是「含自动执行但不含不会」：后者在前一版文案
+	// 根本不含「自动执行」四个字时恒真，等于没测。
+	if !strings.Contains(got, "补跑窗口") {
+		t.Fatalf("出窗的单必须说明原因（补跑窗口）, got %q", got)
+	}
+	if strings.Contains(got, "审批通过后自动执行") {
+		t.Fatalf("出窗的单不能写成「审批通过后自动执行」, got %q", got)
 	}
 }

@@ -46,9 +46,10 @@ type CreateTicketInput struct {
 	PromotedFrom *PromotedFrom
 	// ScheduledAt 是计划执行时刻；nil 表示立即执行。
 	//
-	// 校验**不在这里做**：它属于「用户能改的输入问题」，已经在 HTTP 层的
-	// parseScheduledAt 里挡过一次；MCP 入口本期不开放定时参数。
-	// createTicket 保持「给什么建什么」。
+	// 校验在 createTicket 里**再做一次**（validateScheduledAt）。HTTP 层的
+	// parseScheduledAt 只覆盖网页入口；这个字段是导出的，MCP 或将来任何调用方
+	// 都能直接塞一个时间进来。重复一次不是冗余，是「规则只有一处、入口有多处」
+	// 的唯一可靠写法。
 	ScheduledAt *time.Time
 }
 
@@ -167,6 +168,13 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 	}
 	if !ChangeTypeSupported(ds.Type) {
 		return nil, &inputError{msg: "该数据源类型不支持数据更新工单"}
+	}
+
+	// 计划时间的兜底校验：网页入口已经在 parseScheduledAt 挡过一次，
+	// 这里挡的是「绕过 HTTP 层的调用方」（MCP、内部调用、测试）。
+	// 放在取数据源之后、连库之前——便宜且不依赖目标库。
+	if err := validateScheduledAt(in.ScheduledAt, time.Now()); err != nil {
+		return nil, &inputError{msg: err.Error()}
 	}
 
 	database := strings.TrimSpace(in.Database)

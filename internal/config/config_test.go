@@ -126,6 +126,12 @@ func TestLoad_ChangeSnapshotMaxRows(t *testing.T) {
 
 // 定时工单的轮询间隔：缺省 30 秒，可由 CHANGE_SCHEDULE_SEC 覆盖；
 // 非法、0、负数一律回落 30（0 会让 ticker panic，负值等于关掉调度）。
+//
+// 低于下限（5 秒）的值被**抬到下限**而不是回落默认：1 秒等于一轮接一轮地
+// 连库查「有没有到点的单」，而这些查询绝大多数时候答案是「没有」。
+//
+// 变异哨兵：把 atLeastOrDefault 换成 positiveOrDefault → {"1",5} 与 {"3",5}
+// 两条会变成 1 和 3，本用例红。
 func TestLoad_ChangeScheduleSec(t *testing.T) {
 	cases := []struct {
 		env  string
@@ -133,9 +139,14 @@ func TestLoad_ChangeScheduleSec(t *testing.T) {
 	}{
 		{"", 30},
 		{"5", 5},
+		{"10", 10},
 		{"abc", 30},
 		{"0", 30},
 		{"-5", 30},
+		// 低于下限：抬到 5，不是原样生效。
+		{"1", 5},
+		{"3", 5},
+		{"4", 5},
 	}
 	for _, c := range cases {
 		env := map[string]string{
