@@ -35,13 +35,18 @@ type fakeStore struct {
 	// 跨机偏移会让「选中了但写不进」，于是每 tick 重试一次。
 	missedNow     time.Time
 	missedListNow time.Time
-	// claimNow 记录 ClaimScheduled 收到的 now：它必须与本轮 DueScheduled 的
-	// 值相同，认领才带得上「仍在补跑窗口内」的条件。
-	claimNow time.Time
+	// claimNow 记录 ClaimScheduled 收到的 now，dueNow 记录 DueScheduled 的。
+	// 它们与 missedNow / missedListNow 必须**四个全相等**：一轮 tick 只取一次
+	// 时钟。各取一次时，跨机偏移会让「取数选中了但认领写不进」（每 tick 重试
+	// 一次）或「认领写进了但取数没选中」。
+	// 由 TestTick_AllStoresSeeSameNow 钉住。
+	claimNow  time.Time
+	dueNow    time.Time
 }
 
-func (f *fakeStore) DueScheduled(_ context.Context, _ time.Time, limit int) ([]int64, error) {
+func (f *fakeStore) DueScheduled(_ context.Context, now time.Time, limit int) ([]int64, error) {
 	f.order = append(f.order, "due")
+	f.dueNow = now
 	f.dueLimit = limit
 	if f.dueErr != nil {
 		return nil, f.dueErr
@@ -119,6 +124,40 @@ func TestTick_ClaimsThenRuns(t *testing.T) {
 	}
 	if len(run.ran) != 2 || run.ran[0] != 1 || run.ran[1] != 3 {
 		t.Fatalf("ran = %v, want [1 3] (2 was already claimed)", run.ran)
+	}
+}
+
+// 一轮 tick 只取一次时钟：四个 store 调用必须看到**完全相同**的 now。
+//
+// 为什么要钉：`DueScheduled` / `MissedScheduled` 用 now 划窗口边界，
+// `ClaimScheduled` / `MarkScheduleMissed` 又用 now 做条件更新。各自取一次
+// 时钟时，微秒级差异就能让「取数选中了但写不进」（每 tick 重试一次，
+// 白烧 CPU 且告警延迟），或「写进了但取数没选中」。
+//
+// 变异哨兵：把 tick 里任一调用改成 `time.Now()` → 本用例红。
+// 回归保护：新增 store 方法时若忘了传同一个 now，这里也会红。
+func TestTick_AllStoresSeeSameNow(t *testing.T) {
+	st := &fakeStore{
+		due: []int64{1}, missed: []int64{2}, claimed: map[int64]bool{},
+	}
+	s := &Scheduler{Store: st, Runner: &fakeRunner{}}
+
+	// 传一个明显不是 time.Now() 的值：实现若忽略参数自己取时钟，
+	// 这里就能一眼看出来，而不是靠毫秒级差异碰运气。
+	now := time.Date(2020, 3, 4, 5, 6, 7, 0, time.UTC)
+	s.tick(context.Background(), now)
+
+	if !st.dueNow.Equal(now) {
+		t.Fatalf("DueScheduled now = %v, want %v", st.dueNow, now)
+	}
+	if !st.missedListNow.Equal(now) {
+		t.Fatalf("MissedScheduled now = %v, want %v", st.missedListNow, now)
+	}
+	if !st.claimNow.Equal(now) {
+		t.Fatalf("ClaimScheduled now = %v, want %v", st.claimNow, now)
+	}
+	if !st.missedNow.Equal(now) {
+		t.Fatalf("MarkScheduleMissed now = %v, want %v", st.missedNow, now)
 	}
 }
 

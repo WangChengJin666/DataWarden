@@ -13,6 +13,7 @@ import {
   localIssues,
   rollbackText,
   rollbackTitle,
+  scheduledHint,
   SqlBlock,
 } from './shared'
 
@@ -68,15 +69,7 @@ export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
             <p style={{ margin: '8px 0' }}>
               <Text type="secondary">执行时间：</Text>
               定时 {dayjs(ticket.scheduled_at).format('YYYY-MM-DD HH:mm')}
-              {ticket.scheduled_fired_at
-                ? !dayjs(ticket.scheduled_at).isAfter(dayjs().subtract(24, 'hour'))
-                  ? '（已过 24 小时补跑窗口，平台不会再自动执行）'
-                  : // 已经跑完 / 正在跑的单不再说「已接管，不需要操作」：
-                    // 那时 fired_at 只是历史痕迹，读者要看的是当前状态（上方标签已给）。
-                    ticket.status === 'approved'
-                    ? '（平台已接管，不需要再做任何操作）'
-                    : ''
-                : ''}
+              {scheduledHint(ticket)}
             </p>
           ) : null}
           {ticket.review_comment ? <p>审批意见：{ticket.review_comment}</p> : null}

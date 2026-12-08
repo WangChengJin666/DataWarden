@@ -100,6 +100,31 @@ export function hasTrouble(t: ChangeTicket) {
   return t.items.some((i) => i.status === 'executing' || i.status === 'failed' || i.status === 'rollback_failed')
 }
 
+/**
+ * 定时单详情里「执行时间」那一行后面补的括号说明。
+ *
+ * 为什么要有：定时单审批通过后停在 approved，详情面板不写清「会不会自动跑」，
+ * DBA 只能猜——猜「不会跑」就会去点执行，而在 24h 窗口内点必然撞上执行占位 409。
+ *
+ * 三条规则，与后端的 approveScheduledBranch 同口径（认领优先于时间）：
+ *   - fired_at 为空 → 没有结论可讲，不发说明（由上方状态标签表达）；
+ *   - fired_at 非空且计划时间仍在 24h 内 → 平台已接管，人不要动手；
+ *   - fired_at 非空且计划时间已出窗 → 平台放弃这一轮。
+ *
+ * 但后两条只在**仍是 approved** 时才有意义：单子已经离开 approved（被手动执行 /
+ * 被撤销 / 已在执行），fired_at 只是历史痕迹，「平台不会再自动执行」或
+ * 「不需要再做任何操作」都是句没人需要的话——读者要看的是当前状态，
+ * 那是上方状态标签的职责。
+ */
+export function scheduledHint(t: ChangeTicket): string {
+  if (!t.scheduled_at || !t.scheduled_fired_at) return ''
+  if (t.status !== 'approved') return ''
+  const withinWindow = dayjs(t.scheduled_at).isAfter(dayjs().subtract(24, 'hour'))
+  return withinWindow
+    ? '（平台已接管，不需要再做任何操作）'
+    : '（已过 24 小时补跑窗口，平台不会再自动执行）'
+}
+
 const statusMeta: Record<ChangeTicketStatus, { color: string; label: string }> = {
   pending: { color: 'processing', label: '待审批' },
   approved: { color: 'cyan', label: '待执行' },

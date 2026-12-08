@@ -180,6 +180,7 @@ func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) 
 // 单独提成函数是为了能直接测这两条终态：判据内联在 RunScheduled 里时，
 // 只能靠「造一个真的回滚失败现场」才能覆盖，而那条路径要拉起整条执行链，
 // 成本高到没人会写——于是删掉 rolled_back 这一支也全绿（实测）。
+
 // approveScheduledBranch 是「审批通过一张定时单」时的四档去向。
 //
 // 抽成一处而不是让 handler 与群消息各写一套 switch：两段平行的 switch 只要
