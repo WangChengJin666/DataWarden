@@ -37,6 +37,14 @@ type Config struct {
 	// DefaultChangeSnapshotMaxRows）：超过上限的批量改动在提交时被拒绝并提示缩小范围，
 	// 而不是执行了却撤不回来。配 0 或负数按默认处理。
 	ChangeSnapshotMaxRows int
+	// ChangeScheduleSec 是定时工单的调度轮询间隔（秒）。
+	//
+	// 30 秒意味着最坏情况比计划时间晚 30 秒执行：用户填的是分钟级，
+	// 更密没有意义，更疏会让「凌晨 2:00」变成「2:05」。
+	//
+	// **不提供关闭开关**：关掉调度却留着定时单，等于所有定时单永远停在
+	// approved，比没有这个功能更糟。
+	ChangeScheduleSec int
 
 	// DingTalkWebhook / DingTalkSecret 是钉钉群机器人的凭据，**只用于首次导入**。
 	//
@@ -84,6 +92,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		AuthzRefreshSec:       orDefaultInt(getenv("AUTHZ_REFRESH_SEC"), 60),
 		ChangeExecTimeoutSec:  orDefaultInt(getenv("CHANGE_EXEC_TIMEOUT_SEC"), 300),
 		ChangeSnapshotMaxRows: positiveOrDefault(getenv("CHANGE_SNAPSHOT_MAX_ROWS"), DefaultChangeSnapshotMaxRows),
+		ChangeScheduleSec:     positiveOrDefault(getenv("CHANGE_SCHEDULE_SEC"), 30),
 		DingTalkWebhook:       strings.TrimSpace(getenv("DINGTALK_WEBHOOK")),
 		DingTalkSecret:        strings.TrimSpace(getenv("DINGTALK_SECRET")),
 		NotifyBaseURL:         strings.TrimRight(strings.TrimSpace(getenv("NOTIFY_BASE_URL")), "/"),

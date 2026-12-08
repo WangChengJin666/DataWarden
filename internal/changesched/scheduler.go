@@ -1,0 +1,149 @@
+// Package changesched 是数据更新工单的定时执行调度器。
+//
+// 它只做一件事：每 tick 一次，把「到点且没人认领」的定时单挑出来，
+// 认领成功后交给 Runner 执行。所有业务（执行、回滚、通知、审计）
+// 都在 httpapi 侧，这里不碰 gin，也不认 model。
+package changesched
+
+import (
+	"context"
+	"log"
+	"time"
+)
+
+// Store 是调度器对工单表的取数与认领需求。
+//
+// 四个方法都是条件更新 / 条件查询，**不要**在这里加「先查再改」的编排：
+// 谁能拿到一张单，唯一的事实是 ClaimScheduled 的 RowsAffected。
+type Store interface {
+	// DueScheduled 返回窗口内该跑的定时单 id。
+	DueScheduled(ctx context.Context, now time.Time, limit int) ([]int64, error)
+	// MissedScheduled 返回已过窗口、不再自动执行的定时单 id。
+	MissedScheduled(ctx context.Context, now time.Time, limit int) ([]int64, error)
+	// ClaimScheduled 认领，返回是否抢到。
+	ClaimScheduled(ctx context.Context, id int64) (bool, error)
+	// MarkScheduleMissed 标记漏跑（同样只写一次）。
+	MarkScheduleMissed(ctx context.Context, id int64) (bool, error)
+}
+
+// Runner 是调度器对执行侧的依赖。
+type Runner interface {
+	// RunScheduled 执行一张已被认领的定时工单。
+	//
+	// 返回 nil 表示工单已落定为**成功**终态（executed / rolled_back）；
+	// 返回非 nil 表示没能确认成功（语句执行失败、结果取不到、执行中 panic 等）。
+	//
+	// 调度器拿到非 nil **只记日志、不重试**：工单已不是 approved 时下一轮
+	// 自然不会选中它；而真正执行失败的那条语句已经由执行侧落库并通知了群里，
+	// 再调一次就是让语句在目标库上再跑一遍。
+	RunScheduled(ctx context.Context, ticketID int64) error
+}
+
+// RunnerFunc 把函数适配成 Runner，便于装配时用闭包接一个签名不完全一致的实现。
+type RunnerFunc func(ctx context.Context, ticketID int64) error
+
+// RunScheduled 让 RunnerFunc 满足 Runner。
+func (f RunnerFunc) RunScheduled(ctx context.Context, ticketID int64) error {
+	return f(ctx, ticketID)
+}
+
+// Scheduler 是调度循环。
+type Scheduler struct {
+	Store  Store
+	Runner Runner
+	// Batch 是一轮最多处理的单数。0 取 defaultBatch。
+	//
+	// 为什么要有上限：一张单可能跑几分钟（DDL），一轮里取十张就会让
+	// 这一轮串行跑半小时，期间其它到点的单都排在后面。下一轮 tick
+	// 是独立触发的（time.Ticker），不会被阻塞。
+	Batch int
+	// Now 可注入，测试用。nil 取 time.Now。
+	Now func() time.Time
+}
+
+const defaultBatch = 5
+
+// Run 阻塞执行调度循环，直到 ctx 结束。
+func (s *Scheduler) Run(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	// 先跑一轮：服务重启后不必等一个完整间隔才处理积压的单。
+	s.tick(ctx, s.now())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.tick(ctx, s.now())
+		}
+	}
+}
+
+func (s *Scheduler) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// tick 是一轮：先处理窗口内的（执行），再处理窗口外的（只标记）。
+//
+// 两类分开取而不是一次查询再分流：窗口内与窗口外是互斥的两个集合，
+// 混在一起会让「要不要执行」这个判断散落在循环体里，
+// 而那正是最容易写错的一处（把漏跑的单执行掉就是生产事故）。
+func (s *Scheduler) tick(ctx context.Context, now time.Time) {
+	batch := s.Batch
+	if batch <= 0 {
+		batch = defaultBatch
+	}
+
+	due, err := s.Store.DueScheduled(ctx, now, batch)
+	if err != nil {
+		log.Printf("changesched: list due: %v", err)
+	} else {
+		for _, id := range due {
+			if ctx.Err() != nil {
+				return
+			}
+			ok, cerr := s.Store.ClaimScheduled(ctx, id)
+			if cerr != nil {
+				log.Printf("changesched: claim %d: %v", id, cerr)
+				continue
+			}
+			if !ok {
+				// 别人（另一实例 / 另一轮）已经认领。静默跳过是对的：
+				// 这一轮不是这张单的责任人。
+				continue
+			}
+			log.Printf("changesched: running scheduled ticket %d", id)
+			if rerr := s.Runner.RunScheduled(ctx, id); rerr != nil {
+				// 只记日志、不重试：见 Runner.RunScheduled 的说明。
+				log.Printf("changesched: run %d: %v", id, rerr)
+			}
+		}
+	}
+
+	missed, err := s.Store.MissedScheduled(ctx, now, batch)
+	if err != nil {
+		log.Printf("changesched: list missed: %v", err)
+		return
+	}
+	for _, id := range missed {
+		if ctx.Err() != nil {
+			return
+		}
+		// 漏跑只标记、**绝不执行**：计划时间已过 24 小时，这时才把语句发到
+		// 生产库，可能在一个完全不该改表的窗口里改了它。留给 DBA 人工判断。
+		ok, merr := s.Store.MarkScheduleMissed(ctx, id)
+		if merr != nil {
+			log.Printf("changesched: mark missed %d: %v", id, merr)
+			continue
+		}
+		if ok {
+			log.Printf("changesched: ticket %d missed its scheduled window (>24h), left for manual run", id)
+		}
+	}
+}

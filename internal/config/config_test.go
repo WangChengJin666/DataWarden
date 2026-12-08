@@ -123,3 +123,31 @@ func TestLoad_ChangeSnapshotMaxRows(t *testing.T) {
 			DefaultChangeSnapshotMaxRows, changesvc.DefaultMaxSnapshotRows)
 	}
 }
+
+// 定时工单的轮询间隔：缺省 30 秒，可由 CHANGE_SCHEDULE_SEC 覆盖；
+// 非法、0、负数一律回落 30（0 会让 ticker panic，负值等于关掉调度）。
+func TestLoad_ChangeScheduleSec(t *testing.T) {
+	cases := []struct {
+		env  string
+		want int
+	}{
+		{"", 30},
+		{"5", 5},
+		{"abc", 30},
+		{"0", 30},
+		{"-5", 30},
+	}
+	for _, c := range cases {
+		env := map[string]string{
+			"DATABASE_URL":        "postgres://localhost/datawarden",
+			"CHANGE_SCHEDULE_SEC": c.env,
+		}
+		cfg, err := Load(func(key string) string { return env[key] })
+		if err != nil {
+			t.Fatalf("env %q: %v", c.env, err)
+		}
+		if cfg.ChangeScheduleSec != c.want {
+			t.Errorf("env %q → ChangeScheduleSec = %d, want %d", c.env, cfg.ChangeScheduleSec, c.want)
+		}
+	}
+}

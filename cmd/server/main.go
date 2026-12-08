@@ -15,6 +15,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/audit"
 	"github.com/opensourceprj/datawarden/internal/auth"
 	"github.com/opensourceprj/datawarden/internal/authz"
+	"github.com/opensourceprj/datawarden/internal/changesched"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/config"
 	"github.com/opensourceprj/datawarden/internal/db"
@@ -198,6 +199,21 @@ func main() {
 		// 审批人在请求里等执行结果；上限略大于语句超时，给落库留余量
 		ExecTimeout: time.Duration(cfg.ChangeExecTimeoutSec)*time.Second + 30*time.Second,
 	}
+
+	// 定时执行调度器：与审批落库之后的那条自动执行路径共用同一个 handler，
+	// 所以「定时执行」与「审批者点执行」不会出现两套行为。
+	//
+	// RunScheduled 的真实签名还多返回一个 httpapi 包内的 ticketOutcome，
+	// 这里用闭包丢掉它、只把 error 交给调度器——changesched 不该知道 HTTP 状态码。
+	sched := &changesched.Scheduler{
+		Store: ticketStore,
+		Runner: changesched.RunnerFunc(func(ctx context.Context, id int64) error {
+			_, err := changeHandler.RunScheduled(ctx, id)
+			return err
+		}),
+	}
+	go sched.Run(ctx, time.Duration(cfg.ChangeScheduleSec)*time.Second)
+	log.Printf("change scheduler: every %ds", cfg.ChangeScheduleSec)
 
 	// 个人访问令牌：鉴权（验令）与令牌管理（签发 / 撤销）共用同一个 store。
 	tokenStore := store.NewAccessTokenStore(pool)
