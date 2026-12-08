@@ -379,15 +379,20 @@ func scheduledSubmitLine(at *time.Time, now time.Time) string {
 // 必须写清「到点才执行」。照搬立即执行那条的正文，群里看到「已通过」会
 // 以为语句已经跑了——而这张单要到几小时后才动生产库。
 //
+// now 由调用方传入，而不是在这里各取一次时钟：Approve 要用同一个时刻
+// 既生成群消息又分档出响应正文。两处各取一次 time.Now() 时，若正好
+// 跨过 24h 补跑窗口边界，群消息会说「平台已接管」而正文回「请手动点
+// 执行」——正是本函数注释里要消灭的那种自相矛盾。
+//
 // 三档与 Approve 的响应正文严格一致（见 change_ticket_handler.go 的定时分支）。
 // 群消息和网页提示说的必须是同一件事：一边说「平台正在跑」、另一边说
 // 「请手动点执行」，两个人都不知道该信哪个，最后往往是一起去点、撞占位 409。
-func changeApproveScheduledLines(t *model.ChangeTicket) []string {
+func changeApproveScheduledLines(t *model.ChangeTicket, now time.Time) []string {
 	lines := changeNotifyLines(t.ID, t.DatasourceName, t.Database, len(t.Items), model.TicketApproved, 0)
 	at := t.ScheduledAt.Format("2006-01-02 15:04")
 	// 档位由 approveScheduledBranch 统一判，与 Approve 的响应正文共用同一个
 	// 判据：两处各写一套 switch 时，「两边一起改错」不会有任何用例变红。
-	switch approveScheduledBranch(t, time.Now()) {
+	switch approveScheduledBranch(t, now) {
 	case approveBranchClaimedExpired:
 		// 已认领但计划时间早已出补跑窗口：那个非空的 fired_at 是
 		// MarkScheduleMissed 写的，平台已放弃这一轮。

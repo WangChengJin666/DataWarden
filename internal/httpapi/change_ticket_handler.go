@@ -490,13 +490,17 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		//   计划时间早已出窗（fired_at 是 MarkScheduleMissed 写的）→ 平台已经
 		//   明确放弃这一轮，永远不会再跑，必须人点「执行」。
 		// 早先这里只判 fired_at 非空就回「平台已经开始处理」，于是漏跑单的
-		// 审批人会一直等一个不会来的执行结果；群里那条「需手动点执行」的
-		// 消息又与响应正文自相矛盾，两头都不知道该信哪个。
-		claim := changeApproveScheduledLines(existing)
+		// 审批人会一直等一个不会来的执行结果。
+		//
+		// 群消息与响应正文还必须用**同一个时刻**分档（下面只读一次 now）：
+		// 各取一次 time.Now() 时，若恰好跨过 24h 补跑窗口边界，群消息会说
+		// 「平台已接管」而正文回「请手动点执行」，两个 DBA 都以为对方该动手。
+		now := time.Now()
+		claim := changeApproveScheduledLines(existing, now)
 		h.notifyChange(c, "change.approve", existing, claim)
 		// 四档由 approveScheduledBranch 统一判，与群消息共用同一个判据。
 		// **已认领优先于「到点没到点」**：认领之后平台已经在跑它了。
-		switch approveScheduledBranch(existing, time.Now()) {
+		switch approveScheduledBranch(existing, now) {
 		case approveBranchClaimedExpired:
 			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledMissed))
 		case approveBranchClaimed:

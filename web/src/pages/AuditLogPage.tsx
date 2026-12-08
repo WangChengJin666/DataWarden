@@ -235,6 +235,7 @@ const detailLabels: Record<string, string> = {
   outcome_unknown: '执行结果未定',
   persist_failed: '状态未写入',
   persist_error: '写入失败原因',
+  scheduled_at: '计划执行时间',
 }
 
 /** 常见枚举值的中文化。只是「更好读」，不改语义。 */

@@ -3463,20 +3463,28 @@ func TestChangeTicket_ApproveScheduledMissed(t *testing.T) {
 // 变异哨兵：把 changeApproveScheduledLines 改回只判 `ScheduledAt.After(now)`
 // 两档 → 前两个子用例必须变红。
 func TestChangeApproveScheduledLines_ClaimedAndMissed(t *testing.T) {
-	future := time.Now().Add(3 * time.Hour)
-	recentPast := time.Now().Add(-time.Hour)
-	longPast := time.Now().Add(-25 * time.Hour)
+	// 造数据与分档共用同一个 now：边界值（恰好 now-24h）必须与判据看到
+	// 的时钟同源，否则毫秒漂移会让它随机落到两侧。
+	//
+	// 注意：下面对 changeApproveScheduledLines 传 now、而不是让它内部再取
+	// 一次 time.Now()，是为了让「群消息与响应正文共用同一时刻」成为**结构性
+	// 事实**。这条约束单测抓不到（两次时钟相差微秒级，构造不出稳定红），
+	// 只能靠签名里必须有 now 参数来保证——改回内部取时钟不会有任何用例变红。
+	now := time.Now().Truncate(time.Second)
+	future := now.Add(3 * time.Hour)
+	recentPast := now.Add(-time.Hour)
+	longPast := now.Add(-25 * time.Hour)
 	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
 
 	t.Run("已接管的不催人手动执行", func(t *testing.T) {
-		fired := time.Now().Add(-time.Minute)
+		fired := now.Add(-time.Minute)
 		tk := &model.ChangeTicket{
 			ID: 7, DatasourceName: "生产库", Database: "shop",
 			Items:            []model.ChangeTicketItem{{Seq: 1}},
 			ScheduledAt:      &recentPast,
 			ScheduledFiredAt: &fired,
 		}
-		joined := strings.Join(changeApproveScheduledLines(tk), "\n")
+		joined := strings.Join(changeApproveScheduledLines(tk, now), "\n")
 		if !strings.Contains(joined, "平台已接管") {
 			t.Fatalf("want 平台已接管:\n%s", joined)
 		}
@@ -3486,14 +3494,14 @@ func TestChangeApproveScheduledLines_ClaimedAndMissed(t *testing.T) {
 	})
 
 	t.Run("已漏跑", func(t *testing.T) {
-		fired := time.Now().Add(-20 * time.Hour)
+		fired := now.Add(-20 * time.Hour)
 		tk := &model.ChangeTicket{
 			ID: 7, DatasourceName: "生产库", Database: "shop",
 			Items:            []model.ChangeTicketItem{{Seq: 1}},
 			ScheduledAt:      &longPast,
 			ScheduledFiredAt: &fired,
 		}
-		joined := strings.Join(changeApproveScheduledLines(tk), "\n")
+		joined := strings.Join(changeApproveScheduledLines(tk, now), "\n")
 		if !strings.Contains(joined, "补跑窗口") {
 			t.Fatalf("want 补跑窗口:\n%s", joined)
 		}
@@ -3511,7 +3519,7 @@ func TestChangeApproveScheduledLines_ClaimedAndMissed(t *testing.T) {
 			Items:       []model.ChangeTicketItem{{Seq: 1}},
 			ScheduledAt: &future,
 		}
-		joined := strings.Join(changeApproveScheduledLines(tk), "\n")
+		joined := strings.Join(changeApproveScheduledLines(tk, now), "\n")
 		if !strings.Contains(joined, "到点自动执行") || guideToExec.MatchString(joined) {
 			t.Fatalf("未到点应为「到点自动执行」且不含手动指引:\n%s", joined)
 		}
@@ -3624,14 +3632,15 @@ func TestDeferredReasonLine_ClaimedScheduled(t *testing.T) {
 // 语句已经跑过了——而这张单要到几小时后才动生产库。这条消息是
 // 值班人唯一能提前介入的窗口，不能省。
 func TestChangeApproveScheduledLines(t *testing.T) {
-	future := time.Now().Add(3 * time.Hour)
+	now := time.Now().Truncate(time.Second)
+	future := now.Add(3 * time.Hour)
 	tk := &model.ChangeTicket{
 		ID: 7, DatasourceName: "生产库", Database: "shop",
 		Items:       []model.ChangeTicketItem{{Seq: 1}},
 		ScheduledAt: &future,
 	}
 
-	joined := strings.Join(changeApproveScheduledLines(tk), "\n")
+	joined := strings.Join(changeApproveScheduledLines(tk, now), "\n")
 	for _, want := range []string{"执行时间", "定时", "到点自动执行"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("群消息缺 %q://n%s", want, joined)
@@ -3644,9 +3653,9 @@ func TestChangeApproveScheduledLines(t *testing.T) {
 	}
 
 	// 已过点则相反，必须明确请人执行。
-	past := time.Now().Add(-3 * time.Hour)
+	past := now.Add(-3 * time.Hour)
 	tk.ScheduledAt = &past
-	joined = strings.Join(changeApproveScheduledLines(tk), "\n")
+	joined = strings.Join(changeApproveScheduledLines(tk, now), "\n")
 	if !strings.Contains(joined, "不会自动执行") || !guideToExec.MatchString(joined) {
 		t.Fatalf("已过点的定时单必须说明不会自动执行并请人执行:\n%s", joined)
 	}
