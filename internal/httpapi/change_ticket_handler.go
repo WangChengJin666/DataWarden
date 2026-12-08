@@ -463,6 +463,17 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 	// 后者不合并进前者，否则 DBA 会以为平台漏跑，反复刷新或重复审批。
 	if existing.ScheduledAt != nil {
 		h.notifyChange(c, "change.approve", existing, changeApproveScheduledLines(existing))
+		// 三档，顺序有意义：**已认领**优先于「到点没到点」。
+		//
+		// 为什么不先判过没过点：调度器认领（fired_at 非空）之后，
+		// 「计划时间已过」就只是历史事实了——平台已经在跑它。
+		// 早先这里只判时间，于是一张正在执行的定时单，审批人拿到的是
+		// 「平台不会自动执行，请点执行」：他照着点会撞上占位回 409，
+		// 进而以为审批没生效、反复重试。
+		if existing.ScheduledFiredAt != nil {
+			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledFired))
+			return
+		}
 		if existing.ScheduledAt.After(time.Now()) {
 			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledFuture))
 			return

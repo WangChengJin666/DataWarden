@@ -190,14 +190,28 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
 
   return (
     <>
-      {/* 审批弹窗：整段原文 + 每条语句的自动回滚预览，确认后通过即执行 */}
+      {/* 审批弹窗：整段原文 + 每条语句的自动回滚预览，确认后通过即执行。
+          定时单的标题/按钮不能说「并执行」：点下去这一刻它不执行，
+          文案与下面那条 Alert 必须一致，否则就是设计文档最担心的「以为在立刻执行」。 */}
       <Modal
-        title={review?.action === 'approve' ? '通过并执行' : '驳回工单'}
+        title={
+          review?.action === 'approve'
+            ? review.ticket.scheduled_at
+              ? '通过定时工单'
+              : '通过并执行'
+            : '驳回工单'
+        }
         open={!!review}
         onCancel={() => ops.setReview(null)}
         onOk={ops.doReview}
         confirmLoading={ops.busy}
-        okText={review?.action === 'approve' ? '确认通过并执行' : '确认驳回'}
+        okText={
+          review?.action === 'approve'
+            ? review.ticket.scheduled_at
+              ? '确认通过（到点执行）'
+              : '确认通过并执行'
+            : '确认驳回'
+        }
         okButtonProps={{
           danger: review?.action === 'reject',
           disabled: review?.action === 'reject' && !ops.comment.trim(),

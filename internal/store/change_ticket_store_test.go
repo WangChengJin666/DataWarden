@@ -1797,6 +1797,83 @@ func TestChangeTicketStore_ClaimScheduledOnce(t *testing.T) {
 	}
 }
 
+// 陈旧认领的释放：认领之后进程崩溃的单子必须能被救回来。
+//
+// 这张单的状态组合（approved + fired_at 非空）对三个查询都不可见：
+// DueScheduled / MissedScheduled / MarkScheduleMissed 全都要求 fired_at IS NULL。
+// 不释放就是永久卡死：平台不执行、不发漏跑告警，前端还显示「定时执行中」。
+//
+// 变异哨兵：把 ReleaseStaleClaims 的 WHERE 去掉 `scheduled_fired_at IS NOT NULL`
+// 或把 `status = 'approved'` 去掉，本用例的对应断言会红。
+func TestChangeTicketStore_ReleaseStaleClaims(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now()
+
+	// ① 认领后卡住（刚认领，还没超过 grace）→ 不许动：它可能正在正常开跑。
+	fresh := seedScheduled(t, pool, s, now.Add(-time.Minute), true)
+	if ok, err := s.ClaimScheduled(ctx, fresh); err != nil || !ok {
+		t.Fatalf("claim fresh: %v, %v", ok, err)
+	}
+	// ② 认领后卡住很久 → 必须释放。
+	stale := seedScheduled(t, pool, s, now.Add(-2*time.Minute), true)
+	if ok, err := s.ClaimScheduled(ctx, stale); err != nil || !ok {
+		t.Fatalf("claim stale: %v, %v", ok, err)
+	}
+	// 把它的 fired_at 往回拨到 grace 之外：模拟「认领后进程被杀」。
+	if _, err := pool.Exec(ctx,
+		`UPDATE change_ticket SET scheduled_fired_at = $2 WHERE id = $1`,
+		stale, now.Add(-2*time.Hour).UTC()); err != nil {
+		t.Fatalf("age fired_at: %v", err)
+	}
+
+	n, err := s.ReleaseStaleClaims(ctx, now, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("ReleaseStaleClaims: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("released %d rows, want 1（只有 ② 该被释放）", n)
+	}
+	if got := mustGet(t, s, stale); got.ScheduledFiredAt != nil {
+		t.Fatalf("stale 的 fired_at 应被清空，实际 = %v", got.ScheduledFiredAt)
+	}
+	if got := mustGet(t, s, fresh); got.ScheduledFiredAt == nil {
+		t.Fatal("fresh 的 fired_at 不该被清（它可能正在执行）")
+	}
+	// 释放之后必须重新进入执行路径——这才是「救回来」的意义所在。
+	due, err := s.DueScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("DueScheduled: %v", err)
+	}
+	found := false
+	for _, d := range due {
+		if d == stale {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("释放后 stale(%d) 必须重新出现在 DueScheduled 里, got %v", stale, due)
+	}
+
+	// ③ 已经跑到 executing 的单即使 fired_at 很旧也不许释放：
+	// 那是真在跑（或 RecoverStuck 的活），抢回来会让语句再跑一遍。
+	running := seedScheduled(t, pool, s, now.Add(-3*time.Minute), true)
+	if ok, err := s.ClaimScheduled(ctx, running); err != nil || !ok {
+		t.Fatalf("claim running: %v, %v", ok, err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE change_ticket SET status = 'executing', scheduled_fired_at = $2 WHERE id = $1`,
+		running, now.Add(-2*time.Hour).UTC()); err != nil {
+		t.Fatalf("mark executing: %v", err)
+	}
+	if _, err := s.ReleaseStaleClaims(ctx, now, 30*time.Minute); err != nil {
+		t.Fatalf("ReleaseStaleClaims: %v", err)
+	}
+	if got := mustGet(t, s, running); got.ScheduledFiredAt == nil {
+		t.Fatal("executing 的单不许被释放（抢回来会让语句再跑一遍）")
+	}
+}
 // 漏跑标记：只对「有计划时间、没被认领、已过点且超 24 小时」的单生效，且同样只能写一次。
 func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	pool := setupPool(t)

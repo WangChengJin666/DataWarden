@@ -241,6 +241,41 @@ func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64) (b
 	return tag.RowsAffected() == 1, nil
 }
 
+// ReleaseStaleClaims 把「已认领、但迟迟没有开跑」的定时单退回未认领状态。
+//
+// 为什么必须有它：认领（ClaimScheduled）与真正开跑（BeginTicketExecute）之间
+// 有一个窗口——进程在这一步崩溃 / 被 kill 时，scheduled_fired_at 已经写上，
+// 而 status 仍是 approved。于是这张单：
+//
+//   - DueScheduled 不再选中它（要求 scheduled_fired_at IS NULL）；
+//   - MissedScheduled 也不选它（同样要求 fired_at IS NULL）；
+//   - MarkScheduleMissed 同样写不进去（还是同一个条件）；
+//   - RecoverStuck 管不到（它只处理 status = executing）。
+//
+// 结果就是**永久卡死**：工单停在 approved、平台永不执行、连「漏跑」告警都没有，
+// 前端还会因为 fired_at 非空而显示成「定时执行中」，让人一直等下去。
+// 只有 DBA 恰好发现并手动点「执行」才能解开——而没有人会去看一张显示「执行中」的单。
+//
+// 判据用 scheduled_fired_at 的**年龄**而不是「有没有 executing 子单」：
+// 认领之后到 BeginTicketExecute 之间根本没有子单状态可看。
+// grace 取一条语句的超时上限，确保不会把一张「正在正常执行」的单抢回来
+// （正常执行时 status 已经是 executing，本方法也只认 approved，所以双重安全）。
+func (s *ChangeTicketStore) ReleaseStaleClaims(ctx context.Context, now time.Time, grace time.Duration) (int64, error) {
+	if grace <= 0 {
+		grace = 30 * time.Minute
+	}
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE change_ticket
+		    SET scheduled_fired_at = NULL
+		  WHERE status = 'approved'
+		    AND scheduled_at IS NOT NULL
+		    AND scheduled_fired_at IS NOT NULL
+		    AND scheduled_fired_at <= $1::timestamptz - $2::interval`, now, grace.String())
+	if err != nil {
+		return 0, fmt.Errorf("release stale scheduled claims: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
 // MissedScheduled 返回「已过 24 小时、还没被处理」的定时单 id。
 //
 // 取数与 DueScheduled 正好互斥（一个是窗口内、一个是窗口外）：

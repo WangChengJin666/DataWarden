@@ -23,9 +23,17 @@ type fakeStore struct {
 	dueLimit    int
 	missedLimit int
 	claimCalls  []int64
+	// released 记录 ReleaseStaleClaims 被调过的次数与 grace，
+	// releaseErr 非 nil 时该调用报错（模拟平台库故障）。
+	released   int
+	graceGot   time.Duration
+	releaseErr error
+	// order 记录三个入口方法被调用的先后，用来钉住「先解陈旧认领、再取数」。
+	order []string
 }
 
 func (f *fakeStore) DueScheduled(_ context.Context, _ time.Time, limit int) ([]int64, error) {
+	f.order = append(f.order, "due")
 	f.dueLimit = limit
 	if f.dueErr != nil {
 		return nil, f.dueErr
@@ -37,6 +45,7 @@ func (f *fakeStore) DueScheduled(_ context.Context, _ time.Time, limit int) ([]i
 }
 
 func (f *fakeStore) MissedScheduled(_ context.Context, _ time.Time, limit int) ([]int64, error) {
+	f.order = append(f.order, "missed")
 	f.missedLimit = limit
 	if limit > 0 && len(f.missed) > limit {
 		return f.missed[:limit], nil
@@ -62,6 +71,15 @@ func (f *fakeStore) MarkScheduleMissed(_ context.Context, id int64) (bool, error
 	}
 	f.claimed[id] = true
 	return true, nil
+}
+func (f *fakeStore) ReleaseStaleClaims(_ context.Context, _ time.Time, grace time.Duration) (int64, error) {
+	f.order = append(f.order, "release")
+	f.released++
+	f.graceGot = grace
+	if f.releaseErr != nil {
+		return 0, f.releaseErr
+	}
+	return 0, nil
 }
 
 // fakeRunner 记录被真正执行的单号，可指定某些单报错。
@@ -311,5 +329,70 @@ func TestRun_TicksImmediately(t *testing.T) {
 	}
 	if len(run.ran) != 1 || run.ran[0] != 1 {
 		t.Fatalf("ran = %v, want [1]", run.ran)
+	}
+}
+
+// 每轮 tick 必须先解开陈旧认领，且在做取数之前。
+//
+// 变异哨兵：删掉 tick 里 ReleaseStaleClaims 那段 → 本用例红（released 恒 0）。
+// 把调用挪到 MissedScheduled 之后 → 顺序断言红。
+//
+// 这条守的是「认领成功后、开跑之前进程崩溃」那个窗口：那种单子
+//   approved + scheduled_fired_at 非空，
+// 对 DueScheduled / MissedScheduled / MarkScheduleMissed 三个查询都不可见
+// （它们全要求 fired_at IS NULL），于是永久卡死——平台不执行、不发漏跑告警，
+// 前端还因为 fired_at 非空而显示「定时执行中」，让人一直等。
+func TestTick_ReleasesStaleClaimsBeforeQuerying(t *testing.T) {
+	st := &fakeStore{claimed: map[int64]bool{}, due: []int64{1}}
+	run := &fakeRunner{}
+	s := &Scheduler{Store: st, Runner: run}
+
+	s.tick(context.Background(), time.Now())
+
+	if st.released != 1 {
+		t.Fatalf("ReleaseStaleClaims 被调用 %d 次, want 1", st.released)
+	}
+	// 顺序：**必须**排在两个取数查询之前。这些单子对那两个查询都不可见，
+	// 晚一步解开，它们就要再多卡一轮；而在「先取数、后解开」的写法里，
+	// 本轮取到的清单里根本没有它们，看起来一切正常，问题被推迟到下一轮。
+	want := []string{"release", "due", "missed"}
+	if len(st.order) < len(want) {
+		t.Fatalf("调用顺序 = %v, want 至少 %v", st.order, want)
+	}
+	for i, w := range want {
+		if st.order[i] != w {
+			t.Fatalf("调用顺序 = %v, want 前 %d 步是 %v", st.order, len(want), want)
+		}
+	}
+	if st.graceGot <= 0 {
+		t.Fatalf("grace = %v, want > 0", st.graceGot)
+	}
+}
+
+// 释放陈旧认领失败不能拖住整轮：记日志、继续跑该跑的。
+//
+// 回归保护（非变异哨兵）：store 报错时若直接 return，那一轮所有到点的单
+// 都不执行，而这是每 30 秒一次的常规路径，等于调度器停摆。
+func TestTick_ReleaseErrorDoesNotStopTick(t *testing.T) {
+	st := &fakeStore{claimed: map[int64]bool{}, due: []int64{1}, releaseErr: errors.New("db down")}
+	run := &fakeRunner{}
+	s := &Scheduler{Store: st, Runner: run}
+
+	s.tick(context.Background(), time.Now())
+
+	if len(run.ran) != 1 {
+		t.Fatalf("ran = %v, want [1]（释放失败不该拖住本轮）", run.ran)
+	}
+}
+
+// ClaimGrace 可注入；未设时用默认值（30 分钟）。
+func TestScheduler_ClaimGrace(t *testing.T) {
+	s := &Scheduler{}
+	if got := s.claimGrace(); got != defaultClaimGrace {
+		t.Fatalf("default grace = %v, want %v", got, defaultClaimGrace)
+	}
+	s.ClaimGrace = 5 * time.Minute
+	if got := s.claimGrace(); got != 5*time.Minute {
+		t.Fatalf("grace = %v, want 5m", got)
 	}
 }

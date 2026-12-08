@@ -24,6 +24,12 @@ type Store interface {
 	ClaimScheduled(ctx context.Context, id int64) (bool, error)
 	// MarkScheduleMissed 标记漏跑（同样只写一次）。
 	MarkScheduleMissed(ctx context.Context, id int64) (bool, error)
+	// ReleaseStaleClaims 把「已认领、但迟迟没开跑」的定时单退回未认领，返回条数。
+	//
+	// 认领与真正开跑之间有个窗口，进程在那一步崩溃时单子会卡在
+	// approved + fired_at 非空：两个取数查询都不再选中它，漏跑告警也写不进去。
+	// 每轮 tick 先解开这些陈旧认领，让它们重新进入执行路径。
+	ReleaseStaleClaims(ctx context.Context, now time.Time, grace time.Duration) (int64, error)
 }
 
 // Runner 是调度器对执行侧的依赖。
@@ -59,6 +65,8 @@ type Scheduler struct {
 	Batch int
 	// Now 可注入，测试用。nil 取 time.Now。
 	Now func() time.Time
+	// ClaimGrace 是「认领后多久没开跑就算陈旧」的阈值。0 取 defaultClaimGrace。
+	ClaimGrace time.Duration
 	// OnMissed 在标记一张漏跑单之后调用，可为 nil。
 	//
 	// 用回调而不是让调度器直接写审计：它不认 model 与 audit，
@@ -68,6 +76,21 @@ type Scheduler struct {
 }
 
 const defaultBatch = 5
+
+// defaultClaimGrace 是「认领后多久没开跑就算陈旧」的默认值。
+//
+// 要大于一张单从认领走到 BeginTicketExecute 的正常耗时（那一段只做几次
+// 平台库读写，毫秒级），又要远小于 24 小时窗口。取宽松值无妨：抢回一张
+// 本该在跑的单不会有副作用——那时的 status 已经是 executing，而
+// ReleaseStaleClaims 只认 approved。
+const defaultClaimGrace = 30 * time.Minute
+
+func (s *Scheduler) claimGrace() time.Duration {
+	if s.ClaimGrace > 0 {
+		return s.ClaimGrace
+	}
+	return defaultClaimGrace
+}
 
 // Run 阻塞执行调度循环，直到 ctx 结束。
 func (s *Scheduler) Run(ctx context.Context, interval time.Duration) {
@@ -104,6 +127,14 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 	batch := s.Batch
 	if batch <= 0 {
 		batch = defaultBatch
+	}
+
+	// 先解开陈旧认领，再做取数。放在最前面：这些单子对下面两个查询都是不可见的，
+	// 不先解开，它们会一直卡着（详见 Store.ReleaseStaleClaims 的说明）。
+	if n, rerr := s.Store.ReleaseStaleClaims(ctx, now, s.claimGrace()); rerr != nil {
+		log.Printf("changesched: release stale claims: %v", rerr)
+	} else if n > 0 {
+		log.Printf("changesched: released %d stale scheduled claim(s)", n)
 	}
 
 	due, err := s.Store.DueScheduled(ctx, now, batch)

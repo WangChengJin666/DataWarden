@@ -3367,6 +3367,50 @@ func TestChangeTicket_ApproveScheduledPastDue(t *testing.T) {
 	}
 }
 
+// 审批一张**已被调度器认领**的定时单：文案必须说「平台正在处理」，
+// 既不能说「会在计划时间自动执行」，更不能说「已过点、请点执行」。
+//
+// 这条守的是三档的**顺序**：先判 fired_at，再判到没到点。
+// 若反过来（只看时间），正在跑的定时单会拿到「请点执行」，
+// 审批人照着点会撞上执行占位回 409，进而以为审批没生效、反复重试。
+//
+// 变异哨兵：把 change_ticket_handler.go 里 `if existing.ScheduledFiredAt != nil`
+// 那一段整块删掉 → 必须变红（会落到「已过点」文案）。
+func TestChangeTicket_ApproveScheduledAlreadyClaimed(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	// 计划时间已过、且已被认领：这正是「调度器正在跑」的现场。
+	at := time.Now().Add(-10 * time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"})
+	fired := time.Now().UTC()
+	f.tickets.items[id].ScheduledFiredAt = &fired
+
+	code, body := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{"comment":"点了两次"}`)
+	if code != http.StatusOK || body["deferred"] != true {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	if len(f.stub.got) != 0 {
+		t.Fatalf("executed sql = %v, want none", f.stub.got)
+	}
+	msg, _ := body["error"].(string)
+	if !strings.Contains(msg, "已经开始处理") {
+		t.Fatalf("error = %q, want contains 已经开始处理", msg)
+	}
+	// 已认领的单绝不能请人去点执行——点了必撞占位 409。
+	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
+	if guideToExec.MatchString(msg) {
+		t.Fatalf("已被认领的定时单不该让人手动执行, error = %q", msg)
+	}
+	// 也不能说「平台会/将在计划时间自动执行」：计划时间已经过了，
+	// 平台上就在跑，这句会让审批人坐着等一个不会再来一次的事件。
+	if strings.Contains(msg, "平台会在计划时间") {
+		t.Fatalf("error = %q, 已认领的单不能说「平台会在计划时间自动执行」", msg)
+	}
+	if !strings.Contains(msg, "不需要再做任何操作") {
+		t.Fatalf("error = %q, want contains 不需要再做任何操作", msg)
+	}
+}
+
 // 没有计划时间的单仍然「审批通过即执行」——这条守住立即执行的老路径。
 func TestChangeTicket_ApproveImmediateStillRuns(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
