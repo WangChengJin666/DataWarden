@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,13 +26,13 @@ func seedTicket(t *testing.T, pool *pgxpool.Pool, s *ChangeTicketStore, n int, s
 	var uid, dsID int64
 	if err := pool.QueryRow(ctx,
 		`INSERT INTO app_user (username, password_hash, role) VALUES ($1, 'x', 'developer') RETURNING id`,
-		"tkt_u"+string(rune('a'+n)),
+		"tkt_u_"+strconv.Itoa(n),
 	).Scan(&uid); err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
 	if err := pool.QueryRow(ctx,
 		`INSERT INTO datasource (name, type, host, port, db_name, password) VALUES ($1, 'mysql', 'h', 1, '', '') RETURNING id`,
-		"tkt_ds"+string(rune('a'+n)),
+		"tkt_ds_"+strconv.Itoa(n),
 	).Scan(&dsID); err != nil {
 		t.Fatalf("seed datasource: %v", err)
 	}
@@ -1796,7 +1797,7 @@ func TestChangeTicketStore_ClaimScheduledOnce(t *testing.T) {
 	}
 }
 
-// 漏跑标记：只对「有计划时间、没被认领、已过点「超 24 小时」」的单生效，且同样只能写一次。
+// 漏跑标记：只对「有计划时间、没被认领、已过点且超 24 小时」的单生效，且同样只能写一次。
 func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	pool := setupPool(t)
 	s := NewChangeTicketStore(pool)
@@ -1812,5 +1813,85 @@ func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	ok, err = s.MarkScheduleMissed(ctx, id)
 	if err != nil || ok {
 		t.Fatalf("second MarkScheduleMissed = %v, %v (must fail)", ok, err)
+	}
+
+	// 窗口内（未超 24 小时）的单不该被标成漏跑：它还在该执行的集合里，
+	// 标了就等于把一次本该执行的变更悄悄咽掉。
+	recent := seedScheduled(t, pool, s, time.Now().Add(-time.Hour), true)
+	if ok, err := s.MarkScheduleMissed(ctx, recent); err != nil || ok {
+		t.Fatalf("mark within window = %v, %v (must fail)", ok, err)
+	}
+
+	// 没审批的单不许标记：审批前它根本不算「该跑没跑」。
+	unapproved := seedScheduled(t, pool, s, time.Now().Add(-48*time.Hour), false)
+	if ok, err := s.MarkScheduleMissed(ctx, unapproved); err != nil || ok {
+		t.Fatalf("mark unapproved = %v, %v (must fail)", ok, err)
+	}
+}
+
+// MissedScheduled 取的是「已过 24 小时窗口、仍没人认领」的单：
+// 它必须与 DueScheduled 的结果**完全不相交**——一边执行一边告警，
+// 或者一张单两边都出现，都是生产事故。
+func TestChangeTicketStore_MissedScheduled(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now()
+
+	overdue := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	claimed := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	within := seedScheduled(t, pool, s, now.Add(-time.Minute), true)
+	plain := seedTicket(t, pool, s, nextSeq(t), "UPDATE a SET x = 1")
+
+	if ok, err := s.ClaimScheduled(ctx, claimed); err != nil || !ok {
+		t.Fatalf("claim: %v, %v", ok, err)
+	}
+
+	ids, err := s.MissedScheduled(ctx, now, 100)
+	if err != nil {
+		t.Fatalf("MissedScheduled: %v", err)
+	}
+	got := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		got[id] = true
+	}
+	if !got[overdue] {
+		t.Fatalf("overdue %d missing from %v", overdue, ids)
+	}
+	for name, id := range map[string]int64{
+		"已认领": claimed, "窗口内": within, "无计划时间": plain,
+	} {
+		if got[id] {
+			t.Fatalf("%s 的单 %d 不该出现在 MissedScheduled 里: %v", name, id, ids)
+		}
+	}
+
+	// 与 DueScheduled 不相交：这是两条路径分工的全部意义。
+	due, err := s.DueScheduled(ctx, now, 100)
+	if err != nil {
+		t.Fatalf("DueScheduled: %v", err)
+	}
+	for _, id := range due {
+		if got[id] {
+			t.Fatalf("ticket %d appears in both due and missed", id)
+		}
+	}
+
+	// 标记之后就退出该集合，第二个参数 limit 也要生效。
+	if ok, err := s.MarkScheduleMissed(ctx, overdue); err != nil || !ok {
+		t.Fatalf("mark: %v, %v", ok, err)
+	}
+	if ids, err = s.MissedScheduled(ctx, now, 100); err != nil {
+		t.Fatalf("MissedScheduled after mark: %v", err)
+	} else if len(ids) != 0 {
+		t.Fatalf("after mark = %v, want empty", ids)
+	}
+
+	seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	if ids, err = s.MissedScheduled(ctx, now, 1); err != nil {
+		t.Fatalf("MissedScheduled limit: %v", err)
+	} else if len(ids) != 1 {
+		t.Fatalf("limit = %v, want 1 条", ids)
 	}
 }

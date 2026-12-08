@@ -178,8 +178,8 @@ func (s *ChangeTicketStore) DueScheduled(ctx context.Context, now time.Time, lim
 		  WHERE status = 'approved'
 		    AND scheduled_at IS NOT NULL
 		    AND scheduled_fired_at IS NULL
-		    AND scheduled_at <= $1
-		    AND scheduled_at > $1 - interval '24 hours'
+		    AND scheduled_at <= $1::timestamptz
+		    AND scheduled_at > $1::timestamptz - interval '24 hours'
 		  ORDER BY scheduled_at
 		  LIMIT $2`, now, limit)
 	if err != nil {
@@ -247,7 +247,7 @@ func (s *ChangeTicketStore) MissedScheduled(ctx context.Context, now time.Time, 
 		  WHERE status = 'approved'
 		    AND scheduled_at IS NOT NULL
 		    AND scheduled_fired_at IS NULL
-		    AND scheduled_at <= $1 - interval '24 hours'
+		    AND scheduled_at <= $1::timestamptz - interval '24 hours'
 		  ORDER BY scheduled_at
 		  LIMIT $2`, now, limit)
 	if err != nil {
