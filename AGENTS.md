@@ -9,6 +9,8 @@ Go + Gin 单体后端（`cmd/server`）+ React SPA 前端（`web/`），元数�
 回滚语句由平台按执行前快照自动生成、DBA 可回滚，四类数据源全覆盖）已交付；
 阶段三（授权申请 / 变更工单的钉钉消息通知）已交付。
 阶段四（MCP 服务 + 个人访问令牌）已交付，见文末「对外集成」。
+定时执行工单（提交时可指定计划时间、审批通过后到点自动执行、24 小时补跑窗口）
+在 `feat/scheduled-change-ticket` 分支上完成，见「定时执行工单」一节。
 
 不显然的依赖：
 
@@ -433,6 +435,66 @@ docs/superpowers/         # plans / specs，内部设计资料
   （前缀 `[无需回滚]`）。用于前向语句其实没生效、回滚语句必然跑不通的语句：此前每次整单回滚都停在它这里，前序也撤不掉。
   `runTicket` 的回滚路径遇「回滚失败 + 前向结果未定」用 `ticketRollbackNotApplicable`。
   它**不让工单继续往下执行**（父单仍要等 DBA「继续执行」或回滚）。普通 executed 不能标记；审计 `change.skip_rollback` / `change.recover`。
+
+### 定时执行工单
+
+**不新增工单状态**：定时单审批通过后仍停在 `approved`，用两个时间戳字段表达定时语义。
+新增 `scheduled` 状态会让 Cancel / RecoverStuck / Discard / BeginTicketExecute
+每个判断点都要补分支，收益远小于成本。
+
+- `scheduled_at`：计划执行时刻（迁移 0027）。**NULL = 立即执行**，存量单全是 NULL。
+- `scheduled_fired_at`：这一轮定时执行**已有结论**——认领成功 **或** 确认漏跑。
+  **一列承载两种语义**，这是本功能所有缺陷的根因，改动前必须理解下面三条判据。
+
+**判据（改动任何一条都要同步四个地方：`DueScheduled` / `MissedScheduled` /
+`ClaimScheduled` / `MarkScheduleMissed`）：**
+
+- 24 小时补跑窗口是唯一常量 `store.ScheduledCatchUpWindow`，四处 SQL 全部参数化。
+  改常量即全链路生效；**不要**再写字面量 `interval '24 hours'`。
+- `DueScheduled` 取 `(now-24h, now]`，`MissedScheduled` 取 `(-∞, now-24h]`，左开右闭、严格互补。
+- `MarkScheduleMissed` 写的**不是 `now()`，是哨兵值** `scheduled_at + 窗口 + 1 秒`。
+  这样 `fired_at > scheduled_at + 窗口` ⇔「这是漏跑标记」是**结构性**事实。
+  改成 `now()` 或改用时间差阈值（如「1 分钟内算认领」）会留下永久卡死的盲区：
+  认领时刻本就可能比计划时间晚一小时以上（停机积压、单轮执行耗时数分钟）。
+- `ClaimScheduled` 必须带 `scheduled_at > now - 窗口`，与 `MarkScheduleMissed` 的
+  `<=` **谓词互斥**。不加会有一个真实覆盖缺陷：一轮 tick 内计划时间跨过边界时，
+  刚被认领的单被 `MarkScheduleMissed` 覆盖成漏跑哨兵 → 平台永不执行 + 假漏跑告警。
+- **一轮 tick 只取一次时钟**：`now` 从 `changesched.Scheduler.tick` 传进所有 store 方法。
+  各取一次时微秒级差异就能让「取数选中了但写不进」（每 tick 重试）或「写进了但取数没选中」。
+  同理审批时群消息与响应正文必须共用同一个 `now`。
+- `ReleaseStaleClaims` 分两步：窗口内的陈旧认领清回（救回来）；出窗的陈旧认领也清回、
+  交给漏跑路径落结论。第二步用 `fired_at <= scheduled_at + 窗口` **跳过已标记漏跑的**，
+  否则告警每 grace 刷一遍。
+
+**审批分档必须走 `approveScheduledBranch`（`change_schedule.go`）的四档**，
+不要在任何地方另写一套 `if scheduled_at` 判断：
+
+| 档位 | 判定 | 文案要点 |
+|---|---|---|
+| `Claimed` | `fired_at` 非空 且 仍在窗口内 | 平台已接管，不需要再做任何操作 |
+| `ClaimedExpired` | `fired_at` 非空 且 已出窗 | 已过补跑窗口，需手动点「执行」 |
+| `Future` | 未认领 且 `scheduled_at > now` | 到点自动执行 |
+| `Past` | 未认领 且 `scheduled_at <= now` | 已过点，下一轮调度器会捡起来 |
+
+**「已认领」优先于「到点没到点」**：`fired_at` 非空说明平台已经动手了，
+再说「请点执行」就是错向指引——照着点必然撞执行占位 409，然后以为审批没生效反复重试。
+三处入口（Approve 响应正文 / 钉钉群消息 `changeApproveScheduledLines` /
+`deferredReasonLine`）共用这一个判据。「两边各写一套 switch」时，
+**一起改错不会有任何用例变红**，这是最难发现的一类缺陷。
+
+其它注意：
+
+- `Approve` 的定时分支要对定时单**审批后再读一次**（`h.Tickets.Get`）再分档：
+  `existing` 是 Approve 落库**之前**取的快照，期间调度器可能已认领。读失败退回原快照，不要 500。
+- 计划时间**不能改，只能撤销重提**；上限 30 天（`maxScheduleAheadDays`）；
+  任何角色都能提交定时单（不限制角色，这是明确需求）。`CreateTicketInput.ScheduledAt`
+  是导出字段，MCP 将来开放时必须自己再校验一次（现已抽 `validateScheduledAt` 共用）。
+- 定时执行的操作人是 `system:scheduler`（uid=0），走 `runScheduled` 模式、**gin.Context 为 nil**。
+  子单审计要带 `requested_by = t.UserID`，否则事后答不出「谁要改的」。
+- 前端 `shared.tsx` 的 `scheduledHint()` 与 `statusTag()` 负责定时语义展示，
+  边界一律与后端 24h 窗口对齐。**不要**在页面里内联 `dayjs().subtract(24,'hour')`。
+- **`change.schedule_fired` 目前只有审计、没有通知事件**（spec 承诺过，未实现）。
+  补的时候新增通知事件必须同时补 `notifyEvent` 调用点，并确认被 `httpapi.Safe` 包住。
 
 ### MCP 与个人访问令牌（阶段四）
 
