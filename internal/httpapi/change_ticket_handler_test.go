@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -3306,11 +3307,24 @@ func TestChangeTicket_ApproveScheduledDoesNotRunNow(t *testing.T) {
 	if tk := f.tickets.items[id]; tk.Status != model.TicketApproved {
 		t.Fatalf("status = %s, want approved", tk.Status)
 	}
+	// 回归保护（非变异哨兵）：当前没有任何代码会在审批路径上写 scheduled_fired_at，
+	// 所以这条现在恒真。它守的是将来——认领（ClaimScheduled）只该由调度器调用，
+	// 一旦有人误挂到 Approve 上，这张单就再也不会被 DueScheduled 选中。
 	if tk := f.tickets.items[id]; tk.ScheduledFiredAt != nil {
 		t.Fatalf("ScheduledFiredAt = %v, want nil (must not be claimed by approve)", tk.ScheduledFiredAt)
 	}
-	if body["error"].(string) == "" || !strings.Contains(body["error"].(string), "定时") {
+	// stopped 与 deferred 一起构成前端判据：showRunResult 先看 deferred 走 warning，
+	// 少一个就会落到 success 分支，让人以为语句已经执行。
+	if body["stopped"] != true {
+		t.Fatalf("body = %v, want stopped", body)
+	}
+	if msg, _ := body["error"].(string); msg == "" || !strings.Contains(msg, "定时") {
 		t.Fatalf("error = %q, want contains 定时", body["error"])
+	}
+	// 未到点的正文必须说清「无需手动操作」：只说「会定时执行」，
+	// 值班人可能顺手点一下「执行」，语句就提前跑生产库了。
+	if msg, _ := body["error"].(string); !strings.Contains(msg, "无需手动操作") {
+		t.Fatalf("error = %q, want contains 无需手动操作", body["error"])
 	}
 }
 
@@ -3354,18 +3368,23 @@ func TestDeferredReasonLine(t *testing.T) {
 	past := time.Now().Add(-time.Hour)
 	future := time.Now().Add(time.Hour)
 
+	// 禁用措辞用正则而不是字面量：只看「手动点」会漏掉
+	// 「请手动执行」「在工单里点执行」「由 DBA 执行」这些同义改写，
+	// 而它们的后果一样——看到的人会去点，语句提前跑。
+	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
+
 	cases := []struct {
 		name     string
 		ticket   *model.ChangeTicket
 		why      string
 		contains string
-		forbid   string
+		forbid   bool // true 表示不得出现任何「让人去点执行」的措辞
 	}{
-		{"定时未到点", &model.ChangeTicket{ScheduledAt: &future}, "定时", "到点后自动执行", "手动点"},
-		{"定时已过点", &model.ChangeTicket{ScheduledAt: &past}, "定时", "计划执行时间已过", ""},
-		{"状态竞争优先于定时", &model.ChangeTicket{ScheduledAt: &future}, "该工单正在执行或回滚", "正在被执行或回滚", "定时"},
-		{"被改动优先于定时", &model.ChangeTicket{ScheduledAt: &future}, "工单状态刚被别人改动", "刚被别人改动", "定时"},
-		{"普通单兜底", &model.ChangeTicket{}, "自动执行没有开始", "手动点「执行」", ""},
+		{"定时未到点", &model.ChangeTicket{ScheduledAt: &future}, "定时", "不需要手动操作", true},
+		{"定时已过点", &model.ChangeTicket{ScheduledAt: &past}, "定时", "计划执行时间已过", false},
+		{"状态竞争优先于定时", &model.ChangeTicket{ScheduledAt: &future}, "该工单正在执行或回滚", "正在被执行或回滚", true},
+		{"被改动优先于定时", &model.ChangeTicket{ScheduledAt: &future}, "工单状态刚被别人改动", "刚被别人改动", true},
+		{"普通单兜底", &model.ChangeTicket{}, "自动执行没有开始", "手动点「执行」", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -3373,9 +3392,55 @@ func TestDeferredReasonLine(t *testing.T) {
 			if !strings.Contains(got, c.contains) {
 				t.Fatalf("got %q, want contains %q", got, c.contains)
 			}
-			if c.forbid != "" && strings.Contains(got, c.forbid) {
-				t.Fatalf("got %q, 不该包含 %q", got, c.forbid)
+			if c.forbid && guideToExec.MatchString(got) {
+				t.Fatalf("got %q, 不该出现「让人去点执行」的措辞", got)
 			}
 		})
+	}
+}
+
+// 「定时已过点」必须确实让人去点执行——这一支的处置与未到点相反，
+// 少写这句，DBA 会一直等一个永远不会来的自动执行。
+func TestDeferredReasonLine_PastDueAsksOperator(t *testing.T) {
+	past := time.Now().Add(-time.Hour)
+	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
+	got := deferredReasonLine(&model.ChangeTicket{ScheduledAt: &past}, "定时", time.Now())
+	if !guideToExec.MatchString(got) {
+		t.Fatalf("已过点的定时单必须请人手动执行, got %q", got)
+	}
+}
+
+
+// 审批定时单的群消息必须写明「执行时间」与「到点自动执行」。
+//
+// 照搬立即执行那条正文（只写「已通过」）的话，群里看到的人会以为
+// 语句已经跑过了——而这张单要到几小时后才动生产库。这条消息是
+// 值班人唯一能提前介入的窗口，不能省。
+func TestChangeApproveScheduledLines(t *testing.T) {
+	future := time.Now().Add(3 * time.Hour)
+	tk := &model.ChangeTicket{
+		ID: 7, DatasourceName: "生产库", Database: "shop",
+		Items:       []model.ChangeTicketItem{{Seq: 1}},
+		ScheduledAt: &future,
+	}
+
+	joined := strings.Join(changeApproveScheduledLines(tk), "\n")
+	for _, want := range []string{"执行时间", "定时", "到点自动执行"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("群消息缺 %q://n%s", want, joined)
+		}
+	}
+	// 未到点绝不能说「需手动点执行」：说了就会有人去点，语句提前跑。
+	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
+	if guideToExec.MatchString(joined) {
+		t.Fatalf("未到点的定时单不该让人手动执行:\n%s", joined)
+	}
+
+	// 已过点则相反，必须明确请人执行。
+	past := time.Now().Add(-3 * time.Hour)
+	tk.ScheduledAt = &past
+	joined = strings.Join(changeApproveScheduledLines(tk), "\n")
+	if !strings.Contains(joined, "不会自动执行") || !guideToExec.MatchString(joined) {
+		t.Fatalf("已过点的定时单必须说明不会自动执行并请人执行:\n%s", joined)
 	}
 }
