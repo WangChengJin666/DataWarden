@@ -60,7 +60,10 @@ export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
               免得 DBA 以为还没到点又去点「执行」。
               已触发还要再分两档：fired_at 非空既可能是「认领成功、正要跑」，
               也可能是 MarkScheduleMissed 写的「确认漏跑」。一律说「正在执行」
-              会把漏跑单说成在跑，DBA 就坐着等一个永远不会来的结果。 */}
+              会把漏跑单说成在跑，DBA 就坐着等一个永远不会来的结果。
+              认领那一档也不说「正在执行」：认领与开跑之间进程可能崩掉，
+              这张单会停在原处等 ReleaseStaleClaims 回收。「已接管」既如实，
+              又与后端的 deferredScheduledFired 同一口径。 */}
           {ticket.scheduled_at ? (
             <p style={{ margin: '8px 0' }}>
               <Text type="secondary">执行时间：</Text>
@@ -68,7 +71,7 @@ export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
               {ticket.scheduled_fired_at
                 ? !dayjs(ticket.scheduled_at).isAfter(dayjs().subtract(24, 'hour'))
                   ? '（已过 24 小时补跑窗口，平台不会再自动执行）'
-                  : '（已触发，正在执行或等待执行权）'
+                  : '（平台已接管，不需要再做任何操作）'
                 : ''}
             </p>
           ) : null}
@@ -230,7 +233,11 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
           <>
             {/* 主 Alert 分三种，不能只按 action 分两路：定时单的「通过」二字
                 不含任何执行语义，照抄立即执行那句「通过后会立即按顺序执行」
-                就是当面说谎，而设计文档最担心的正是「以为在立刻执行」。 */}
+                就是当面说谎，而设计文档最担心的正是「以为在立刻执行」。
+                定时这一档**不复述**「会在计划时间执行」：计划时间可能早已
+                出了补跑窗口（平台已放弃这一轮），复述一次就与下面那条
+                「更早的不会自动执行」当面矛盾。执行时机只由下面那条按
+                实际状态给，这里只说「不会立刻执行」。 */}
             <Alert
               type={review.action === 'approve' ? 'warning' : 'info'}
               showIcon
@@ -239,7 +246,7 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
                 review.action !== 'approve'
                   ? '驳回必须填写原因，申请人会看到。'
                   : review.ticket.scheduled_at
-                    ? `这是定时工单：通过后不会立刻执行，${review.ticket.items.length} 条语句会在计划时间由平台自动按顺序执行（某一条失败则停止）。`
+                    ? `这是定时工单：通过后不会立刻执行。${review.ticket.items.length} 条语句按计划执行（某一条失败则停止），具体时机见下方提示。`
                     : `通过后会立即按顺序执行全部 ${review.ticket.items.length} 条语句，并等待执行结束（某一条失败则停止）。执行结果会记录在工单上。`
               }
             />

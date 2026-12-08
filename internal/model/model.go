@@ -520,6 +520,12 @@ type ChangeTicket struct {
 	// 因此**不能**用「fired_at 非空」判定「正在执行」：一张漏跑的单 fired_at 也非空，
 	// 但它已经不会被执行了，标成「执行中」会让 DBA 一直等一个不会发生的事。
 	// 区分靠 scheduled_at：落在 24 小时窗口内 = 认领；早于窗口 = 漏跑。
+	//
+	// 注意：**漏跑时这里的值不是「标记时刻」而是哨兵**（scheduled_at + 补跑窗口
+	// + 1 秒，由 MarkScheduleMissed 写入）。认领写的是 now()，漏跑写哨兵，
+	// ReleaseStaleClaims 据此做结构性区分（前者可救回，后者绝不释放，否则漏跑
+	// 告警会每 grace 刷一遍）。所以不要把这个字段当「什么时候判的漏跑」展示给
+	// 用户；目前下游只用它判「有没有结论」与配合 scheduled_at 判窗口位置。
 	ScheduledFiredAt *time.Time `json:"scheduled_fired_at,omitempty"`
 
 	// Items 是子单（按 Seq 升序）。列表与详情都带；Snapshot 不序列化。

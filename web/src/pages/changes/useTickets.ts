@@ -169,7 +169,13 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
           // 超时按「单条上限 × 条数」给。定时单不会等——后端审批完就返回
           // deferred，语句要到计划时间才由调度器跑。
           const res = await approveChangeTicket(ticket.id, comment, count)
-          showRunResult(ticket.scheduled_at ? '审批通过（定时）' : '审批通过并执行', res)
+          // scheduled 显式传：deferred 弹窗标题据此区分
+          // 「本来就不该现在跑」与「该跑没跑」，不靠 label 字面去猜。
+          showRunResult(
+            ticket.scheduled_at ? '审批通过（定时）' : '审批通过并执行',
+            res,
+            !!ticket.scheduled_at,
+          )
         }
         setReview(null)
         setComment('')

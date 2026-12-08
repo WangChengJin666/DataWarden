@@ -365,7 +365,11 @@ func scheduledSubmitLine(at *time.Time, now time.Time) string {
 		// 未来审批时刻的条件，反而让人以为现在就得动手。真正的处置
 		// 指引在审批那一刻由 Approve 的四档给（那时才知道确切状态），
 		// 也在下面出窗那一档单独给出。
-		return label + "（已到点，审批通过后由平台补跑）"
+		// 不写成「审批通过后由平台补跑」：这是一句绝对承诺，而计划时间可能
+		// 在审批那一刻已经滑出 24h 窗口（提交与审批之间隔着几小时是常态），
+		// 那时审批通过也不会补跑。改成带条件的表述——读者是刚看到新单的人，
+		// 要判断的是「急不急」，而「若仍在窗口内」不会让他误以为现在就动手。
+		return label + "（已到点，审批通过时若仍在补跑窗口内将由平台补跑）"
 	}
 	return label + "（已超过 24 小时补跑窗口，通过后需手动点「执行」）"
 }
@@ -381,18 +385,23 @@ func scheduledSubmitLine(at *time.Time, now time.Time) string {
 func changeApproveScheduledLines(t *model.ChangeTicket) []string {
 	lines := changeNotifyLines(t.ID, t.DatasourceName, t.Database, len(t.Items), model.TicketApproved, 0)
 	at := t.ScheduledAt.Format("2006-01-02 15:04")
-	switch {
-	case t.ScheduledFiredAt != nil && !t.ScheduledAt.After(time.Now().Add(-scheduleCatchUpWindow)):
+	// 档位由 approveScheduledBranch 统一判，与 Approve 的响应正文共用同一个
+	// 判据：两处各写一套 switch 时，「两边一起改错」不会有任何用例变红。
+	switch approveScheduledBranch(t, time.Now()) {
+	case approveBranchClaimedExpired:
 		// 已认领但计划时间早已出补跑窗口：那个非空的 fired_at 是
 		// MarkScheduleMissed 写的，平台已放弃这一轮。
 		lines = append(lines, "执行时间：定时 "+at+"（已超过 24 小时补跑窗口，平台不会自动执行，需手动点「执行」）")
-	case t.ScheduledFiredAt != nil:
-		// 已认领、仍在补跑窗口内：调度器正在（或刚刚）跑它。
-		// 这一档绝不能说「需手动点执行」——点了必然撞上执行占位。
-		// 措辞也刻意不含「手动」二字：带「无需手动」的句子照样会被
-		// 一眼扫成操作指引，测试里用同一个禁用词正则盯着这一条。
-		lines = append(lines, "执行时间：定时 "+at+"（平台已接管，正在执行，不需要再做任何操作）")
-	case t.ScheduledAt.After(time.Now()):
+	case approveBranchClaimed:
+		// 已认领、仍在补跑窗口内。这一档绝不能说「需手动点执行」——
+		// 点了必然撞上执行占位。措辞也刻意不含「手动」二字：带「无需手动」
+		// 的句子照样会被一眼扫成操作指引，测试里用禁用词正则盯着这一条。
+		//
+		// 也不说「正在执行」：认领与开跑之间进程可能崩掉，那时这张单会停在
+		// 原处最多 30 分钟（ReleaseStaleClaims 宽限）才被重新认领。说「已接管」
+		// 既如实，又与响应正文（deferredScheduledFired）同一口径。
+		lines = append(lines, "执行时间：定时 "+at+"（平台已接管，不需要再做任何操作）")
+	case approveBranchFuture:
 		lines = append(lines, "执行时间：定时 "+at+"（到点自动执行）")
 	default:
 		lines = append(lines, "执行时间：定时 "+at+"（已过，平台不会自动执行，需手动点「执行」）")

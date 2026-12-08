@@ -271,6 +271,12 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		// 与 MCP 那条对齐：按 detail->>'source' 过滤时能覆盖全部记录，
 		// 否则只有脚本提的单子带来源，网页提的这条查不出来。
 		"source": "web",
+		// 定时单的计划时间必须进审计：审计是事后唯一的事实来源，
+		// 没有这一项就分不出「这张单当时是定时的、几点跑」——
+		// 只能靠工单表当前值去猜，而计划时间之后还可能被别的路径改。
+		// 没有排期时写 JSON null（detail->>"scheduled_at" 取不到值），
+		// 与「立即执行」语义一致。
+		"scheduled_at": scheduledAuditValue(res.ScheduledAt),
 	})
 	// 通知 DBA 群：有新的待审批工单。正文只有单据号、目标库与条数，
 	// 不含变更说明与 SQL（见 notifyEvent 的注释）。
@@ -459,9 +465,26 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 	// 若走到那条分支，会回一句「平台没有启用自动执行」——那是假的，
 	// 会把部署问题诬成「这张单没人管」，而实际它在等计划时间。
 	//
-	// 两种说法：还没到点（等调度器）vs 已经过点（必须人点「执行」）。
-	// 后者不合并进前者，否则 DBA 会以为平台漏跑，反复刷新或重复审批。
+	// 具体说法分四档，判据统一在 approveScheduledBranch：还没到点（等调度器）、
+	// 已过点没人认领（必须人点「执行」）、已认领且仍在窗口内（平台已接管）、
+	// 已认领但早已出窗（平台已放弃）。四档不能合并：处置动作彼此相反，
+	// 说错一档 DBA 就会重复审批或去点一个必然 409 的按钮。
 	if existing.ScheduledAt != nil {
+		// 分档用**审批之后**重读的快照，不能用 existing。
+		//
+		// existing 是 439 行、Approve 落库**之前**取的。这中间有个真实窗口：
+		// 计划时间已过但还在 24h 补跑窗口内的单，调度器会在同一时刻认领它。
+		// 若沿用审批前的快照，此时 fired_at 仍是 NULL，于是回一句「平台不会
+		// 自动执行，请点『执行』」——而调度器正在跑它。审批人照着点，撞上
+		// 执行占位回 409，进而以为审批没生效、反复重试。
+		// （这正是上一轮「已认领优先于时间」想修的那类事故，只是窗口更小。）
+		//
+		// 只有定时单会付这一次读：立即执行的单根本不进这个分支。读失败就退回
+		// 原快照——宁可给一个可能略旧的说法，也不能因为「读不到最新状态」
+		// 让审批请求变成 500（审批已经落库了）。
+		if fresh, gerr := h.Tickets.Get(bctx, id); gerr == nil {
+			existing = fresh
+		}
 		// 已认领（fired_at 非空）的单有两种命运，说反了后果都严重：
 		//   计划时间还在 24h 补跑窗口内 → 平台正在/刚刚跑它，什么都别做；
 		//   计划时间早已出窗（fired_at 是 MarkScheduleMissed 写的）→ 平台已经
@@ -471,29 +494,18 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		// 消息又与响应正文自相矛盾，两头都不知道该信哪个。
 		claim := changeApproveScheduledLines(existing)
 		h.notifyChange(c, "change.approve", existing, claim)
-		// 四档，顺序有意义：**已认领**优先于「到点没到点」。
-		//
-		// 为什么不先判过没过点：调度器认领（fired_at 非空）之后，
-		// 「计划时间已过」就只是历史事实了——平台已经在跑它。
-		// 早先这里只判时间，于是一张正在执行的定时单，审批人拿到的是
-		// 「平台不会自动执行，请点执行」：他照着点会撞上占位回 409，
-		// 进而以为审批没生效、反复重试。
-		if existing.ScheduledFiredAt != nil {
-			// 用与 DueScheduled / MissedScheduled 完全相同的 24h 边界判，
-			// 而不是另找一个近似判据：两边一旦有偏差，就会出现「调度器认为是
-			// 漏跑、审批人说正在跑」（或反过来）的错配。
-			if !existing.ScheduledAt.After(time.Now().Add(-scheduleCatchUpWindow)) {
-				h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledMissed))
-				return
-			}
+		// 四档由 approveScheduledBranch 统一判，与群消息共用同一个判据。
+		// **已认领优先于「到点没到点」**：认领之后平台已经在跑它了。
+		switch approveScheduledBranch(existing, time.Now()) {
+		case approveBranchClaimedExpired:
+			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledMissed))
+		case approveBranchClaimed:
 			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledFired))
-			return
-		}
-		if existing.ScheduledAt.After(time.Now()) {
+		case approveBranchFuture:
 			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledFuture))
-			return
+		default:
+			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledPast))
 		}
-		h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledPast))
 		return
 	}
 

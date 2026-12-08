@@ -237,14 +237,27 @@ func (s *ChangeTicketStore) ClaimScheduled(ctx context.Context, id int64) (bool,
 // 复用同一个列是因为语义一致：它表达的是「这张单的定时执行已经有结论了」，
 // 只是结论是「不做」。**不改状态**——工单仍停在 approved，
 // DBA 仍可以手动点「执行」。
-func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64) (bool, error) {
+// now 由调用方传入，与 MissedScheduled 用**同一个**时钟值：早先这里用库时钟
+// now()，而选中它的 MissedScheduled 用调用方的 now，跨机时钟有偏移时会出现
+// 「选中了但写不进」（每 tick 重试）或「写进了但没被选中」。调度器一个 tick
+// 只取一次时间，就是这条约束的落点。
+func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64, now time.Time) (bool, error) {
+	// fired_at 这里写的是**哨兵值**，不是 now()：它必须与「认领」可区分，
+	// 否则 ReleaseStaleClaims 只能靠「fired_at 离 scheduled_at 多远」去猜，
+	// 而那条时间差判据有一个永久卡死的盲区——认领发生得比计划时间晚
+	// 一小时以上（停机恢复后积压、某轮执行耗时数分钟）时，一个真实认领
+	// 会被当成漏跑标记不再释放，工单永远停在 approved、连告警都没有。
+	//
+	// 哨兵取 scheduled_at + 窗口 + 1 秒：它必然严格晚于窗口边界，
+	// 因此「fired_at > scheduled_at + 窗口」⇔「这是漏跑标记」，
+	// 是**结构性**判据而不是经验阈值。窗口换成参数传，改常量即同步生效。
 	tag, err := s.pool.Exec(ctx,
-		`UPDATE change_ticket SET scheduled_fired_at = now()
+		`UPDATE change_ticket SET scheduled_fired_at = scheduled_at + $2::interval + interval '1 second'
 		  WHERE id = $1
 		    AND scheduled_fired_at IS NULL
 		    AND status = 'approved'
 		    AND scheduled_at IS NOT NULL
-		    AND scheduled_at <= now() - $2::interval`, id, ScheduledCatchUpWindow.String())
+		    AND scheduled_at <= $3::timestamptz - $2::interval`, id, ScheduledCatchUpWindow.String(), now)
 	if err != nil {
 		return false, wrapTicketErr("mark schedule missed", err)
 	}
@@ -269,7 +282,8 @@ func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64) (b
 // 判据用 scheduled_fired_at 的**年龄**而不是「有没有 executing 子单」：
 // 认领之后到 BeginTicketExecute 之间根本没有子单状态可看。
 // grace 取一条语句的超时上限，确保不会把一张「正在正常执行」的单抢回来
-// （正常执行时 status 已经是 executing，本方法也只认 approved，所以双重安全）。
+// （正常执行时 status 已经是 executing；本方法的 `status = 'approved'` 与
+// ClaimScheduled / MarkScheduleMissed 两步同口径，是同一道判据的重复，不是额外的防线）。
 //
 // scheduled_at 的 24 小时判据**不是可选的**：同一个列既记录「认领成功」，
 // 也记录「确认漏跑」（MarkScheduleMissed 写同一列）。漏跑单的计划时间永远
@@ -316,6 +330,19 @@ func (s *ChangeTicketStore) ReleaseStaleClaims(ctx context.Context, now time.Tim
 	released := tag.RowsAffected()
 
 	// 第 2 步：出窗的陈旧认领 → 也清回未认领，交给漏跑路径落结论。
+	//
+	// 为什么要单独一步：这些单计划时间已出窗，DueScheduled 不再要它们；
+	// 而 fired_at 非空又让 MissedScheduled 也不收——不释放就是永久卡死。
+	//
+	// 「这是认领，不是漏跑标记」用**结构性**判据区分，不用时间差：
+	// MarkScheduleMissed 写的是哨兵 scheduled_at + 窗口 + 1 秒，
+	// 所以 `fired_at <= scheduled_at + 窗口` ⇔ 认领。
+	//
+	// 早先这里用的是 `fired_at <= scheduled_at + interval '1 minute'`，
+	// 有一个永久卡死的盲区：认领时刻本就可能比计划时间晚一小时以上
+	// （停机恢复后积压、某轮执行耗时数分钟），那种真实认领既不满足
+	// 1 分钟判据、又已出窗，于是三步查询都不认它，工单永远停在
+	// approved 且没有任何告警。
 	tag, err = s.pool.Exec(ctx,
 		`UPDATE change_ticket
 		    SET scheduled_fired_at = NULL
@@ -324,12 +351,13 @@ func (s *ChangeTicketStore) ReleaseStaleClaims(ctx context.Context, now time.Tim
 		    AND scheduled_fired_at IS NOT NULL
 		    AND scheduled_at <= $1::timestamptz - $3::interval
 		    AND scheduled_fired_at <= $1::timestamptz - $2::interval
-		    AND scheduled_fired_at <= scheduled_at + interval '1 minute'`, now, grace.String(), ScheduledCatchUpWindow.String())
+		    AND scheduled_fired_at <= scheduled_at + $3::interval`, now, grace.String(), ScheduledCatchUpWindow.String())
 	if err != nil {
 		return released, fmt.Errorf("release expired scheduled claims: %w", err)
 	}
 	return released + tag.RowsAffected(), nil
 }
+
 // MissedScheduled 返回「已过 24 小时、还没被处理」的定时单 id。
 //
 // 取数与 DueScheduled 正好互斥（一个是窗口内、一个是窗口外）：

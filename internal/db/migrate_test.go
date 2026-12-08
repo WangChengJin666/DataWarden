@@ -208,6 +208,35 @@ func TestMigrate_NoUnconditionalDropIndex(t *testing.T) {
 	}
 }
 
+// 定时执行的迁移必须真的建出两列与索引。
+//
+// 变异哨兵：删掉 0027 里的 scheduled_fired_at 列、或删掉
+// idx_change_ticket_scheduled 索引 → 本用例红。
+//
+// 为什么需要（实测）：这两样都是「静默失效」型缺陷。列没了，
+// scheduled_fired_at 的条件更新直接 SQL 报错（还好，会立刻炸）；
+// 索引没了则完全不报错，只是 DueScheduled / MissedScheduled 每 30 秒
+// 全表扫一遍——小数据量下永远发现不了，直到表变大。
+// 之前的 `go test ./internal/db/` 对这两处删除全绿。
+func TestMigrate_ScheduleColumnsAndIndexExist(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("migrations", "0027_change_ticket_schedule.sql"))
+	if err != nil {
+		t.Fatalf("read 0027 migration: %v", err)
+	}
+	sql := string(raw)
+	// 用 IF NOT EXISTS 形态断言：迁移无版本表、每次启动重跑全部，
+	// 不带 IF NOT EXISTS 会在第二次启动时报错。
+	for _, want := range []string{
+		"ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ",
+		"ADD COLUMN IF NOT EXISTS scheduled_fired_at TIMESTAMPTZ",
+		"CREATE INDEX IF NOT EXISTS idx_change_ticket_scheduled",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("0027 迁移缺少 %q：定时执行依赖它，缺了会静默失效", want)
+		}
+	}
+}
+
 // TestMigrate_ConcurrentIsSafe 模拟多个实例同时启动：
 // advisory lock 应让迁移串行执行，不出现 DDL 死锁。
 func TestMigrate_ConcurrentIsSafe(t *testing.T) {

@@ -30,6 +30,11 @@ type fakeStore struct {
 	releaseErr error
 	// order 记录三个入口方法被调用的先后，用来钉住「先解陈旧认领、再取数」。
 	order []string
+	// missedNow 记录 MarkScheduleMissed 收到的 now，missedListNow 记录
+	// MissedScheduled 收到的 now。两者必须**相等**：各取一次时钟时，
+	// 跨机偏移会让「选中了但写不进」，于是每 tick 重试一次。
+	missedNow     time.Time
+	missedListNow time.Time
 }
 
 func (f *fakeStore) DueScheduled(_ context.Context, _ time.Time, limit int) ([]int64, error) {
@@ -44,9 +49,10 @@ func (f *fakeStore) DueScheduled(_ context.Context, _ time.Time, limit int) ([]i
 	return f.due, nil
 }
 
-func (f *fakeStore) MissedScheduled(_ context.Context, _ time.Time, limit int) ([]int64, error) {
+func (f *fakeStore) MissedScheduled(_ context.Context, now time.Time, limit int) ([]int64, error) {
 	f.order = append(f.order, "missed")
 	f.missedLimit = limit
+	f.missedListNow = now
 	if limit > 0 && len(f.missed) > limit {
 		return f.missed[:limit], nil
 	}
@@ -65,7 +71,8 @@ func (f *fakeStore) ClaimScheduled(_ context.Context, id int64) (bool, error) {
 	return true, nil
 }
 
-func (f *fakeStore) MarkScheduleMissed(_ context.Context, id int64) (bool, error) {
+func (f *fakeStore) MarkScheduleMissed(_ context.Context, id int64, now time.Time) (bool, error) {
+	f.missedNow = now
 	if f.claimed[id] {
 		return false, nil
 	}

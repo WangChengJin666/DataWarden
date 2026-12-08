@@ -1892,7 +1892,7 @@ func TestChangeTicketStore_ReleaseStaleClaims_SkipsMissed(t *testing.T) {
 
 	// 计划时间在 48 小时前：已出 24h 补跑窗口。
 	id := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
-	ok, err := s.MarkScheduleMissed(ctx, id)
+	ok, err := s.MarkScheduleMissed(ctx, id, now)
 	if err != nil || !ok {
 		t.Fatalf("MarkScheduleMissed = %v, %v", ok, err)
 	}
@@ -1938,6 +1938,135 @@ func TestChangeTicketStore_ReleaseStaleClaims_SkipsMissed(t *testing.T) {
 //
 // 变异哨兵：把 ReleaseStaleClaims 的窗口条件去掉（本用例绿、SkipsMissed 红）；
 // 或把出窗分支删掉（本用例红）。
+// 认领时刻比计划时间晚很多、且已出窗的单，也必须被释放并落成漏跑。
+//
+// 回归哨兵（C1）：早先第 2 步用「fired_at <= scheduled_at + 1 分钟」判断
+// 「这是认领，不是漏跑标记」。但认领时刻本来就可能比计划时间晚一小时以上
+// （停机恢复后积压、某轮执行耗时数分钟），那种真实认领既过不了 1 分钟判据、
+// 又已出窗 → 第 2 步不释放、DueScheduled 不要（出窗）、MissedScheduled
+// 也不收（fired_at 非空）→ 工单永久停在 approved，连漏跑告警都没有。
+//
+// 现在判据是结构性的：MarkScheduleMissed 写哨兵 scheduled_at + 窗口 + 1 秒，
+// 所以 `fired_at <= scheduled_at + 窗口` ⇔ 认领。把哨兵改成更小的值、
+// 或把这一步的条件改回 1 分钟，本用例都会红。
+// MarkScheduleMissed 写的 fired_at 必须能与「认领」结构性区分。
+//
+// 变异哨兵：把漏跑标记从哨兵值改回 `now()` → 本用例红。
+//
+// 为什么要单独守：`now()` 在多数场景下「看起来」也能区分（认领离计划时间
+// 只有几秒，漏跑标记离 24 小时以上），但认领可能比计划时间晚很久
+// （停机恢复积压、某轮执行耗时数分钟）。那时 `now()` 写下的漏跑标记
+// 与一个真实认领在时间上无法区分，ReleaseStaleClaims 会把漏跑标记
+// 当成陈旧认领反复释放 → 漏跑告警每 grace 刷一遍，工单结论反复被抹掉。
+//
+// 哨兵值 scheduled_at + 窗口 + 1 秒 的语义：它必然严格晚于窗口边界，
+// 于是「fired_at > scheduled_at + 窗口」⇔「这是漏跑标记」是结构性的。
+func TestChangeTicketStore_MarkMissedWritesSentinel(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	scheduledAt := now.Add(-48 * time.Hour)
+	id := seedScheduled(t, pool, s, scheduledAt, true)
+	ok, err := s.MarkScheduleMissed(ctx, id, now)
+	if err != nil || !ok {
+		t.Fatalf("MarkScheduleMissed = %v, %v", ok, err)
+	}
+
+	got := mustGet(t, s, id)
+	if got.ScheduledFiredAt == nil {
+		t.Fatal("漏跑标记没写进去")
+	}
+	// 必须是**精确的哨兵值** scheduled_at + 窗口 + 1 秒，而不只是「晚于边界」。
+	//
+	// 为什么不能只断言「晚于边界」：被测的 `now()` 恰好也在边界之后
+	// （计划时间取 now-48h，窗口 24h，边界就在 now-24h），
+	// 于是「写 now()」这个变异会活下来——它离边界正好一个模糊的间隔。
+	// 断言精确值才能钉住「漏跑标记与认领在时间轴上不重叠」这个结构性质。
+	want := scheduledAt.Add(ScheduledCatchUpWindow).Add(time.Second)
+	if !got.ScheduledFiredAt.Equal(want) {
+		t.Fatalf("漏跑标记 = %v, want 哨兵值 %v（scheduled_at + 窗口 + 1s）；"+
+			"写成 now() 会让它与真实认领在时间上重叠", got.ScheduledFiredAt.UTC(), want.UTC())
+	}
+}
+
+func TestChangeTicketStore_ReleaseStaleClaims_LateClaimIsReleased(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// 计划时间 48h 前（已出窗），认领发生在计划时间之后 10 分钟。
+	id := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	if _, err := pool.Exec(ctx,
+		`UPDATE change_ticket SET scheduled_fired_at = scheduled_at + interval '10 minutes' WHERE id = $1`,
+		id); err != nil {
+		t.Fatalf("seed late claim: %v", err)
+	}
+
+	n, err := s.ReleaseStaleClaims(ctx, now, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("ReleaseStaleClaims: %v", err)
+	}
+	if n == 0 {
+		t.Fatalf("晚于计划时间 10 分钟的陈旧认领必须被释放（否则永久卡死）")
+	}
+	if got := mustGet(t, s, id); got.ScheduledFiredAt != nil {
+		t.Fatal("释放后 fired_at 必须清空")
+	}
+	// 释放之后必须能被漏跑路径选中，否则「释放」只是把卡死换了个形状。
+	missed, err := s.MissedScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("MissedScheduled: %v", err)
+	}
+	found := false
+	for _, d := range missed {
+		if d == id {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("释放后的出窗单必须进入漏跑路径（missed=%v）", missed)
+	}
+}
+
+// 第 2 步释放后，MarkScheduleMissed 必须能把它落成漏跑；落成之后再也不释放。
+//
+// 这条守住「释放 → 落结论」的闭环：只释放不落结论，下一 tick 会再释放一次，
+// 而 DueScheduled 永不收它，等于每 grace 刷一遍日志、工单仍无结论。
+func TestChangeTicketStore_ReleaseStaleClaims_LateClaimSettlesAsMissed(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	id := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	if _, err := pool.Exec(ctx,
+		`UPDATE change_ticket SET scheduled_fired_at = scheduled_at + interval '10 minutes' WHERE id = $1`,
+		id); err != nil {
+		t.Fatalf("seed late claim: %v", err)
+	}
+	if _, err := s.ReleaseStaleClaims(ctx, now, 30*time.Minute); err != nil {
+		t.Fatalf("ReleaseStaleClaims: %v", err)
+	}
+	ok, err := s.MarkScheduleMissed(ctx, id, now)
+	if err != nil || !ok {
+		t.Fatalf("MarkScheduleMissed = %v, %v", ok, err)
+	}
+	// 已经落成漏跑：再释放不得把它退回（否则告警每 grace 刷一遍）。
+	n, err := s.ReleaseStaleClaims(ctx, now, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("ReleaseStaleClaims(2): %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("漏跑已落结论却被释放 %d 行", n)
+	}
+	if got := mustGet(t, s, id); got.ScheduledFiredAt == nil {
+		t.Fatal("漏跑标记被清空了")
+	}
+}
+
 func TestChangeTicketStore_ReleaseStaleClaims_ExpiredClaimDoesNotHang(t *testing.T) {
 	pool := setupPool(t)
 	s := NewChangeTicketStore(pool)
@@ -2008,7 +2137,7 @@ func TestChangeTicketStore_ReleaseStaleClaims_MissedStaysPutAcrossTicks(t *testi
 
 	// 计划时间 48 小时前 → 出窗；由 MarkScheduleMissed 正式落成漏跑。
 	id := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
-	if ok, err := s.MarkScheduleMissed(ctx, id); err != nil || !ok {
+	if ok, err := s.MarkScheduleMissed(ctx, id, now); err != nil || !ok {
 		t.Fatalf("MarkScheduleMissed = %v, %v", ok, err)
 	}
 	originalFiredAt := *mustGet(t, s, id).ScheduledFiredAt
@@ -2028,24 +2157,64 @@ func TestChangeTicketStore_ReleaseStaleClaims_MissedStaysPutAcrossTicks(t *testi
 		}
 	}
 	// 漏跑单也不该被重新标记（MarkScheduleMissed 只能成功一次）。
-	if ok, err := s.MarkScheduleMissed(ctx, id); err != nil || ok {
+	if ok, err := s.MarkScheduleMissed(ctx, id, now); err != nil || ok {
 		t.Fatalf("漏跑单被重复标记 = %v, %v（告警会重复发）", ok, err)
 	}
 }
 // 漏跑标记：只对「有计划时间、没被认领、已过点且超 24 小时」的单生效，且同样只能写一次。
+// MissedScheduled 选中它、MarkScheduleMissed 必须也写得进去——两者用同一个 now。
+//
+// 变异哨兵：把 MarkScheduleMissed 的 `scheduled_at <= $3 - 窗口` 改成 `<` → 本用例红。
+//
+// 为什么必须单独钉：MissedScheduled 的边界（`<=`）已由
+// TestChangeTicketStore_ScheduledBoundaryBelongsToMissed 守住，但**写**的那一侧
+// 没有守护。两处差一时会出现「每 tick 都选中、却永远写不进」——工单一直停在
+// approved，告警永远发不出来，而且没有任何报错。
+//
+// 用同一个 now 造数据与查询：若一边用 time.Now() 另取时钟，毫秒漂移会让
+// 恰好落在边界上的值随机滑向两侧，改坏运算符也照样绿。
+func TestChangeTicketStore_MarkMissedAtWindowEdge(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// 计划时间恰好落在 now - 窗口：这是「已出窗」的闭区间端点。
+	edge := now.Add(-ScheduledCatchUpWindow)
+	id := seedScheduled(t, pool, s, edge, true)
+
+	missed, err := s.MissedScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("MissedScheduled: %v", err)
+	}
+	selected := false
+	for _, d := range missed {
+		if d == id {
+			selected = true
+		}
+	}
+	if !selected {
+		t.Fatalf("恰在窗口边界的单必须被漏跑查询选中（missed=%v）", missed)
+	}
+	if ok, err := s.MarkScheduleMissed(ctx, id, now); err != nil || !ok {
+		t.Fatalf("恰在窗口边界的单必须能被标记为漏跑 = %v, %v", ok, err)
+	}
+}
+
 func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	pool := setupPool(t)
 	s := NewChangeTicketStore(pool)
 	ctx := context.Background()
-	id := seedScheduled(t, pool, s, time.Now().Add(-48*time.Hour), true)
+	now := time.Now()
+	id := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
 
-	ok, err := s.MarkScheduleMissed(ctx, id)
+	ok, err := s.MarkScheduleMissed(ctx, id, now)
 	if err != nil || !ok {
 		t.Fatalf("MarkScheduleMissed = %v, %v", ok, err)
 	}
 	// 第二次必须是 false：这条是「每张单只告警一次」的唯一事实，
 	// 每轮都发一遍会把这个告警变成噪音。
-	ok, err = s.MarkScheduleMissed(ctx, id)
+	ok, err = s.MarkScheduleMissed(ctx, id, now)
 	if err != nil || ok {
 		t.Fatalf("second MarkScheduleMissed = %v, %v (must fail)", ok, err)
 	}
@@ -2053,13 +2222,13 @@ func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	// 窗口内（未超 24 小时）的单不该被标成漏跑：它还在该执行的集合里，
 	// 标了就等于把一次本该执行的变更悄悄咽掉。
 	recent := seedScheduled(t, pool, s, time.Now().Add(-time.Hour), true)
-	if ok, err := s.MarkScheduleMissed(ctx, recent); err != nil || ok {
+	if ok, err := s.MarkScheduleMissed(ctx, recent, now); err != nil || ok {
 		t.Fatalf("mark within window = %v, %v (must fail)", ok, err)
 	}
 
 	// 没审批的单不许标记：审批前它根本不算「该跑没跑」。
 	unapproved := seedScheduled(t, pool, s, time.Now().Add(-48*time.Hour), false)
-	if ok, err := s.MarkScheduleMissed(ctx, unapproved); err != nil || ok {
+	if ok, err := s.MarkScheduleMissed(ctx, unapproved, now); err != nil || ok {
 		t.Fatalf("mark unapproved = %v, %v (must fail)", ok, err)
 	}
 }
@@ -2231,7 +2400,7 @@ func TestChangeTicketStore_MissedScheduled(t *testing.T) {
 	}
 
 	// 标记之后就退出该集合，第二个参数 limit 也要生效。
-	if ok, err := s.MarkScheduleMissed(ctx, overdue); err != nil || !ok {
+	if ok, err := s.MarkScheduleMissed(ctx, overdue, now); err != nil || !ok {
 		t.Fatalf("mark: %v, %v", ok, err)
 	}
 	if ids, err = s.MissedScheduled(ctx, now, 100); err != nil {

@@ -23,7 +23,10 @@ type Store interface {
 	// ClaimScheduled 认领，返回是否抢到。
 	ClaimScheduled(ctx context.Context, id int64) (bool, error)
 	// MarkScheduleMissed 标记漏跑（同样只写一次）。
-	MarkScheduleMissed(ctx context.Context, id int64) (bool, error)
+	//
+	// now 必须与选中它的 MissedScheduled 用同一个值：两处各取一次时钟时，
+	// 跨机偏移会让「选中了但写不进」，于是每 tick 重试一次。
+	MarkScheduleMissed(ctx context.Context, id int64, now time.Time) (bool, error)
 	// ReleaseStaleClaims 把「已认领、但迟迟没开跑」的定时单退回未认领，返回条数。
 	//
 	// 认领与真正开跑之间有个窗口，进程在那一步崩溃时单子会卡在
@@ -174,7 +177,7 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 		}
 		// 漏跑只标记、**绝不执行**：计划时间已过 24 小时，这时才把语句发到
 		// 生产库，可能在一个完全不该改表的窗口里改了它。留给 DBA 人工判断。
-		ok, merr := s.Store.MarkScheduleMissed(ctx, id)
+		ok, merr := s.Store.MarkScheduleMissed(ctx, id, now)
 		if merr != nil {
 			log.Printf("changesched: mark missed %d: %v", id, merr)
 			continue

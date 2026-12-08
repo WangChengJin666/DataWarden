@@ -3468,7 +3468,7 @@ func TestChangeApproveScheduledLines_ClaimedAndMissed(t *testing.T) {
 	longPast := time.Now().Add(-25 * time.Hour)
 	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
 
-	t.Run("正在跑", func(t *testing.T) {
+	t.Run("已接管的不催人手动执行", func(t *testing.T) {
 		fired := time.Now().Add(-time.Minute)
 		tk := &model.ChangeTicket{
 			ID: 7, DatasourceName: "生产库", Database: "shop",
@@ -3946,6 +3946,12 @@ func TestChangeTicket_RunScheduledAuditsFiredBeforeRun(t *testing.T) {
 			if _, ok := e.Detail["user_id"]; !ok {
 				t.Fatalf("fired detail 缺 user_id（这张单是谁提的）: %v", e.Detail)
 			}
+			// 变异哨兵：删掉 detail 里的 scheduled_at → 本断言变红。
+			// 计划时间是定时单唯一的「为什么现在才跑」的证据，
+			// 丢了它就只能拿工单表当前值去猜历史。
+			if got := e.Detail["scheduled_at"]; got != at.Format(time.RFC3339) {
+				t.Fatalf("fired detail.scheduled_at = %v, want %s", got, at.Format(time.RFC3339))
+			}
 		case "change.execute":
 			if firstExecIdx < 0 {
 				firstExecIdx = i
@@ -3994,6 +4000,11 @@ func TestChangeTicket_AuditScheduleMissed(t *testing.T) {
 	}
 	if _, ok := hit.Detail["user_id"]; !ok {
 		t.Fatalf("missed detail 缺 user_id: %v", hit.Detail)
+	}
+	// 变异哨兵：删掉 detail 里的 scheduled_at → 本断言变红。
+	// 三条定时 action 共用一套字段形状，前端同一个模板渲染。
+	if got := hit.Detail["scheduled_at"]; got != at.Format(time.RFC3339) {
+		t.Fatalf("missed detail.scheduled_at = %v, want %s", got, at.Format(time.RFC3339))
 	}
 	if hit.ActorID != scheduledActorID || hit.ActorName != scheduledActorName {
 		t.Fatalf("missed actor = %d/%q, want %d/%q", hit.ActorID, hit.ActorName, scheduledActorID, scheduledActorName)

@@ -146,6 +146,9 @@ func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) 
 			"ticket_id": t.ID,
 			"database":  t.Database,
 			"user_id":   t.UserID,
+			// 与 change.submit / schedule_missed 同一套字段：
+			// 三条定时 action 共享一套 detail 形状，前端同一个模板渲染。
+			"scheduled_at": scheduledAuditValue(t.ScheduledAt),
 		})
 	o = h.runTicket(nil, scheduledActorID, scheduledActorName, t, runScheduled)
 	if o.code != 0 {
@@ -177,6 +180,68 @@ func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) 
 // 单独提成函数是为了能直接测这两条终态：判据内联在 RunScheduled 里时，
 // 只能靠「造一个真的回滚失败现场」才能覆盖，而那条路径要拉起整条执行链，
 // 成本高到没人会写——于是删掉 rolled_back 这一支也全绿（实测）。
+// approveScheduledBranch 是「审批通过一张定时单」时的四档去向。
+//
+// 抽成一处而不是让 handler 与群消息各写一套 switch：两段平行的 switch 只要
+// 有一边改了边界或档位，另一边不会红——「两边一起错」恰恰是最难发现的那类
+// 缺陷，而它的后果是网页说「平台在跑」、群里说「请点执行」，两个值班人
+// 各按自己看到的那句行事。
+type approveScheduledBranchKind int
+
+const (
+	// approveBranchClaimed：调度器已认领（fired_at 非空），且计划时间仍在
+	// 24h 补跑窗口内。平台已接管，人什么都不要做。
+	approveBranchClaimed approveScheduledBranchKind = iota
+	// approveBranchClaimedExpired：fired_at 非空但计划时间早已出窗——
+	// 那个 fired_at 是 MarkScheduleMissed 写的，平台已放弃这一轮。
+	approveBranchClaimedExpired
+	// approveBranchFuture：还没到点，等调度器。
+	approveBranchFuture
+	// approveBranchPast：已过点且没人认领（含「过点超过 24h」），
+	// 平台永远不会自动执行，必须人点「执行」。
+	approveBranchPast
+)
+
+// approveScheduledBranch 按「是否已认领 → 过没过点」的优先级分档。
+//
+// **已认领优先于时间**：认领之后「计划时间已过」只是历史事实，平台已经在
+// 跑它了。先判时间就会对一张正在执行的单说「请点执行」，审批人照着点会撞上
+// 占位回 409，进而以为审批没生效、反复重试。
+//
+// now 由调用方传入：判据里要跟 24h 窗��比两次，内部各取一次时钟会让边界漂移。
+func approveScheduledBranch(t *model.ChangeTicket, now time.Time) approveScheduledBranchKind {
+	if t == nil || t.ScheduledAt == nil {
+		// 没有计划时间的单不该走这条路径；给一个「必须人动手」的保守档，
+		// 而不是假装「平台会跑」。
+		return approveBranchPast
+	}
+	if t.ScheduledFiredAt != nil {
+		// 与 DueScheduled / MissedScheduled 完全相同的 24h 边界：
+		// 两边一旦有偏差，就会出现「调度器认为是漏跑、审批人说正在跑」的错配。
+		if !t.ScheduledAt.After(now.Add(-scheduleCatchUpWindow)) {
+			return approveBranchClaimedExpired
+		}
+		return approveBranchClaimed
+	}
+	if t.ScheduledAt.After(now) {
+		return approveBranchFuture
+	}
+	return approveBranchPast
+}
+
+// scheduledAuditValue 把计划时间转成审计 detail 里的值。
+//
+// 没有计划时间时返回 nil，配合调用方的 map 字面量写出 `"scheduled_at": nil`——
+// 这一项在 detail 里会以 JSON null 出现。这不影响「有没有排期」的判断
+// （null 与缺失在 detail->>'scheduled_at' 下都取不到值），但便于人眼在同一
+// 形状的审计记录里看出「这一栏本功能是有的、只是这次没填」。
+func scheduledAuditValue(at *time.Time) any {
+	if at == nil {
+		return nil
+	}
+	return at.Format(time.RFC3339)
+}
+
 func scheduledRunSucceeded(st string) bool {
 	return st == string(model.TicketExecuted) || st == string(model.TicketRolledBack)
 }
@@ -202,6 +267,9 @@ func (h *ChangeTicketHandler) AuditScheduleMissed(ctx context.Context, ticketID 
 			"ticket_id": t.ID,
 			"database":  t.Database,
 			"user_id":   t.UserID,
+			// 与 change.submit / schedule_missed 同一套字段：
+			// 三条定时 action 共享一套 detail 形状，前端同一个模板渲染。
+			"scheduled_at": scheduledAuditValue(t.ScheduledAt),
 		})
 }
 

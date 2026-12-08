@@ -207,6 +207,64 @@ func TestCreateTicket_RejectsBadScheduledAt(t *testing.T) {
 // 不是「这一轮跑失败」。把它判成失败，调度器日志里每张自动回滚过的单都会
 // 留一条假错误，真失败反而被噪音淹没。
 //
+// approveScheduledBranch 是「审批通过一张定时单」的四档判据，handler 与群消息
+// 共用它。这里逐档钉住，重点是**已认领优先于时间**与 24h 边界的同一侧。
+//
+// 变异哨兵（逐条改坏都会红）：
+//   - 把「已认领」的两档挪到时间判断之后 → claimed / claimedExpired 两条红；
+//   - 把窗口比较的 `!After` 改成 `Before` → 恰好 now-24h 那条红（边界落错侧）；
+//   - 去掉 ScheduledFiredAt 判空直接按时间分 → claimedExpired 红。
+func TestApproveScheduledBranch(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	future := now.Add(3 * time.Hour)
+	recentPast := now.Add(-time.Hour)
+	// 恰好等于 now-24h：DueScheduled 的条件是 `scheduled_at > now-24h`（左开），
+	// 所以这个值属于「出窗」，必须落 claimedExpired / past，不能落 claimed。
+	exactlyWindowEdge := now.Add(-scheduleCatchUpWindow)
+	longPast := now.Add(-25 * time.Hour)
+	fired := now.Add(-time.Minute)
+
+	cases := []struct {
+		name string
+		at   *time.Time
+		// fired 为 nil 表示从未认领。
+		fired *time.Time
+		want  approveScheduledBranchKind
+	}{
+		{"未到点", &future, nil, approveBranchFuture},
+		{"已过点没人认领", &recentPast, nil, approveBranchPast},
+		{"过点超 24h 没人认领", &longPast, nil, approveBranchPast},
+		// 已认领优先于时间：即使计划时间已过，也说「平台已接管」。
+		{"已认领且在窗口内", &recentPast, &fired, approveBranchClaimed},
+		{"已认领且恰好卡在窗口边界", &exactlyWindowEdge, &fired, approveBranchClaimedExpired},
+		{"已认领且早已出窗", &longPast, &fired, approveBranchClaimedExpired},
+		// 未到点但已认领（人工提前认领的极端情形）：仍按「已认领」说，
+		// 否则会告诉审批人「到点自动执行」，而实际已经在跑了。
+		{"未到点但已认领", &future, &fired, approveBranchClaimed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tk := &model.ChangeTicket{ID: 1, ScheduledAt: c.at, ScheduledFiredAt: c.fired}
+			if got := approveScheduledBranch(tk, now); got != c.want {
+				t.Fatalf("branch = %v, want %v", got, c.want)
+			}
+		})
+	}
+
+	// 没有计划时间的单不该走这条路径；给了也必须落「必须人动手」的保守档，
+	// 绝不能落 future（那会让人以为平台会跑）。
+	t.Run("没有计划时间", func(t *testing.T) {
+		if got := approveScheduledBranch(&model.ChangeTicket{ID: 1}, now); got != approveBranchPast {
+			t.Fatalf("branch = %v, want past", got)
+		}
+	})
+	t.Run("nil 工单", func(t *testing.T) {
+		if got := approveScheduledBranch(nil, now); got != approveBranchPast {
+			t.Fatalf("branch = %v, want past", got)
+		}
+	})
+}
+
 // 变异哨兵：把 scheduledRunSucceeded 里的 rolled_back 去掉 → 本用例红。
 func TestScheduledRunSucceeded(t *testing.T) {
 	cases := []struct {
@@ -255,10 +313,20 @@ func TestScheduledSubmitLine(t *testing.T) {
 		t.Fatalf("未到点应为「自动执行」, got %q", got)
 	}
 
-	// 已过点但在补跑窗口内：批了平台会立刻补跑，不能说「需手动」。
+	// 已过点但在补跑窗口内：批了平台会补跑，不能说「需手动」。
+	//
+	// 变异哨兵：把条件「若仍在补跑窗口内」删掉、写成绝对的「审批通过后由
+	// 平台补跑」→ 下面那条断言红。
+	//
+	// 为什么不能给绝对承诺：提交与审批之间隔着几小时是常态，计划时间可能在
+	// **审批那一刻**已经滑出 24h 窗口，那时审批通过也不会补跑。对刚看到
+	// 新单的人说「批了就会跑」，他批完就会去等一个不会来的结果。
 	got = scheduledSubmitLine(&recentPast, now)
 	if !strings.Contains(got, "补跑") {
 		t.Fatalf("窗口内已过点应为「补跑」, got %q", got)
+	}
+	if !strings.Contains(got, "若仍在补跑窗口内") {
+		t.Fatalf("这一档不能是绝对承诺（计划时间可能在审批时已出窗）, got %q", got)
 	}
 	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
 	if guideToExec.MatchString(got) {

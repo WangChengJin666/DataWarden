@@ -394,10 +394,16 @@ export function itemColumns(h: ItemColumnHandlers): ColumnsType<ChangeTicketItem
  * `persist_failed`（语句跑了、状态没记上）与 `rollback_unknown`（回滚结果未定）都用 warning 弹窗：
  * 前者要「先刷新确认、不要重试」，后者要「先到目标库核实」，都不能当成功报。
  */
-export function showRunResult(label: string, res: ChangeTicketResult) {
+export function showRunResult(label: string, res: ChangeTicketResult, scheduled = false) {
   if (res.deferred) {
+    // 标题带上 label：传进来的是「审批通过（定时）」「执行」「回滚」三种，
+    // 写死一句「已审批通过」会让「执行 / 回滚」的 deferred 也说到审批上去。
+    //
+    // 定时单的 deferred 是**正常状态**（审批通过、等计划时间），不是
+    // 「本该执行却没执行」。所以不再接「但本次没有执行」：那句话对
+    // 立即执行的单是实话（该跑没跑），对定时单是反话，读起来像出了岔子。
     Modal.warning({
-      title: '已审批通过，但本次没有执行',
+      title: scheduled ? label : `${label}，但本次没有执行`,
       width: 720,
       content: <pre style={{ whiteSpace: 'pre-wrap' }}>{res.error}</pre>,
     })
