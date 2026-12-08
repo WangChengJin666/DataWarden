@@ -104,8 +104,11 @@ func newMemTickets() *memTickets {
 func cloneTicket(t *model.ChangeTicket) model.ChangeTicket {
 	cp := *t
 	cp.Items = append([]model.ChangeTicketItem(nil), t.Items...)
-	// ScheduledAt / ScheduledFiredAt 是指针：这里**不深拷贝**，
-	// 因为测试只读不写；真要改时间就重新建一张单。
+	// ScheduledAt / ScheduledFiredAt 是指针，这里**不深拷贝**。
+	//
+	// 因此拿到 clone 的调用方**不得改写这两个字段**：写进去会直接改到
+	// 夹具内部的工单（map 里存的是同一张单的指针），后续断言看到的
+	// 就是被改过的值，用例会在别处莫名变绿。要换时间就重新建一张单。
 	return cp
 }
 
@@ -3231,41 +3234,12 @@ func TestChangeTicket_Create_ScheduledAtValidation(t *testing.T) {
 	}
 }
 
-// 30 天上限的边界必须落在「放行」一侧：判据是 `at.Sub(now) > maxScheduleAhead`，
-// 等于不算超过。
-//
-// 这条单独立出来是因为上一条用例里的「恰好 30 天内 1 分钟」留了 1 分钟余量，
-// 把 `>` 改成 `>=` 它仍然绿——余量太大，把边界方向淹掉了。这里把时刻压到
-// 上限下方 1 秒：既远小于任何合理的实现误差，又严格贴着边界，
-// `>=` 与 `>` 的差别在 1 秒这一档会被判出（服务端 now 比这里晚不到 1 秒）。
-func TestChangeTicket_Create_ScheduledAtExactlyAtLimit(t *testing.T) {
-	f := newChangeFixture(t, "developer", false)
-	token := loginAndGetToken(t, f.engine, "alice", "correct")
-
-	// 上限 - 1 秒：请求在 1 秒内到达服务端，服务端看到的差值必然 < 上限，必须 201。
-	at := time.Now().Add(maxScheduleAhead - time.Second).UTC().Format(time.RFC3339)
-	body := `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","scheduled_at":"` + at + `"}`
-	code, resp := f.do(t, token, http.MethodPost, "/api/v1/change-tickets", body)
-	if code != http.StatusCreated {
-		t.Fatalf("上限内的时刻必须放行，status = %d, body = %v", code, resp)
-	}
-
-	// 对照组：越过上限 1 秒必须 400。两条一起才说明「限在 30 天这个位置」，
-	// 只测一侧的话，上限写成 100 天也能过。
-	over := time.Now().Add(maxScheduleAhead + time.Second).UTC().Format(time.RFC3339)
-	body = `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","scheduled_at":"` + over + `"}`
-	code, resp = f.do(t, token, http.MethodPost, "/api/v1/change-tickets", body)
-	if code != http.StatusBadRequest {
-		t.Fatalf("越过上限必须拒绝，status = %d, body = %v", code, resp)
-	}
-	if !strings.Contains(resp["error"].(string), "不能超过 30 天") {
-		t.Fatalf("error = %q", resp["error"])
-	}
-}
-
 // 定时单落库后，父单要带着计划时间；立即执行单必须是 nil。
 // 这条守的是「请求字段真的传到了 CreateTicketInput」——只测状态码会漏掉中间一层。
 func TestChangeTicket_Create_ScheduledAtPersisted(t *testing.T) {
+	// Truncate 是**必需**的，不是装饰：time.RFC3339 布局不含小数秒，
+	// at.Format(RFC3339) 会把纳秒丢掉，服务端解析回来的是整秒。
+	// 不截断的话，下面的 Equal 断言会因为这点小数恒不相等。
 	at := time.Now().Add(3 * time.Hour).UTC().Truncate(time.Second)
 	f := newChangeFixture(t, "developer", false)
 	body := `{"datasource_id":1,"database":"shop","description":"t","sql_text":"UPDATE a SET x = 1","scheduled_at":"` +

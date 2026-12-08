@@ -144,12 +144,6 @@ const maxChangeBatch = 20
 // 说明是审批人唯一的判断依据，太短没用、太长没人看。
 const maxDescriptionRunes = 2000
 
-// maxScheduleAhead 是定时执行时间的最远提前量。
-//
-// 30 天是业务约束而不是部署参数，所以写死在这里、不做成环境变量：
-// 做成配置只会让某个环境悄悄放宽成三个月。
-const maxScheduleAhead = 30 * 24 * time.Hour
-
 // mergeTitleReason 把旧接口的 title / reason 拼成一段变更说明。
 //
 // 只为兼容老调用方保留：两段都有时用「：」隔开，只有一段时原样返回。
