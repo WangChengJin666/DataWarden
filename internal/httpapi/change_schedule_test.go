@@ -250,13 +250,13 @@ func TestScheduledSubmitLine(t *testing.T) {
 	longPast := now.Add(-30 * time.Hour)
 
 	// 未到点：批了就会自动跑。
-	got := scheduledSubmitLine(&future)
+	got := scheduledSubmitLine(&future, now)
 	if !strings.Contains(got, "自动执行") {
 		t.Fatalf("未到点应为「自动执行」, got %q", got)
 	}
 
 	// 已过点但在补跑窗口内：批了平台会立刻补跑，不能说「需手动」。
-	got = scheduledSubmitLine(&recentPast)
+	got = scheduledSubmitLine(&recentPast, now)
 	if !strings.Contains(got, "补跑") {
 		t.Fatalf("窗口内已过点应为「补跑」, got %q", got)
 	}
@@ -265,17 +265,30 @@ func TestScheduledSubmitLine(t *testing.T) {
 		t.Fatalf("窗口内的单不该让人手动执行, got %q", got)
 	}
 
-	// 已出窗口：必须说明不会自动执行。
-	got = scheduledSubmitLine(&longPast)
+	// 已出窗口：必须说明不会自动执行，并说清原因。
+	got = scheduledSubmitLine(&longPast, now)
 	if !strings.Contains(got, "需手动") {
 		t.Fatalf("出窗的单必须请人手动执行, got %q", got)
 	}
-	// 断言到具体措辞而不是「含自动执行但不含不会」：后者在前一版文案
-	// 根本不含「自动执行」四个字时恒真，等于没测。
 	if !strings.Contains(got, "补跑窗口") {
 		t.Fatalf("出窗的单必须说明原因（补跑窗口）, got %q", got)
 	}
 	if strings.Contains(got, "审批通过后自动执行") {
 		t.Fatalf("出窗的单不能写成「审批通过后自动执行」, got %q", got)
+	}
+
+	// 边界：恰好 now-24h 必须归「出窗」（与 MissedScheduled 的 `<=` 同口径）。
+	// 不测这个点的话，把窗口判断的运算符改坏也不会有任何用例变红
+	// ——实测 `After` 改成 `!Before` 时全部用例仍绿。
+	exactly := now.Add(-scheduleCatchUpWindow)
+	got = scheduledSubmitLine(&exactly, now)
+	if !strings.Contains(got, "需手动") {
+		t.Fatalf("恰好 24 小时前应归出窗（需手动）, got %q", got)
+	}
+	// 边界内 1 秒必须还是「补跑」，不能提前判死。
+	inside := now.Add(-scheduleCatchUpWindow + time.Second)
+	got = scheduledSubmitLine(&inside, now)
+	if strings.Contains(got, "需手动") {
+		t.Fatalf("窗口内 1 秒不该让人手动执行, got %q", got)
 	}
 }

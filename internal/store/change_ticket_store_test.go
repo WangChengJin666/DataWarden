@@ -1924,6 +1924,114 @@ func TestChangeTicketStore_ReleaseStaleClaims_SkipsMissed(t *testing.T) {
 		}
 	}
 }
+
+// 认领后崩溃、恢复时**已出补跑窗口**的单不能卡死。
+//
+// 这是上一轮 P1（认领后崩溃 → 永久卡死）在边界上的残留：修法给
+// ReleaseStaleClaims 加了「计划时间在 24h 窗口内」的条件，于是停机超过
+// 一天才恢复的场景，那张单既不在 due（出窗）、也不在 missed（fired_at
+// 非空）、也不会被释放——永远停在 approved，前端还显示「定时执行中」，
+// 连漏跑告警都没有。停机越久越容易撞上，而这恰恰是最需要告警的场景。
+//
+// 期望：出窗的陈旧认领直接落成「漏跑」（fired_at 保留、可被 MissedScheduled
+// 之外的路径标记），至少要让 DueScheduled 与 MissedScheduled 的解释自洽。
+//
+// 变异哨兵：把 ReleaseStaleClaims 的窗口条件去掉（本用例绿、SkipsMissed 红）；
+// 或把出窗分支删掉（本用例红）。
+func TestChangeTicketStore_ReleaseStaleClaims_ExpiredClaimDoesNotHang(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now()
+
+	// 计划时间 48 小时前（已出窗），fired_at 就在计划时间之后几秒——
+	// 这正是「认领后进程崩溃、服务停机一天多才恢复」的形状：
+	// 认领发生在 scheduled_at 刚过点时，而恢复已经是 24 小时之后。
+	id := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	if _, err := pool.Exec(ctx,
+		`UPDATE change_ticket SET scheduled_fired_at = scheduled_at + interval '5 seconds' WHERE id = $1`,
+		id); err != nil {
+		t.Fatalf("set fired_at: %v", err)
+	}
+
+	if _, err := s.ReleaseStaleClaims(ctx, now, 30*time.Minute); err != nil {
+		t.Fatalf("ReleaseStaleClaims: %v", err)
+	}
+
+	// 不管走哪条路（释放后归漏跑、还是直接落漏跑），这张单都必须
+	// 「有一个调度器说得清的归宿」：要么可被判为漏跑，要么回到 due。
+	// 判据：两者之中至少一处能选中它，不能两头都落空。
+	due, err := s.DueScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("DueScheduled: %v", err)
+	}
+	inDue := false
+	for _, d := range due {
+		if d == id {
+			inDue = true
+		}
+	}
+	missed, err := s.MissedScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("MissedScheduled: %v", err)
+	}
+	inMissed := false
+	for _, d := range missed {
+		if d == id {
+			inMissed = true
+		}
+	}
+	if !inDue && !inMissed {
+		got := mustGet(t, s, id)
+		t.Fatalf("出窗的陈旧认领两头都落空：due=%v missed=%v status=%s fired_at=%v\n"+
+			"这张单会永久卡在 approved、前端显示「定时执行中」、也不会发漏跑告警",
+			inDue, inMissed, got.Status, got.ScheduledFiredAt)
+	}
+}
+
+// 真正的漏跑标记在 ReleaseStaleClaims 跑过多轮之后必须纹丝不动。
+//
+// 这条与上一条是一对：上一轮修「漏跑单被反复释放」时加了「窗口内才释放」，
+// 这一轮修「出窗陈旧认领卡死」时又加了「出窗也释放」，两条判据必须
+// **同时**成立——必须靠「fired_at 是不是在计划时间附近写的」区分。
+// 若不区分，漏跑单每过 grace 就被释放一次、又被标一次，告警变成噪音。
+//
+// 连跑三轮模拟连续几次 tick：每一轮都不许动它。
+//
+// 变异哨兵：把第 2 步的 `scheduled_fired_at <= scheduled_at + interval '1 minute'`
+// 条件删掉 → 本用例红（漏跑单被释放）。
+func TestChangeTicketStore_ReleaseStaleClaims_MissedStaysPutAcrossTicks(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now()
+
+	// 计划时间 48 小时前 → 出窗；由 MarkScheduleMissed 正式落成漏跑。
+	id := seedScheduled(t, pool, s, now.Add(-48*time.Hour), true)
+	if ok, err := s.MarkScheduleMissed(ctx, id); err != nil || !ok {
+		t.Fatalf("MarkScheduleMissed = %v, %v", ok, err)
+	}
+	originalFiredAt := *mustGet(t, s, id).ScheduledFiredAt
+
+	for i := 0; i < 3; i++ {
+		// 每轮都往后推 40 分钟（越过 grace），模拟时间流逝。
+		tick := now.Add(time.Duration(i+1) * 40 * time.Minute)
+		if _, err := s.ReleaseStaleClaims(ctx, tick, 30*time.Minute); err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+		got := mustGet(t, s, id)
+		if got.ScheduledFiredAt == nil {
+			t.Fatalf("第 %d 轮把漏跑单释放了：它会立刻被重新标记，告警变成每 grace 一次的噪音", i+1)
+		}
+		if !got.ScheduledFiredAt.Equal(originalFiredAt) {
+			t.Fatalf("第 %d 轮改写了漏跑标记的时间：%v → %v", i+1, originalFiredAt, got.ScheduledFiredAt)
+		}
+	}
+	// 漏跑单也不该被重新标记（MarkScheduleMissed 只能成功一次）。
+	if ok, err := s.MarkScheduleMissed(ctx, id); err != nil || ok {
+		t.Fatalf("漏跑单被重复标记 = %v, %v（告警会重复发）", ok, err)
+	}
+}
 // 漏跑标记：只对「有计划时间、没被认领、已过点且超 24 小时」的单生效，且同样只能写一次。
 func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	pool := setupPool(t)
@@ -1953,6 +2061,61 @@ func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	unapproved := seedScheduled(t, pool, s, time.Now().Add(-48*time.Hour), false)
 	if ok, err := s.MarkScheduleMissed(ctx, unapproved); err != nil || ok {
 		t.Fatalf("mark unapproved = %v, %v (must fail)", ok, err)
+	}
+}
+
+// ScheduledCatchUpWindow 的值必须有下限守护：它一旦被改小，
+// 「漏跑」与「还在跑」的边界整体前移，凌晨跑的单可能当天中午就被判漏跑。
+//
+// 这条用例是与「常量改成 1 小时」这个变异配套的：此前没有任何用例断言
+// 窗口的实际值，改小后 store 层 5 条用例全绿，只有 httpapi 的文案用例
+// 偶然变红——也就是说这个业务上最敏感的数字，在数据层完全没有守护。
+//
+// 断言区间而不是精确值：允许微调（比如调整到 36 小时），但不允许缩到
+// 让补跑失去意义的量级。
+func TestScheduledCatchUpWindow_Sane(t *testing.T) {
+	if ScheduledCatchUpWindow < 6*time.Hour {
+		t.Fatalf("补跑窗口 %v 太小：一次夜间停机就会让当晚的定时单全部判成漏跑", ScheduledCatchUpWindow)
+	}
+	if ScheduledCatchUpWindow > 72*time.Hour {
+		t.Fatalf("补跑窗口 %v 太大：服务停了三天后一开机就把三天前的意图全跑一遍", ScheduledCatchUpWindow)
+	}
+}
+
+// 计划时间在 now-2h 的单必须落在 due 一侧（不在 missed）。
+//
+// 这是「窗口值被人改小」的**行为级**哨兵：常量改成 1h 时，
+// 一张 2 小时前的单会从 due 掉进 missed，而它是完全正常的补跑对象。
+// 与上面那条区间断言互补——那条守配置量级，这条守实际行为。
+func TestDueScheduled_CatchesRecentPast(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+	now := time.Now()
+
+	id := seedScheduled(t, pool, s, now.Add(-2*time.Hour), true)
+
+	due, err := s.DueScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("DueScheduled: %v", err)
+	}
+	found := false
+	for _, d := range due {
+		if d == id {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("2 小时前到点的单必须能补跑（due=%v）", due)
+	}
+	missed, err := s.MissedScheduled(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("MissedScheduled: %v", err)
+	}
+	for _, d := range missed {
+		if d == id {
+			t.Fatalf("2 小时前到点的单不该被判漏跑")
+		}
 	}
 }
 

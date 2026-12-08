@@ -339,23 +339,33 @@ func changeTicketSubmitLines(res *BuildTicketResult) []string {
 	// 一张前天提交、今天才被看到的单，群里会告诉审批人「批了就会跑」，
 	// 而真相是批了还得有人点一次「执行」。
 	if res.ScheduledAt != nil {
-		lines = append(lines, scheduledSubmitLine(res.ScheduledAt))
+		lines = append(lines, scheduledSubmitLine(res.ScheduledAt, time.Now()))
 	}
 	return lines
 }
 
 // scheduledSubmitLine 是提交通知里的「执行时间」行。
 //
-// 按计划时间与 24 小时补跑窗口分两档，与 DueScheduled 的判据同源
+// 按计划时间与 24 小时补跑窗口分三档，与 DueScheduled 的判据同源
 // （窗口值是 store.ScheduledCatchUpWindow，不另抄数字）。
-func scheduledSubmitLine(at *time.Time) string {
+//
+// now 由调用方传入：函数内部取两次时钟会让边界判定漂移几毫秒，
+// 更麻烦的是边界值在测试里根本测不准——恰好 now-24h 的单会因为
+// 「造数据用的 now」与「函数里取的 now」差几毫秒而随机落到两侧。
+func scheduledSubmitLine(at *time.Time, now time.Time) string {
 	label := "执行时间：定时 " + at.Format("2006-01-02 15:04")
-	if at.After(time.Now()) {
+	if at.After(now) {
 		return label + "（审批通过后自动执行）"
 	}
-	if at.After(time.Now().Add(-scheduleCatchUpWindow)) {
+	if at.After(now.Add(-scheduleCatchUpWindow)) {
 		// 已过点但还在补跑窗口内：审批通过后调度器会立刻补跑。
-		return label + "（审批通过后由平台补跑）"
+		//
+		// 这一档刻意不写「若审批时已经出窗则需手动执行」：提交通知的读者
+		// 是刚看到新单的人，他要判断的是「这张单急不急」；补一句依赖
+		// 未来审批时刻的条件，反而让人以为现在就得动手。真正的处置
+		// 指引在审批那一刻由 Approve 的四档给（那时才知道确切状态），
+		// 也在下面出窗那一档单独给出。
+		return label + "（已到点，审批通过后由平台补跑）"
 	}
 	return label + "（已超过 24 小时补跑窗口，通过后需手动点「执行」）"
 }

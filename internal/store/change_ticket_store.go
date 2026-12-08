@@ -277,10 +277,31 @@ func (s *ChangeTicketStore) MarkScheduleMissed(ctx context.Context, id int64) (b
 // 选中、又被标一次——本该只发一次的漏跑告警变成每隔 grace 刷一遍，
 // 直到有人手动处理。这条与 DueScheduled 的窗口用同一个边界：
 // 出窗的单本来就不该再进执行路径，也就不存在「需要救回来」的认领。
+//
+// 但「出窗」的陈旧认领本身也不能不管：认领后崩溃、服务停机超过一天才恢复，
+// 那张单既不在 due（已出窗）、也不在 missed（fired_at 非空）、又不会被
+// 上面那条清回——它会永久卡在 approved，前端显示「定时执行中」，
+// 连漏跑告警都发不出来。停机越久越容易撞上，而这恰恰是最该告警的场景。
+//
+// 所以这里分两步覆盖「陈旧认领」的全部情形：
+//  1. 窗口内的陈旧认领 → 清回未认领，重新进入执行路径（救回来）；
+//  2. 出窗的陈旧认领 → 也清回未认领，下一轮由 MissedScheduled +
+//     MarkScheduleMissed 正式落成漏跑并发出告警。
+//
+// 第 2 步必须与「真正的漏跑标记」区分开，否则漏跑单每过 grace 就被释放、
+// 又被重新标记，告警变成每半小时刷一遍。区分依据是 fired_at 相对
+// scheduled_at 的**位置**：
+//   - 认领只可能发生在 scheduled_at <= now 之后（DueScheduled 的条件），
+//     认领后立刻崩溃 → fired_at 就在 scheduled_at 之后几秒内；
+//   - MarkScheduleMissed 要求 scheduled_at <= now-24h，它写的 fired_at
+//     必然比 scheduled_at 晚 24 小时以上。
+// 留 1 分钟余量而不是精确相等：tick 间隔（默认 30 秒）会让「到点」与
+// 「被认领」差几秒。
 func (s *ChangeTicketStore) ReleaseStaleClaims(ctx context.Context, now time.Time, grace time.Duration) (int64, error) {
 	if grace <= 0 {
 		grace = 30 * time.Minute
 	}
+	// 第 1 步：窗口内的陈旧认领 → 清回未认领，重新进执行路径。
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE change_ticket
 		    SET scheduled_fired_at = NULL
@@ -292,7 +313,22 @@ func (s *ChangeTicketStore) ReleaseStaleClaims(ctx context.Context, now time.Tim
 	if err != nil {
 		return 0, fmt.Errorf("release stale scheduled claims: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	released := tag.RowsAffected()
+
+	// 第 2 步：出窗的陈旧认领 → 也清回未认领，交给漏跑路径落结论。
+	tag, err = s.pool.Exec(ctx,
+		`UPDATE change_ticket
+		    SET scheduled_fired_at = NULL
+		  WHERE status = 'approved'
+		    AND scheduled_at IS NOT NULL
+		    AND scheduled_fired_at IS NOT NULL
+		    AND scheduled_at <= $1::timestamptz - $3::interval
+		    AND scheduled_fired_at <= $1::timestamptz - $2::interval
+		    AND scheduled_fired_at <= scheduled_at + interval '1 minute'`, now, grace.String(), ScheduledCatchUpWindow.String())
+	if err != nil {
+		return released, fmt.Errorf("release expired scheduled claims: %w", err)
+	}
+	return released + tag.RowsAffected(), nil
 }
 // MissedScheduled 返回「已过 24 小时、还没被处理」的定时单 id。
 //

@@ -471,7 +471,7 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		// 消息又与响应正文自相矛盾，两头都不知道该信哪个。
 		claim := changeApproveScheduledLines(existing)
 		h.notifyChange(c, "change.approve", existing, claim)
-		// 三档，顺序有意义：**已认领**优先于「到点没到点」。
+		// 四档，顺序有意义：**已认领**优先于「到点没到点」。
 		//
 		// 为什么不先判过没过点：调度器认领（fired_at 非空）之后，
 		// 「计划时间已过」就只是历史事实了——平台已经在跑它。
