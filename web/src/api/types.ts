@@ -296,7 +296,12 @@ export interface ChangeTicket {
   promoted_to_ticket_id?: number
   /** 计划执行时刻（RFC3339）。非空表示这是定时单，审批通过后由平台到点执行。 */
   scheduled_at?: string
-  /** 非空表示平台已认领这次定时执行（不论结果成败）。用于「已触发但还没开跑」的窗口提示。 */
+  /**
+   * 非空表示这一轮定时执行已有结论：认领成功（准备跑 / 已跑完），或确认漏跑。
+   *
+   * **不能**当成「正在执行」：漏跑的单也有值（MarkScheduleMissed 同样写这一列）。
+   * 区分要靠 scheduled_at 是否落在 24 小时窗口内 —— 早于窗口就是漏跑，平台不会再执行。
+   */
   scheduled_fired_at?: string
   /** 子单（按 seq 升序）。列表与详情都带。 */
   items: ChangeTicketItem[]

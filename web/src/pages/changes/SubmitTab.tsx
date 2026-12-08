@@ -276,10 +276,17 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     const values = await form
       // sql_text 不在这里校验：Redis 值编辑模式下它是空着的（内容在 redisChange 里），
       // 「值编辑有没有改动」由 cannotSubmit 的 stmts.length === 0 兜住。
-      // scheduled_at 必须一起校验：它只在「定时执行」时渲染，
-      // 但选了定时却没选时间时，不在这里校验就会带着空值提交成「立即执行」——
-      // 用户以为自己排了一个凌晨的窗口，实际审批一过语句立刻跑。
-      .validateFields(['datasource_id', 'database', 'description', 'scheduled_at'])
+      //
+      // scheduled_at **只在定时模式下**放进校验列表。原因：切回「立即执行」时
+      // 那个 Form.Item 已经被卸载，而字段是否仍在校验列表里取决于 antd 内部的
+      // preserve 行为 —— 依赖它等于让「能不能提交」取决于库的实现细节。
+      // 不列进来反而更准：立即模式下本来就没有这个字段可校验，值也已由
+      // 单选 onChange 清空，提交时自然是 undefined。
+      .validateFields(
+        scheduleMode === 'later'
+          ? ['datasource_id', 'database', 'description', 'scheduled_at']
+          : ['datasource_id', 'database', 'description'],
+      )
       .then(
         (v) => v,
         () => null,

@@ -513,9 +513,13 @@ type ChangeTicket struct {
 	// ScheduledAt 非空表示这张单是定时执行的：审批通过后由后台调度器到点执行。
 	// NULL 表示立即执行（存量单全部为 NULL）。
 	ScheduledAt *time.Time `json:"scheduled_at,omitempty"`
-	// ScheduledFiredAt 非空表示平台已经认领了这次定时执行（不论结果成败）。
-	// 前端据此在「已认领但还没开跑」的窗口里显示「定时执行已触发」，
-	// 避免 DBA 以为还没到点而重复点执行。
+	// ScheduledFiredAt 非空表示这次定时执行已经有结论了：认领成功（准备跑或已跑完），
+	// **或者**确认漏跑（超出 24 小时窗口、平台不再自动执行，MarkScheduleMissed 写的）。
+	// 两种情况共用一列，因为语义都是「平台对这一轮定时执行已经表过态」。
+	//
+	// 因此**不能**用「fired_at 非空」判定「正在执行」：一张漏跑的单 fired_at 也非空，
+	// 但它已经不会被执行了，标成「执行中」会让 DBA 一直等一个不会发生的事。
+	// 区分靠 scheduled_at：落在 24 小时窗口内 = 认领；早于窗口 = 漏跑。
 	ScheduledFiredAt *time.Time `json:"scheduled_fired_at,omitempty"`
 
 	// Items 是子单（按 Seq 升序）。列表与详情都带；Snapshot 不序列化。

@@ -123,16 +123,31 @@ const statusMeta: Record<ChangeTicketStatus, { color: string; label: string }> =
  * 干脆去点「执行」把它提前跑到生产库上。把计划时间写在标签里，
  * 「什么时候会动」就不用再去详情里翻。
  *
- * firedAt 单独一档：调度器认领之后、真正开跑之前，状态仍是 approved，
- * 这一小段窗口里再点执行会撞上占位。标成「定时执行中」比「待执行」诚实。
+ * firedAt 非空意味着「这一轮定时执行已经有结论」（认领成功，或确认漏跑），
+ * 所以必须再分两档，光看 firedAt 会把漏跑标成「执行中」：
+ *   - 认领后尚未开跑（fired_at 在 24 小时窗口内）：标「定时执行中」，
+ *     这一小段窗口里再点执行会撞上占位。
+ *   - 计划时间已过 24 小时：平台**不会**执行它（调度器只标记不执行），
+ *     标「定时已漏跑」，否则 DBA 会一直等一个不会发生的事。
  */
 export function statusTag(status: ChangeTicketStatus, unknown?: boolean, scheduledAt?: string, firedAt?: string) {
   // 执行超时、结果未定的 failed：语句可能已经生效，不能只显示成「执行失败」
   if (status === 'failed' && unknown) return <Tag color="warning">结果未定</Tag>
   // 定时单：仍停在 approved 但要让人看出「什么时候跑」。
   if (status === 'approved' && scheduledAt) {
-    const at = dayjs(scheduledAt).format('MM-DD HH:mm')
-    return firedAt ? <Tag color="geekblue">定时执行中（{at}）</Tag> : <Tag color="cyan">待执行 · 定时 {at}</Tag>
+    const at = dayjs(scheduledAt)
+    const label = at.format('MM-DD HH:mm')
+    if (firedAt) {
+      // fired_at 与 scheduled_at 都非空：可能是「刚认领、正要跑」，也可能是
+      // 「确认漏跑、再也不跑」。分界就是后端的 24 小时窗口
+      // （store.DueScheduled / MissedScheduled 的左开右闭），这里必须按同一口径分流，
+      // 否则漏跑的单会显示成「执行中」，DBA 会一直等下去。
+      const missed = at.isBefore(dayjs().subtract(24, 'hour'))
+      return missed
+        ? <Tag color="orange">定时已漏跑（{label}）</Tag>
+        : <Tag color="geekblue">定时执行中（{label}）</Tag>
+    }
+    return <Tag color="cyan">待执行 · 定时 {label}</Tag>
   }
   const meta = statusMeta[status] ?? { color: 'default', label: status }
   return <Tag color={meta.color}>{meta.label}</Tag>
