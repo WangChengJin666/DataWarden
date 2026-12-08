@@ -69,6 +69,15 @@ type memTickets struct {
 	// 藏了起来——按它去构造「第 3 次失败」的夹具会实际从第 4 次才失败。
 	getErrAfter int
 	getCount    int
+	// armGetErrOnFinishTicket 为真时，**下一次** FinishTicketExecute 落定之后
+	// 的所有 Get 都失败。用来复现 runTicket 结尾那次 freshGet 失败
+	// （于是 body 里没有 status）。
+	//
+	// 按「第 N 次 Get 失败」定位做不到：每条语句内部都会重读一次，次数随
+	// 子单数与回滚分支而变，写死数字的用例在别处一改就静默失准。
+	armGetErrOnFinishTicket bool
+	// getErrOnFinishTicket 是上者的「已生效」状态，由 FinishTicketExecute 置位。
+	getErrOnFinishTicket bool
 	// lockOnCreate 非 0 时，下一张新建的工单建好的瞬间就在 promotions 里
 	// 占住这个 source 位——用来精确复现「建单成功、写流转记录时撞 UNIQUE」
 	// 那个并发窗口（见 TestPromote_ConcurrentConflictDiscardsDuplicate）。
@@ -247,7 +256,8 @@ func (m *memTickets) CreateTicket(_ context.Context, t *model.ChangeTicket) (int
 func (m *memTickets) Get(_ context.Context, id int64) (*model.ChangeTicket, error) {
 	m.mu.Lock()
 	m.getCount++
-	failing := m.getErr != nil || (m.getErrAfter > 0 && m.getCount > m.getErrAfter)
+	failing := m.getErr != nil || m.getErrOnFinishTicket ||
+		(m.getErrAfter > 0 && m.getCount > m.getErrAfter)
 	m.mu.Unlock()
 	if failing {
 		return nil, errors.New("mem store get failed")
@@ -492,6 +502,9 @@ func (m *memTickets) finishTicketOnce(_ context.Context, id int64) error {
 		return store.ErrTicketState
 	}
 	t.Status = deriveStatus(t)
+	if m.armGetErrOnFinishTicket {
+		m.getErrOnFinishTicket = true
+	}
 	return nil
 }
 
@@ -814,6 +827,9 @@ type changeStub struct {
 	failAlso string
 	// delay 让每次执行阻塞一会儿，用来验证「预算不该在语句之前就开始算」。
 	delay time.Duration
+	// panicOnExec 为 true 时在语句执行途中 panic：模拟连接池空指针、驱动内部越界。
+	// 用来验证定时路径的 recover 兜底——它没有 gin，没人替它兜。
+	panicOnExec bool
 	got   []string
 }
 
@@ -906,6 +922,9 @@ func (s *changeStub) ProbeWrite(context.Context) error {
 
 func (s *changeStub) ExecInDatabase(ctx context.Context, _, sql string) (int64, error) {
 	s.got = append(s.got, sql)
+	if s.panicOnExec {
+		panic("stub: simulated driver crash")
+	}
 	if s.delay > 0 && (s.failOn == "" || strings.Contains(sql, s.failOn)) {
 		// 与真实驱动一致：超时 / 取消时带着 ctx 的错误返回，没有结果可报。
 		// 设了 failOn 时只有命中的语句阻塞：同批里其余语句要在超时之内正常跑完。
@@ -3565,5 +3584,166 @@ func TestChangeTicket_RunScheduledLockBusyReportsError(t *testing.T) {
 	}
 	if tk := f.tickets.items[id]; tk.Status != model.TicketApproved {
 		t.Fatalf("status = %s, want approved", tk.Status)
+	}
+}
+
+// 语句执行失败时 RunScheduled 必须报错，不能因为 code==0 就当成功。
+//
+// 变异哨兵：把 change_schedule.go 里 `st != executed && st != rolled_back`
+// 那段整块删掉，RunScheduled 会返回 nil —— 本用例必须变红。
+// 调度器把一次生产库的失败执行当成「跑完了」，日志里只剩一条成功记录。
+func TestChangeTicket_RunScheduledFailedReportsError(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// 让语句执行报错：ExecuteChange 一定会失败，子单落 failed、父单落 failed。
+	f.stub.execErr = errors.New("syntax error at or near \"UPDAT\"")
+
+	if _, err := f.handler.RunScheduled(context.Background(), id); err == nil {
+		t.Fatal("RunScheduled 必须报错：语句执行失败时返回 nil 会让调度器当成成功")
+	}
+	if tk := f.tickets.items[id]; tk.Status == model.TicketExecuted {
+		t.Fatalf("status = %s, want a failure status", tk.Status)
+	}
+}
+
+// 结尾 freshGet 失败时 body 里没有 status：RunScheduled 必须报错，不能静默成功。
+//
+// 这是 Task 4 复核发现的 P1。真实场景：语句已经执行、状态已经落库为 failed、
+// 群里已经发了「执行失败」，但结尾那次重读失败 → body 缺 status。
+// 此时返回 nil 的话，调度器日志里这一轮只留下「跑完了」，事后完全查不出
+// 这次失败发生过（审计散在各子单里，没人会去对）。
+//
+// 变异哨兵：把 `if !ok || st == ""` 这一支删掉（或改成 `return o, nil`），
+// 本用例变红。
+func TestChangeTicket_RunScheduledMissingStatusReportsError(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// 只让**结尾**那次 Get 失败：语句照常执行、状态照常落库，
+	// 只有 runTicket 结尾的 freshGet 失败——这正是 P1 的现场。
+	f.tickets.mu.Lock()
+	f.tickets.armGetErrOnFinishTicket = true
+	f.tickets.mu.Unlock()
+	defer func() {
+		f.tickets.mu.Lock()
+		f.tickets.armGetErrOnFinishTicket = false
+		f.tickets.getErrOnFinishTicket = false
+		f.tickets.mu.Unlock()
+	}()
+
+	_, err := f.handler.RunScheduled(context.Background(), id)
+	if err == nil {
+		t.Fatal("RunScheduled 必须报错：取不到最终状态时不能当成成功")
+	}
+	// 语句确实执行了——这正是「必须报错」的理由：不能说「没跑」。
+	if len(f.stub.got) != 2 {
+		t.Fatalf("executed = %v, want 2 (语句应已执行)", f.stub.got)
+	}
+}
+
+// 定时路径的群消息只能发一条。
+//
+// runTicket 结尾原本同时调 notifyScheduledRun 与 notifyRunResult：
+// 两条正文几乎一样，群里看到「已执行」两次，第一反应是「跑了两遍」——
+// 而这是这张单最不该被怀疑的事。
+//
+// 变异哨兵：把结尾的 if/else 改回两句都调，本用例变红。
+func TestChangeTicket_RunScheduledNotifiesOnce(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := f.handler.RunScheduled(context.Background(), id); err != nil {
+		t.Fatalf("RunScheduled: %v", err)
+	}
+
+	// 只数「执行结果」类事件：change.executed 一条就够。
+	got := 0
+	for _, e := range cap.events() {
+		if e.Type == "change.executed" {
+			got++
+		}
+	}
+	if got != 1 {
+		t.Fatalf("change.executed 通知 %d 条, want 1（重复会让人以为跑了两遍）", got)
+	}
+}
+
+// 定时执行的子单审计必须带上原申请人 user_id。
+//
+// actor 是 system:scheduler（uid=0），事后再问「这是谁要改的」时，
+// 只凭 actor 答不出来，也不该去 join 工单表（工单可能已被清理）。
+func TestChangeTicket_RunScheduledAuditCarriesRequester(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	rec := &ctxCheckAuditor{}
+	SetAuditor(rec)
+	t.Cleanup(func() { SetAuditor(nil) })
+
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := f.handler.RunScheduled(context.Background(), id); err != nil {
+		t.Fatalf("RunScheduled: %v", err)
+	}
+	// seedDirectScheduled 建单用的申请人是 uid 1。
+	var found bool
+	for _, e := range rec.events {
+		if e.Action != "change.execute" {
+			continue
+		}
+		found = true
+		// JSON 里是数字，detail 是 map 所以拿到的是 float64 或 int64。
+		if v, ok := e.Detail["requested_by"]; !ok || v == nil {
+			t.Fatalf("change.execute detail 缺 requested_by（原申请人）, detail=%v", e.Detail)
+		}
+	}
+	if !found {
+		t.Fatal("没有 change.execute 审计")
+	}
+}
+
+// 执行途中 panic 时 RunScheduled 必须返回 error，并且**不能**让 panic 逃出调用栈。
+//
+// 调度器是单个 goroutine：一次未被兜住的 panic 会带走整个 tick 循环，
+// 之后所有定时单都不再执行；而定时路径没有 gin，gin 的 recover 也救不到它。
+//
+// 变异哨兵：删掉 RunScheduled 顶部的 defer/recover，本用例在测试进程里直接 panic
+// （= 红）；把 recover 里那行 `err = …` 删掉，本用例拿到 nil（= 红）。
+// 只写 `recover()` 不赋 err 是最容易犯的错：函数沿零值返回，等于报成功。
+func TestChangeTicket_RunScheduledPanicReportsError(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	at := time.Now().Add(-time.Minute).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"},
+		[2]string{"UPDATE cfg SET v = 3", "UPDATE cfg SET v = 2"})
+	if err := f.tickets.Approve(context.Background(), id, 2, "ok"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// 让 adapter 在执行途中 panic：模拟连接池空指针 / 驱动内部越界。
+	f.stub.panicOnExec = true
+
+	_, err := f.handler.RunScheduled(context.Background(), id)
+	if err == nil {
+		t.Fatal("RunScheduled 必须返回 error：panic 被 recover 后不能沿零值当成功")
+	}
+	if !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("error = %q, 应说明是执行过程 panic", err)
 	}
 }

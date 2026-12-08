@@ -550,13 +550,17 @@ func (h *ChangeTicketHandler) runTicket(c *gin.Context, uid int64, username stri
 		// 放在 freshGet 之后：只有真正落定的状态才值得通知，「落定失败」那条
 		// 已经在 stoppedMsg 里让人去页面看，群里发一个「状态未知」只是噪音。
 		//
+		// 定时路径**只发** notifyScheduledRun，不再叠加 notifyRunResult：
+		// 后者发的是一模一样的结果行，两条连在一起就是群里两条「已执行」——
+		// 值班人第一反应是「跑了两遍」，而那是这张单最不该被怀疑的事。
 		// 定时路径单独发一条并写明触发方式：群里看到「已执行」时，值班人需要
 		// 知道这是平台按计划跑的，不是谁半夜点的。立即执行与审批后自动执行
 		// 不重复发——它们本来就在人的注视下发生。
 		if mode == runScheduled {
 			h.notifyScheduledRun(fin, total)
+		} else {
+			h.notifyRunResult(c, fin, total)
 		}
-		h.notifyRunResult(c, fin, total)
 	}
 	return ticketOutcome{body: body}
 }
@@ -1098,8 +1102,11 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	}
 	// 定时触发的子单审计标出来源：actor 是 system:scheduler（uid=0），
 	// 光看 actor 说不清是「谁点的」还是「平台按计划跑的」，这一项补上后者。
+	// 同时带上原申请人：定时单的实际责任人是提交这张单的人，运维追问
+	// 「这是谁要改的」时只凭 actor=0 答不出来，也不该去 join 工单表（工单可能已被清理）。
 	if mode == runScheduled {
 		ev["trigger"] = "scheduled"
+		ev["requested_by"] = t.UserID
 	}
 	auditEventCtx(actx, c, uid, username, action, t.DatasourceID, ev)
 	return runOutcome{body: gin.H{

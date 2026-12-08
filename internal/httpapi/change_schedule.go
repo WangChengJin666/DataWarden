@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -60,36 +62,91 @@ func parseScheduledAt(raw string, now time.Time) (*time.Time, error) {
 // 认领（scheduled_fired_at）由调度器在调用前完成，这里不再判一次：
 // 重复认领的防线在 store 的条件更新上，多一层判断只会多一个分叉。
 //
-// 返回 error 的含义是「本次没能执行」，**不只是**请求级错误：
+// 返回 error 的含义是「本次没能确认成功」，调度器只记日志、不重试：
 //
-//   - 返回非 nil：工单读不到、没抢到执行权 / 状态不符（ticketOutcome.code 非 0，
-//     语句一条都没跑）、或者语句执行失败（状态落在 failed / partial_failed /
-//     rollback_failed）。调度器只记日志、不重试——单子已不是 approved 时下一轮
-//     自然不会再选中它，而真正执行失败（语句报错）已经在 runTicket 里落库并
-//     通知了群里。
-//   - 返回 nil：工单是终态且不是失败态（executed / rolled_back）。
+//   - 返回 nil：工单落定为**成功**终态（executed / rolled_back）。
+//   - 返回非 nil：工单读不到、没抢到执行权 / 状态不符（code 非 0，语句一条都没跑）、
+//     语句执行失败（failed / partial_failed / rollback_failed），或者**结果取不到**
+//     （见下面 P1 的说明）。
 //
-// 注意 ticketOutcome.code 的零值是 0，表示「没有请求级错误」——这在
-// runAfterApprove 下等于「成功或走了 deferred」，但定时路径不会走 deferred
-// （runTicket 里 runScheduled 分支在没抢到锁时直接回 code 非 0），所以这里
-// code == 0 一定是真的跑完了。
-func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) (ticketOutcome, error) {
-	t, err := h.Tickets.Get(ctx, ticketID)
-	if err != nil {
-		return ticketOutcome{}, err
+// 为什么不重试：单子已不是 approved 时下一轮自然不会选中它；而真正执行失败
+// （语句报错）已经在 runTicket 里落库并通知了群里，重试只会让语句再跑一遍。
+//
+// 三条失败判据的分层，改这里之前请先看懂：
+//
+//  1. ticketOutcome.code 非 0 = 请求级失败（读工单失败、没抢到锁、占位没生效）。
+//     定时路径不会走 deferred（runTicket 里 runScheduled 分支在没抢到锁时直接回
+//     code 非 0），所以 code 非 0 一定是「没跑成」。
+//  2. body.status 是终态但不在成功态 = 语句级的失败。runTicket 把失败体现在
+//     body.status 上并通过 finish 落库，code 仍是 0。
+//  3. **body 里没有 status** = 结论不明。runTicket 结尾的 freshGet 失败时不会填
+//     status（change_ticket_run.go 的 `if fin, gerr := h.freshGet(t.ID); gerr == nil`），
+//     而此时语句**可能已经执行**、状态可能已落库为 failed，群里也已经发了
+//     「执行失败」。把「取不到结论」当成成功，调度器日志里就只剩一条「跑完了」。
+//     这一档必须报错——宁可多一条错误日志，也不能让一次真实失败无声无息。
+//
+// 第 2、3 档必须先过 statusOfBody：body 里的 status 实际是 model.ChangeTicketStatus
+// 而不是 string，早先直接断言 `. (string)` 让第 2 档整段成了死代码（见 statusOfBody）。
+//
+// 不用 notifyChangeTypeFor 来判成功/失败：它是「该发哪个通知」的映射表，
+// 哪天为了不发某条通知把它改了，这里会跟着漂。成功只有两个状态，直接比。
+func (h *ChangeTicketHandler) RunScheduled(ctx context.Context, ticketID int64) (o ticketOutcome, err error) {
+	// 调度器的 tick 不能被单张单拖死：adapter 层一旦 panic（连接池空指针、
+	// 驱动内部越界），逃出去会带走整个调度 goroutine，之后所有定时单都不会执行。
+	// 这里兜住并转成 error，行为与「执行失败」一致：记日志、不重试、下一轮该跑
+	// 的照样跑。
+	//
+	// 必须用**命名返回值**：裸 `recover()` 之后函数会带着零值 `(ticketOutcome{}, nil)`
+	// 返回，那是「成功」——调度器日志里什么都看不出来，而这次执行根本没跑完。
+	// 这一层与 P1 是同一类错误：兜底路径无声地报成功。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("change ticket %d scheduled run panicked: %v\n%s", ticketID, r, debug.Stack())
+			err = fmt.Errorf("run scheduled ticket %d: 执行过程 panic：%v", ticketID, r)
+		}
+	}()
+
+	t, gerr := h.Tickets.Get(ctx, ticketID)
+	if gerr != nil {
+		return ticketOutcome{}, gerr
 	}
-	o := h.runTicket(nil, scheduledActorID, scheduledActorName, t, runScheduled)
+	o = h.runTicket(nil, scheduledActorID, scheduledActorName, t, runScheduled)
 	if o.code != 0 {
 		return o, fmt.Errorf("run scheduled ticket %d: %s", ticketID, o.msg)
 	}
-	// 语句级的失败不是 code 非 0：runTicket 把失败体现在 body.status 上并通过
-	// finish 落库。调度器需要知道「这次跑完了但结果不好」，否则日志里只会有
-	// 一条「成功」，而群里已经发了「执行失败」。
-	if st, ok := o.body["status"].(string); ok && st != "" {
-		if _, terminalOK := notifyChangeTypeFor(model.ChangeTicketStatus(st)); terminalOK &&
-			st != string(model.TicketExecuted) && st != string(model.TicketRolledBack) {
-			return o, fmt.Errorf("run scheduled ticket %d: finished with status %s", ticketID, st)
-		}
+	// 结果没记上时语句是否生效是未知的，与「执行失败」同等对待。
+	if o.body["persist_failed"] == true {
+		return o, fmt.Errorf("run scheduled ticket %d: 执行结果没有写回工单", ticketID)
+	}
+	st := statusOfBody(o.body)
+	if st == "" {
+		// 走到这里说明结尾的 freshGet 失败：语句可能已执行、可能已失败，
+		// 结论未知。不能返回 nil。
+		return o, fmt.Errorf("run scheduled ticket %d: 取不到工单的最终状态，结果未知", ticketID)
+	}
+	if st != string(model.TicketExecuted) && st != string(model.TicketRolledBack) {
+		return o, fmt.Errorf("run scheduled ticket %d: finished with status %s", ticketID, st)
 	}
 	return o, nil
+}
+
+// statusOfBody 从 ticketOutcome.body 里取出工单最终状态（没有则返回空串）。
+//
+// 不能写成 `o.body["status"].(string)`：赋值处 `body["status"] = fin.Status`
+// 放进去的是 model.ChangeTicketStatus（断言到 string 恒为 false）。
+// 这个类型断言曾经把整段判据变成死代码——`ok` 永远是 false，于是
+// 「语句执行失败要报错」这一支从来没有生效过，`RunScheduled` 对一切
+// 执行结果都返回 nil。两个分支因此都必须在同一个提取函数下判定，
+// 免得下次再有人照着 body["status"] 写断言。
+//
+// 用 switch 而不是反射：gin.H 里只可能是这两种类型（赋值处只写过这两处：
+// runTicket 结尾写 model.ChangeTicketStatus，子单结果行写 string）。
+func statusOfBody(body map[string]any) string {
+	switch v := body["status"].(type) {
+	case string:
+		return v
+	case model.ChangeTicketStatus:
+		return string(v)
+	}
+	return ""
 }
