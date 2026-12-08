@@ -168,6 +168,13 @@ func (s *ChangeTicketStore) CreateTicket(ctx context.Context, t *model.ChangeTic
 //     服务停了三天后一开机就把三天前的意图全跑一遍，风险高于不跑——
 //     那些改动的前提（业务数据状态、关联变更）可能早就变了。
 //
+// 与 MissedScheduled 的关系是**左开右闭的分界**，两边严格互补、交集为空：
+// 本方法取 (now-24h, now]，MissedScheduled 取 (-∞, now-24h]。
+// 分界点（恰好 now-24h）归 MissedScheduled：`scheduled_at > now-24h` 用的是
+// 严格大于，所以「整整 24 小时前」那张单不会进执行路径，只会收到漏跑告警。
+// 改这两个运算符时**必须同时改另一边**，否则会出现「两边都收」（同一张单
+// 既被执行又被告警）或「两边都不收」（一张单永远没人管）。
+//
 // limit 是每批上限：一张单可能跑几分钟，取太多会让这一轮无限拉长。
 func (s *ChangeTicketStore) DueScheduled(ctx context.Context, now time.Time, limit int) ([]int64, error) {
 	if limit <= 0 {

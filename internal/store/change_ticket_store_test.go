@@ -1829,6 +1829,51 @@ func TestChangeTicketStore_MarkScheduleMissed(t *testing.T) {
 	}
 }
 
+// 24 小时分界点的归属：恰好 now-24h 的单只属于 missed，不属于 due。
+//
+// 这条钉的是一个具体的运算符方向（due 用 `>` 而不是 `>=`）。改成 `>=`
+// 会让同一张单既被执行、又被标成漏跑——两个查询各自「看起来对」，
+// 只有把边界值精确摆出来才看得见冲突。
+//
+// 关键在**用同一个 now 变量**既造数据又查询：如果让 scheduled_at 由
+// time.Now() 另算一次，两次调用之间的毫秒级漂移会让这张单落在
+// 「严格大于」或「严格小于」的任意一侧，测试就变成了掷骰子。
+func TestChangeTicketStore_ScheduledBoundaryBelongsToMissed(t *testing.T) {
+	pool := setupPool(t)
+	s := NewChangeTicketStore(pool)
+	ctx := context.Background()
+
+	// 截到秒：库里是 timestamptz（微秒精度），边界值本身必须能被精确存下，
+	// 否则纳秒被截断后就不再「恰好等于」分界点了。
+	now := time.Now().Truncate(time.Second)
+	at := now.Add(-24 * time.Hour)
+	id := seedScheduled(t, pool, s, at, true)
+
+	due, err := s.DueScheduled(ctx, now, 100)
+	if err != nil {
+		t.Fatalf("DueScheduled: %v", err)
+	}
+	for _, got := range due {
+		if got == id {
+			t.Fatal("恰好 now-24h 的单不该出现在 DueScheduled 里（应归 missed）")
+		}
+	}
+
+	missed, err := s.MissedScheduled(ctx, now, 100)
+	if err != nil {
+		t.Fatalf("MissedScheduled: %v", err)
+	}
+	found := false
+	for _, got := range missed {
+		if got == id {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("恰好 now-24h 的单必须归 MissedScheduled，实际 missed = %v", missed)
+	}
+}
+
 // MissedScheduled 取的是「已过 24 小时窗口、仍没人认领」的单：
 // 它必须与 DueScheduled 的结果**完全不相交**——一边执行一边告警，
 // 或者一张单两边都出现，都是生产事故。
@@ -1866,10 +1911,28 @@ func TestChangeTicketStore_MissedScheduled(t *testing.T) {
 		}
 	}
 
-	// 与 DueScheduled 不相交：这是两条路径分工的全部意义。
+	// 与 DueScheduled 严格互补：两张单各自只能出现在一侧。
+	//
+	// 这里不能只写「交集为空」——交集断言在 fixture 的两种时间差足够大时
+	// 恒成立（overdue 在 -48h、within 在 -1m，任何一侧查询写错都不会让
+	// 它们同时出现），是空转断言。所以逐个断言「谁在哪一侧」。
 	due, err := s.DueScheduled(ctx, now, 100)
 	if err != nil {
 		t.Fatalf("DueScheduled: %v", err)
+	}
+	inDue := make(map[int64]bool, len(due))
+	for _, id := range due {
+		inDue[id] = true
+	}
+	if !inDue[within] {
+		t.Fatalf("窗口内的单 %d 必须在 DueScheduled 里，实际 due = %v", within, due)
+	}
+	for name, id := range map[string]int64{
+		"已过窗口(overdue)": overdue, "已认领": claimed, "无计划时间": plain,
+	} {
+		if inDue[id] {
+			t.Fatalf("%s 的单 %d 不该出现在 DueScheduled 里: %v", name, id, due)
+		}
 	}
 	for _, id := range due {
 		if got[id] {
