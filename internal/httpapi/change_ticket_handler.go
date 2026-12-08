@@ -462,7 +462,15 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 	// 两种说法：还没到点（等调度器）vs 已经过点（必须人点「执行」）。
 	// 后者不合并进前者，否则 DBA 会以为平台漏跑，反复刷新或重复审批。
 	if existing.ScheduledAt != nil {
-		h.notifyChange(c, "change.approve", existing, changeApproveScheduledLines(existing))
+		// 已认领（fired_at 非空）的单有两种命运，说反了后果都严重：
+		//   计划时间还在 24h 补跑窗口内 → 平台正在/刚刚跑它，什么都别做；
+		//   计划时间早已出窗（fired_at 是 MarkScheduleMissed 写的）→ 平台已经
+		//   明确放弃这一轮，永远不会再跑，必须人点「执行」。
+		// 早先这里只判 fired_at 非空就回「平台已经开始处理」，于是漏跑单的
+		// 审批人会一直等一个不会来的执行结果；群里那条「需手动点执行」的
+		// 消息又与响应正文自相矛盾，两头都不知道该信哪个。
+		claim := changeApproveScheduledLines(existing)
+		h.notifyChange(c, "change.approve", existing, claim)
 		// 三档，顺序有意义：**已认领**优先于「到点没到点」。
 		//
 		// 为什么不先判过没过点：调度器认领（fired_at 非空）之后，
@@ -471,6 +479,13 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 		// 「平台不会自动执行，请点执行」：他照着点会撞上占位回 409，
 		// 进而以为审批没生效、反复重试。
 		if existing.ScheduledFiredAt != nil {
+			// 用与 DueScheduled / MissedScheduled 完全相同的 24h 边界判，
+			// 而不是另找一个近似判据：两边一旦有偏差，就会出现「调度器认为是
+			// 漏跑、审批人说正在跑」（或反过来）的错配。
+			if !existing.ScheduledAt.After(time.Now().Add(-scheduleCatchUpWindow)) {
+				h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledMissed))
+				return
+			}
 			h.respondTicket(c, h.deferredTicket(c, existing, deferredScheduledFired))
 			return
 		}

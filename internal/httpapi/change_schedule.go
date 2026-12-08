@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/store"
 )
 
 // maxScheduleAheadDays 是定时执行时间的最远提前量（天）。
@@ -24,6 +25,11 @@ const maxScheduleAheadDays = 30
 
 // maxScheduleAhead 是同一约束的 Duration 形式，供比较使用。
 const maxScheduleAhead = maxScheduleAheadDays * 24 * time.Hour
+
+// scheduleCatchUpWindow 是「漏跑补跑窗口」，与调度器判定 due / missed 用的是
+// 同一个值。这里只做个别名而**不再抄一份数字**：抄一份就会有两处真相，
+// 边界一漂移，审批人的回执（在跑 / 已漏跑）就与调度器的实际行为对不上。
+const scheduleCatchUpWindow = store.ScheduledCatchUpWindow
 
 // parseScheduledAt 解析并校验提交时给出的定时执行时间。
 //

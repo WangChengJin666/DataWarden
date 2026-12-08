@@ -154,8 +154,12 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
     if (review.action === 'reject' && !comment.trim()) return
     const { ticket, action } = review
     const count = Math.max(1, ticket.items.length)
+    // 定时单不能叫「通过并执行」：这张单通过后一行语句都不会跑，
+    // 而下面 showRunResult 的标题就是从这个名字来的。改成「通过」，
+    // 后端的 deferred 正文会自己说清「什么时候、由谁执行」。
+    const approveLabel = ticket.scheduled_at ? '通过' : '通过并执行'
     await runAction(
-      action === 'approve' ? '通过并执行' : '驳回',
+      action === 'approve' ? approveLabel : '驳回',
       async () => {
         if (action === 'reject') {
           await rejectChangeTicket(ticket.id, comment)
@@ -163,7 +167,7 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
         } else {
           // 通过即自动执行全部语句：请求会等到跑完为止，超时按「单条上限 × 条数」给
           const res = await approveChangeTicket(ticket.id, comment, count)
-          showRunResult('审批通过并执行', res)
+          showRunResult(ticket.scheduled_at ? '审批通过（定时）' : '审批通过并执行', res)
         }
         setReview(null)
         setComment('')

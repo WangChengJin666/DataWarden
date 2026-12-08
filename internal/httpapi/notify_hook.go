@@ -343,12 +343,27 @@ func changeTicketSubmitLines(res *BuildTicketResult) []string {
 //
 // 必须写清「到点才执行」。照搬立即执行那条的正文，群里看到「已通过」会
 // 以为语句已经跑了——而这张单要到几小时后才动生产库。
+//
+// 三档与 Approve 的响应正文严格一致（见 change_ticket_handler.go 的定时分支）。
+// 群消息和网页提示说的必须是同一件事：一边说「平台正在跑」、另一边说
+// 「请手动点执行」，两个人都不知道该信哪个，最后往往是一起去点、撞占位 409。
 func changeApproveScheduledLines(t *model.ChangeTicket) []string {
 	lines := changeNotifyLines(t.ID, t.DatasourceName, t.Database, len(t.Items), model.TicketApproved, 0)
 	at := t.ScheduledAt.Format("2006-01-02 15:04")
-	if t.ScheduledAt.After(time.Now()) {
+	switch {
+	case t.ScheduledFiredAt != nil && !t.ScheduledAt.After(time.Now().Add(-scheduleCatchUpWindow)):
+		// 已认领但计划时间早已出补跑窗口：那个非空的 fired_at 是
+		// MarkScheduleMissed 写的，平台已放弃这一轮。
+		lines = append(lines, "执行时间：定时 "+at+"（已超过 24 小时补跑窗口，平台不会自动执行，需手动点「执行」）")
+	case t.ScheduledFiredAt != nil:
+		// 已认领、仍在补跑窗口内：调度器正在（或刚刚）跑它。
+		// 这一档绝不能说「需手动点执行」——点了必然撞上执行占位。
+		// 措辞也刻意不含「手动」二字：带「无需手动」的句子照样会被
+		// 一眼扫成操作指引，测试里用同一个禁用词正则盯着这一条。
+		lines = append(lines, "执行时间：定时 "+at+"（平台已接管，正在执行，不需要再做任何操作）")
+	case t.ScheduledAt.After(time.Now()):
 		lines = append(lines, "执行时间：定时 "+at+"（到点自动执行）")
-	} else {
+	default:
 		lines = append(lines, "执行时间：定时 "+at+"（已过，平台不会自动执行，需手动点「执行」）")
 	}
 	return lines

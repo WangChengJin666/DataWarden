@@ -221,25 +221,36 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
       >
         {review && (
           <>
+            {/* 主 Alert 分三种，不能只按 action 分两路：定时单的「通过」二字
+                不含任何执行语义，照抄立即执行那句「通过后会立即按顺序执行」
+                就是当面说谎，而设计文档最担心的正是「以为在立刻执行」。 */}
             <Alert
               type={review.action === 'approve' ? 'warning' : 'info'}
               showIcon
               style={{ marginBottom: 12 }}
               message={
-                review.action === 'approve'
-                  ? `通过后会立即按顺序执行全部 ${review.ticket.items.length} 条语句，并等待执行结束（某一条失败则停止）。执行结果会记录在工单上。`
-                  : '驳回必须填写原因，申请人会看到。'
+                review.action !== 'approve'
+                  ? '驳回必须填写原因，申请人会看到。'
+                  : review.ticket.scheduled_at
+                    ? `这是定时工单：通过后不会立刻执行，${review.ticket.items.length} 条语句会在计划时间由平台自动按顺序执行（某一条失败则停止）。`
+                    : `通过后会立即按顺序执行全部 ${review.ticket.items.length} 条语句，并等待执行结束（某一条失败则停止）。执行结果会记录在工单上。`
               }
             />
-            {/* 定时单必须单独说一句：上面那条「通过后会立即执行」对它不成立，
+            {/* 定时单必须单独说一句：上面那条对定时语义不够具体，
                 读完等着看结果、结果几小时后才跑，或者以为没生效再点一次，
-                都是这句缺失的代价。 */}
+                都是这句缺失的代价。
+                已过点的定时单要改口径：说「平台会在 X 自动执行」是假的——
+                后端只补跑 24 小时以内的，更早的单永远不会自动执行。 */}
             {review.action === 'approve' && review.ticket.scheduled_at && (
               <Alert
                 type="info"
                 showIcon
                 style={{ marginBottom: 12 }}
-                message={`这是定时工单：点「通过」不会立刻执行，平台会在 ${dayjs(review.ticket.scheduled_at).format('YYYY-MM-DD HH:mm')} 自动执行。到了这个时间仍未审批的，不会自动执行。`}
+                message={
+                  dayjs(review.ticket.scheduled_at).isAfter(dayjs())
+                    ? `计划执行时间：${dayjs(review.ticket.scheduled_at).format('YYYY-MM-DD HH:mm')}。到点由平台自动执行，无需再回来点「执行」。`
+                    : `计划执行时间 ${dayjs(review.ticket.scheduled_at).format('YYYY-MM-DD HH:mm')} 已过。平台只会补跑 24 小时以内过点的单，更早的不会自动执行；通过后请到工单里点「执行」。`
+                }
               />
             )}
             <Text type="secondary">

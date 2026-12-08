@@ -158,6 +158,15 @@ func (s *ChangeTicketStore) CreateTicket(ctx context.Context, t *model.ChangeTic
 	return t.ID, nil
 }
 
+// ScheduledCatchUpWindow 是「漏跑补跑窗口」：计划时间过去超过这么久的定时单
+// 不再自动执行，只记一条漏跑。
+//
+// 它直接进 DueScheduled / MissedScheduled 的 SQL（`interval '24 hours'`），
+// 也是 handler 判「这张已认领的单是在跑还是已漏跑」的依据。三处必须是同一个值：
+// 一旦有偏差，会出现「调度器认为已漏跑、审批人告诉用户平台正在跑」这种
+// 两头都对不上的局面。改 SQL 里的字面量时务必同步改这里，反之亦然。
+const ScheduledCatchUpWindow = 24 * time.Hour
+
 // DueScheduled 返回「该跑的定时单」id，按计划时间升序。
 //
 // 判据四条，缺一条就会出事：

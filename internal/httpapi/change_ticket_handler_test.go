@@ -3411,6 +3411,111 @@ func TestChangeTicket_ApproveScheduledAlreadyClaimed(t *testing.T) {
 	}
 }
 
+// 审批一张**已确认漏跑**的定时单：文案必须说「平台不会再自动执行、请点执行」。
+//
+// 漏跑单与「正在跑」的单共用 fired_at 非空这一事实（MarkScheduleMissed 写同一列），
+// 只能靠 24h 补跑窗口区分。判错这一档的后果是：审批人被告知「平台已经在处理」，
+// 于是坐着等一个永远不会来的执行结果，这张单就躺着一动不动。
+//
+// 变异哨兵：把 handler 里那句 `!existing.ScheduledAt.After(now-scheduleCatchUpWindow)`
+// 判据整块删掉（退化成只看 fired_at 非空）→ 必须变红。
+func TestChangeTicket_ApproveScheduledMissed(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	alice := loginAndGetToken(t, f.engine, "alice", "correct")
+	// 计划时间在 25 小时前：已出 24h 补跑窗口。
+	at := time.Now().Add(-25 * time.Hour).UTC()
+	id := seedDirectScheduled(t, f.tickets, 1, at, [2]string{"UPDATE cfg SET v = 2", "UPDATE cfg SET v = 1"})
+	missed := time.Now().Add(-time.Hour).UTC()
+	f.tickets.items[id].ScheduledFiredAt = &missed
+
+	code, body := f.do(t, alice, http.MethodPost, fmt.Sprintf("/api/v1/change-tickets/%d/approve", id), `{"comment":"补批"}`)
+	if code != http.StatusOK || body["deferred"] != true {
+		t.Fatalf("status = %d, body = %v", code, body)
+	}
+	if len(f.stub.got) != 0 {
+		t.Fatalf("executed sql = %v, want none", f.stub.got)
+	}
+	msg, _ := body["error"].(string)
+	if !strings.Contains(msg, "不会再自动执行") {
+		t.Fatalf("error = %q, want contains 不会再自动执行", msg)
+	}
+	// 漏跑单必须请人去执行——它已经没人管了。
+	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
+	if !guideToExec.MatchString(msg) {
+		t.Fatalf("漏跑单必须请人手动执行, error = %q", msg)
+	}
+	// 绝不能出现「已经开始处理 / 正在执行」：这是谎话，且会让人坐着等。
+	for _, lie := range []string{"已经开始处理", "正在执行", "正在跑"} {
+		if strings.Contains(msg, lie) {
+			t.Fatalf("漏跑单不能说 %q, error = %q", lie, msg)
+		}
+	}
+}
+
+// 审批定时单的群消息必须与响应正文同口径：已认领（在跑）的不能说「需手动点执行」，
+// 已漏跑的不能说「正在执行」。
+//
+// 这条守的是「两处文案一起改」。只改 handler 不改 notify_hook 的话，网页说
+// 「平台正在跑」、群里说「请手动点执行」，两个值班人会各自按自己看到的那句行事。
+//
+// 变异哨兵：把 changeApproveScheduledLines 改回只判 `ScheduledAt.After(now)`
+// 两档 → 前两个子用例必须变红。
+func TestChangeApproveScheduledLines_ClaimedAndMissed(t *testing.T) {
+	future := time.Now().Add(3 * time.Hour)
+	recentPast := time.Now().Add(-time.Hour)
+	longPast := time.Now().Add(-25 * time.Hour)
+	guideToExec := regexp.MustCompile(`请点|去点|需手动|请手动|点「执行」|点执行|由 ?DBA`)
+
+	t.Run("正在跑", func(t *testing.T) {
+		fired := time.Now().Add(-time.Minute)
+		tk := &model.ChangeTicket{
+			ID: 7, DatasourceName: "生产库", Database: "shop",
+			Items:            []model.ChangeTicketItem{{Seq: 1}},
+			ScheduledAt:      &recentPast,
+			ScheduledFiredAt: &fired,
+		}
+		joined := strings.Join(changeApproveScheduledLines(tk), "\n")
+		if !strings.Contains(joined, "平台已接管") {
+			t.Fatalf("want 平台已接管:\n%s", joined)
+		}
+		if guideToExec.MatchString(joined) {
+			t.Fatalf("正在跑的定时单不该让人手动执行:\n%s", joined)
+		}
+	})
+
+	t.Run("已漏跑", func(t *testing.T) {
+		fired := time.Now().Add(-20 * time.Hour)
+		tk := &model.ChangeTicket{
+			ID: 7, DatasourceName: "生产库", Database: "shop",
+			Items:            []model.ChangeTicketItem{{Seq: 1}},
+			ScheduledAt:      &longPast,
+			ScheduledFiredAt: &fired,
+		}
+		joined := strings.Join(changeApproveScheduledLines(tk), "\n")
+		if !strings.Contains(joined, "补跑窗口") {
+			t.Fatalf("want 补跑窗口:\n%s", joined)
+		}
+		if !guideToExec.MatchString(joined) {
+			t.Fatalf("漏跑单必须请人手动执行:\n%s", joined)
+		}
+		if strings.Contains(joined, "正在执行") {
+			t.Fatalf("漏跑单不能说正在执行:\n%s", joined)
+		}
+	})
+
+	t.Run("未到点仍在老口径", func(t *testing.T) {
+		tk := &model.ChangeTicket{
+			ID: 7, DatasourceName: "生产库", Database: "shop",
+			Items:       []model.ChangeTicketItem{{Seq: 1}},
+			ScheduledAt: &future,
+		}
+		joined := strings.Join(changeApproveScheduledLines(tk), "\n")
+		if !strings.Contains(joined, "到点自动执行") || guideToExec.MatchString(joined) {
+			t.Fatalf("未到点应为「到点自动执行」且不含手动指引:\n%s", joined)
+		}
+	})
+}
+
 // 没有计划时间的单仍然「审批通过即执行」——这条守住立即执行的老路径。
 func TestChangeTicket_ApproveImmediateStillRuns(t *testing.T) {
 	f := newChangeFixture(t, "dba", false)
