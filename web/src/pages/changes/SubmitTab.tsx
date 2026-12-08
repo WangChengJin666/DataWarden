@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, AutoComplete, Button, Card, Form, Input, message, Select, Space, Tabs, Tag, Typography } from 'antd'
+import { Alert, AutoComplete, Button, Card, DatePicker, Form, Input, message, Radio, Select, Space, Tabs, Tag, Typography } from 'antd'
+import dayjs, { type Dayjs } from 'dayjs'
 import { Compartment } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { MySQL, PostgreSQL, sql, type SQLDialect as CmSQLDialect } from '@codemirror/lang-sql'
@@ -79,6 +80,10 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   // Redis 的两种输入模式：值编辑（默认）/ 高级命令
   const [redisMode, setRedisMode] = useState<'form' | 'command'>('form')
   const [redisChange, setRedisChange] = useState<RedisChange | null>(null)
+  // 执行方式：立即 / 定时。用 Form 之外的 state 驱动 UI 的显隐，
+  // 时间值本身交给 Form.Item（name="scheduled_at"）管理，
+  // 这样「切回立即」时 clear 一次就够，不必手工维护两份真相。
+  const [scheduleMode, setScheduleMode] = useState<'now' | 'later'>('now')
 
   const sqlText: string = Form.useWatch('sql_text', form) ?? ''
   // `#` 到行尾是否算注释取决于目标库（仅 MySQL），拆分与校验都要按所选数据源的方言来
@@ -271,7 +276,10 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     const values = await form
       // sql_text 不在这里校验：Redis 值编辑模式下它是空着的（内容在 redisChange 里），
       // 「值编辑有没有改动」由 cannotSubmit 的 stmts.length === 0 兜住。
-      .validateFields(['datasource_id', 'database', 'description'])
+      // scheduled_at 必须一起校验：它只在「定时执行」时渲染，
+      // 但选了定时却没选时间时，不在这里校验就会带着空值提交成「立即执行」——
+      // 用户以为自己排了一个凌晨的窗口，实际审批一过语句立刻跑。
+      .validateFields(['datasource_id', 'database', 'description', 'scheduled_at'])
       .then(
         (v) => v,
         () => null,
@@ -292,13 +300,25 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
         database: (values.database as string).trim(),
         description: (values.description as string).trim(),
         statements: stmts.map((s) => ({ sql_text: s })),
+        // 用 toISOString（UTC 的 RFC3339）：后端按绝对时刻解析，
+        // 不带 +08:00 这种本地偏移，跨时区部署时不会出现半天的偏差。
+        // 立即执行时**不带**该字段（undefined 不会被序列化）。
+        scheduled_at: values.scheduled_at ? (values.scheduled_at as Dayjs).toISOString() : undefined,
       })
+      // 定时单的成功提示必须说出「什么时候执行」：只写「已提交、等待审批」
+      // 的话，提交人不知道这张单会不会在审批通过时立刻动生产库。
+      const at = values.scheduled_at as Dayjs | undefined
       message.success(
-        stmts.length > 1
-          ? `工单已提交（${stmts.length} 条${dsType === 'redis' ? '命令' : '语句'}将按顺序执行），等待 DBA 审批，可在「我的工单」查看`
-          : '工单已提交，等待 DBA 审批，可在「我的工单」查看',
+        scheduleMode === 'later' && at
+          ? `工单已提交（定时 ${at.format('MM-DD HH:mm')} 执行），等待 DBA 审批，可在「我的工单」查看`
+          : stmts.length > 1
+            ? `工单已提交（${stmts.length} 条${dsType === 'redis' ? '命令' : '语句'}将按顺序执行），等待 DBA 审批，可在「我的工单」查看`
+            : '工单已提交，等待 DBA 审批，可在「我的工单」查看',
       )
       form.resetFields()
+      // 模式复位：不清的话下一次提交时单选框还停在「定时执行」，
+      // 而时间已被 resetFields 清空，界面上是一个没有时间的定时单。
+      setScheduleMode('now')
       setDbOptions([])
       onSubmitted()
     } catch (e) {
@@ -495,6 +515,51 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
           placeholder="为什么改、改什么、影响范围、是否已通知业务方"
         />
       </Form.Item>
+      <Form.Item label="执行时间">
+        <Radio.Group
+          value={scheduleMode}
+          onChange={(e) => {
+            const next = e.target.value as 'now' | 'later'
+            setScheduleMode(next)
+            // 切回「立即执行」必须清掉时间：留着的话，用户以为自己选了立即，
+            // 提交的却是一个几小时后的定时单。
+            if (next === 'now') form.setFieldValue('scheduled_at', undefined)
+          }}
+        >
+          <Radio value="now">立即执行（审批通过后马上执行）</Radio>
+          <Radio value="later">定时执行</Radio>
+        </Radio.Group>
+      </Form.Item>
+      {scheduleMode === 'later' && (
+        <Form.Item
+          name="scheduled_at"
+          rules={[
+            { required: true, message: '请选择执行时间' },
+            {
+              // 后端同样校验（parseScheduledAt，口径是「格式 → 过去 → 超过 30 天」），
+              // 这里提前挡一遍只是为了不让人填完一长串语句才吃 400。
+              validator: (_, v: Dayjs | undefined) => {
+                if (!v) return Promise.resolve()
+                const now = dayjs()
+                if (!v.isAfter(now)) return Promise.reject(new Error('执行时间必须晚于当前时刻'))
+                if (v.isAfter(now.add(30, 'day'))) return Promise.reject(new Error('执行时间不能超过 30 天'))
+                return Promise.resolve()
+              },
+            },
+          ]}
+          extra="时间为平台服务器时间。审批通过后到点自动执行；到点时仍未审批的不会执行。"
+        >
+          <DatePicker
+            showTime={{ format: 'HH:mm' }}
+            format="YYYY-MM-DD HH:mm"
+            placeholder="选择执行日期与时间"
+            // 前后各放一天余量：跨午夜时「今天 23:59」与「30 天后 00:01」
+            // 都可能落在边界日上，光按日期挡会把人挡在外面；精确范围交给上面的 validator。
+            disabledDate={(d) => d.isBefore(dayjs().startOf('day')) || d.isAfter(dayjs().add(31, 'day'))}
+            style={{ width: 280 }}
+          />
+        </Form.Item>
+      )}
       {dsType === 'redis' ? (
         <Tabs
           activeKey={redisMode}

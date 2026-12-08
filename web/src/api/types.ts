@@ -294,6 +294,10 @@ export interface ChangeTicket {
    * 「少点一次」与「点了也不会重复」的关系，缺一不可。
    */
   promoted_to_ticket_id?: number
+  /** 计划执行时刻（RFC3339）。非空表示这是定时单，审批通过后由平台到点执行。 */
+  scheduled_at?: string
+  /** 非空表示平台已认领这次定时执行（不论结果成败）。用于「已触发但还没开跑」的窗口提示。 */
+  scheduled_fired_at?: string
   /** 子单（按 seq 升序）。列表与详情都带。 */
   items: ChangeTicketItem[]
 }

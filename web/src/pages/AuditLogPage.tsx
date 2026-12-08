@@ -114,6 +114,11 @@ const actionMeta: Record<string, ActionMeta> = {
   'change.rollback_failed': { label: '回滚失败', color: 'red', summary: '{ticket_id} · {seq}' },
   'change.recover': { label: '重试该条语句', color: 'orange', summary: '{ticket_id} · {seq}' },
   'change.skip_rollback': { label: '确认无需回滚', color: 'cyan', summary: '{ticket_id} · {seq}' },
+  // 定时执行的两条必须与后端 summaryTemplates 逐字一致（含 `#`）：
+  // 历史记录的 summary 为空时前端会用这里的模板重算，
+  // 少了 `#` 就会显示成「工单 31」而新记录是「工单 #31」。
+  'change.schedule_fired': { label: '定时执行已触发', color: 'geekblue', summary: '工单 #{ticket_id} · 库 {database}' },
+  'change.schedule_missed': { label: '定时执行漏跑', color: 'orange', summary: '工单 #{ticket_id} · 库 {database} · 计划时间已过' },
 
   // ---- 数据源 ----
   'datasource.create': { label: '新增数据源', color: 'geekblue', summary: '「{name}」· {type} · {host}' },

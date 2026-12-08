@@ -8,6 +8,7 @@ import type {
   ChangeTicketStatus,
   DatasourceType,
 } from '@/api/types'
+import dayjs from 'dayjs'
 import { isUnconditionalWrite, startsWithKeyword } from '@/sql/parse'
 import type { SqlDialect } from '@/sql/parse'
 
@@ -112,9 +113,27 @@ const statusMeta: Record<ChangeTicketStatus, { color: string; label: string }> =
   canceled: { color: 'default', label: '已撤销' },
 }
 
-export function statusTag(status: ChangeTicketStatus, unknown?: boolean) {
+/**
+ * 工单状态标签。
+ *
+ * scheduledAt / firedAt 只在定时单上有值（见 ChangeTicket.scheduled_at）。
+ *
+ * 为什么「定时」要在标签上体现：定时单审批通过后同样停在 approved，
+ * 与一张可以立刻执行的单长得一模一样 —— DBA 会以为执行按钮失灵、或者
+ * 干脆去点「执行」把它提前跑到生产库上。把计划时间写在标签里，
+ * 「什么时候会动」就不用再去详情里翻。
+ *
+ * firedAt 单独一档：调度器认领之后、真正开跑之前，状态仍是 approved，
+ * 这一小段窗口里再点执行会撞上占位。标成「定时执行中」比「待执行」诚实。
+ */
+export function statusTag(status: ChangeTicketStatus, unknown?: boolean, scheduledAt?: string, firedAt?: string) {
   // 执行超时、结果未定的 failed：语句可能已经生效，不能只显示成「执行失败」
   if (status === 'failed' && unknown) return <Tag color="warning">结果未定</Tag>
+  // 定时单：仍停在 approved 但要让人看出「什么时候跑」。
+  if (status === 'approved' && scheduledAt) {
+    const at = dayjs(scheduledAt).format('MM-DD HH:mm')
+    return firedAt ? <Tag color="geekblue">定时执行中（{at}）</Tag> : <Tag color="cyan">待执行 · 定时 {at}</Tag>
+  }
   const meta = statusMeta[status] ?? { color: 'default', label: status }
   return <Tag color={meta.color}>{meta.label}</Tag>
 }

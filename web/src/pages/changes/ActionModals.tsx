@@ -55,6 +55,16 @@ export function ChangeDetailModal({ ops }: { ops: TicketOps }) {
             value={ticket.sql_text}
             datasourceType={ticket.datasource_type}
           />
+          {/* 定时单的计划时间必须在详情里能看到：列表标签只给状态，
+              「什么时候动生产库」要看这里。已触发但还没开跑时单独说明，
+              免得 DBA 以为还没到点又去点「执行」。 */}
+          {ticket.scheduled_at ? (
+            <p style={{ margin: '8px 0' }}>
+              <Text type="secondary">执行时间：</Text>
+              定时 {dayjs(ticket.scheduled_at).format('YYYY-MM-DD HH:mm')}
+              {ticket.scheduled_fired_at ? '（已触发，正在执行或等待执行权）' : ''}
+            </p>
+          ) : null}
           {ticket.review_comment ? <p>审批意见：{ticket.review_comment}</p> : null}
 
           {ops.isDBA && ticket.status === 'executing' ? (
@@ -207,6 +217,17 @@ export function ChangeActionModals({ ops }: { ops: TicketOps }) {
                   : '驳回必须填写原因，申请人会看到。'
               }
             />
+            {/* 定时单必须单独说一句：上面那条「通过后会立即执行」对它不成立，
+                读完等着看结果、结果几小时后才跑，或者以为没生效再点一次，
+                都是这句缺失的代价。 */}
+            {review.action === 'approve' && review.ticket.scheduled_at && (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message={`这是定时工单：点「通过」不会立刻执行，平台会在 ${dayjs(review.ticket.scheduled_at).format('YYYY-MM-DD HH:mm')} 自动执行。到了这个时间仍未审批的，不会自动执行。`}
+              />
+            )}
             <Text type="secondary">
               {review.ticket.username} · {review.ticket.datasource_name} / <Text code>{review.ticket.database}</Text>
             </Text>

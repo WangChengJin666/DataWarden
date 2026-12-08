@@ -87,7 +87,8 @@ export default function ChangeReviewPage() {
       title: '状态',
       dataIndex: 'status',
       width: 100,
-      render: (v: ChangeTicketStatus, r) => statusTag(v, v === 'failed' && r.items.some((i) => i.exec_unknown)),
+      render: (v: ChangeTicketStatus, r) =>
+        statusTag(v, v === 'failed' && r.items.some((i) => i.exec_unknown), r.scheduled_at, r.scheduled_fired_at),
     },
     {
       title: '影响行数',

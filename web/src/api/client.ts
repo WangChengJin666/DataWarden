@@ -758,7 +758,15 @@ export async function createChangeTicket(payload: {
   description: string
   /** 只提交变更语句：回滚语句由平台生成，接口不再接收。 */
   statements: { sql_text: string }[]
+  /**
+   * 定时执行时刻（RFC3339，带时区偏移或 Z）。不传表示立即执行。
+   *
+   * 传空串与不传等价（后端两种都当立即执行），但提交页**不传**而不是传空：
+   * 「缺省」与「空」在语义上是同一件事，只保留一种写法。
+   */
+  scheduled_at?: string
 }): Promise<{ id: number }> {
+  // payload 整体 POST：新增的 scheduled_at 随同发出，不需要逐字段搬运。
   const { data } = await http.post<{ id: number }>('/change-tickets', payload)
   return { id: data.id }
 }
