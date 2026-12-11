@@ -595,6 +595,34 @@ docs/superpowers/         # plans / specs，内部设计资料
   不适合给常驻的 AI 客户端用。MCP 开工前需要先设计**个人访问令牌**（签发 / 撤销 / 审计）。
 - 传输：本地 stdio、远端 HTTP+SSE，两种共用同一套鉴权与审计。
 
+## 钉钉扫码登录
+
+阶段五（分支 `feat/dingtalk-login`）。PC 浏览器扫码登录，**不做工作台免登 / H5 免登**。
+
+- **绑定键是 unionId，不是手机号**：手机号会被二次放号，用它当身份会让「离职同事的号码
+  落到新人手里」直接继承旧账号。`app_user.dingtalk_unionid` 有部分唯一索引。
+- **建号规则**：unionId 已绑定 → 登录；手机号命中一个**从未绑定过钉钉**的账号 → 自动绑定；
+  其余（该手机号已绑了别的 unionId）→ 409 拒绝。账号名 = 钉钉手机号，角色固定 `developer`，
+  状态 `active`。**用户改手机号后平台账号名不改**。
+- **空密码登录靠哨兵哈希堵死**：钉钉建出来的账号 `password_hash = auth.PasswordNotSetSentinel`
+  （`!nopassword`，bcrypt 必然校验失败），登录 handler 在 `VerifyPassword` 之前先判
+  `auth.IsPasswordSet`。绝不能让「没设密码」退化成「空密码能登」。
+- **`/auth/dingtalk/config` 是公开接口，且每次调用都新建一次性 state**（库里 5 分钟过期、
+  回调时 `DELETE … RETURNING`）。前端必须**点击那一刻**才取，挂载时取一份放着必然失效。
+- **登录失败的状态码分档**：400 state 无效 / 401 钉钉拒绝或账号停用 / 409 手机号缺失或已被
+  别的 unionId 绑定 / 502 钉钉不可用。**任何分支都不回 403**（前端对 403 会 `clearSession()`）。
+- **登录响应必须带 `username`**：扫码时用户没输过用户名，前端 `setSession(token, username, role)`
+  少了它就是「有 token 无身份」，菜单会坍缩成只有「日常查询」。
+- **离职同步有三条 fail-safe，任一成立则零改动**：拉取失败、名单为空、名单比上次（`last_sync_count`）
+  骤降一半以上。同步**只停用、不自动恢复**——复岗由管理员手工启用，平台不猜。
+  同步任务与工单调度器 `changesched` 是两回事，不要复用。
+- **配置只给 superadmin**（不走 Casbin）：凭据能直接换取企业成员身份，比群机器人 webhook 更敏感。
+  GET 只回 `has_app_key` / `has_app_secret`，凭据**留空 = 不修改**，清空走 `clear: true`。
+- 新增审计 action（`auth.dingtalk_login` / `user.dingtalk_auto_create` / `user.dingtalk_bind` /
+  `user.dingtalk_set_password` / `user.dingtalk_sync_disabled` / `dingtalk.config`）
+  已同时补 `internal/audit/logger.go` 的 `summaryTemplates` 与 `web/src/pages/AuditLogPage.tsx`
+  的 `actionMeta`，**两边文案必须逐字一致**。
+
 ## 自检清单
 
 提交前逐条确认：
