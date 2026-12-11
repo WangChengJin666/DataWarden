@@ -105,7 +105,10 @@ func NewRouter(d Deps) *gin.Engine {
 		// config 是**公开无鉴权**接口，且每次成功调用都往库里写一条一次性 state。
 		// 不限流等于把「无限往表里插行」的能力交给任何人。
 		v1.GET("/auth/dingtalk/config", dingtalkConfigRateLimit(), d.DingTalkAuth.Config)
-		v1.POST("/auth/dingtalk/login", d.DingTalkAuth.Login)
+		// login 同样是「公开 + 每次至少打两次库」，不能漏掉限流；
+		// 但必须是**独立的一只**：与 config 共用的话，刷 config 就能把正常用户的
+		// 扫码换码一起饿死。
+		v1.POST("/auth/dingtalk/login", dingtalkLoginRateLimit(), d.DingTalkAuth.Login)
 	}
 
 	// MCP 端点：独立的鉴权方式（个人访问令牌），所以不放进 authed 组。

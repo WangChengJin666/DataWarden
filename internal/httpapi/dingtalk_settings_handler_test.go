@@ -67,6 +67,8 @@ type fakeDTSyncer struct {
 	// running / startedAt 让替身能回答 SyncRunning()。
 	running   bool
 	startedAt time.Time
+	// resetting 为真表示「running 的那个 true 是重置占着锁」。
+	resetting bool
 }
 
 func (f *fakeDTSyncer) RunNow(ctx context.Context) (dingtalk.SyncResult, error) {
@@ -79,6 +81,12 @@ func (f *fakeDTSyncer) RunNow(ctx context.Context) (dingtalk.SyncResult, error) 
 }
 
 func (f *fakeDTSyncer) SyncRunning() (bool, time.Time) { return f.running, f.startedAt }
+
+// Resetting 让替身能回答「锁是被一次基线重置占着的」。
+//
+// 与 running 分开：SyncRunning 对同步与重置都回答 true，handler 靠这个方法
+// 决定文案与 reset_running 字段。
+func (f *fakeDTSyncer) Resetting() bool { return f.resetting }
 
 // ResetBaseline 复刻 Syncer 的语义：running 时报忙，否则执行回调。
 //
@@ -1257,5 +1265,128 @@ func TestDingTalkSettings_ResetBaselineStoreGuardRejects(t *testing.T) {
 	}
 	if len(rec.events) != 0 {
 		t.Fatalf("没重置成功就不该写审计：%+v", rec.events)
+	}
+}
+
+// degradeSyncer 只实现 RunNow / SyncRunning / Resetting，**不实现** ResetBaseline：
+// 让 handler 走「先查再写」那条退化路径，同时又能回答「锁是被重置占着的」。
+type degradeSyncer struct {
+	running   bool
+	startedAt time.Time
+	resetting bool
+	res       dingtalk.SyncResult
+	err       error
+}
+
+func (f *degradeSyncer) RunNow(context.Context) (dingtalk.SyncResult, error) {
+	return f.res, f.err
+}
+
+func (f *degradeSyncer) SyncRunning() (bool, time.Time) { return f.running, f.startedAt }
+
+func (f *degradeSyncer) Resetting() bool { return f.resetting }
+
+// TestDingTalkSettings_GetExposesResetRunning 守住 GET 能区分「在跑的是同步」与
+// 「在跑的是基线重置」。
+//
+// 两者对按钮的禁用效果一样，但给管理员的指引完全不同：说成同步会让他去审计里
+// 找一条根本不存在的同步记录。
+//
+// 变异哨兵：把 fillSyncState 里的 `v.ResetRunning = running && rs.Resetting()`
+// 去掉（或去掉 `running &&`），这条会红。
+func TestDingTalkSettings_GetExposesResetRunning(t *testing.T) {
+	at := time.Date(2026, 12, 11, 2, 0, 0, 0, time.Local)
+	for _, tc := range []struct {
+		name      string
+		running   bool
+		resetting bool
+		want      bool
+	}{
+		{"重置占着锁", true, true, true},
+		{"同步占着锁", true, false, false},
+		// 没在跑时 resetting 不该单独把字段点亮：它只在持锁期间为真，
+		// 出现「没在跑却在重置」的状态只会让页面自相矛盾。
+		{"没在跑", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &DingTalkSettingsHandler{
+				Settings: fakeDTSettings{cfg: activeDTSettings()},
+				Updater:  &fakeDTUpdater{},
+				Syncer:   &fakeDTSyncer{running: tc.running, startedAt: at, resetting: tc.resetting},
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/dingtalk-login/settings", nil)
+			w := httptest.NewRecorder()
+			newDTSettingsRouter(h, "superadmin").ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("code = %d", w.Code)
+			}
+			var body map[string]any
+			_ = json.Unmarshal(w.Body.Bytes(), &body)
+			// 必须是 bool：只判「字段存在」的话，值写成字符串 / null 都测不出来。
+			got, ok := body["reset_running"].(bool)
+			if !ok {
+				t.Fatalf("reset_running 必须是布尔值，实际 %T（body=%v）", body["reset_running"], body)
+			}
+			if got != tc.want {
+				t.Fatalf("reset_running = %v, want %v（body=%v）", got, tc.want, body)
+			}
+		})
+	}
+}
+
+// TestDingTalkSettings_ResetBaselineDegradedPathSaysReset 守住退化路径（替身没实现
+// ResetBaseline）上，「锁被重置占着」也不会被说成「已有一次离职同步正在进行」。
+//
+// 变异哨兵：把 handler 退化路径里 `rs.Resetting()` 那个分支去掉，这条会红。
+func TestDingTalkSettings_ResetBaselineDegradedPathSaysReset(t *testing.T) {
+	up := &fakeDTUpdater{}
+	h := &DingTalkSettingsHandler{
+		Settings: fakeDTSettings{cfg: syncedDTSettings()},
+		Updater:  up,
+		Syncer:   &degradeSyncer{running: true, startedAt: time.Now(), resetting: true},
+	}
+	w := postDingTalkJSON(t, newDTSettingsRouter(h, "superadmin"),
+		"/api/v1/dingtalk-login/reset-baseline", map[string]any{})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("重置在跑时应回 409，实际 %d（body=%s）", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "离职同步正在进行") {
+		t.Fatalf("重置忙不能被说成同步在跑：%s", body)
+	}
+	if !strings.Contains(body, "基线重置") {
+		t.Fatalf("必须说明是另一个重置在跑：%s", body)
+	}
+	if up.resetBy != 0 {
+		t.Fatal("有重置在跑时不能写库")
+	}
+}
+
+// TestDingTalkSettings_SyncBusyDueToResetSaysReset 守住手动同步被「重置占着锁」
+// 挡住时，文案不把重置说成同步。
+//
+// 变异哨兵：把 Sync 里 `rs.Resetting()` 那个分支去掉，这条会红。
+func TestDingTalkSettings_SyncBusyDueToResetSaysReset(t *testing.T) {
+	h := &DingTalkSettingsHandler{
+		Settings: fakeDTSettings{cfg: syncedDTSettings()},
+		Updater:  &fakeDTUpdater{},
+		Syncer: &fakeDTSyncer{
+			err:       dingtalk.ErrSyncBusy,
+			running:   true,
+			startedAt: time.Now(),
+			resetting: true,
+		},
+	}
+	w := postDingTalkJSON(t, newDTSettingsRouter(h, "superadmin"),
+		"/api/v1/dingtalk-login/sync", map[string]any{})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("锁被重置占着时应回 409，实际 %d（body=%s）", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "离职同步正在进行") {
+		t.Fatalf("重置占着锁不能被说成同步在跑：%s", body)
+	}
+	if !strings.Contains(body, "基线") {
+		t.Fatalf("必须说明是基线重置挡住了：%s", body)
 	}
 }

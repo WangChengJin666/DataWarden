@@ -51,6 +51,19 @@ type SyncError = Error & {
 }
 
 /**
+ * 统一的错误提示。
+ *
+ * **403 不再弹**：拦截器已经弹过「你的权限已变更，请重新登录」并正在跳登录页，
+ * 页面再弹一次会出现两条互相矛盾的 toast（一条说权限变了、一条说后端这次为什么
+ * 被拒），而且跳转之后第二条根本没人看得到。
+ */
+function reportError(e: unknown) {
+  const err = e as SyncError
+  if (err && err.status === 403) return
+  message.error((e as Error).message)
+}
+
+/**
  * 钉钉扫码登录配置（/settings/dingtalk，仅超级管理员）。
  *
  * 与「消息通知」同一套约定，改之前先看：
@@ -70,6 +83,18 @@ export default function DingTalkLoginSettingsPage() {
   const [cfg, setCfg] = useState<DingTalkLoginSettings | null>(null)
   const [loadErr, setLoadErr] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  // refreshing 与 loading 必须分开：
+  // `<Card loading>` 会把整张卡片换成骨架屏，**卸载并重挂整张表单**，
+  // 管理员正在改、还没保存的输入会直接消失。「刷新状态」只更新展示用的 cfg，
+  // 绝不能复用 loading。
+  const [refreshing, setRefreshing] = useState(false)
+  // formReady 只在**表单真的被后端数据回填过**之后为真，且一旦为真就不再变回 false。
+  //
+  // 不能拿 `cfg != null` 当这个判据：refreshState 只更新展示用的 cfg、不回填表单，
+  // 首次加载失败之后点一下「刷新状态」就会让 cfg 有值、按钮解禁，
+  // 而此时表单仍是空的——保存会把「启用」关掉、把回调地址清空，
+  // 一次读失败变成一次静默的配置破坏。
+  const [formReady, setFormReady] = useState(false)
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [syncing, setSyncing] = useState(false)
@@ -95,11 +120,13 @@ export default function DingTalkLoginSettingsPage() {
         sync_enabled: c.sync_enabled,
         sync_hour: c.sync_hour,
       })
+      // 只有走到这里，表单里的值才真的来自后端（见 formReady 的注释）。
+      setFormReady(true)
     } catch (e) {
       // 加载失败必须**禁用保存**：此时表单是空的，直接保存会把
       // 「启用」关掉、把回调地址清空——一次读失败变成一次静默的配置破坏。
       setLoadErr((e as Error).message)
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -117,20 +144,24 @@ export default function DingTalkLoginSettingsPage() {
    * 只能整页刷新——而整页刷新会把他正在改、还没保存的输入全部抹掉。
    */
   const refreshState = async () => {
-    setLoading(true)
+    setRefreshing(true)
     try {
       const c = await getDingTalkLoginSettings()
       setCfg(c)
-      setLoadErr(null)
+      // **刻意不清 loadErr**：这条路径不回填表单，首次加载失败之后它一旦被清掉，
+      // 「保存 / 清空」的禁用就只剩 `!cfg` 这一道，而 cfg 此刻已经有值了——
+      // 空表单会被当成真值写回库里（见 formReady 的注释）。
+      // 真正的重试入口是错误提示里的「重新加载」，它走 load()。
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
-      setLoading(false)
+      setRefreshing(false)
     }
   }
 
   const save = async () => {
-    if (!cfg) return // 还没读到配置：绝不能用空表单去覆盖库里的值
+    // 还没读到配置、或表单没被后端数据回填过：绝不能用空表单去覆盖库里的值
+    if (!cfg || !formReady) return
     // 校验单独一个 try：antd 5 的 validateFields 拒绝时抛出的是
     // {values, errorFields, outOfDate} 普通对象，**不是 Error**，
     // 落到下面的 catch 里 (e as Error).message 是 undefined，
@@ -163,7 +194,7 @@ export default function DingTalkLoginSettingsPage() {
         message.success('已保存，立即生效（凭据出于安全不回显，输入框已清空）')
       }
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSaving(false)
     }
@@ -205,7 +236,7 @@ export default function DingTalkLoginSettingsPage() {
       // 落到下面会被判成「同步结果未知，可能仍在后台执行」——把一次确定的拒绝
       // 说成不确定，管理员会去审计日志里白找一轮。
       if (err.status === 401 || err.status === 403) {
-        message.error(err.message)
+        reportError(err)
         return
       }
       // 有没有拿到**后端自己的 JSON 响应体**，是「后端明确给了结论」的唯一判据。
@@ -315,14 +346,14 @@ export default function DingTalkLoginSettingsPage() {
         })
         return
       }
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setResetting(false)
     }
   }
 
   const clear = async () => {
-    if (!cfg) return
+    if (!cfg || !formReady) return
     setClearing(true)
     try {
       // 后端会把同请求的非凭据字段一起落库（回调地址 / 同步开关 / 同步小时），
@@ -348,7 +379,7 @@ export default function DingTalkLoginSettingsPage() {
       })
       message.success('已清空凭据并关闭扫码登录（密码登录不受影响）')
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setClearing(false)
     }
@@ -375,7 +406,18 @@ export default function DingTalkLoginSettingsPage() {
           showIcon
           style={{ marginBottom: 16 }}
           message="读取钉钉登录配置失败"
-          description={`${loadErr}。为避免用空表单覆盖库里的配置，保存与清空已禁用，请刷新页面重试。`}
+          description={
+            <Space direction="vertical" size={8}>
+              <span>
+                {loadErr}。为避免用空表单覆盖库里的配置，保存与清空已禁用。
+              </span>
+              {/* 重试必须走 load()：只有它会回填表单并把 formReady 置真。
+                  「刷新状态」只更新展示用的 cfg，救不了这个状态。 */}
+              <Button size="small" loading={loading} onClick={() => void load()}>
+                重新加载
+              </Button>
+            </Space>
+          }
         />
       )}
 
@@ -394,10 +436,16 @@ export default function DingTalkLoginSettingsPage() {
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
-          message="后台正在执行一次离职同步"
-          description={`起始于 ${
-            cfg.sync_started_at ? dayjs(cfg.sync_started_at).format('YYYY-MM-DD HH:mm:ss') : '未知时间'
-          }。它不会因为关闭页面而中断，完成后请刷新本页或到审计日志查看结果。`}
+          message={cfg.reset_running ? '后台正在重置同步基线' : '后台正在执行一次离职同步'}
+          description={
+            cfg.reset_running
+              ? '基线重置与同步共用同一把锁，此刻「立即同步」会被拒绝，请稍后重试。'
+              : `起始于 ${
+                  cfg.sync_started_at
+                    ? dayjs(cfg.sync_started_at).format('YYYY-MM-DD HH:mm:ss')
+                    : '未知时间'
+                }。它不会因为关闭页面而中断，完成后请刷新本页或到审计日志查看结果。`
+          }
         />
       )}
 
@@ -495,10 +543,15 @@ export default function DingTalkLoginSettingsPage() {
         </Form.Item>
 
         <Space wrap>
-          <Button type="primary" loading={saving} disabled={!cfg || busy} onClick={() => void save()}>
+          <Button
+            type="primary"
+            loading={saving}
+            disabled={!cfg || !formReady || busy}
+            onClick={() => void save()}
+          >
             保存
           </Button>
-          <Button onClick={() => void refreshState()} disabled={busy}>
+          <Button loading={refreshing} onClick={() => void refreshState()} disabled={busy || refreshing}>
             刷新状态
           </Button>
           <Button
@@ -528,7 +581,7 @@ export default function DingTalkLoginSettingsPage() {
               okText="清空"
               onConfirm={() => void clear()}
             >
-              <Button danger type="text" loading={clearing} disabled={busy}>
+              <Button danger type="text" loading={clearing} disabled={!formReady || busy}>
                 清空凭据
               </Button>
             </Popconfirm>

@@ -269,6 +269,12 @@ webhook 与加签密钥**已改为存入元数据库的 `notify_settings` 表（
 ## 部署前的检查清单
 
 - [ ] `JWT_SECRET` 已替换为足够长的随机串（`openssl rand -base64 48`）
+- [ ] **部署在 nginx / LB 后面时已配置 `TRUSTED_PROXIES`**，填的是**后端前一跳**的网段
+      （不要 `0.0.0.0/0`）。不配的后果是静默的：公开接口的 per-IP 限流退化成
+      「全组织共用一个 10 次/分钟的桶」，审计里的来源 IP 全部退化成反代 IP；
+      启动日志里会有一条 `WARNING: TRUSTED_PROXIES 未配置`。
+      官方 compose 已把默认值指向固定网段 `172.28.0.0/24`，升级老环境需要
+      `docker compose down` 重建网络（docker 不允许给已存在的网络追加 ipam）。
 - [ ] 所有连接串使用 TLS（`sslmode=require` 而非 `disable`）
 - [ ] 平台元数据库使用独立实例，不与业务库混部
 - [ ] **平台元数据库已限制 `datasource` 与 `notify_settings` 表的读权限，备份文件已加密**

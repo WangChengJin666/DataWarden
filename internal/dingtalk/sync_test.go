@@ -776,3 +776,122 @@ func TestTick_PurgeGetsDeadline(t *testing.T) {
 		t.Fatal("清理过期 state 必须自带 deadline，否则卡住会让 RunDaily 永久阻塞且零日志")
 	}
 }
+
+// TestSync_ResettingReflectsState 守住 Resetting() 如实回答「锁是被重置占着的」。
+//
+// SyncRunning 对同步与重置都回答 true：没有这个查询，页面与 409 文案会把
+// 「正在重置」说成「已有一次离职同步正在进行」，管理员会跑去审计里找一条
+// 根本不存在的同步记录。
+//
+// 变异哨兵：把 ResetBaseline 里的 `s.resetting.Store(true)` 去掉，这条会红。
+func TestSync_ResettingReflectsState(t *testing.T) {
+	sy := newSyncer(&fakeSettings{cfg: syncedSettings()},
+		fakeMembers{out: map[string]struct{}{"x": {}}}, &fakeAccounts{})
+
+	var midReset bool
+	if err := sy.ResetBaseline(context.Background(), func(context.Context) error {
+		midReset = sy.Resetting()
+		return nil
+	}); err != nil {
+		t.Fatalf("ResetBaseline: %v", err)
+	}
+	if !midReset {
+		t.Fatal("重置持锁期间 Resetting() 必须为真")
+	}
+	if sy.Resetting() {
+		t.Fatal("重置结束后 Resetting() 必须为假")
+	}
+}
+
+// TestRunScheduled_ReportsSkippedWhenSwitchOff 守住「因开关关闭而跳过」与
+// 「跑完了、恰好没人离职」能被区分开。
+//
+// 变异哨兵：把 run() 里跳过分支的 `Skipped: true` 去掉，这条会红。
+func TestRunScheduled_ReportsSkippedWhenSwitchOff(t *testing.T) {
+	s := &fakeSettings{cfg: model.DingTalkLoginSettings{SyncEnabled: false}}
+	a := &fakeAccounts{bound: []BoundAccount{{UserID: 1, Username: "u", UnionID: "gone"}}}
+	sy := newSyncer(s, fakeMembers{out: map[string]struct{}{"x": {}}}, a)
+
+	res, err := sy.runScheduled(context.Background())
+	if err != nil {
+		t.Fatalf("runScheduled: %v", err)
+	}
+	if !res.Skipped {
+		t.Fatalf("开关关闭时必须如实报告跳过，实际 %+v", res)
+	}
+	if len(a.attempted) != 0 {
+		t.Fatalf("跳过时一个账号都不该碰：%v", a.attempted)
+	}
+}
+
+// flippingSettings 在第 offAfter 次读取之后把「每天同步」开关翻成关闭，
+// 模拟「tick 读完配置之后、run() 再读之前，管理员把开关关了」。
+type flippingSettings struct {
+	fakeSettings
+	calls    int
+	offAfter int
+}
+
+func (f *flippingSettings) GetSettings(context.Context) (*model.DingTalkLoginSettings, error) {
+	f.calls++
+	c := f.cfg
+	if f.calls > f.offAfter {
+		c.SyncEnabled = false
+	}
+	return &c, nil
+}
+
+// TestTick_LogsSkipWhenSwitchTurnedOffMidTick 守住 tick 不会把「跳过」说成
+// 「停用 0 个账号」。
+//
+// tick 开头已经读过一遍配置（开关是开的），run() 内部还会再读一次；两次之间
+// 管理员把开关关掉的话，run() 直接返回。不分流的话 tick 会打出一条
+// 「disabled 0 account(s)」，读起来像「同步正常、恰好没人离职」。
+//
+// 变异哨兵：把 tick 里的 `if res.Skipped` 分支去掉（或把 run() 的 Skipped 去掉），
+// 这条会红。
+func TestTick_LogsSkipWhenSwitchTurnedOffMidTick(t *testing.T) {
+	s := &flippingSettings{fakeSettings: fakeSettings{cfg: syncedSettings()}, offAfter: 1}
+	a := &fakeAccounts{bound: []BoundAccount{{UserID: 1, Username: "u", UnionID: "gone"}}}
+	// 直接构造：newSyncer 的形参是 *fakeSettings，而这里要的是会翻转开关的替身。
+	sy := &Syncer{Settings: s, Members: fakeMembers{out: map[string]struct{}{"union-stay": {}}}, Accounts: a}
+	sy.Now = func() time.Time { return time.Date(2026, 12, 11, 2, 5, 0, 0, time.Local) }
+	var logs []string
+	sy.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	sy.tick(context.Background())
+
+	if len(a.attempted) != 0 {
+		t.Fatalf("开关已关，这一轮不该碰任何账号：%v", a.attempted)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "开关") {
+		t.Fatalf("必须有一条说明「因开关关闭而跳过」的日志，实际：%s", joined)
+	}
+	if strings.Contains(joined, "disabled 0 account(s)") {
+		t.Fatalf("跳过不能被记成「停用 0 个账号」，实际：%s", joined)
+	}
+}
+
+// TestTick_BusyDueToResetSaysReset 守住「锁被重置占着」时 tick 不说成手动同步。
+//
+// 变异哨兵：把 tick 里 `if s.Resetting()` 那个分支去掉，这条会红
+// （SyncRunning 此时为假，日志会一条都不打）。
+func TestTick_BusyDueToResetSaysReset(t *testing.T) {
+	s := &fakeSettings{cfg: syncedSettings()}
+	sy := newSyncer(s, fakeMembers{out: map[string]struct{}{"x": {}}}, &fakeAccounts{})
+	sy.Now = func() time.Time { return time.Date(2026, 12, 11, 2, 5, 0, 0, time.Local) }
+	var logs []string
+	sy.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	sy.mu.Lock()
+	sy.resetting.Store(true)
+	sy.tick(context.Background())
+	sy.resetting.Store(false)
+	sy.mu.Unlock()
+
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "基线重置") {
+		t.Fatalf("锁被重置占着时必须如实说明，实际：%s", joined)
+	}
+}

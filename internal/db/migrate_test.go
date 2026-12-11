@@ -1212,11 +1212,11 @@ func TestMigrate_UnionIDIndexRebuiltWhenShapeWrong(t *testing.T) {
 	).Scan(&def); err != nil {
 		t.Fatalf("read index: %v", err)
 	}
-	if !strings.Contains(def, "btrim(dingtalk_unionid, ") &&
-		!strings.Contains(def, "btrim((dingtalk_unionid)::text, ") {
-		t.Fatalf("旧形状的索引必须被 0030 换成带空白集的 btrim 谓词：%s", def)
-	}
-}
+	if !strings.Contains(def, "btrim(dingtalk_unionid, ") &&
+		!strings.Contains(def, "btrim((dingtalk_unionid)::text, ") {
+		t.Fatalf("旧形状的索引必须被 0030 换成带空白集的 btrim 谓词：%s", def)
+	}
+}
 
 // TestMigrate_UnionIDIndexRebuiltWhenDefaultBtrim 守住「**默认单参数 btrim** 的旧索引
 // 必须被重建」这条独立路径。

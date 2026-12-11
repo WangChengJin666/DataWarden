@@ -41,6 +41,18 @@ func main() {
 		log.Println("WARNING: using development JWT_SECRET, replace it before production")
 	}
 
+	// TRUSTED_PROXIES 为空 = 不信任任何代理，这是安全的默认值，但**部署在 nginx / LB 后面时
+	// 必须显式配置**，否则 ClientIP() 永远是反代那一跳的 IP，后果是静默的：
+	//   * 公开接口的 per-IP 限流退化成「全组织共用一个桶」（10 次/分钟），
+	//     一个人手抖就能让全公司刷不出登录二维码；
+	//   * 审计里记的来源 IP 全部退化成反代 IP，「谁在操作」查不出来。
+	// 这条告警是为了让这个错误配置不要完全无声无息。
+	if len(cfg.TrustedProxies) == 0 {
+		log.Println("WARNING: TRUSTED_PROXIES 未配置，不信任任何反向代理。" +
+			"若本服务部署在 nginx / LB 之后，per-IP 限流会退化为全组织共用一个桶、" +
+			"审计来源 IP 会退化为反代 IP；请按 SECURITY.md 的部署检查清单配置该网段。")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

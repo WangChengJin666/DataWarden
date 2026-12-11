@@ -432,6 +432,13 @@ export interface DingTalkLoginSettings {
   sync_running: boolean
   /** 正在跑的那一轮的起始时间（仅 sync_running 为真时有值）。 */
   sync_started_at?: string
+  /**
+   * sync_running 的那个 true 是不是**基线重置**占着锁（重置与同步共用一把锁）。
+   *
+   * 两者对按钮的禁用效果一样，但给管理员的指引不同：说成「正在执行一次离职同步」
+   * 会让他去审计日志里找一条根本不存在的同步记录。
+   */
+  reset_running: boolean
   /** 配置行被手工删掉时后端不返回这个字段（omitempty）。 */
   updated_at?: string
 }

@@ -69,6 +69,14 @@ services:
       DINGTALK_WEBHOOK: ${DINGTALK_WEBHOOK:-}
       DINGTALK_SECRET: ${DINGTALK_SECRET:-}
       NOTIFY_BASE_URL: ${NOTIFY_BASE_URL:-}
+      # 反向代理网段。compose 里前端 nginx 与后端在同一个网络（172.28.0.0/24），
+      # nginx 会用 `proxy_set_header X-Forwarded-For` 把真实客户端 IP 传下来；
+      # 不配这一项的话 gin 不信任任何代理，ClientIP() 永远是 nginx 容器的 IP：
+      #   * 公开接口的 per-IP 限流退化成「全组织共用一个 10 次/分钟的桶」；
+      #   * 审计里的来源 IP 全部退化成反代 IP。
+      # 换成自己的部署形态时，把它改成**真正位于后端前一跳**的网段，
+      # 不要图省事写 0.0.0.0/0 —— 那等于让任何人伪造来源 IP。
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.28.0.0/24}
     ports:
       - "${BACKEND_PORT:-8080}:8080"
     depends_on:
@@ -154,3 +162,14 @@ volumes:
 networks:
   datawarden:
     name: datawarden-net
+    # 显式固定网段：TRUSTED_PROXIES 的默认值指向它。
+    # 不固定的话 docker 会从 172.17-172.31 里随机挑一个，默认值就对不上，
+    # 而这个错配是**静默**的（限流退化、审计 IP 退化，没有任何报错）。
+    #
+    # ⚠ 已经在跑的环境升级时需要重建网络：
+    #     docker compose --env-file .env.docker down
+    #     docker compose --env-file .env.docker up -d --build
+    # （docker 不允许给已存在的网络追加 ipam 配置，会直接报错。）
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

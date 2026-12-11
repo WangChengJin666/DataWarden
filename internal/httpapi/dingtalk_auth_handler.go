@@ -84,9 +84,11 @@ func (h *DingTalkAuthHandler) Config(c *gin.Context) {
 		// 「没装配工厂」是服务端装配缺失，不是「本平台没开这个功能」：
 		// 回 200 {enabled:false} 会让登录页安静地不渲染二维码，管理员以为是
 		// 自己没配好，去配置页反复检查，而真正的原因在装配里。
-		// 与 Login 侧同一口径：装配缺失一律 500 + 日志。
+		// 与 Login 侧同一口径：装配缺失一律 503 + 日志。
+		// 用 503 而不是 500：这是「功能暂时不可用」，不是「这次请求处理失败」，
+		// 运维按 5xx 分档时能一眼分出来，前端也可以据此提示「稍后重试」。
 		log.Printf("dingtalk config: client factory not wired")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "钉钉登录客户端未装配，请查看服务端日志"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "钉钉登录客户端未装配，请查看服务端日志"})
 		return
 	}
 
@@ -96,7 +98,7 @@ func (h *DingTalkAuthHandler) Config(c *gin.Context) {
 		// 不判空就是登录页照常显示二维码、扫完必然失败，而配置页一切正常——
 		// 没人知道该去看装配。
 		log.Printf("dingtalk config: client factory returned nil")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "钉钉登录客户端未装配，请查看服务端日志"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "钉钉登录客户端未装配，请查看服务端日志"})
 		return
 	}
 
@@ -148,10 +150,10 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 		return
 	}
 	if h.NewClient == nil {
-		// 装配缺失一律 500：与 Config 同口径（见 Config 里的说明）。
+		// 装配缺失一律 503：与 Config 同口径（见 Config 里的说明）。
 		// 混在「未启用」里回 409，会让管理员去查钉钉后台，而不是查装配。
 		log.Printf("dingtalk login: client factory not wired")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "钉钉登录客户端未装配，请稍后重试"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "钉钉登录客户端未装配，请稍后重试"})
 		return
 	}
 	// 客户端必须**在消费 state 之前**构造并判空：state 是一次性的，
@@ -160,7 +162,7 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 	client := h.NewClient(cfg.AppKey, cfg.AppSecret)
 	if isNilExchanger(client) {
 		log.Printf("dingtalk login: client factory returned nil")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "钉钉登录客户端未装配，请稍后重试"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "钉钉登录客户端未装配，请稍后重试"})
 		return
 	}
 

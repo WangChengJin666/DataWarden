@@ -453,8 +453,9 @@ func TestPasswordLogin_RejectsAccountWithoutPassword(t *testing.T) {
 // 与 TestDingTalkLogin_NotEnabled 分开：那条覆盖 `!cfg.Active()`，这条覆盖
 // `h.NewClient == nil`。共用一条的话，删掉其中一个条件另一条仍然绿。
 //
-// 状态码必须是 **500 而不是 409**：装配缺失是服务端故障，混进「未启用」里会让
-// 管理员去查钉钉后台，而不是查装配。
+// 状态码必须是 **503 而不是 409**：装配缺失是「功能暂时不可用」，混进「未启用」
+// 里会让管理员去查钉钉后台，而不是查装配。（500 也曾用过，但那会把「装配缺失」
+// 与「这次请求处理失败」混在同一档里，运维按 5xx 分档时分不出来。）
 func TestDingTalkLogin_NewClientNotWired(t *testing.T) {
 	st := &fakeDTStates{}
 	h := &DingTalkAuthHandler{
@@ -466,8 +467,8 @@ func TestDingTalkLogin_NewClientNotWired(t *testing.T) {
 	}
 	w := postDingTalkJSON(t, newDTRouter(h, false), "/api/v1/auth/dingtalk/login",
 		map[string]string{"code": "c", "state": "s"})
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("code = %d, want 500 (body=%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d, want 503 (body=%s)", w.Code, w.Body.String())
 	}
 	if len(st.consumed) != 0 {
 		t.Fatalf("装配缺失时不该消费一次性 state：%v", st.consumed)
@@ -494,8 +495,8 @@ func TestDingTalkConfig_ClientFactoryReturnsNil(t *testing.T) {
 	w := httptest.NewRecorder()
 	newDTRouter(h, false).ServeHTTP(w, req)
 
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("code = %d, want 500 (body=%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d, want 503 (body=%s)", w.Code, w.Body.String())
 	}
 	if st.newCalls != 0 {
 		t.Fatalf("客户端都拼不出来，就不该白生成一次性 state：newCalls=%d", st.newCalls)
@@ -516,8 +517,8 @@ func TestDingTalkLogin_ClientFactoryReturnsNil(t *testing.T) {
 	}
 	w := postDingTalkJSON(t, newDTRouter(h, false), "/api/v1/auth/dingtalk/login",
 		map[string]string{"code": "c", "state": "s"})
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("code = %d, want 500 (body=%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d, want 503 (body=%s)", w.Code, w.Body.String())
 	}
 	// 客户端构造已经提到 ConsumeState 之前：判空失败时**不该白烧一次性 state**。
 	if len(st.consumed) != 0 {
@@ -547,8 +548,8 @@ func TestDingTalkLogin_TypedNilClient(t *testing.T) {
 	}
 	w := postDingTalkJSON(t, newDTRouter(h, false), "/api/v1/auth/dingtalk/login",
 		map[string]string{"code": "c", "state": "s"})
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("code = %d, want 500 (body=%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d, want 503 (body=%s)", w.Code, w.Body.String())
 	}
 	if len(st.consumed) != 0 {
 		t.Fatalf("客户端拼不出来时不该消费一次性 state：%v", st.consumed)
@@ -557,7 +558,7 @@ func TestDingTalkLogin_TypedNilClient(t *testing.T) {
 
 // TestDingTalkConfig_NewClientNotWired 守住 Config 侧「工厂没装配」这条独立路径。
 //
-// 与 Login 侧同口径：装配缺失一律 500。回 200 {enabled:false} 会让登录页安静地
+// 与 Login 侧同口径：装配缺失一律 503。回 200 {enabled:false} 会让登录页安静地
 // 不渲染二维码，管理员以为是自己没配好，去配置页反复检查，而真正的原因在装配里。
 //
 // 变异哨兵：把 Config 里 `h.NewClient == nil` 那个分支去掉，这条会因为拿到 200 而红。
@@ -573,8 +574,8 @@ func TestDingTalkConfig_NewClientNotWired(t *testing.T) {
 	w := httptest.NewRecorder()
 	newDTRouter(h, false).ServeHTTP(w, req)
 
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("code = %d, want 500 (body=%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d, want 503 (body=%s)", w.Code, w.Body.String())
 	}
 	if st.newCalls != 0 {
 		t.Fatalf("装配缺失时不该生成一次性 state：newCalls=%d", st.newCalls)
@@ -604,8 +605,8 @@ func TestDingTalkConfig_TypedNilClient(t *testing.T) {
 	w := httptest.NewRecorder()
 	newDTRouter(h, false).ServeHTTP(w, req)
 
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("code = %d, want 500 (body=%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code = %d, want 503 (body=%s)", w.Code, w.Body.String())
 	}
 	if st.newCalls != 0 {
 		t.Fatalf("客户端拼不出来就不该白生成一次性 state：newCalls=%d", st.newCalls)

@@ -163,10 +163,14 @@ http.interceptors.response.use(
         withCode(new Error(backendMsg || '权限不足或权限已变更，请重新登录'), err),
       )
     }
-    // 503 + Retry-After 是本项目「等超管集合锁超时」的信号。
-    // 后端返回的中文已经可以直接展示，这里保留后端文案。
+    // 503 在本项目里有两种来源：「等超管集合锁超时」（账号管理）与
+    // 「功能未装配」（钉钉登录客户端工厂没接上）。两者后端都会给中文文案，
+    // 这里一律优先用它；兜底文案必须**通用**，不能再写成账号管理语境——
+    // 钉钉那条路径上它会变成一句与现场无关的误导。
     if (err.response?.status === 503) {
-      return Promise.reject(withCode(new Error(err.response.data?.error || '账号管理操作繁忙，请稍后重试'), err))
+      return Promise.reject(
+        withCode(new Error(err.response.data?.error || '服务暂时不可用，请稍后重试'), err),
+      )
     }
     // 有响应但后端没给 error 字段（5xx 的空体、反代的纯文本页）：
     // axios 的 err.message 是英文（`Request failed with status code 502`），
@@ -181,8 +185,15 @@ http.interceptors.response.use(
   },
 )
 
-/** 把 axios 错误码（ECONNABORTED / ETIMEDOUT / ERR_NETWORK）挂到业务错误上。 */
-function withCode(e: Error, err: AxiosError): Error {
+/**
+ * 把 axios 错误码（ECONNABORTED / ETIMEDOUT / ERR_NETWORK）与状态码挂到业务错误上。
+ *
+ * 导出只是为了能直接测（见 client.test.ts）：拦截器会把 AxiosError 换成一个
+ * **新的 Error**，`response` 随之丢失，调用方能不能拿到 body / status / code
+ * 全靠这个函数——它一旦写错，表现是「409 与『已停用 N 个』两个分支在生产里
+ * 根本不可达」，而这种空转在页面上看不出任何异常。
+ */
+export function withCode(e: Error, err: AxiosError): Error {
   // 请求级开关：把后端自己的 JSON 响应体挂上去。
   //
   // **只挂对象形态**：字符串 / 数组（网关的 HTML 错误页、二进制响应）既用不上
@@ -301,21 +312,26 @@ export async function syncDingTalkNow(): Promise<{
   first_sync: boolean
   active_count: number
 }> {
-  try {
-    const { data } = await http.post<{
-      disabled: number
-      first_sync: boolean
-      active_count: number
-    }>('/dingtalk-login/sync', {}, { timeout: DINGTALK_SYNC_TIMEOUT_MS, exposeErrorBody: true })
-    return data
-  } catch (e) {
-    // body 由拦截器按 exposeErrorBody 开关挂上来（见 withCode）。
-    //
-    // **不能在这里读 `e.response`**：拦截器已经把 AxiosError 换成了一个新的
-    // Error，原始的 response 早就没了——早先这段代码因此恒不命中，
-    // 409 与「已停用 N 个」两个分支在生产里根本不可达。
-    throw e
-  }
+  const { data } = await http.post<{
+    disabled: number
+    first_sync: boolean
+    active_count: number
+  }>('/dingtalk-login/sync', {}, dingTalkSyncRequestConfig())
+  return data
+}
+
+/**
+ * 手动同步这条请求的 axios 配置。
+ *
+ * 抽成纯函数有两个理由：
+ *  1. 它是**两个必须同时成立**的开关——超时要比后端上限长（否则前端先断，
+ *     把一次成功的同步报成失败），且必须开 exposeErrorBody（否则调用方读不到
+ *     body 里的「已停用 N 个」）。漏掉任何一个，页面都会安静地退化成
+ *     「同步没有执行」，而后台其实已经停了人。
+ *  2. 能在 vitest 里直接断言（见 client.test.ts），不需要 jsdom。
+ */
+export function dingTalkSyncRequestConfig(): { timeout: number; exposeErrorBody: true } {
+  return { timeout: DINGTALK_SYNC_TIMEOUT_MS, exposeErrorBody: true }
 }
 
 /**

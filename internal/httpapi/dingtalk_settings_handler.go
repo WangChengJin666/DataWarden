@@ -67,6 +67,15 @@ type dingtalkSyncState interface {
 	SyncRunning() (bool, time.Time)
 }
 
+// dingtalkResetState 回答「此刻是不是一次**基线重置**在持锁」（可选能力）。
+//
+// 重置与同步共用同一把锁，SyncRunning 对两者都回答 true。没有这个查询，
+// 页面与 409 文案都会把「正在重置」说成「已有一次离职同步正在进行」，
+// 管理员会跑去审计里找一条根本不存在的同步记录。
+type dingtalkResetState interface {
+	Resetting() bool
+}
+
 // dingtalkSettingsRowProbe 回答「配置种子行在不在」（可选能力）。
 //
 // 读路径对缺失的行是容忍的（回全关闭的默认值），所以 handler 读到的 before
@@ -140,6 +149,9 @@ type dingtalkSettingsResp struct {
 	// 第二个管理员只会拿到 409「已有同步正在进行」，而他看到的界面是「没在跑」。
 	SyncRunning   bool       `json:"sync_running"`
 	SyncStartedAt *time.Time `json:"sync_started_at,omitempty"`
+	// ResetRunning 为真表示 sync_running 的那个 true 是**基线重置**占着锁，
+	// 而不是一轮同步。两者对按钮的禁用效果一样，但给管理员的指引不同。
+	ResetRunning bool `json:"reset_running"`
 	// 指针 + omitempty：种子行被手工删掉时 GetSettings 返回零值结构，
 	// 直接回 time.Time 会让页面显示「0001-01-01 00:00:00」，像是数据坏了。
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
@@ -176,6 +188,9 @@ func (h *DingTalkSettingsHandler) fillSyncState(v *dingtalkSettingsResp) {
 	if running {
 		started := at
 		v.SyncStartedAt = &started
+	}
+	if rs, ok := h.Syncer.(dingtalkResetState); ok {
+		v.ResetRunning = running && rs.Resetting()
 	}
 }
 
@@ -371,6 +386,12 @@ func (h *DingTalkSettingsHandler) ResetBaseline(c *gin.Context) {
 		// 仍要挡住「此刻正在跑的那一轮」，否则重置与它会互相覆盖。
 		if st, ok := h.Syncer.(dingtalkSyncState); ok {
 			if running, at := st.SyncRunning(); running {
+				if rs, ok := h.Syncer.(dingtalkResetState); ok && rs.Resetting() {
+					c.JSON(http.StatusConflict, gin.H{
+						"error": "已有另一次基线重置正在进行，请稍后重试",
+					})
+					return
+				}
 				c.JSON(http.StatusConflict, gin.H{
 					"error": "已有一次离职同步正在进行（起始于 " + at.Format(time.RFC3339) +
 						"），请等它结束后再重置基线",
@@ -464,6 +485,14 @@ func (h *DingTalkSettingsHandler) Sync(c *gin.Context) {
 			// 互斥下沉在 Syncer.run() 里（手动 vs 定时才是唯一会自动发生的并发组合）。
 			// 这一档**不写审计**：什么都没有发生，写一条 sync_failed 只会让
 			// 「按失败筛选」多出一条不存在的失败。
+			if rs, ok := h.Syncer.(dingtalkResetState); ok && rs.Resetting() {
+				// 锁是被一次基线重置占着的：说成「已有一次离职同步正在进行」
+				// 会让管理员去审计里找一条根本不存在的同步记录。
+				c.JSON(http.StatusConflict, gin.H{
+					"error": "同步基线正在被重置，请稍后重试",
+				})
+				return
+			}
 			c.JSON(http.StatusConflict, gin.H{
 				"error": "已有一次离职同步正在进行（定时或手动），请等它结束后再试",
 			})

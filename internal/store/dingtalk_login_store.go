@@ -190,12 +190,11 @@ func (s *DingTalkLoginStore) ResetSyncBaseline(ctx context.Context, by int64) er
 		// **必须分开报**：种子行缺失是「迁移没跑完整」，管理员要去查迁移；
 		// 回「没有基线，无需重置」会让他以为一切正常，而实际上配置行根本不在，
 		// 之后的保存与同步都会失败。
-		var exists bool
-		if err := s.pool.QueryRow(ctx,
-			`SELECT EXISTS (SELECT 1 FROM dingtalk_login_settings WHERE id = $1)`,
-			dingtalkSettingsRow,
-		).Scan(&exists); err != nil {
-			return fmt.Errorf("probe dingtalk settings row: %w", err)
+		// 探针只有这一处实现（SettingsRowExists）：同一条 SQL 抄两遍的话，
+		// 将来改表名 / 改行 id 时必然只改一处，而两处都不会有测试能发现。
+		exists, err := s.SettingsRowExists(ctx)
+		if err != nil {
+			return err
 		}
 		if !exists {
 			return ErrDingTalkSettingsRowMissing
@@ -378,6 +377,13 @@ func uniqueViolationOn(err error, constraint string) bool {
 //
 // 判「是否绑定」的 SQL 一共四处（分支 2 守卫、BoundActiveUsers、DisableByUnionID、
 // 迁移 0030 的索引谓词），必须全部用这一份字面量，改一处漏三处就是新的分叉。
+//
+// ⚠ **要改这个字面量，必须新增一个迁移**（不能就地改 0030）：
+//   0030 的形状判据只比对 `btrim(dingtalk_unionid, ` 这个**前缀**，刻意不比对空白集
+//   内容（比对的话，任何对空白集的合法调整都会让索引每次启动重建一次）。所以改完
+//   字面量之后，已经建好的索引**不会**被重建，老谓词会一直留在库里——又是一次
+//   「读（Go）与写 / 索引（SQL）分叉」，而且要到有人写入那个新空白字符才会炸。
+//   迁移只增不改，所以这条说明写在这里而不是 0030 的注释里。
 const dingtalkBlankChars = `U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'`
 
 // dingtalkUnboundPredicate / dingtalkBoundPredicate 是「是否绑定」的 SQL 判据。

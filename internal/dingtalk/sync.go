@@ -122,6 +122,14 @@ type SyncResult struct {
 	FirstRun bool
 	// ActiveCount 是本次拉到的在职人数。
 	ActiveCount int
+	// Skipped 为真表示这一轮**因为「每天同步」开关是关的而什么都没做**。
+	//
+	// 它不是错误，但也不能与「跑完了、恰好没人离职」混为一谈：tick 在跑之前
+	// 已经读过一遍配置（开关是开的），run() 内部会再读一次——两次之间管理员
+	// 关掉开关的话，run() 直接返回零值，而调用方会打出一条
+	// 「停用 0 个账号」，读起来像「同步正常、没人离职」。这条标志让调用方
+	// 能如实说「本轮因开关关闭而跳过」。
+	Skipped bool
 }
 
 // RunOnce 跑一轮定时同步，返回被停用的账号数。
@@ -135,6 +143,12 @@ type SyncResult struct {
 func (s *Syncer) RunOnce(ctx context.Context) (int, error) {
 	res, err := s.run(ctx, false)
 	return res.Disabled, err
+}
+
+// runScheduled 与 RunOnce 跑的是同一轮，区别只在把 SyncResult 整个带出来
+// （定时 tick 需要 Skipped / FirstRun 来决定打什么日志）。
+func (s *Syncer) runScheduled(ctx context.Context) (SyncResult, error) {
+	return s.run(ctx, false)
 }
 
 // RunNow 手动跑一轮，**忽略「每天同步」开关**。
@@ -167,8 +181,9 @@ func (s *Syncer) run(ctx context.Context, force bool) (SyncResult, error) {
 		return SyncResult{}, fmt.Errorf("read dingtalk settings: %w", err)
 	}
 	if !force && !cfg.SyncEnabled {
-		// 没开同步就什么都不做——不是错误。
-		return SyncResult{}, nil
+		// 没开同步就什么都不做——不是错误，但要让调用方知道是「跳过」而不是
+		// 「跑完了、恰好没人离职」（见 SyncResult.Skipped）。
+		return SyncResult{Skipped: true}, nil
 	}
 
 	members, err := s.Members.ListActiveUnionIDs(ctx)
@@ -247,6 +262,15 @@ func (s *Syncer) SyncRunning() (bool, time.Time) {
 		return false, time.Time{}
 	}
 	return true, time.Unix(0, s.startedAt.Load())
+}
+
+// Resetting 报告当前是否是一次**基线重置**在持锁。
+//
+// 重置与同步共用一把锁，而 SyncRunning 对两者都回答 true：没有这个查询，
+// 界面与 409 文案都会把「正在重置」说成「已有一次离职同步正在进行」，
+// 管理员会跑去审计里找一条根本不存在的同步记录。
+func (s *Syncer) Resetting() bool {
+	return s.resetting.Load()
 }
 
 // dingtalkScheduledSyncTimeout 是**定时**同步一轮的硬上限。
@@ -372,9 +396,15 @@ func (s *Syncer) tick(ctx context.Context) {
 	// （见 dingtalkScheduledSyncTimeout）。
 	runCtx, cancel := context.WithTimeout(ctx, dingtalkScheduledSyncTimeout)
 	defer cancel()
-	n, err := s.RunOnce(runCtx)
+	res, err := s.runScheduled(runCtx)
 	if err != nil {
 		if errors.Is(err, ErrSyncBusy) {
+			if s.Resetting() {
+				// 锁是被一次**基线重置**占着的：说成「手动同步占用」会让运维
+				// 去查一条根本不存在的同步。
+				s.logf("dingtalk sync: 基线重置正在占用同步锁，本轮定时同步跳过")
+				return
+			}
 			// 手动那一轮还在跑：这一分钟直接跳过，不算失败，下一分钟再试。
 			// 但超过阈值要如实打一条，否则这段时间里没有任何日志能说明
 			// 「定时同步为什么一直没跑」。
@@ -389,7 +419,14 @@ func (s *Syncer) tick(ctx context.Context) {
 		s.logf("dingtalk sync: %v", err)
 		return
 	}
-	s.logf("dingtalk sync: disabled %d account(s)", n)
+	if res.Skipped {
+		// tick 开头已经读过一遍配置（当时开关是开的），这里 run() 又读了一次：
+		// 两次之间管理员把开关关掉了。不打这条的话，下面那句「停用 0 个账号」
+		// 会被读成「同步正常、恰好没人离职」。
+		s.logf("dingtalk sync: 同步开关在本次 tick 期间被关闭，本轮跳过")
+		return
+	}
+	s.logf("dingtalk sync: disabled %d account(s)", res.Disabled)
 }
 
 // sameDay 判断两个时间是否落在同一个自然日（按各自本地时区）。
