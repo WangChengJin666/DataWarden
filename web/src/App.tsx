@@ -1,6 +1,8 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
 import AppLayout from './AppLayout'
 import LoginPage from './pages/LoginPage'
+import LoginDingTalkCallbackPage from './pages/LoginDingTalkCallbackPage'
+import DingTalkLoginSettingsPage from './pages/DingTalkLoginSettingsPage'
 import QueryPage from './pages/QueryPage'
 import ApplyPage from './pages/ApplyPage'
 import ChangesPage from './pages/ChangesPage'
@@ -86,6 +88,9 @@ export default function App() {
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
+      {/* 钉钉扫码回调：必须在 RequireAuth 之外——此刻还没有令牌，
+          放进受保护路由会被守卫直接送回 /login，code 与 state 就白拿了。 */}
+      <Route path="/login/dingtalk/callback" element={<LoginDingTalkCallbackPage />} />
       <Route
         path="/"
         element={
@@ -181,6 +186,16 @@ export default function App() {
           element={
             <RequireSuperAdmin>
               <NotifySettingsPage />
+            </RequireSuperAdmin>
+          }
+        />
+        {/* 钉钉登录配置：凭据能直接换取企业成员身份，比群机器人 webhook 更敏感，
+            与账号管理、通知配置同口径，仅超管。 */}
+        <Route
+          path="settings/dingtalk"
+          element={
+            <RequireSuperAdmin>
+              <DingTalkLoginSettingsPage />
             </RequireSuperAdmin>
           }
         />

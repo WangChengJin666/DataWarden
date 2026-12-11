@@ -370,6 +370,70 @@ export interface LoginResponse {
   role: Role
 }
 
+// ---------- 钉钉扫码登录 ----------
+
+/**
+ * GET /auth/dingtalk/config 的响应（公开接口，此时还没有身份）。
+ *
+ * 未启用时**只有** `enabled: false`，其余字段都不存在——所以除 enabled 外
+ * 一律可选，调用方必须先判 enabled 再用 authorize_url。
+ *
+ * `state` 是一次性的（库里存 5 分钟、回调时即删），所以不能在页面挂载时
+ * 取一次就放着：用户隔几分钟再点「扫码登录」必然拿到失效的 state。
+ * 正确用法是**点击那一刻**才调这个接口拿新 state。
+ */
+export interface DingTalkLoginConfig {
+  enabled: boolean
+  authorize_url?: string
+  state?: string
+}
+
+/** POST /auth/dingtalk/login 的响应。 */
+export interface DingTalkLoginResponse {
+  token: string
+  /** 平台账号名（钉钉手机号）。扫码登录时用户没输过用户名，只能由后端给。 */
+  username: string
+  role: Role
+  /** 钉钉建出来的账号还没设过密码：登录后要引导设置，否则只能用钉钉登录。 */
+  need_set_password: boolean
+}
+
+/**
+ * 钉钉登录配置（仅超管可读写）。
+ *
+ * 与 NotifyConfig 同一套约定：**不含凭据值**。app_key / app_secret 只在保存时
+ * 提交，后端永不回显，页面上的输入框永远是空的，留空表示「不修改」。
+ */
+export interface DingTalkLoginSettings {
+  enabled: boolean
+  /** 钉钉回调地址。不是秘密，页面上回显着。 */
+  redirect_uri: string
+  sync_enabled: boolean
+  /** 每天几点同步离职状态，0-23。 */
+  sync_hour: number
+  has_app_key: boolean
+  has_app_secret: boolean
+  /** 已启用且凭据齐全——此刻真的能扫码登录。 */
+  active: boolean
+  last_sync_at?: string
+  /** 上次成功同步时的在职人数。名单骤降一半以内才会真的执行停用。 */
+  last_sync_count: number
+  updated_at: string
+}
+
+/** PUT /dingtalk-login/settings 的请求体。凭据留空 = 不修改。 */
+export interface DingTalkLoginSettingsInput {
+  enabled: boolean
+  app_key?: string
+  app_secret?: string
+  /** 总是传字符串，空串表示清空（它不是秘密，页面上回显着）。 */
+  redirect_uri: string
+  sync_enabled: boolean
+  sync_hour: number
+  /** true = 清空凭据并关闭扫码登录。 */
+  clear?: boolean
+}
+
 // Redis 值的展示形态由类型决定，三种承载字段互斥：
 //   string        -> value
 //   hash          -> fields

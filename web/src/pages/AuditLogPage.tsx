@@ -154,6 +154,17 @@ const actionMeta: Record<string, ActionMeta> = {
   'token.revoke': { label: '撤销访问令牌（旧）', color: 'default', summary: '令牌 {token_id}' },
   // mcp.call 的 tool 字段是英文工具名，直接显示原值（翻译成中文反而认不出是哪个工具）
   'mcp.call': { label: 'AI 客户端调用', color: 'purple', summary: '{tool} · {ok} · {elapsed_ms}' },
+
+  // ---- 钉钉扫码登录 ----
+  // summary 必须与后端 internal/audit/logger.go 的 summaryTemplates 逐字一致：
+  // 历史记录 summary 为空时前端用这里的模板重算，两边不一致会让同一动作
+  // 在同一列表里出现两种口径。
+  'auth.dingtalk_login': { label: '钉钉扫码登录', color: 'blue', summary: '钉钉扫码登录' },
+  'user.dingtalk_auto_create': { label: '钉钉自动建号', color: 'geekblue', summary: '手机号 {username} · 自动建号' },
+  'user.dingtalk_bind': { label: '绑定钉钉', color: 'cyan', summary: '账号 {username} · 绑定钉钉' },
+  'user.dingtalk_set_password': { label: '首次设置密码', color: 'default', summary: '首次设置密码' },
+  'user.dingtalk_sync_disabled': { label: '钉钉离职停用', color: 'orange', summary: '账号 {username} · 钉钉已离职' },
+  'dingtalk.config': { label: '修改钉钉登录配置', color: 'purple', summary: '启用 {enabled} · {has_app_key} · {has_app_secret}' },
 }
 
 /**
@@ -236,6 +247,17 @@ const detailLabels: Record<string, string> = {
   persist_failed: '状态未写入',
   persist_error: '写入失败原因',
   scheduled_at: '计划执行时间',
+  union_id: '钉钉 unionId',
+  has_app_key: 'AppKey 配置',
+  has_app_secret: 'AppSecret 配置',
+  app_key_changed: 'AppKey 有变更',
+  app_secret_changed: 'AppSecret 有变更',
+  sync_enabled: '离职同步已启用',
+  sync_hour: '同步小时',
+  manual_sync: '手动触发同步',
+  disabled: '本次停用账号数',
+  created: '本次新建账号',
+  bound: '本次绑定钉钉',
 }
 
 /** 常见枚举值的中文化。只是「更好读」，不改语义。 */

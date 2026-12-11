@@ -14,6 +14,10 @@ import type {
   DatasourceEnv,
   DatasourceInput,
   DatasourceType,
+  DingTalkLoginConfig,
+  DingTalkLoginResponse,
+  DingTalkLoginSettings,
+  DingTalkLoginSettingsInput,
   GrantRequest,
   GrantView,
   LoginResponse,
@@ -162,6 +166,85 @@ function withCode(e: Error, err: AxiosError): Error {
 export async function login(username: string, password: string): Promise<LoginResponse> {
   const { data } = await http.post<LoginResponse>('/login', { username, password })
   setSession(data.token, username, data.role)
+  return data
+}
+
+// ---------- 钉钉扫码登录 ----------
+//
+// 链路：登录页点击 → GET /auth/dingtalk/config 拿一次性 state 与授权地址 →
+// 整页跳到钉钉授权页扫码 → 钉钉带 code/state 回到 /login/dingtalk/callback →
+// 回调页 POST /auth/dingtalk/login 换平台令牌。
+
+/**
+ * 取扫码登录是否可用，以及**一次性**的授权地址与 state。
+ *
+ * state 在库里只活 5 分钟、回调时即被删除，所以**必须点击那一刻才调**：
+ * 页面挂载时取一份放着，用户喝口水再点，state 已经失效，扫码后只会拿到
+ * 「二维码已失效，请刷新后重试」。
+ *
+ * 这是公开接口（此时还没有身份），失败时调用方应当**静默降级成「不显示扫码入口」**，
+ * 而不是弹错误——它只是登录页的一个可选入口，挂了不该挡住密码登录。
+ */
+export async function getDingTalkLoginConfig(): Promise<DingTalkLoginConfig> {
+  const { data } = await http.get<DingTalkLoginConfig>('/auth/dingtalk/config')
+  return data
+}
+
+/**
+ * 用钉钉授权码换平台令牌，并写入本地会话。
+ *
+ * 用户名取响应里的 username（钉钉手机号）：扫码登录用户没输过用户名，
+ * 少了它会话就是「有 token 无身份」，菜单会坍缩成只有「日常查询」。
+ */
+export async function loginWithDingTalk(code: string, state: string): Promise<DingTalkLoginResponse> {
+  const { data } = await http.post<DingTalkLoginResponse>('/auth/dingtalk/login', { code, state })
+  setSession(data.token, data.username, data.role)
+  return data
+}
+
+/**
+ * 给「还没设过密码」的账号设置首个密码（钉钉建号后的引导）。
+ *
+ * 后端 store 的 WHERE 带哨兵条件：已有密码的账号命中 0 行 → 409。
+ * 它**不是**改密入口，已有密码的人要走「修改密码」（要验旧密码）。
+ */
+export async function setInitialPassword(newPassword: string): Promise<void> {
+  await http.post('/auth/dingtalk/password', { new_password: newPassword })
+}
+
+// ---------- 钉钉登录配置（仅超管） ----------
+
+/** 读取配置。响应不含凭据值，只有「是否已配置」标志。 */
+export async function getDingTalkLoginSettings(): Promise<DingTalkLoginSettings> {
+  const { data } = await http.get<DingTalkLoginSettings>('/dingtalk-login/settings')
+  return data
+}
+
+/**
+ * 保存配置。
+ *
+ * app_key / app_secret **留空表示不修改**（与数据源密码、通知凭据同约定）：
+ * 凭据不回显，页面上永远是空的，把空当清空会让「只改一下回调地址」抹掉凭据。
+ * 真要清空走 clear: true。
+ *
+ * redirect_uri 相反：**总是传字符串**，空串表示清空——它不是秘密、页面上回显着，
+ * 用 `|| undefined` 会让请求里根本没有这个字段（后端按不修改处理），而界面以为已清空。
+ */
+export async function saveDingTalkLoginSettings(
+  input: DingTalkLoginSettingsInput,
+): Promise<DingTalkLoginSettings> {
+  const { data } = await http.put<DingTalkLoginSettings>('/dingtalk-login/settings', input)
+  return data
+}
+
+/**
+ * 手动触发一次离职同步，返回本次停用的账号数。
+ *
+ * 存在的意义是让管理员不必等到晚上就能验证凭据与通讯录权限：
+ * 这类问题只有在真正拉一次名单时才会暴露。失败时后端回 502 并带上（已脱敏的）原因。
+ */
+export async function syncDingTalkNow(): Promise<{ disabled: number }> {
+  const { data } = await http.post<{ disabled: number }>('/dingtalk-login/sync')
   return data
 }
 

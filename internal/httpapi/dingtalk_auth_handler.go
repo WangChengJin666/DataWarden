@@ -201,8 +201,13 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 		})
 	}
 
+	// username 必须回给前端：登录页的 setSession(token, username, role) 要写
+	// 本地身份，菜单与路由守卫都靠它。扫码登录拿不到用户名（用户没输过），
+	// 只能由后端给——少这个字段，登录成功后会话是「有 token 无身份」，
+	// 菜单会坍缩成只有「日常查询」。
 	c.JSON(http.StatusOK, gin.H{
 		"token":             tok,
+		"username":          res.Username,
 		"role":              res.Role,
 		"need_set_password": !res.PasswordSet,
 	})

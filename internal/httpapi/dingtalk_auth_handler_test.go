@@ -218,6 +218,11 @@ func TestDingTalkLogin_Success(t *testing.T) {
 	if body["need_set_password"] != true {
 		t.Fatalf("新建账号必须引导设置密码，body = %v", body)
 	}
+	// 变异哨兵：删掉响应里的 username，前端 setSession 拿不到身份，
+	// 菜单会坍缩成只有「日常查询」——这是纯前端症状，后端不报错。
+	if body["username"] != "13800000000" {
+		t.Fatalf("响应必须带 username（扫码登录用户没输过用户名），body = %v", body)
+	}
 }
 
 // TestDingTalkLogin_ErrorCodes 守住每个分支的状态码，且**绝不出现 403**。
