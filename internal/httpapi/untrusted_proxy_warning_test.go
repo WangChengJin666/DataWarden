@@ -412,16 +412,24 @@ func TestWarnUntrustedForwardedFor_NeitherHeaderIsSilent(t *testing.T) {
 // 变异哨兵：把 `if now < prev { return true }` 去掉，这条会红。
 func TestWarnIntervalElapsed(t *testing.T) {
 	iv := int64(untrustedForwardedForWarnInterval)
-	if !warnIntervalElapsed(0, 100) {
+	if !warnIntervalElapsed(0, 100, untrustedForwardedForWarnInterval) {
 		t.Fatal("从未告警过（prev=0）必须放行")
 	}
-	if warnIntervalElapsed(100, 100+iv-1) {
+	if warnIntervalElapsed(100, 100+iv-1, untrustedForwardedForWarnInterval) {
 		t.Fatal("间隔未到必须压制")
 	}
-	if !warnIntervalElapsed(100, 100+iv) {
+	if !warnIntervalElapsed(100, 100+iv, untrustedForwardedForWarnInterval) {
 		t.Fatal("间隔正好到了必须放行")
 	}
-	if !warnIntervalElapsed(100, 50) {
+	if !warnIntervalElapsed(100, 50, untrustedForwardedForWarnInterval) {
 		t.Fatal("挂钟回拨（now < prev）必须放行，否则告警会被静默压制到时钟追上来为止")
+	}
+	// **间隔必须由调用方传**：两条互不相干的告警共用这个纯函数，写死常量会让
+	// 「调其中一个的间隔」连带改掉另一个。同一对 (prev, now) 在不同间隔下结论必须不同。
+	if warnIntervalElapsed(100, 100+int64(time.Minute), 10*time.Minute) {
+		t.Fatal("10 分钟间隔下只过了 1 分钟：必须压制")
+	}
+	if !warnIntervalElapsed(100, 100+int64(time.Minute), time.Minute) {
+		t.Fatal("1 分钟间隔下正好到了：必须放行")
 	}
 }

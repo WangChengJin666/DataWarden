@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { buildClearInput, buildSaveInput } from './dingtalkSettingsInput'
+import type { SettingsFormValues } from './dingtalkSettingsInput'
 import type { DingTalkLoginSettings } from '@/api/types'
 
 const base = {
@@ -39,9 +40,14 @@ describe('buildSaveInput', () => {
     // 注意：对象上 `app_key: undefined` 仍然**建了属性**，`'app_key' in out` 为 true。
     // 真正决定后端看到什么的是 JSON 序列化后的形态（undefined 会被丢掉），
     // 所以断言必须打在线上形态上，否则是恒真。
+    // toStrictEqual 一条同时钉住「多余字段必须缺席」与「四个字段的值」。
     const wire = JSON.parse(JSON.stringify(out))
-    expect('app_key' in wire).toBe(false)
-    expect('app_secret' in wire).toBe(false)
+    expect(wire).toStrictEqual({
+      enabled: true,
+      redirect_uri: 'https://x.example.com/cb',
+      sync_enabled: true,
+      sync_hour: 3,
+    })
   })
 
   it('凭据只含空白也算留空（trim 之后为空）', () => {
@@ -82,8 +88,12 @@ describe('buildSaveInput', () => {
     // **这条是变异哨兵**：写成 `|| undefined` 就变成 undefined，
     // 后端按「不修改」处理，界面却显示已清空。
     const wire = JSON.parse(JSON.stringify(out))
-    expect(wire.redirect_uri).toBe('')
-    expect('redirect_uri' in wire).toBe(true)
+    expect(wire).toStrictEqual({
+      enabled: true,
+      redirect_uri: '',
+      sync_enabled: true,
+      sync_hour: 3,
+    })
   })
 
   it('回调地址只含空白同样清空', () => {
@@ -108,6 +118,28 @@ describe('buildSaveInput', () => {
       sync_hour: 3,
     })
     expect(out.redirect_uri).toBe('https://x.example.com/cb')
+  })
+
+  it('sync_hour 缺失兜底成 0（清空输入框 → 0 点）', () => {
+    const out = buildSaveInput({
+      enabled: true,
+      app_key: '',
+      app_secret: '',
+      redirect_uri: 'https://x.example.com/cb',
+      sync_enabled: true,
+    } as SettingsFormValues)
+    expect(out.sync_hour).toBe(0)
+  })
+
+  it('redirect_uri 缺失兜底成空串（不是 undefined）', () => {
+    const out = buildSaveInput({
+      enabled: true,
+      app_key: '',
+      app_secret: '',
+      sync_enabled: true,
+      sync_hour: 3,
+    } as SettingsFormValues)
+    expect(out.redirect_uri).toBe('')
   })
 
   it('其余字段原样透传，且不带 clear', () => {
@@ -157,7 +189,22 @@ describe('buildClearInput', () => {
 
   it('清空请求不带凭据字段（线上形态）', () => {
     const wire = JSON.parse(JSON.stringify(buildClearInput({}, base)))
-    expect('app_key' in wire).toBe(false)
-    expect('app_secret' in wire).toBe(false)
+    expect(wire).toStrictEqual({
+      enabled: false,
+      redirect_uri: base.redirect_uri,
+      sync_enabled: base.sync_enabled,
+      sync_hour: base.sync_hour,
+      clear: true,
+    })
+  })
+
+  it('cfg 的 sync_hour 缺失时兜底成 0', () => {
+    const out = buildClearInput({}, { ...base, sync_hour: undefined } as unknown as DingTalkLoginSettings)
+    expect(out.sync_hour).toBe(0)
+  })
+
+  it('cfg 的 redirect_uri 缺失时兜底成空串', () => {
+    const out = buildClearInput({}, { ...base, redirect_uri: undefined } as unknown as DingTalkLoginSettings)
+    expect(out.redirect_uri).toBe('')
   })
 })

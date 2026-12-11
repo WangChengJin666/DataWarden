@@ -24,14 +24,17 @@ const untrustedForwardedForWarnInterval = 10 * time.Minute
 // 回拨时 now-prev 是负数，`now-prev < 间隔` 恒成立，告警会被静默压制到时钟
 // 追上来为止——而那一刻正是最需要告警的时候（刚恢复快照 / 刚校时）。
 // 负数一律按「已过间隔」处理，与限流器 bucket.expired 显式处理回拨同一口径。
-func warnIntervalElapsed(prev, now int64) bool {
+//
+// **间隔由调用方传**，不写死某个常量：这条判定被两条互不相干的告警共用
+// （反代头告警 / 密码登录读超时告警），写死会让「调其中一个的间隔」连带改掉另一个。
+func warnIntervalElapsed(prev, now int64, interval time.Duration) bool {
 	if prev == 0 {
 		return true
 	}
 	if now < prev {
 		return true
 	}
-	return now-prev >= int64(untrustedForwardedForWarnInterval)
+	return now-prev >= int64(interval)
 }
 
 // parseTrustedProxyNets 把 TRUSTED_PROXIES 的条目解析成网段。
@@ -109,7 +112,7 @@ func warnUntrustedForwardedFor(nets []*net.IPNet, logf func(string, ...any)) gin
 		}
 		now := time.Now().UnixNano()
 		prev := lastWarn.Load()
-		if !warnIntervalElapsed(prev, now) {
+		if !warnIntervalElapsed(prev, now, untrustedForwardedForWarnInterval) {
 			return
 		}
 		if !lastWarn.CompareAndSwap(prev, now) {

@@ -809,10 +809,16 @@ func TestLoginUsernamePeek_TruncatesLongUsername(t *testing.T) {
 func TestPasswordLoginRateLimit_PeekTimesOutOnSlowBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	reached := make(chan struct{}, 1)
+	bodyRead := make(chan error, 1)
 	r := gin.New()
 	r.POST("/login", passwordLoginRateLimit(), func(c *gin.Context) {
 		// 走到这里 = 中间件已经从 peek 的 io.ReadAll 里出来了。
 		reached <- struct{}{}
+		// **handler 必须真读一次 body**：只把中间件放出来是不够的——
+		// net/http 的 body 读错误不是粘性的，peek 清零 deadline 之后 handler
+		// 会重新阻塞在同一个慢速连接上，goroutine 只是从中间件挪到了 handler。
+		_, rerr := io.ReadAll(c.Request.Body)
+		bodyRead <- rerr
 		c.String(http.StatusOK, "ok")
 	})
 	srv := httptest.NewServer(r)
@@ -831,6 +837,11 @@ func TestPasswordLoginRateLimit_PeekTimesOutOnSlowBody(t *testing.T) {
 	// 长度已知且在 peek 上限内：前两层都不会挡它，一定会进 io.ReadAll。
 	req.ContentLength = 64
 
+	// **起表必须在发请求之前**：transport 对 io.Pipe 这种非内存 body 会在写 body
+	// 之前先把请求头 flush 上网络（transfer.go 的 FlushHeaders），服务端只凭头就能
+	// 进 gin 中间件并调 SetReadDeadline——与客户端 writeLoop 从 pipe 取字节是并行的。
+	// 起在 pw.Write 之后是竞态，T0 早于 T1 时 elapsed < 2s 会误红。
+	start := time.Now()
 	go func() {
 		resp, derr := srv.Client().Do(req)
 		if resp != nil {
@@ -843,17 +854,29 @@ func TestPasswordLoginRateLimit_PeekTimesOutOnSlowBody(t *testing.T) {
 	if _, err := pw.Write([]byte("{")); err != nil {
 		t.Fatalf("写入首字节: %v", err)
 	}
-	// 从这一刻起表：服务端的 2 秒 deadline 必然晚于它才开始。
-	start := time.Now()
 
 	select {
 	case <-reached:
+		// 下界：请求绕开读 body（Content-Length 预判收紧 / keyOf 改成不读 body）
+		// 时 handler 会毫秒级被放行，这条立刻变红。
 		if elapsed := time.Since(start); elapsed < passwordLoginPeekTimeout {
 			t.Fatalf("handler 在 %v 就被放行（< %v）：请求根本没走到读超时路径，这条哨兵已空转",
 				elapsed, passwordLoginPeekTimeout)
 		}
 	case <-time.After(passwordLoginPeekTimeout + 5*time.Second):
 		t.Fatal("慢速 body 必须被读超时赶走：中间件在 peek 超时 + 5 秒内仍未放行到 handler")
+	}
+
+	// **handler 读 body 必须立刻失败**：超时命中后 deadline 必须仍然生效。
+	// 变异哨兵：把 `if deadlineSet && err == nil` 那段清零改成无条件清零，这条会红
+	// （handler 会重新阻塞在同一个慢速连接上）。
+	select {
+	case rerr := <-bodyRead:
+		if rerr == nil {
+			t.Fatal("handler 读 body 应当立刻失败（deadline 已过期），实际读成功了")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler 读 body 再次被慢速连接钉住：读超时命中后必须保留已过期的 deadline")
 	}
 }
 
@@ -910,7 +933,9 @@ func TestPasswordLoginRateLimit_WarnsWhenReadDeadlineUnsupported(t *testing.T) {
 	// **抑制分支**：限频若失效，告警会变成每个登录请求一条（全局配额 240 次/分钟
 	// 再乘并发），把日志刷满、反而淹没它要保护的信号。
 	before := strings.Count(buf.String(), "SetReadDeadline")
-	post()
+	if code := post(); code != http.StatusOK {
+		t.Fatalf("第二次请求同样必须放行，实际 %d", code)
+	}
 	after := strings.Count(buf.String(), "SetReadDeadline")
 	if after != before {
 		t.Fatalf("限频必须生效：第二次请求不该再告警（%d → %d 行）", before, after)

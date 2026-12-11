@@ -103,12 +103,24 @@ export default function DingTalkLoginSettingsPage() {
   // 规则：任何一次操作开始前自增，响应回来时令牌已变就整段丢弃（连同成功提示）。
   const cfgSeq = useRef(0)
 
+  // loadSeq 只给 load() 用，与 cfgSeq 分开。
+  //
+  // `loading` 只有 load() 会置 / 清，而 cfgSeq 被**所有**操作共享（refreshState /
+  // save / sync / resetBaseline / clear 都会自增）。若用 cfgSeq 守 `finally`，
+  // 可达序列会造出永久骨架屏：首次 load 失败 → 点「刷新状态」成功（cfg 有值、
+  // loadErr 刻意不清）→ 点「重新加载」（loading=true）→ 点「立即同步」或
+  // 「重置同步基线」（这两个按钮的 disabled 是 `!cfg || busy`，**没有 loading**，
+  // 且都会 ++cfgSeq）→ 这次 load 变 stale → finally 不再清 loading →
+  // `<Card loading>` 把整张卡片换成骨架屏，连「重新加载」都被卸载，只能整页刷新。
+  const loadSeq = useRef(0)
+
   // 三个写按钮任一在跑时，其余全部禁用：并发写会互相覆盖
   // （保存与清空发的都是完整表单，后写的赢，管理员看到的是「我明明改了」）。
   const busy = saving || clearing || syncing || resetting
 
   const load = useCallback(async () => {
     const my = ++cfgSeq.current
+    const myLoad = ++loadSeq.current
     setLoading(true)
     try {
       const c = await getDingTalkLoginSettings()
@@ -117,8 +129,12 @@ export default function DingTalkLoginSettingsPage() {
         // refreshState、某个写操作）已经在路上或已完成，而这次读恰恰是**唯一会回填
         // 表单**的那条路径。丢弃的终态是死界面——表单没回填（formReady 为假、
         // 保存与清空全灰），loadErr 仍是 null，唯一的恢复入口「重新加载」不渲染。
+        // 用 functional update：更新的那次可能**已经给出真实失败原因**（StrictMode
+        // 双跑、两次都失败时 #2 先失败先置 loadErr），无条件覆盖会把后端原因
+        // （如「仅超级管理员可用」）整段抹掉，管理员只看到一句「被打断」，
+        // 重试也是白试。
         if (!formReadyRef.current) {
-          setLoadErr('配置读取被更新的操作打断，请点「重新加载」')
+          setLoadErr((prev) => prev ?? '配置读取被更新的操作打断，请点「重新加载」')
         }
         return
       }
@@ -152,14 +168,17 @@ export default function DingTalkLoginSettingsPage() {
         reportError(e)
         setLoadErr((e as Error).message)
       } else if (!formReadyRef.current) {
-        setLoadErr((e as Error).message)
+        // 同样用 functional update：不要覆盖更新的那次已经给出的真实原因。
+        setLoadErr((prev) => prev ?? (e as Error).message)
       }
     } finally {
-      // 只让**最后一次**发起的 load 收尾 loading。stale 的那次若也 setLoading(false)，
+      // 只让**最后一次发起的 load** 收尾 loading。stale 的那次若也 setLoading(false)，
       // 会在更新的那次仍在飞时把闸门打开——「刷新状态」按钮的 disabled 与
       // refreshState 里的 `if (loading) return` 双双失效，refreshState 抢走 cfgSeq，
       // 反过来把那次仍在飞的 load 变成 stale（它的回填被丢弃）。
-      if (my === cfgSeq.current) setLoading(false)
+      // 判据必须是 loadSeq 而不是 cfgSeq：sync / resetBaseline 也会自增 cfgSeq，
+      // 用它守会把 loading 永久卡在真（见 loadSeq 的注释）。
+      if (myLoad === loadSeq.current) setLoading(false)
     }
   }, [form])
 

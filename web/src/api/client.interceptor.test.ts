@@ -160,4 +160,20 @@ describe('响应拦截器的 authRedirected 标记', () => {
       restore()
     }
   })
+
+  it('/login 上的 401：清会话但**不跳转**', async () => {
+    // 回调页 LoginDingTalkCallbackPage 明确依赖「回调页在 /login 下不会自动跳转」，
+    // 这条分支此前零覆盖。
+    const loc = setLocation('/login', '/login?from=%2Fsettings')
+    const restore = adapterReturning(401, {})
+    try {
+      await httpClient.get('/x').catch(() => undefined)
+      expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_token')
+      expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_user')
+      expect(loc.href).toBe('/login?from=%2Fsettings')
+      expect(errorSpy).not.toHaveBeenCalled()
+    } finally {
+      restore()
+    }
+  })
 })

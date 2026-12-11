@@ -343,13 +343,16 @@ const passwordLoginMaxBodyPeek = 4 << 10
 //
 // ⚠ **超时一旦命中，整个请求就废了**：net/http 的 connReader 对**任何**读错误
 // （包括 deadline exceeded）都会 cancelCtx()，于是 c.Request.Context() 已经被取消。
-// 实测分两条路径：超时那一刻 body 通常还没到齐（慢速连接本来就只滴了几个字节），
-// 放回去的 MultiReader 之后只会返回同一个读错误，handler 在 ShouldBindJSON
-// （auth_handler.go）就回 400「请输入用户名和密码」；只有 raw 恰好已构成完整
-// JSON、而 deadline 卡在最后几个字节上这种罕见时序，才会带着已取消的 context
-// 进 FindByUsername 拿到 500。**无论哪种都拿不到登录结果**——这是有意的
-// fail-closed，一个按 1 字节/分钟滴 body 的连接本来也不该拿到。
-// 「读完清零、handler 还能接着读」只在**字节**层面成立，context 这一层回不来。
+//
+// 而且 net/http 的 body 读错误**不是粘性的**：`transfer.go` 只在 err == io.EOF 时
+// 置 sawEOF，非 EOF 错误之后下一次读会重新落到 `conn.rwc.Read`，而 `connReader`
+// 也没有错误记忆位。所以**超时命中后绝不能清零 deadline**——清零之后 handler 的
+// 下一次读会重新阻塞在同一个慢速连接上，goroutine 只是从中间件挪到了 handler，
+// 「慢速 body 钉不住」这条属性根本不成立（实测踩过，见测试注释）。
+// 保留已过期的 deadline 之后，handler 的读会立刻返回 ErrDeadlineExceeded：
+// 多数情况在 ShouldBindJSON（auth_handler.go）就回 400「请输入用户名和密码」，
+// 只有 raw 恰好已构成完整 JSON 的罕见时序才会带着已取消的 context 查库回 500。
+// **无论哪种都拿不到登录结果**——这是有意的 fail-closed。
 const passwordLoginPeekTimeout = 2 * time.Second
 
 // passwordLoginMaxUsernameLen 是桶键里用户名部分的上限。
@@ -359,6 +362,13 @@ const passwordLoginPeekTimeout = 2 * time.Second
 // evictLeastRecentlyUsed 的全表迭代代价同比放大。截到 64 字节远超正常长度
 // （账号名是 11 位手机号），代价只是「前 64 字节相同的超长用户名共用一个桶」。
 const passwordLoginMaxUsernameLen = 64
+
+// readDeadlineWarnInterval 是这条告警的最小间隔。
+//
+// 刻意与 untrustedForwardedForWarnInterval **数值相同但各自独立**：两条告警共用
+// warnIntervalElapsed 这份判定（prev==0 / 回拨 / 边界），间隔由各自传入，
+// 调其中一个不会连带改掉另一个。
+const readDeadlineWarnInterval = 10 * time.Minute
 
 // readDeadlineWarnAt 是上一次为「读超时设置失败」打日志的时刻（UnixNano，
 // 与 warnUntrustedForwardedFor 同一口径）。
@@ -379,13 +389,14 @@ var readDeadlineLogf = log.Printf
 //
 // 限频判定**复用** warnIntervalElapsed（与反代告警同一口径：prev==0 放行、
 // 挂钟回拨按「已过间隔」处理），而不是就地重写一遍——那份纯函数已有用例钉住
-// 三条分支。写入用 CAS 而不是 Load+Store：并发登录时多个 goroutine 会同时通过
-// 判定，把告警刷成每个请求一条（全局配额 240 次/分钟再乘并发），
-// 反而淹没它要保护的信号。
+// 四条分支（prev==0 / 未到 / 正好到 / 回拨）。写入用 CAS 而不是 Load+Store：
+// 并发登录时多个 goroutine 会同时通过判定，把告警刷成每个请求一条
+// （全局配额 240 次/分钟再乘并发），反而淹没它要保护的信号。
+// CAS 失败意味着另一个 goroutine 刚写进去并已告警，不重试是对的。
 func warnReadDeadlineUnsupported(err error) {
 	now := time.Now().UnixNano()
 	prev := readDeadlineWarnAt.Load()
-	if !warnIntervalElapsed(prev, now) {
+	if !warnIntervalElapsed(prev, now, readDeadlineWarnInterval) {
 		return
 	}
 	if !readDeadlineWarnAt.CompareAndSwap(prev, now) {
@@ -419,13 +430,20 @@ func loginUsernamePeek(c *gin.Context) string {
 	// 压缩），SetReadDeadline 就恒返回 ErrNotSupported，2 秒上限整层静默消失，
 	// 而编译与全部测试照样通过。所以 err 不能直接忽略，见 warnReadDeadlineUnsupported。
 	rc := http.NewResponseController(c.Writer)
+	deadlineSet := false
 	if err := rc.SetReadDeadline(time.Now().Add(passwordLoginPeekTimeout)); err == nil {
-		// 读完清零：handler 还要接着读同一个 body（凭据字段）。
-		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+		deadlineSet = true
 	} else {
 		warnReadDeadlineUnsupported(err)
 	}
 	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, passwordLoginMaxBodyPeek+1))
+	if deadlineSet && err == nil {
+		// **只有真的读完才清零**。超时命中后必须把已过期的 deadline 留在连接上：
+		// net/http 的 body 读错误不是粘性的（见 passwordLoginPeekTimeout 的注释），
+		// 清零之后 handler 的下一次读会重新阻塞在同一个慢速连接上——
+		// goroutine 只是从中间件挪到了 handler，防护等于没做。
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 	// 无论解析成不成功都要把读掉的部分放回去：handler 用的是 ShouldBindJSON。
 	c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), c.Request.Body))
 	if err != nil || len(raw) > passwordLoginMaxBodyPeek {

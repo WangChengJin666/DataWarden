@@ -68,7 +68,9 @@ const migrationLockKey int64 = 0x64657761726477 // "dewardw" 的十六进制
 // 一条 Query 发给服务端，客户端不切分。（0017 里那句「按反斜杠切分」同源，一并作废。）
 //
 // 完整勘误见 migrations/0032_dingtalk_comment_fixes.sql、
-// 0033_pgx_semicolon_errata.sql 与 0034_errata_line_refs_and_count.sql。
+// 0033_pgx_semicolon_errata.sql、0034_errata_line_refs_and_count.sql 与
+// 0035_errata_pointer_and_backslash.sql（**反斜杠那句的勘误只在 0035 第 2 条**，
+// 0032/0033/0034 三份都只讲分号）。
 // **0033 自身又有四处不准**（行号引用、反驳一个 0032 从未提出的论断、漏算 0029、
 // 「共六处」实为 5 项），读它之前先看 0034。
 //
