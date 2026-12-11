@@ -3,6 +3,7 @@ import { Button, Card, Divider, Form, Input, message, Typography } from 'antd'
 import { LockOutlined, QrcodeOutlined, UserOutlined } from '@ant-design/icons'
 import { useNavigate } from 'react-router-dom'
 import { getDingTalkLoginConfig, login } from '@/api/client'
+import { reportError } from '@/api/reportError'
 
 const { Title, Text } = Typography
 
@@ -18,7 +19,7 @@ export default function LoginPage() {
       message.success('登录成功')
       nav('/datasources', { replace: true })
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -45,7 +46,7 @@ export default function LoginPage() {
       // 新窗口会让用户对着两个登录页，分不清哪个才是真的。
       location.href = cfg.authorize_url
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setDingLoading(false)
     }

@@ -36,8 +36,7 @@ func buildRouterWithTokens(t *testing.T) (*gin.Engine, *memTokens) {
 func loginAsAlice(t *testing.T, r *gin.Engine) string {
 	t.Helper()
 	body := bytes.NewBufferString(`{"username":"alice","password":"correct"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -169,8 +168,7 @@ func TestToken_EndToEnd_IssuedTokenAuthenticates(t *testing.T) {
 
 	// 1) 登录拿 JWT
 	body := bytes.NewBufferString(`{"username":"alice","password":"correct"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -258,8 +256,7 @@ func buildRouterAsSuperAdmin(t *testing.T) (*gin.Engine, *memTokens) {
 func loginAs(t *testing.T, r *gin.Engine, username string) string {
 	t.Helper()
 	body := bytes.NewBufferString(`{"username":"` + username + `","password":"correct"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {

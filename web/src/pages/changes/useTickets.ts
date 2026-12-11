@@ -18,6 +18,7 @@ import {
 } from '@/api/client'
 import type { ChangeTicket, ChangeTicketItem } from '@/api/types'
 import { isNoResponse, noResponseWarning, recoveredMessage, showRunResult } from './shared'
+import { reportError } from '@/api/reportError'
 
 /**
  * 工单列表的数据与操作。三个页面（提交 / 我的工单 / 工单审批）共用：
@@ -72,7 +73,7 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
         return !row || JSON.stringify(row) === JSON.stringify(cur) ? cur : row
       })
     } catch (e) {
-      if (seq === loadSeq.current) message.error((e as Error).message)
+      if (seq === loadSeq.current) reportError(e)
     } finally {
       if (seq === loadSeq.current) setLoading(false)
     }
@@ -115,7 +116,7 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
         const t = await getChangeTicket(id)
         if (alive) setDetail(t)
       } catch (e) {
-        if (alive) message.error((e as Error).message)
+        if (alive) reportError(e)
       }
     })()
     return () => {
@@ -141,7 +142,7 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
         extra.closeOnError?.()
         noResponseWarning(extra.noResponseLabel ?? label)
       } else {
-        message.error((e as Error).message)
+        reportError(e)
       }
       void load()
     } finally {
@@ -217,7 +218,7 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
     try {
       await cancelChangeTicket(t.id)
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
     void load()
   }
@@ -294,7 +295,7 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
       recoveredMessage(t, it)
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
       void load()
     } finally {
       setBusy(false)

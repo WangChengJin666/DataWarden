@@ -45,6 +45,7 @@ import type {
   DatasourceType,
   TestConnResult,
 } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -270,7 +271,7 @@ export default function DatasourcePage() {
     try {
       setItems(await listDatasources())
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -371,7 +372,7 @@ export default function DatasourcePage() {
       void load()
     } catch (e) {
       if ((e as { errorFields?: unknown }).errorFields) return
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -428,7 +429,7 @@ export default function DatasourcePage() {
       message.success('已删除')
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

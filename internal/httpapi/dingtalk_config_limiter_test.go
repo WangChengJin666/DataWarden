@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,27 +29,26 @@ func fixedLoginLimiterNow(t *testing.T) (*dingtalkConfigLimiter, *time.Time) {
 	return l, &now
 }
 
-// fillPerIP 直接往 perIP 表里塞 n 条**窗口内**的条目，start 从旧到新递增，
-// 返回最旧那一条的 key。绕过 allow 是刻意的：全局配额只有 120，
-// 靠 allow 根本填不满 4096 条，而这里要观察的就是「表满」这一个条件。
+// fillPerIP 直接往 perIP 表里塞 n 条**窗口内**的条目，start / last 都从旧到新递增，
+// 返回 last 最早那一条的 key（也就是该被淘汰的那条）。
+// 绕过 allow 是刻意的：全局配额只有 120，靠 allow 根本填不满 4096 条，
+// 而这里要观察的就是「表满」这一个条件。
 func fillPerIP(l *dingtalkConfigLimiter, n int) string {
 	now := l.now()
-	oldest := ""
+	leastRecentlyUsed := ""
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i := 0; i < n; i++ {
 		// 每条比前一条新 1ms：4096 条共约 4 秒，全部落在 1 分钟窗口内，
-		// 所以 sweepExpired 一条都不会清掉，淘汰顺序完全由 start 决定。
+		// 所以 sweepExpired 一条都不会清掉，淘汰顺序完全由 last 决定。
 		key := fmt.Sprintf("10.1.%d.%d", i/256, i%256)
+		at := now.Add(-time.Duration(n-i) * time.Millisecond)
 		if i == 0 {
-			oldest = key
+			leastRecentlyUsed = key
 		}
-		l.perIP[key] = &dingtalkConfigBucket{
-			start: now.Add(-time.Duration(n-i) * time.Millisecond),
-			n:     1,
-		}
+		l.perIP[key] = &dingtalkConfigBucket{start: at, n: 1, last: at}
 	}
-	return oldest
+	return leastRecentlyUsed
 }
 
 // TestDingTalkConfigLimiter_PerIP 守住单 IP 配额。
@@ -105,17 +105,38 @@ func TestDingTalkConfigLimiter_GlobalBlocksRotatingIPs(t *testing.T) {
 	}
 }
 
-// TestDingTalkConfigLimiter_FullTableEvictsOldest 守住「表满淘汰最旧，而不是拒绝新来源」。
+// TestDingTalkConfigLimiter_FullTableEvictsLeastRecentlyUsed 守住「表满淘汰最久未用，
+// 而不是拒绝新来源」，并且淘汰判据是**最后一次请求**而不是窗口起点。
 //
 // 早先的写法是表满就拒绝新 key。代价由**正常用户第一次出现**承担：
 // 攻击者把表占满之后，全公司第一次打开登录页的人都会 429，而且只要他持续补位
 // 就能一直维持这个状态。表本身仍然必须有上限（否则是内存泄漏），
 // 所以正确做法是淘汰最久没用的一条腾位置。
 //
-// 变异哨兵：把 `l.evictOldest()` 换回「表满即 return false」，这条会红。
-func TestDingTalkConfigLimiter_FullTableEvictsOldest(t *testing.T) {
+// 判据必须是 last 而不是 start：按 start 淘汰会把「窗口开得早、但一直有人在用」
+// 的正常来源先赶走，留下真正占着位置不再来的那些。
+//
+// 变异哨兵：
+//   - 把 `l.evictLeastRecentlyUsed()` 换回「表满即 return false」，这条会红；
+//   - 把 evict 里的 `at := b.last` 改回 `at := b.start`，这条也会红
+//     （activeEarly 那条会被误杀）。
+func TestDingTalkConfigLimiter_FullTableEvictsLeastRecentlyUsed(t *testing.T) {
 	l, _ := fixedLimiterNow(t)
-	oldest := fillPerIP(l, dingtalkConfigMaxKeys)
+	// 填到 maxKeys-1：下面还要再塞一条 activeEarly，合计才**恰好**是满表。
+	// 直接填 maxKeys 再加一条会让表一开始就超上限，后面淘汰一条也还是超，
+	// 于是「表长不得超过上限」这条断言跟实现对的是另一件事。
+	lru := fillPerIP(l, dingtalkConfigMaxKeys-1)
+
+	// 一个「窗口开得最早、但刚刚还在用」的来源：它的 start 比谁都早，
+	// last 却是最新的。按 start 淘汰会先杀它，按 last 淘汰则不会。
+	l.mu.Lock()
+	activeEarly := &dingtalkConfigBucket{
+		start: l.now().Add(-50 * time.Second),
+		n:     1,
+		last:  l.now(),
+	}
+	l.perIP["8.8.8.8"] = activeEarly
+	l.mu.Unlock()
 
 	if ok, _ := l.allow("9.9.9.9"); !ok {
 		t.Fatal("表满时新来源必须仍然放行，否则正常用户第一次访问会被永久饿死")
@@ -123,18 +144,57 @@ func TestDingTalkConfigLimiter_FullTableEvictsOldest(t *testing.T) {
 
 	l.mu.Lock()
 	size := len(l.perIP)
-	_, oldestStillThere := l.perIP[oldest]
+	_, lruStillThere := l.perIP[lru]
+	_, activeStillThere := l.perIP["8.8.8.8"]
 	_, newThere := l.perIP["9.9.9.9"]
 	l.mu.Unlock()
 
-	if size != dingtalkConfigMaxKeys {
-		t.Fatalf("表长不得超过上限：实际 %d，期望 %d", size, dingtalkConfigMaxKeys)
+	if size > dingtalkConfigMaxKeys {
+		t.Fatalf("表长不得超过上限：实际 %d，期望 <= %d", size, dingtalkConfigMaxKeys)
 	}
-	if oldestStillThere {
-		t.Fatalf("被淘汰的必须是最久未用的条目（%s）", oldest)
+	if lruStillThere {
+		t.Fatalf("被淘汰的必须是最久未用的条目（%s）", lru)
+	}
+	if !activeStillThere {
+		t.Fatal("窗口开得早但刚用过的来源不该被淘汰：判据必须是最后一次请求（last）")
 	}
 	if !newThere {
 		t.Fatal("新来源必须已经入表，否则它每次请求都会重新走一遍淘汰")
+	}
+}
+
+// TestDingTalkConfigLimiter_GlobalRejectDoesNotTouchTable 守住「全局配额用尽后，
+// 被拒的请求一个 map 操作都不做」。
+//
+// 若扫表 / 淘汰 / 入表排在全局判定之前，攻击者只需不停轮换来源 IP，
+// 就能让**每个被拒的请求**都走最贵的那条路径（O(4096) 迭代 + 一次 map 写入，
+// 且全在互斥锁里）——限流器「廉价地拒绝」这件事就失效了。
+//
+// 变异哨兵：把 allow 开头那段全局短路（`l.global.exhausted(...)`）删掉，这条会红
+// （新来源会被写进表里）。
+func TestDingTalkConfigLimiter_GlobalRejectDoesNotTouchTable(t *testing.T) {
+	l, _ := fixedLimiterNow(t)
+	for i := 0; i < dingtalkConfigGlobalLimit; i++ {
+		if ok, _ := l.allow(fmt.Sprintf("10.0.%d.%d", i/256, i%256)); !ok {
+			t.Fatalf("第 %d 次应放行", i+1)
+		}
+	}
+	l.mu.Lock()
+	before := len(l.perIP)
+	l.mu.Unlock()
+
+	// 全局已用尽：换十个从没见过的来源继续打。
+	for i := 0; i < 10; i++ {
+		if ok, _ := l.allow(fmt.Sprintf("10.5.%d.%d", i/256, i%256)); ok {
+			t.Fatal("全局配额用尽后必须拒绝")
+		}
+	}
+
+	l.mu.Lock()
+	after := len(l.perIP)
+	l.mu.Unlock()
+	if after != before {
+		t.Fatalf("全局拒绝的请求不该碰 perIP 表：before=%d after=%d", before, after)
 	}
 }
 
@@ -144,7 +204,7 @@ func TestDingTalkConfigLimiter_FullTableEvictsOldest(t *testing.T) {
 // 之前（或在已知来源路径上顺手淘汰），这条会红。
 func TestDingTalkConfigLimiter_FullTableStillServesKnownIP(t *testing.T) {
 	l, _ := fixedLimiterNow(t)
-	oldest := fillPerIP(l, dingtalkConfigMaxKeys)
+	lru := fillPerIP(l, dingtalkConfigMaxKeys-1)
 	// 一个「正常来源」：表满之前就已经在表里，且配额一点没用过。
 	l.mu.Lock()
 	l.perIP["8.8.8.8"] = &dingtalkConfigBucket{start: l.now()}
@@ -155,9 +215,9 @@ func TestDingTalkConfigLimiter_FullTableStillServesKnownIP(t *testing.T) {
 	}
 
 	l.mu.Lock()
-	_, oldestStillThere := l.perIP[oldest]
+	_, lruStillThere := l.perIP[lru]
 	l.mu.Unlock()
-	if !oldestStillThere {
+	if !lruStillThere {
 		t.Fatal("已知来源的请求不该触发淘汰：淘汰只应发生在新增来源路径上")
 	}
 }
@@ -342,6 +402,69 @@ func TestRouter_LoginRouteIsRateLimited(t *testing.T) {
 	}
 	w := postDingTalkJSON(t, r, "/api/v1/auth/dingtalk/login",
 		map[string]string{"code": "c", "state": "s"})
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("超出配额必须 429，实际 %d（body=%s）", w.Code, w.Body.String())
+	}
+}
+
+// TestPasswordLoginLimiter_IsIndependent 守住密码登录用的是**第三只**独立限流器。
+//
+// 与钉钉那两只共用的话，一个人刷扫码就会把全公司的密码登录一起饿死，
+// 而这两条入口本来互不相干。
+//
+// 变异哨兵：把 passwordLoginRateLimit 改成复用 dingtalk 的那两只，这条会红。
+func TestPasswordLoginLimiter_IsIndependent(t *testing.T) {
+	login, _ := fixedLimiterNow(t)
+	pwd := newPasswordLoginLimiter()
+	now := time.Date(2026, 12, 11, 2, 0, 0, 0, time.Local)
+	pwd.now = func() time.Time { return now }
+
+	for i := 0; i < dingtalkConfigPerIPLimit+5; i++ {
+		login.allow("1.1.1.1")
+	}
+	if ok, _ := login.allow("1.1.1.1"); ok {
+		t.Fatal("config 配额此时必须已用尽")
+	}
+	if ok, _ := pwd.allow("1.1.1.1"); !ok {
+		t.Fatal("钉钉接口被刷爆不该连累密码登录")
+	}
+	for i := 0; i < dingtalkPasswordPerIPLimit-1; i++ {
+		if ok, _ := pwd.allow("1.1.1.1"); !ok {
+			t.Fatalf("密码登录第 %d 次应放行", i+2)
+		}
+	}
+	if ok, _ := pwd.allow("1.1.1.1"); ok {
+		t.Fatalf("密码登录单 IP 配额必须封顶在 %d", dingtalkPasswordPerIPLimit)
+	}
+}
+
+// TestRouter_PasswordLoginIsRateLimited 守住**装配**这一层：公开的密码登录真的挂了限流。
+//
+// 密码登录每个请求都要跑一次 bcrypt，是最经典的暴力破解入口；
+// 「限流器写好了却忘了挂到路由上」在评审里最难看出来，而所有单测照样全绿。
+//
+// 变异哨兵：把 router.go 里 `/login` 路由上的 `passwordLoginRateLimit()` 去掉，这条会红。
+func TestRouter_PasswordLoginIsRateLimited(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer: issuer,
+		AuthHandler: &AuthHandler{
+			// 查不到用户：handler 立刻回 401，限流中间件在它之前执行。
+			Users:  &failingLookup{err: errors.New("no such user")},
+			Issuer: issuer,
+		},
+	})
+
+	for i := 0; i < dingtalkPasswordPerIPLimit; i++ {
+		w := postDingTalkJSON(t, r, "/api/v1/login",
+			map[string]string{"username": "u", "password": "p"})
+		if w.Code == http.StatusTooManyRequests {
+			t.Fatalf("第 %d 次不该被限流（配额是 %d）：%s", i+1, dingtalkPasswordPerIPLimit, w.Body.String())
+		}
+	}
+	w := postDingTalkJSON(t, r, "/api/v1/login",
+		map[string]string{"username": "u", "password": "p"})
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("超出配额必须 429，实际 %d（body=%s）", w.Code, w.Body.String())
 	}

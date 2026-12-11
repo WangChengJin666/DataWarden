@@ -28,6 +28,7 @@ import {
 } from '@/api/client'
 import type { AccessToken, CreatedAccessToken } from '@/api/types'
 import McpConfigSnippet, { CONFIG_PRE_STYLE, buildMcpConfig, mcpEndpoint } from './McpConfigSnippet'
+import { reportError } from '@/api/reportError'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -88,7 +89,7 @@ export default function TokensPage() {
     try {
       setItems(await listMyTokens())
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -124,7 +125,7 @@ export default function TokensPage() {
       setCreated(res)
       void reload()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -136,7 +137,7 @@ export default function TokensPage() {
       // 超管那张表也要刷：否则删完那一行还在，排查时会误以为删除没生效
       if (isSuperAdmin) refreshAll()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -148,7 +149,7 @@ export default function TokensPage() {
       void reload()
       refreshAll()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -160,7 +161,7 @@ export default function TokensPage() {
       void reload()
       refreshAll()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

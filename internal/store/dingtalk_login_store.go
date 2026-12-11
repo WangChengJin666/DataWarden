@@ -375,8 +375,13 @@ func uniqueViolationOn(err error, constraint string) bool {
 // （SQL）之间分叉：Go 判「从未绑定」→ 继续 UPDATE → SQL 守卫判「已绑定」→ 命中
 // 0 行 → 三次重试同样失败 → 永久 500，且提示与真实原因无关。
 //
-// 判「是否绑定」的 SQL 一共四处（分支 2 守卫、BoundActiveUsers、DisableByUnionID、
-// 迁移 0030 的索引谓词），必须全部用这一份字面量，改一处漏三处就是新的分叉。
+// 判「是否绑定」的 SQL 一共**五处**，必须全部用这一份字面量，改一处漏一处就是
+// 新的分叉：
+//   1. resolveOnce 分支 1 的查询（带上它才能用上 0030 的部分索引）；
+//   2. resolveOnce 分支 2 的 UPDATE 守卫（dingtalkUnboundPredicate）；
+//   3. BoundActiveUsers；
+//   4. DisableByUnionID；
+//   5. 迁移 0030 的索引谓词。
 //
 // ⚠ **要改这个字面量，必须新增一个迁移**（不能就地改 0030）：
 //   0030 的形状判据只比对 `btrim(dingtalk_unionid, ` 这个**前缀**，刻意不比对空白集

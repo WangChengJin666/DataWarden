@@ -25,6 +25,7 @@ import RedisValueEditor from './RedisValueEditor'
 import { renderCommands, tooManyCommands, type RedisChange } from './redisCommands'
 import { useSqlValidation } from '../sqlValidate'
 import { SqlCheckNote } from '../SqlCheckNote'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -180,7 +181,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
           void loadDatabases(initial.datasourceId, true, items)
         }
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch((e) => reportError(e))
     // initial 只在首次挂载时生效：之后用户自己改选数据源，不该被它拉回去
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -329,7 +330,7 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       setDbOptions([])
       onSubmitted()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       submitLock.current = false
       setSubmitting(false)

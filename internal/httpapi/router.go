@@ -64,6 +64,9 @@ type Deps struct {
 	// 公开接口的 per-IP 限流会被「每个请求换一个头」绕开。
 	// 只有真的部署在反代后面时，才把反代的网段填进来。
 	TrustedProxies []string
+	// Logf 覆盖路由层自己的日志（启动期的受信代理回显、反代不在受信名单里的
+	// 限频告警）。nil = log.Printf。抽成字段只是为了测试能捕获这些日志。
+	Logf func(format string, args ...any)
 	// Audit 是审计日志的只读查询（仅 superadmin 可访问），可为 nil。
 	// 审计一直在写（Auditor），但直到加了这个 handler 才「看得见」——
 	// 写进表却没有任何读取入口，等于审计只对能连库的人有效。
@@ -91,13 +94,34 @@ func NewRouter(d Deps) *gin.Engine {
 	// X-Forwarded-For。空切片表示不信任任何代理，只用 RemoteAddr。
 	// 失败（非法 CIDR）时退回到「不信任任何代理」而不是保留 gin 的出厂默认：
 	// 默认值是「信任所有人」，比「一个都不可信」危险得多。
-	if err := r.SetTrustedProxies(d.TrustedProxies); err != nil {
-		log.Printf("router: invalid TRUSTED_PROXIES, falling back to trusting none: %v", err)
-		_ = r.SetTrustedProxies(nil)
+	logf := d.Logf
+	if logf == nil {
+		logf = log.Printf
 	}
+	trustedNets := parseTrustedProxyNets(d.TrustedProxies)
+	if err := r.SetTrustedProxies(d.TrustedProxies); err != nil {
+		logf("router: invalid TRUSTED_PROXIES, falling back to trusting none: %v", err)
+		_ = r.SetTrustedProxies(nil)
+		// 防御性的一行：两个解析器对同一份配置的结论**必须一致**
+		// （都由 TestParseTrustedProxyNets_AgreesWithGin 钉住），所以这里清空的是
+		// 一个此刻必然已经为空的切片。留着它是为了：将来若有人把本包的解析改得
+		// 比 gin 宽容（例如顺手接受主机名），失败回退也不会留下一个
+		// 「gin 不认、我们却信」的网段——那等于把 XFF 伪造面重新打开。
+		trustedNets = nil
+	}
+	if len(trustedNets) == 0 {
+		logf("router: TRUSTED_PROXIES 为空，不信任任何反向代理（ClientIP 只认直连方）")
+	} else {
+		logf("router: TRUSTED_PROXIES = %v", d.TrustedProxies)
+	}
+	// 「配了但对不上」与「压根没配」一样是静默的，这条中间件把它变成运行时可观测的事实。
+	r.Use(warnUntrustedForwardedFor(trustedNets, logf))
 
 	v1 := r.Group("/api/v1")
-	v1.POST("/login", d.AuthHandler.Login)
+	// 密码登录同样是**公开无鉴权**，而且每个请求都要跑一次 bcrypt（比钉钉那两条
+	// 更贵），是本项目最经典的暴力破解入口，不能只靠「密码够长」。
+	// 独立的一只限流器：与钉钉那两只共用的话，刷扫码会把全公司的密码登录一起饿死。
+	v1.POST("/login", passwordLoginRateLimit(), d.AuthHandler.Login)
 
 	// 钉钉扫码登录：前两条是公开的（此时还没有平台身份），
 	// 第三条要 JWT（首次设置密码必须确认是谁在设）。

@@ -60,6 +60,7 @@ import {
   formatSql,
   sqlMenuItems,
 } from '@/sql/menu'
+import { reportError } from '@/api/reportError'
 
 const { Text, Paragraph } = Typography
 
@@ -625,7 +626,7 @@ export default function QueryPage() {
         const chosen = firstSql ?? list[0]
         if (chosen) setDatasourceId(chosen.id)
       } catch (e) {
-        message.error((e as Error).message)
+        reportError(e)
       }
     })()
   }, [])
@@ -972,7 +973,7 @@ export default function QueryPage() {
         ),
       )
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -1118,7 +1119,7 @@ export default function QueryPage() {
         message.success(`已导出：${filename}`)
       }
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setExporting(false)
     }

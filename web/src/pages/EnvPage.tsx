@@ -24,6 +24,7 @@ import {
   updateDatasourceEnv,
 } from '@/api/client'
 import type { DatasourceEnv } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -55,7 +56,7 @@ export default function EnvPage() {
     try {
       setItems(await listDatasourceEnvs())
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -100,7 +101,7 @@ export default function EnvPage() {
     } catch (e) {
       // 409（重名 / 内置行 / 还在用）的文案由后端给出，直接展示：
       // 用户需要知道该「换个名字」还是「先去改数据源」，吞掉就只剩一片红。
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSaving(false)
     }
@@ -112,7 +113,7 @@ export default function EnvPage() {
       message.success(`已删除「${row.name}」`)
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

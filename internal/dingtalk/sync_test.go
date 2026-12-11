@@ -101,9 +101,9 @@ func newSyncer(s *fakeSettings, m MemberLister, a SyncAccountStore) *Syncer {
 func TestSync_DisabledWhenOff(t *testing.T) {
 	s := &fakeSettings{cfg: model.DingTalkLoginSettings{SyncEnabled: false}}
 	a := &fakeAccounts{bound: []BoundAccount{{UserID: 1, Username: "u", UnionID: "gone"}}}
-	n, err := newSyncer(s, fakeMembers{out: map[string]struct{}{"x": {}}}, a).RunOnce(context.Background())
-	if err != nil || n != 0 || len(a.disabled) != 0 {
-		t.Fatalf("未启用时不应有任何动作：n=%d err=%v disabled=%v", n, err, a.disabled)
+	res, err := newSyncer(s, fakeMembers{out: map[string]struct{}{"x": {}}}, a).RunOnce(context.Background())
+	if err != nil || res.Disabled != 0 || len(a.disabled) != 0 {
+		t.Fatalf("未启用时不应有任何动作：n=%d err=%v disabled=%v", res.Disabled, err, a.disabled)
 	}
 }
 
@@ -141,12 +141,12 @@ func TestSync_ZeroChangeWhenListFails(t *testing.T) {
 	a := &fakeAccounts{bound: []BoundAccount{{UserID: 1, Username: "u", UnionID: "union-1"}}}
 	boom := errors.New("boom")
 
-	n, err := newSyncer(s, fakeMembers{err: boom}, a).RunOnce(context.Background())
+	res, err := newSyncer(s, fakeMembers{err: boom}, a).RunOnce(context.Background())
 	if !errors.Is(err, boom) {
 		t.Fatalf("want boom, got %v", err)
 	}
-	if n != 0 || len(a.disabled) != 0 {
-		t.Fatalf("拉取失败必须零改动：n=%d disabled=%v", n, a.disabled)
+	if res.Disabled != 0 || len(a.disabled) != 0 {
+		t.Fatalf("拉取失败必须零改动：n=%d disabled=%v", res.Disabled, a.disabled)
 	}
 	if s.saved {
 		t.Error("失败时不能写 last_sync_*，否则会污染下一次的骤降判据")
@@ -228,12 +228,12 @@ func TestSync_DisablesDeparted(t *testing.T) {
 	sy.OnDisabled = func(_ context.Context, acc BoundAccount) { audited = append(audited, acc.Username) }
 	sy.Now = func() time.Time { return time.Unix(1700000000, 0).UTC() }
 
-	n, err := sy.RunOnce(context.Background())
+	res, err := sy.RunOnce(context.Background())
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
-	if n != 1 || len(a.disabled) != 1 || a.disabled[0] != "union-gone" {
-		t.Fatalf("应只停用离职账号，实际 n=%d disabled=%v", n, a.disabled)
+	if res.Disabled != 1 || len(a.disabled) != 1 || a.disabled[0] != "union-gone" {
+		t.Fatalf("应只停用离职账号，实际 n=%d disabled=%v", res.Disabled, a.disabled)
 	}
 	if len(audited) != 1 || audited[0] != "离职" {
 		t.Fatalf("停用必须留痕，实际 %v", audited)
@@ -260,12 +260,12 @@ func TestSync_SkipsAlreadyDisabled(t *testing.T) {
 	sy := newSyncer(s, fakeMembers{out: members}, a)
 	sy.OnDisabled = func(_ context.Context, acc BoundAccount) { audited = append(audited, acc.Username) }
 
-	n, err := sy.RunOnce(context.Background())
+	res, err := sy.RunOnce(context.Background())
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
-	if n != 0 || len(a.disabled) != 0 || len(audited) != 0 {
-		t.Fatalf("没真改动就不该计数与留痕：n=%d disabled=%v audited=%v", n, a.disabled, audited)
+	if res.Disabled != 0 || len(a.disabled) != 0 || len(audited) != 0 {
+		t.Fatalf("没真改动就不该计数与留痕：n=%d disabled=%v audited=%v", res.Disabled, a.disabled, audited)
 	}
 }
 
@@ -285,13 +285,13 @@ func TestSync_NeverReEnables(t *testing.T) {
 	}}
 	members := map[string]struct{}{"union-stay": {}}
 
-	n, err := newSyncer(s, fakeMembers{out: members}, a).RunOnce(context.Background())
+	res, err := newSyncer(s, fakeMembers{out: members}, a).RunOnce(context.Background())
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 	// 在职的那个人必须完全没被碰过：没有写调用、没有停用记录。
-	if n != 1 || len(a.disabled) != 1 || a.disabled[0] != "union-gone" {
-		t.Fatalf("只应停用离职账号：n=%d disabled=%v", n, a.disabled)
+	if res.Disabled != 1 || len(a.disabled) != 1 || a.disabled[0] != "union-gone" {
+		t.Fatalf("只应停用离职账号：n=%d disabled=%v", res.Disabled, a.disabled)
 	}
 	// 只看 disabled 不够：一个被写调用碰过但因 `status='active'` 没命中而返回
 	// false 的账号，与「从没调用过」在 disabled 里长得一模一样。将来有人加
@@ -803,18 +803,18 @@ func TestSync_ResettingReflectsState(t *testing.T) {
 	}
 }
 
-// TestRunScheduled_ReportsSkippedWhenSwitchOff 守住「因开关关闭而跳过」与
+// TestRunOnce_ReportsSkippedWhenSwitchOff 守住「因开关关闭而跳过」与
 // 「跑完了、恰好没人离职」能被区分开。
 //
 // 变异哨兵：把 run() 里跳过分支的 `Skipped: true` 去掉，这条会红。
-func TestRunScheduled_ReportsSkippedWhenSwitchOff(t *testing.T) {
+func TestRunOnce_ReportsSkippedWhenSwitchOff(t *testing.T) {
 	s := &fakeSettings{cfg: model.DingTalkLoginSettings{SyncEnabled: false}}
 	a := &fakeAccounts{bound: []BoundAccount{{UserID: 1, Username: "u", UnionID: "gone"}}}
 	sy := newSyncer(s, fakeMembers{out: map[string]struct{}{"x": {}}}, a)
 
-	res, err := sy.runScheduled(context.Background())
+	res, err := sy.RunOnce(context.Background())
 	if err != nil {
-		t.Fatalf("runScheduled: %v", err)
+		t.Fatalf("RunOnce: %v", err)
 	}
 	if !res.Skipped {
 		t.Fatalf("开关关闭时必须如实报告跳过，实际 %+v", res)

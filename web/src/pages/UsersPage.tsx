@@ -30,6 +30,7 @@ import {
 } from '@/api/client'
 import type { Role, UserGroup, UserStatus, UserView } from '@/api/types'
 import PasswordOnceModal from '@/components/PasswordOnceModal'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -108,7 +109,7 @@ export default function UsersPage() {
         }),
       )
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -128,7 +129,7 @@ export default function UsersPage() {
   useEffect(() => {
     listGroups()
       .then(setGroups)
-      .catch((e: Error) => message.error(e.message))
+      .catch((e) => reportError(e))
   }, [])
 
   // 弹窗内容用 destroyOnClose + preserve={false}：打开时才挂载 Form。
@@ -191,7 +192,7 @@ export default function UsersPage() {
         void load()
       }
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSaving(false)
     }
@@ -205,7 +206,7 @@ export default function UsersPage() {
       message.success(next === 'disabled' ? '已停用，权限立即失效' : '已启用')
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -214,7 +215,7 @@ export default function UsersPage() {
       const pw = await resetUserPassword(u.id)
       setIssued({ password: pw, username: u.username, mode: 'reset' })
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -224,7 +225,7 @@ export default function UsersPage() {
       message.success(`已删除「${u.username}」，用户名已释放`)
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

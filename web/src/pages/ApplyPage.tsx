@@ -31,6 +31,7 @@ import type {
   GrantRequest,
   GrantRequestStatus,
 } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -62,7 +63,7 @@ export default function ApplyPage() {
       setApplyable(a)
       setMine(m)
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -101,7 +102,7 @@ export default function ApplyPage() {
       void load()
     } catch (e) {
       if ((e as { errorFields?: unknown }).errorFields) return
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -111,7 +112,7 @@ export default function ApplyPage() {
       message.success('已撤销')
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

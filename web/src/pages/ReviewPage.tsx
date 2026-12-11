@@ -23,6 +23,7 @@ import {
 } from '@/api/client'
 import { isAllDatabasesScope } from '@/api/scope'
 import type { GrantRequest, GrantRequestStatus } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -49,7 +50,7 @@ export default function ReviewPage() {
     try {
       setItems(await listRequests(status))
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -95,7 +96,7 @@ export default function ReviewPage() {
         setStatus('')
         message.info(`没有找到申请单 #${id}，已切换到「全部」列表`)
       } catch (e) {
-        if (alive) message.error((e as Error).message)
+        if (alive) reportError(e)
       }
     })()
     return () => {
@@ -123,7 +124,7 @@ export default function ReviewPage() {
       setComment('')
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSubmitting(false)
     }

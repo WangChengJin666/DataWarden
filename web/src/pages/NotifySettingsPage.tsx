@@ -18,6 +18,7 @@ import { SendOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { getNotifyConfig, saveNotifyConfig, testNotifyConfig } from '@/api/client'
 import type { NotifyConfig } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text, Link: TLink } = Typography
 
@@ -50,7 +51,7 @@ export default function NotifySettingsPage() {
       // 凭据字段恒为空：后端不回显，这里也不保留上一次输入
       form.setFieldsValue({ enabled: c.enabled, webhook: '', secret: '', base_url: c.base_url })
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -84,7 +85,7 @@ export default function NotifySettingsPage() {
         message.success('已保存，立即生效（机器人凭据出于安全不回显，输入框已清空）')
       }
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSaving(false)
     }
@@ -119,7 +120,7 @@ export default function NotifySettingsPage() {
       form.setFieldsValue({ enabled: false, webhook: '', secret: '', base_url: next.base_url })
       message.success('已清空机器人凭据并关闭通知（平台对外地址保留，可单独修改）')
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSaving(false)
     }

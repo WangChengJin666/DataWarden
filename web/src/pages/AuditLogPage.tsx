@@ -6,7 +6,6 @@ import {
   Descriptions,
   Empty,
   Input,
-  message,
   Select,
   Space,
   Table,
@@ -19,6 +18,7 @@ import { ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import dayjs, { type Dayjs } from 'dayjs'
 import { listAuditActions, listAuditLogs } from '@/api/client'
 import type { AuditLogEntry } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text, Paragraph } = Typography
 const { RangePicker } = DatePicker
@@ -914,7 +914,7 @@ export default function AuditLogPage() {
       // （时间填反时后端回 400，表格却还显示着全量记录 —— 最糟的误导）。
       setItems([])
       setTotal(0)
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }

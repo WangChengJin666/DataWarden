@@ -16,6 +16,7 @@ import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
 import { createGroup, deleteGroup, listGroups, updateGroup } from '@/api/client'
 import type { UserGroup } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -38,7 +39,7 @@ export default function GroupsPage() {
     try {
       setItems(await listGroups())
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -80,7 +81,7 @@ export default function GroupsPage() {
       setOpen(false)
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSaving(false)
     }
@@ -96,7 +97,7 @@ export default function GroupsPage() {
       )
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

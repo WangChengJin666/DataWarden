@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Alert,
   Button,
@@ -24,6 +24,7 @@ import {
   syncDingTalkNow,
 } from '@/api/client'
 import type { DingTalkLoginSettings } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text, Paragraph } = Typography
 
@@ -48,19 +49,6 @@ type SyncError = Error & {
   code?: string
   status?: number
   data?: { disabled?: number; active_count?: number }
-}
-
-/**
- * 统一的错误提示。
- *
- * **403 不再弹**：拦截器已经弹过「你的权限已变更，请重新登录」并正在跳登录页，
- * 页面再弹一次会出现两条互相矛盾的 toast（一条说权限变了、一条说后端这次为什么
- * 被拒），而且跳转之后第二条根本没人看得到。
- */
-function reportError(e: unknown) {
-  const err = e as SyncError
-  if (err && err.status === 403) return
-  message.error((e as Error).message)
 }
 
 /**
@@ -101,14 +89,26 @@ export default function DingTalkLoginSettingsPage() {
   const [resetting, setResetting] = useState(false)
   const [form] = Form.useForm<SettingsFormValues>()
 
+  // cfgSeq 给「谁最后发起读 / 写 cfg」定序。
+  //
+  // 「刷新状态」刻意不进 busy（否则管理员按完保存就看不到后台状态），于是它与
+  // 保存 / 同步 / 重置是两条互不阻塞的路径，响应可能**乱序到达**：刷新先发出、
+  // 管理员随后点了保存，保存先回、刷新后回，界面就被旧值盖回去——管理员看到的是
+  // 「我明明保存了，怎么又变回去了」，而库里其实是新的。
+  //
+  // 规则：任何一次操作开始前自增，响应回来时令牌已变就整段丢弃（连同成功提示）。
+  const cfgSeq = useRef(0)
+
   // 三个写按钮任一在跑时，其余全部禁用：并发写会互相覆盖
   // （保存与清空发的都是完整表单，后写的赢，管理员看到的是「我明明改了」）。
   const busy = saving || clearing || syncing || resetting
 
   const load = useCallback(async () => {
+    const my = ++cfgSeq.current
     setLoading(true)
     try {
       const c = await getDingTalkLoginSettings()
+      if (my !== cfgSeq.current) return
       setCfg(c)
       setLoadErr(null)
       // 凭据字段恒为空：后端不回显，这里也不保留上一次输入
@@ -144,9 +144,11 @@ export default function DingTalkLoginSettingsPage() {
    * 只能整页刷新——而整页刷新会把他正在改、还没保存的输入全部抹掉。
    */
   const refreshState = async () => {
+    const my = ++cfgSeq.current
     setRefreshing(true)
     try {
       const c = await getDingTalkLoginSettings()
+      if (my !== cfgSeq.current) return
       setCfg(c)
       // **刻意不清 loadErr**：这条路径不回填表单，首次加载失败之后它一旦被清掉，
       // 「保存 / 清空」的禁用就只剩 `!cfg` 这一道，而 cfg 此刻已经有值了——
@@ -172,6 +174,7 @@ export default function DingTalkLoginSettingsPage() {
     } catch {
       return // 校验失败，antd 已在字段下展示原因
     }
+    const my = ++cfgSeq.current
     setSaving(true)
     try {
       const next = await saveDingTalkLoginSettings({
@@ -186,6 +189,7 @@ export default function DingTalkLoginSettingsPage() {
         sync_enabled: v.sync_enabled,
         sync_hour: v.sync_hour ?? 0,
       })
+      if (my !== cfgSeq.current) return
       setCfg(next)
       form.setFieldsValue({ app_key: '', app_secret: '' })
       if (next.enabled && !next.active) {
@@ -201,6 +205,7 @@ export default function DingTalkLoginSettingsPage() {
   }
 
   const sync = async () => {
+    const my = ++cfgSeq.current
     setSyncing(true)
     try {
       const r = await syncDingTalkNow()
@@ -225,7 +230,7 @@ export default function DingTalkLoginSettingsPage() {
       // 把一次成功的同步报成失败——管理员会照着去钉钉后台重查凭据与权限。
       try {
         const c = await getDingTalkLoginSettings()
-        setCfg(c)
+        if (my === cfgSeq.current) setCfg(c)
       } catch {
         message.warning('同步已完成，但最新状态刷新失败，请手动刷新页面')
       }
@@ -252,10 +257,12 @@ export default function DingTalkLoginSettingsPage() {
         let hint = `${why}后端使用独立上下文，同步很可能仍在后台执行，甚至已经完成。`
         try {
           const c = await getDingTalkLoginSettings()
-          setCfg(c)
-          hint += c.sync_running
-            ? '当前后台仍有同步在进行，请稍后刷新本页或到审计日志确认结果。'
-            : '当前后台已无同步在跑，请到审计日志确认这次同步的结论。'
+          if (my === cfgSeq.current) setCfg(c)
+          hint += c.reset_running
+            ? '当前后台正在重置同步基线，请稍后刷新本页或到审计日志确认结果。'
+            : c.sync_running
+              ? '当前后台仍有同步在进行，请稍后刷新本页或到审计日志确认结果。'
+              : '当前后台已无同步在跑，请到审计日志确认这次同步的结论。'
         } catch {
           hint += '刷新状态也失败了，请到审计日志确认结果。'
         }
@@ -276,17 +283,23 @@ export default function DingTalkLoginSettingsPage() {
       // 界面是「没在跑」，只会反复点。
       if (err.status === 409) {
         let hint = err.message
+        let resetRunning = false
         try {
           const c = await getDingTalkLoginSettings()
-          setCfg(c)
-          hint += c.sync_running
-            ? '页面已刷新：后台那一轮仍在进行，完成后请刷新本页或到审计日志确认结果。'
-            : '页面已刷新：后台此刻已无同步在跑（那一轮可能刚刚结束），请到审计日志确认它的结论。'
+          if (my === cfgSeq.current) setCfg(c)
+          resetRunning = c.reset_running
+          hint += c.reset_running
+            ? '页面已刷新：后台正在重置同步基线（重置与同步共用同一把锁），请等它结束后再试。'
+            : c.sync_running
+              ? '页面已刷新：后台那一轮仍在进行，完成后请刷新本页或到审计日志确认结果。'
+              : '页面已刷新：后台此刻已无同步在跑（那一轮可能刚刚结束），请到审计日志确认它的结论。'
         } catch {
           hint += '刷新状态也失败了，请到审计日志确认结果。'
         }
         Modal.warning({
-          title: '已有一次离职同步在进行，本次请求没有执行',
+          title: resetRunning
+            ? '同步基线正在被重置，本次请求没有执行'
+            : '已有一次离职同步在进行，本次请求没有执行',
           width: 560,
           content: (
             <Text copyable style={{ whiteSpace: 'pre-wrap' }}>
@@ -315,9 +328,11 @@ export default function DingTalkLoginSettingsPage() {
   }
 
   const resetBaseline = async () => {
+    const my = ++cfgSeq.current
     setResetting(true)
     try {
       const next = await resetDingTalkSyncBaseline()
+      if (my !== cfgSeq.current) return
       setCfg(next)
       message.success('已重置同步基线：下一次同步只记录在职名单、不停用任何账号')
     } catch (e) {
@@ -326,17 +341,21 @@ export default function DingTalkLoginSettingsPage() {
       // 否则第二个管理员看到的界面仍是「没在跑」，只会反复点。
       if (err.status === 409) {
         let hint = err.message
+        let resetRunning = false
         try {
           const c = await getDingTalkLoginSettings()
-          setCfg(c)
-          hint += c.sync_running
-            ? '页面已刷新：后台那一轮仍在进行，请等它结束后再重置。'
-            : '页面已刷新：后台此刻已无同步在跑，请稍后重试。'
+          if (my === cfgSeq.current) setCfg(c)
+          resetRunning = c.reset_running
+          hint += c.reset_running
+            ? '页面已刷新：另一个管理员正在重置基线，请等它结束后再试。'
+            : c.sync_running
+              ? '页面已刷新：后台那一轮同步仍在进行，请等它结束后再重置。'
+              : '页面已刷新：后台此刻已无同步在跑，请稍后重试。'
         } catch {
           hint += '刷新状态也失败了，请手动刷新页面。'
         }
         Modal.warning({
-          title: '基线重置没有执行',
+          title: resetRunning ? '已有一次基线重置在进行，本次请求没有执行' : '基线重置没有执行',
           width: 560,
           content: (
             <Text copyable style={{ whiteSpace: 'pre-wrap' }}>
@@ -354,6 +373,7 @@ export default function DingTalkLoginSettingsPage() {
 
   const clear = async () => {
     if (!cfg || !formReady) return
+    const my = ++cfgSeq.current
     setClearing(true)
     try {
       // 后端会把同请求的非凭据字段一起落库（回调地址 / 同步开关 / 同步小时），
@@ -366,6 +386,7 @@ export default function DingTalkLoginSettingsPage() {
         sync_hour: v.sync_hour ?? cfg.sync_hour ?? 0,
         clear: true,
       })
+      if (my !== cfgSeq.current) return
       setCfg(next)
       // 按后端回的值整份回填：清空是破坏性动作，表单必须与库里一致，
       // 只改 enabled 一个字段会留下「界面显示的回调地址 ≠ 库里实际值」。

@@ -3,6 +3,7 @@ import { Button, Card, Form, Input, Result, Spin, Typography, message } from 'an
 import { LockOutlined } from '@ant-design/icons'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { getCurrentUser, getToken, isPrivilegedRole, loginWithDingTalk, setInitialPassword } from '@/api/client'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -221,7 +222,7 @@ export default function LoginDingTalkCallbackPage() {
         nav('/login', { replace: true })
         return
       }
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSaving(false)
     }

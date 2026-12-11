@@ -22,6 +22,7 @@ import {
 } from '@/api/client'
 import { isAllDatabasesScope } from '@/api/scope'
 import type { GrantView } from '@/api/types'
+import { reportError } from '@/api/reportError'
 
 const { Text } = Typography
 
@@ -49,7 +50,7 @@ export default function GrantsPage() {
     try {
       setItems(await listActiveGrants())
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -67,7 +68,7 @@ export default function GrantsPage() {
       message.success('已收回，权限立即失效')
       void load()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setRevoking(null)
     }
@@ -86,7 +87,7 @@ export default function GrantsPage() {
       setItems((prev) => prev.map((it) => (it.id === r.id ? { ...it, can_export: next } : it)))
       message.success(next ? '已开启导出' : '已关闭导出')
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setToggling(null)
     }

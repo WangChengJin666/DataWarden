@@ -92,6 +92,15 @@ const http = axios.create({
 })
 
 /**
+ * 导出实例只是为了能测「请求接线」（见 client.test.ts）。
+ *
+ * 超时、exposeErrorBody、skipAuthRedirect 这些都写在 config 上，纯函数测得到
+ * 「配置本身对不对」，测不到「调用方真的把它发出去了」。漏挂一个开关的表现是
+ * 页面安静地退化成「同步没有执行」，而后台其实已经停了人。
+ */
+export const httpClient = http
+
+/**
  * 请求级「403 不跳登录」开关。
  *
  * 统一拦截器把 403 一律当成「权限已变更 → 清会话跳登录」，这对大多数
@@ -152,38 +161,46 @@ http.interceptors.response.use(
         message.error('你的权限已变更，请重新登录')
         location.href = '/login'
       }
-      // 仍然走 withCode：调用方要靠 status 区分「后端明确拒绝」与
-      // 「结果未知」，只抛一句文案会把这两者混成同一种。
-      //
-      // 后端有中文文案就优先用它：它说的是**这次为什么被拒**（例如
-      // 「仅超级管理员可用」），而固定文案说的是「你的权限变了」，
-      // 两者指向的排查方向完全不同。
-      const backendMsg = err.response?.data?.error
-      return Promise.reject(
-        withCode(new Error(backendMsg || '权限不足或权限已变更，请重新登录'), err),
-      )
     }
-    // 503 在本项目里有两种来源：「等超管集合锁超时」（账号管理）与
-    // 「功能未装配」（钉钉登录客户端工厂没接上）。两者后端都会给中文文案，
-    // 这里一律优先用它；兜底文案必须**通用**，不能再写成账号管理语境——
-    // 钉钉那条路径上它会变成一句与现场无关的误导。
-    if (err.response?.status === 503) {
-      return Promise.reject(
-        withCode(new Error(err.response.data?.error || '服务暂时不可用，请稍后重试'), err),
-      )
-    }
-    // 有响应但后端没给 error 字段（5xx 的空体、反代的纯文本页）：
-    // axios 的 err.message 是英文（`Request failed with status code 502`），
-    // 直接抛给用户就是一句看不懂的话。翻成带状态码的中文。
-    const msg =
-      err.response?.data?.error ||
-      (err.response ? `请求失败（HTTP ${err.response.status}），请稍后重试` : err.message) ||
-      '请求失败'
-    // 没有响应（超时 / 断网）时把 axios 的 code 带出去：调用方要区分「请求超时」
-    // 与「后端拒绝了」，前者的操作可能已经在服务端执行了。
-    return Promise.reject(withCode(new Error(msg), err))
+    // 文案、status / code、（按需）响应体的翻译全部收敛在 toBusinessError 里。
+    // 拦截器只保留副作用：纯函数不能碰 location / localStorage / toast。
+    return Promise.reject(toBusinessError(err))
   },
 )
+
+/**
+ * 把 axios 错误翻译成给用户看的业务错误：文案 + status / code /（按需）响应体。
+ *
+ * 抽成纯函数是因为拦截器里的分支一旦写错，表现是「409 与『已停用 N 个』两个分支
+ * 在生产里根本不可达」——页面上看不出任何异常，只有单测能钉住。
+ */
+export function toBusinessError(err: AxiosError<{ error?: string }>): Error {
+  const status = err.response?.status
+  // 403：后端有中文文案就优先用它——它说的是**这次为什么被拒**（例如
+  // 「仅超级管理员可用」），而固定文案说的是「你的权限变了」，
+  // 两者指向的排查方向完全不同。status 必须带出去：调用方要靠它区分
+  // 「后端明确拒绝」与「结果未知」，只抛一句文案会把这两者混成同一种。
+  if (status === 403) {
+    return withCode(new Error(err.response?.data?.error || '权限不足或权限已变更，请重新登录'), err)
+  }
+  // 503 在本项目里有两种来源：「等超管集合锁超时」（账号管理）与
+  // 「功能未装配」（钉钉登录客户端工厂没接上）。两者后端都会给中文文案，
+  // 这里一律优先用它；兜底文案必须**通用**，不能再写成账号管理语境——
+  // 钉钉那条路径上它会变成一句与现场无关的误导。
+  if (status === 503) {
+    return withCode(new Error(err.response?.data?.error || '服务暂时不可用，请稍后重试'), err)
+  }
+  // 有响应但后端没给 error 字段（5xx 的空体、反代的纯文本页）：
+  // axios 的 err.message 是英文（`Request failed with status code 502`），
+  // 直接抛给用户就是一句看不懂的话。翻成带状态码的中文。
+  const msg =
+    err.response?.data?.error ||
+    (err.response ? `请求失败（HTTP ${err.response.status}），请稍后重试` : err.message) ||
+    '请求失败'
+  // 没有响应（超时 / 断网）时把 axios 的 code 带出去：调用方要区分「请求超时」
+  // 与「后端拒绝了」，前者的操作可能已经在服务端执行了。
+  return withCode(new Error(msg), err)
+}
 
 /**
  * 把 axios 错误码（ECONNABORTED / ETIMEDOUT / ERR_NETWORK）与状态码挂到业务错误上。

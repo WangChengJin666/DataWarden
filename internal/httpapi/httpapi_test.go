@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,13 +19,31 @@ import (
 	"github.com/opensourceprj/datawarden/internal/model"
 )
 
+// loginRemoteSeq 给每一次登录请求一个**不同的直连方 IP**。
+//
+// 密码登录挂了 per-IP 限流（见 dingtalk_config_limiter.go）：同一个引擎在测试里
+// 会被反复登录十几次，共用 httptest 默认的 192.0.2.1 的话，第 N+1 次会拿到 429，
+// 测试报出来的是「login failed: 429」而不是它真正想验证的东西——排查时还会误以为
+// 是限流器写错了。限流本身由 TestRouter_PasswordLoginIsRateLimited 单独守，
+// 那条用例刻意让所有请求来自同一个 IP。
+var loginRemoteSeq atomic.Int64
+
+// newLoginRequest 造一条登录请求，直连方 IP 每次都不同。
+func newLoginRequest(t *testing.T, body io.Reader) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
+	n := loginRemoteSeq.Add(1)
+	req.RemoteAddr = fmt.Sprintf("10.%d.%d.%d:1234", byte(n>>16), byte(n>>8), byte(n))
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
 func TestLogin_RejectsBadCredentials(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := newTestRouter(t, map[string]string{"alice": "correct"})
 
 	body := bytes.NewBufferString(`{"username":"alice","password":"wrong"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -44,8 +64,7 @@ func TestLogin_RejectsUnknownUser(t *testing.T) {
 	r := newTestRouter(t, map[string]string{"alice": "correct"})
 
 	body := bytes.NewBufferString(`{"username":"nobody","password":"whatever"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -65,8 +84,7 @@ func TestLogin_ReturnsToken(t *testing.T) {
 	r := newTestRouter(t, map[string]string{"alice": "correct"})
 
 	body := bytes.NewBufferString(`{"username":"alice","password":"correct"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -90,8 +108,7 @@ func TestLogin_RejectsMissingFields(t *testing.T) {
 	r := newTestRouter(t, map[string]string{"alice": "correct"})
 
 	body := bytes.NewBufferString(`{"username":"alice"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -125,8 +142,7 @@ func TestLogin_RejectsInactiveAccount(t *testing.T) {
 	})
 
 	body := bytes.NewBufferString(`{"username":"alice","password":"correct"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -156,8 +172,7 @@ func TestLogin_StoreFailureIs500(t *testing.T) {
 	})
 
 	body := bytes.NewBufferString(`{"username":"alice","password":"correct"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -321,8 +336,7 @@ func TestCreateDatasource_DatabaseRequiredByType(t *testing.T) {
 func loginAndGetToken(t *testing.T, r http.Handler, user, pass string) string {
 	t.Helper()
 	body := bytes.NewBufferString(`{"username":"` + user + `","password":"` + pass + `"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
-	req.Header.Set("Content-Type", "application/json")
+	req := newLoginRequest(t, body)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {

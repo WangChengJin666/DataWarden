@@ -9,7 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 钉钉两条**公开无鉴权**接口的限流参数。
+// 公开无鉴权接口的限流参数。
 //
 // /auth/dingtalk/config：每次成功调用都往库里写一条一次性 OAuth state。
 // 不限流等于把「无限往表里插行」的能力交给任何人：过期 state 的存活时间是
@@ -20,6 +20,9 @@ import (
 // 直接打到数据库上——同模块里 config 已经因为「公开 + 会写库」被限流，
 // login 同样是「公开 + 会打库」，不能漏掉。
 //
+// /login（密码登录）：同样是公开无鉴权，而且每个请求都要跑一次 bcrypt，
+// 比上面两条更贵。它是本项目最经典的暴力破解入口，不能只靠「密码够长」。
+//
 // 两道配额缺一不可：
 //   - perIP：挡住「一个人开脚本刷」。
 //   - 全局：挡住「换来源 IP 轮换」——只做 perIP 的话，攻击者每个请求换一个
@@ -27,7 +30,7 @@ import (
 //     但真实的多机 / NAT 出口仍然存在）。
 //
 // 数值刻意宽松：登录页正常只会调一次 config；login 一次扫码只调一次，
-// 失败重扫两三次也够用。
+// 失败重扫两三次也够用；密码输错几次也很正常。
 const (
 	dingtalkConfigPerIPLimit  = 10
 	dingtalkConfigGlobalLimit = 120
@@ -37,6 +40,11 @@ const (
 	dingtalkLoginPerIPLimit  = 20
 	dingtalkLoginGlobalLimit = 240
 	dingtalkLoginWindow      = time.Minute
+	// 密码登录每请求一次 bcrypt（~100ms 量级）：perIP 10 次/分钟足够一个人
+	// 认真重试，全局 240 次/分钟把「全组织同时撞库」的 CPU 开销封在每秒 4 次。
+	dingtalkPasswordPerIPLimit  = 10
+	dingtalkPasswordGlobalLimit = 240
+	dingtalkPasswordWindow      = time.Minute
 	// dingtalkConfigMaxKeys 给 perIP 表一个硬上限：来源 IP 可以有很多个，
 	// 没有上限时这张表本身就成了内存泄漏。
 	dingtalkConfigMaxKeys = 4096
@@ -45,9 +53,16 @@ const (
 type dingtalkConfigBucket struct {
 	start time.Time
 	n     int
+	// last 是这个来源**最后一次请求**的时刻，淘汰时按它取最久未用的那条。
+	//
+	// 不能用 start 代替：start 是窗口起点，一个「窗口开得早、但一直有人在用」的
+	// 正常来源会被当成最该淘汰的，而真正该淘汰的是那些占着位置不再来的来源。
+	last time.Time
 }
 
 func (b *dingtalkConfigBucket) allow(now time.Time, limit int, window time.Duration) bool {
+	// 无论放不放行都记一次 last：被拒的请求同样是「刚用过」，不该优先被淘汰。
+	b.last = now
 	if b.expired(now, window) {
 		b.start, b.n = now, 0
 	}
@@ -56,6 +71,18 @@ func (b *dingtalkConfigBucket) allow(now time.Time, limit int, window time.Durat
 	}
 	b.n++
 	return true
+}
+
+// exhausted 只回答「此刻这个桶还能不能放行」，**不计数、不改状态**。
+//
+// 全局配额靠它在最前面做 O(1) 短路：一旦全局已经用尽，后面的扫表 / 淘汰 /
+// 入表一律不做——否则攻击者轮换来源 IP 时，每个**被拒**的请求仍然要先付一次
+// O(4096) 的 map 迭代与一次 map 写入，而且全在互斥锁里。
+func (b *dingtalkConfigBucket) exhausted(now time.Time, limit int, window time.Duration) bool {
+	if b.expired(now, window) {
+		return false
+	}
+	return b.n >= limit
 }
 
 // expired 判断这个桶的窗口是否已经作废。
@@ -110,11 +137,28 @@ func newDingTalkLoginLimiter() *dingtalkConfigLimiter {
 		dingtalkLoginWindow, dingtalkConfigMaxKeys)
 }
 
+func newPasswordLoginLimiter() *dingtalkConfigLimiter {
+	return newDingTalkLimiter(dingtalkPasswordPerIPLimit, dingtalkPasswordGlobalLimit,
+		dingtalkPasswordWindow, dingtalkConfigMaxKeys)
+}
+
 // allow 判断这次请求放不放行；被拒时同时给出还要等多久。
 func (l *dingtalkConfigLimiter) allow(ip string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
+
+	// **全局配额先做 O(1) 短路**，而且必须排在所有 map 操作之前。
+	//
+	// 全局配额是唯一挡得住「轮换来源 IP」的东西，而它一旦用尽，后面每一刀
+	// （扫表 / 淘汰 / 入表）都没有意义：那些请求反正都会被拒。若仍然先付一遍
+	// O(4096) 再被全局挡下，攻击者只需不停换来源 IP，就能让**每个被拒的请求**
+	// 都走最贵的那条路径——限流器「廉价地拒绝」这件事就失效了。
+	//
+	// 短路只判不计数（见 bucket.exhausted）；真正计数在下面 perIP 通过之后。
+	if l.global.exhausted(now, l.globalLimit, l.window) {
+		return false, l.global.retryAfter(now, l.window)
+	}
 
 	b, ok := l.perIP[ip]
 	if !ok {
@@ -134,7 +178,7 @@ func (l *dingtalkConfigLimiter) allow(ip string) (bool, time.Duration) {
 			// 直接拒绝的代价由后者承担——攻击者把表占满之后，全公司第一次打开
 			// 登录页的人都会被 429，而且只要他持续补位就能一直维持。
 			// 淘汰不会带来无界写入：state 的写入总量仍由全局配额封顶。
-			l.evictOldest()
+			l.evictLeastRecentlyUsed()
 		}
 		b = &dingtalkConfigBucket{}
 		l.perIP[ip] = b
@@ -142,8 +186,9 @@ func (l *dingtalkConfigLimiter) allow(ip string) (bool, time.Duration) {
 	if !b.allow(now, l.perIPLimit, l.window) {
 		return false, b.retryAfter(now, l.window)
 	}
-	// 全局配额放最后判：perIP 已经计过数了，被全局挡下时这一条仍然算在 perIP 头上，
-	// 否则「全局拒绝 → perIP 不计数 → 无限重试」会把 perIP 变成摆设。
+	// 全局配额在这里计数。短路已经判过它没用尽，而本函数全程持锁、全局状态不会变，
+	// 所以这一行实际上恒为真；保留它是为了让「计数只发生一次、且只在放行路径上」
+	// 这件事留在代码里，而不是散成一个没人敢动的隐含前提。
 	if !l.global.allow(now, l.globalLimit, l.window) {
 		return false, l.global.retryAfter(now, l.window)
 	}
@@ -159,17 +204,31 @@ func (l *dingtalkConfigLimiter) sweepExpired(now time.Time) {
 	}
 }
 
-// evictOldest 淘汰窗口起始时间最早的一条，给新来源腾位置。
-func (l *dingtalkConfigLimiter) evictOldest() {
-	var oldestKey string
-	var oldest time.Time
+// evictLeastRecentlyUsed 淘汰**最久没有请求过**的一条，给新来源腾位置。
+//
+// 判据是 bucket.last（最后一次请求的时刻），不是窗口起点 start：
+// 按 start 淘汰会把「窗口开得早、但一直有人在用」的正常来源先赶走，
+// 留下真正占着位置不再来的那些。
+//
+// 哨兵用 found 而不是 `key == ""`：gin 的 ClientIP() 在 RemoteIP 解析失败时会返回
+// 空串，空串本身就是一个合法的 map key；拿空串当「没找到」的标志，
+// 会让这个 key 永远淘汰不掉，表长突破上限。
+func (l *dingtalkConfigLimiter) evictLeastRecentlyUsed() {
+	var victimKey string
+	var victimAt time.Time
+	found := false
 	for k, b := range l.perIP {
-		if oldestKey == "" || b.start.Before(oldest) {
-			oldestKey, oldest = k, b.start
+		at := b.last
+		if at.IsZero() {
+			// 测试里手工塞的桶可能没写 last；退回到窗口起点。
+			at = b.start
+		}
+		if !found || at.Before(victimAt) {
+			victimKey, victimAt, found = k, at, true
 		}
 	}
-	if oldestKey != "" {
-		delete(l.perIP, oldestKey)
+	if found {
+		delete(l.perIP, victimKey)
 	}
 }
 
@@ -208,4 +267,12 @@ func dingtalkConfigRateLimit() gin.HandlerFunc {
 // 扫码换码一起饿死——而这两条接口的正常调用量根本不在一个量级上。
 func dingtalkLoginRateLimit() gin.HandlerFunc {
 	return dingtalkRateLimit(newDingTalkLoginLimiter())
+}
+
+// passwordLoginRateLimit 返回挂在密码登录接口上的限流中间件。
+//
+// 同样是独立的一只：与钉钉那两只共用的话，一个人刷扫码就会把全公司的密码登录
+// 一起饿死，而这两条入口本来互不相干。
+func passwordLoginRateLimit() gin.HandlerFunc {
+	return dingtalkRateLimit(newPasswordLoginLimiter())
 }

@@ -132,7 +132,13 @@ type SyncResult struct {
 	Skipped bool
 }
 
-// RunOnce 跑一轮定时同步，返回被停用的账号数。
+// RunOnce 跑一轮**定时**同步（受「每天同步」开关管），把结论整个带出来。
+//
+// 返回 SyncResult 而不是「被停用的账号数」：Skipped 与 FirstRun 都是有义的结论。
+// 只回一个数字的话，调用方分不清「跑完了、恰好没人离职」「开关关着、什么都没做」
+// 「第一次跑、只记录了名单」——这三件事对运维的含义完全不同，而定时 tick 正是靠
+// Skipped / FirstRun 决定打什么日志。早期版本同时存在 RunOnce(int) 与
+// runScheduled(SyncResult) 两个入口，同一轮逻辑有两个签名，迟早有人接错。
 //
 // 三条 fail-safe，缺一不可：
 //  1. 钉钉调用失败 → 零改动
@@ -140,14 +146,7 @@ type SyncResult struct {
 //  3. 只处理「已绑定钉钉」的账号（由 BoundActiveUsers 的 SQL 保证）
 //
 // **顺序也不能换**：必须先拿到完整名单再动账号，绝不能边拉边禁用。
-func (s *Syncer) RunOnce(ctx context.Context) (int, error) {
-	res, err := s.run(ctx, false)
-	return res.Disabled, err
-}
-
-// runScheduled 与 RunOnce 跑的是同一轮，区别只在把 SyncResult 整个带出来
-// （定时 tick 需要 Skipped / FirstRun 来决定打什么日志）。
-func (s *Syncer) runScheduled(ctx context.Context) (SyncResult, error) {
+func (s *Syncer) RunOnce(ctx context.Context) (SyncResult, error) {
 	return s.run(ctx, false)
 }
 
@@ -396,7 +395,7 @@ func (s *Syncer) tick(ctx context.Context) {
 	// （见 dingtalkScheduledSyncTimeout）。
 	runCtx, cancel := context.WithTimeout(ctx, dingtalkScheduledSyncTimeout)
 	defer cancel()
-	res, err := s.runScheduled(runCtx)
+	res, err := s.RunOnce(runCtx)
 	if err != nil {
 		if errors.Is(err, ErrSyncBusy) {
 			if s.Resetting() {

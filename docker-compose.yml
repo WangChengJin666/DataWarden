@@ -69,16 +69,26 @@ services:
       DINGTALK_WEBHOOK: ${DINGTALK_WEBHOOK:-}
       DINGTALK_SECRET: ${DINGTALK_SECRET:-}
       NOTIFY_BASE_URL: ${NOTIFY_BASE_URL:-}
-      # 反向代理网段。compose 里前端 nginx 与后端在同一个网络（172.28.0.0/24），
-      # nginx 会用 `proxy_set_header X-Forwarded-For` 把真实客户端 IP 传下来；
-      # 不配这一项的话 gin 不信任任何代理，ClientIP() 永远是 nginx 容器的 IP：
+      # 反向代理地址：默认**只信 nginx 那一个容器**（frontend 固定在 172.28.0.10）。
+      #
+      # ⚠ 不要图省事写成整个网段（172.28.0.0/24）：那会把**网桥网关 172.28.0.1**
+      #   一起信进去，而经下面那个发布端口进来的连接，在容器里看到的 RemoteAddr
+      #   正是网关地址——gin 一旦把它当可信代理，就会无条件采信请求自带的
+      #   X-Forwarded-For：任何人 curl 一下就能伪造来源 IP，per-IP 限流与审计 IP
+      #   同时失效。只信 /32 就把伪造面关在「必须是 nginx 容器自己」这一跳上。
+      #
+      # 不配这一项（留空）= 不信任任何代理，ClientIP() 永远是直连方的 IP：
       #   * 公开接口的 per-IP 限流退化成「全组织共用一个 10 次/分钟的桶」；
       #   * 审计里的来源 IP 全部退化成反代 IP。
-      # 换成自己的部署形态时，把它改成**真正位于后端前一跳**的网段，
-      # 不要图省事写 0.0.0.0/0 —— 那等于让任何人伪造来源 IP。
-      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.28.0.0/24}
+      #   启动日志里会有一条 WARNING。
+      #
+      # 写法刻意用 `${VAR-默认值}`（**没有冒号**）：运维可以用空值显式退回
+      # 「不信任任何代理」，而 `${VAR:-默认值}` 会把空值也替换成默认值。
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES-172.28.0.10/32}
     ports:
-      - "${BACKEND_PORT:-8080}:8080"
+      # 只绑回环：这是调试用的直连口，不该暴露给局域网/公网。
+      # 暴露出去的话，任何人都能绕过 nginx 直接打后端（没有 TLS，也没有前端的鉴权层）。
+      - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
     depends_on:
       postgres:
         # 必须等数据库真正可接受连接；只写 service_started 会在
@@ -153,7 +163,11 @@ services:
         # 表现为登录页能打开但一提交就 502。
         condition: service_healthy
     networks:
-      - datawarden
+      datawarden:
+        # 固定 IP：backend 的 TRUSTED_PROXIES 默认值指向它（/32）。
+        # 不固定的话 TRUSTED_PROXIES 只能写整个网段，而那会把网桥网关一起信进去
+        # （见 backend 段的注释）。
+        ipv4_address: 172.28.0.10
 
 volumes:
   pgdata:
@@ -162,7 +176,8 @@ volumes:
 networks:
   datawarden:
     name: datawarden-net
-    # 显式固定网段：TRUSTED_PROXIES 的默认值指向它。
+    # 显式固定网段：frontend 的固定 IP（172.28.0.10）与 TRUSTED_PROXIES 的默认值
+    # 都依赖它。
     # 不固定的话 docker 会从 172.17-172.31 里随机挑一个，默认值就对不上，
     # 而这个错配是**静默**的（限流退化、审计 IP 退化，没有任何报错）。
     #

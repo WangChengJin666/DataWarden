@@ -11,8 +11,15 @@
  * 如果哪天有人把它改成「不是管理角色就拒绝」，这些用例会提醒他代价。
  */
 import { describe, expect, it } from 'vitest'
-import type { AxiosError } from 'axios'
-import { dingTalkSyncRequestConfig, isPrivilegedRole, withCode } from './client'
+import { AxiosError } from 'axios'
+import {
+  dingTalkSyncRequestConfig,
+  httpClient,
+  isPrivilegedRole,
+  syncDingTalkNow,
+  toBusinessError,
+  withCode,
+} from './client'
 
 describe('isPrivilegedRole', () => {
   it('管理角色返回 true', () => {
@@ -48,8 +55,8 @@ describe('isPrivilegedRole', () => {
  * 「409 与『已停用 N 个』两个分支在生产里根本不可达」，页面上看不出任何异常，
  * 所以边界必须钉在这里。
  */
-function fakeAxiosErr(partial: Record<string, unknown>): AxiosError {
-  return partial as unknown as AxiosError
+function fakeAxiosErr(partial: Record<string, unknown>): AxiosError<{ error?: string }> {
+  return partial as unknown as AxiosError<{ error?: string }>
 }
 
 describe('withCode', () => {
@@ -102,5 +109,119 @@ describe('dingTalkSyncRequestConfig', () => {
     expect(cfg.timeout).toBeGreaterThan(10 * 60 * 1000)
     // 关掉的话，页面读不到 body 里的「已停用 N 个」，只会显示「同步没有执行」。
     expect(cfg.exposeErrorBody).toBe(true)
+  })
+})
+
+/**
+ * toBusinessError 的契约测试。
+ *
+ * 拦截器的三个分支（403 / 503 / 其它）各自决定用户看到什么文案、调用方拿不拿得到
+ * status。写错时的表现不是报错，而是「409 与『已停用 N 个』两个分支在生产里根本
+ * 不可达」——页面上看不出任何异常。
+ */
+describe('toBusinessError', () => {
+  it('403 优先用后端的中文文案，并带出 status', () => {
+    const e = toBusinessError(
+      fakeAxiosErr({ config: {}, response: { status: 403, data: { error: '仅超级管理员可用' } } }),
+    )
+    expect(e.message).toBe('仅超级管理员可用')
+    expect((e as Error & { status?: number }).status).toBe(403)
+  })
+
+  it('403 没有后端文案时用通用兜底', () => {
+    const e = toBusinessError(fakeAxiosErr({ config: {}, response: { status: 403, data: {} } }))
+    expect(e.message).toBe('权限不足或权限已变更，请重新登录')
+  })
+
+  it('503 优先用后端文案，兜底必须是通用措辞', () => {
+    const withMsg = toBusinessError(
+      fakeAxiosErr({ config: {}, response: { status: 503, data: { error: '钉钉客户端未装配' } } }),
+    )
+    expect(withMsg.message).toBe('钉钉客户端未装配')
+    const fallback = toBusinessError(
+      fakeAxiosErr({ config: {}, response: { status: 503, data: {} } }),
+    )
+    // 不能写成账号管理语境：钉钉那条路径上它会变成一句与现场无关的误导。
+    expect(fallback.message).toBe('服务暂时不可用，请稍后重试')
+  })
+
+  it('有响应但没有 error 字段时翻成带状态码的中文', () => {
+    const e = toBusinessError(
+      fakeAxiosErr({ config: {}, response: { status: 502, data: '<html>Bad Gateway</html>' } }),
+    )
+    expect(e.message).toBe('请求失败（HTTP 502），请稍后重试')
+    expect((e as Error & { status?: number }).status).toBe(502)
+  })
+
+  it('没有响应时保留 axios 的 message，并带出 code（调用方据此判「结果未知」）', () => {
+    const e = toBusinessError(
+      fakeAxiosErr({ config: {}, code: 'ECONNABORTED', message: 'timeout of 660000ms exceeded' }),
+    )
+    expect(e.message).toBe('timeout of 660000ms exceeded')
+    expect((e as Error & { code?: string }).code).toBe('ECONNABORTED')
+    expect((e as Error & { status?: number }).status).toBeUndefined()
+  })
+})
+
+/**
+ * 请求接线测试：光测 dingTalkSyncRequestConfig 这个纯函数不够——
+ * 它只证明「配置本身对」，证明不了「调用方真的把它发出去了」。
+ *
+ * 变异哨兵：把 syncDingTalkNow 里的第三个参数（dingTalkSyncRequestConfig()）删掉，
+ * 这条会红。
+ */
+describe('手动同步的请求接线', () => {
+  it('真的带上了两个开关，且 409 时调用方拿得到后端响应体', async () => {
+    // 请求拦截器要读 localStorage，而 vitest 跑在 node 环境（没有 jsdom）。
+    const g = globalThis as unknown as { localStorage?: unknown }
+    const prevStorage = g.localStorage
+    g.localStorage = {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    }
+
+    const defaults = httpClient.defaults as { adapter?: unknown }
+    const prevAdapter = defaults.adapter
+    let seen: Record<string, unknown> | null = null
+    // 自定义 adapter 必须自己 settle：内置 adapter 里的 settle() 才会按
+    // validateStatus 把非 2xx 变成 reject，这里直接返回 409 会被当成成功。
+    defaults.adapter = async (config: unknown) => {
+      seen = config as Record<string, unknown>
+      throw new AxiosError(
+        'Request failed with status code 409',
+        'ERR_BAD_REQUEST',
+        config as never,
+        null,
+        {
+          status: 409,
+          statusText: 'Conflict',
+          headers: {},
+          config: config as never,
+          data: { error: '已有一次离职同步正在进行', disabled: 3 },
+        },
+      )
+    }
+
+    try {
+      await expect(syncDingTalkNow()).rejects.toMatchObject({
+        status: 409,
+        data: { error: '已有一次离职同步正在进行', disabled: 3 },
+      })
+      expect(seen).not.toBeNull()
+      const cfg = seen as unknown as {
+        url?: string
+        timeout?: number
+        exposeErrorBody?: boolean
+      }
+      expect(cfg.url).toBe('/dingtalk-login/sync')
+      // 前端先超时会把一次成功的同步报成失败，而后台照常停用人。
+      expect(cfg.timeout).toBeGreaterThan(10 * 60 * 1000)
+      // 关掉的话页面读不到 body 里的「已停用 N 个」，只会显示「同步没有执行」。
+      expect(cfg.exposeErrorBody).toBe(true)
+    } finally {
+      defaults.adapter = prevAdapter
+      g.localStorage = prevStorage
+    }
   })
 })
