@@ -432,4 +432,13 @@ func TestWarnIntervalElapsed(t *testing.T) {
 	if !warnIntervalElapsed(100, 100+int64(time.Minute), time.Minute) {
 		t.Fatal("1 分钟间隔下正好到了：必须放行")
 	}
+	// interval <= 0 的防御分支：**回归保护，不是变异哨兵**——删掉那段行为不变
+	// （见函数注释）。这里只钉住「传错间隔的后果是照常告警，而不是永不告警」，
+	// 免得将来有人把这条防御改成 `return false`。
+	if !warnIntervalElapsed(100, 100, 0) {
+		t.Fatal("间隔为 0 必须放行，否则限频会静默失效")
+	}
+	if !warnIntervalElapsed(100, 100, -time.Minute) {
+		t.Fatal("间隔为负数必须放行，否则限频会静默失效")
+	}
 }

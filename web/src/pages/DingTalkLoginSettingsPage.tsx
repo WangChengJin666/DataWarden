@@ -107,11 +107,23 @@ export default function DingTalkLoginSettingsPage() {
   //
   // `loading` 只有 load() 会置 / 清，而 cfgSeq 被**所有**操作共享（refreshState /
   // save / sync / resetBaseline / clear 都会自增）。若用 cfgSeq 守 `finally`，
-  // 可达序列会造出永久骨架屏：首次 load 失败 → 点「刷新状态」成功（cfg 有值、
+  // 会造出永久骨架屏：首次 load 失败 → 点「刷新状态」成功（cfg 有值、
   // loadErr 刻意不清）→ 点「重新加载」（loading=true）→ 点「立即同步」或
   // 「重置同步基线」（这两个按钮的 disabled 是 `!cfg || busy`，**没有 loading**，
   // 且都会 ++cfgSeq）→ 这次 load 变 stale → finally 不再清 loading →
   // `<Card loading>` 把整张卡片换成骨架屏，连「重新加载」都被卸载，只能整页刷新。
+  //
+  // ⚠ **勘误（上一批把严重度写高了）**：上面那条序列在当前实现里**不可达**。
+  // antd 的 `<Card loading>` 是用 Skeleton **替换** children
+  // （node_modules/antd/lib/card/Card.js：`loading ? loadingBlock : children`），
+  // 而本页面所有按钮（「重新加载」「刷新状态」「立即同步」「重置同步基线」
+  // 「保存」「清空凭据」）全在这张卡片里——load 在飞时它们已被卸载，
+  // 管理员点不到，所以「load 飞行中又有人 ++cfgSeq」这条前提无法由 UI 触发。
+  //
+  // 也就是说：这是一条**潜在 / 理论**缺陷，不是线上可复现的 bug。改用 loadSeq
+  // 仍然是对的（不依赖「按钮恰好被 Skeleton 挡住」这个实现细节），但
+  // **下一轮复核不要按「线上可复现」去补组件测试**——vitest 没有 jsdom，
+  // 这块本来也渲染不了。
   const loadSeq = useRef(0)
 
   // 三个写按钮任一在跑时，其余全部禁用：并发写会互相覆盖
@@ -164,12 +176,17 @@ export default function DingTalkLoginSettingsPage() {
       // （「重新加载」按钮嵌在 `{loadErr && …}` 里），留 null 会造出死界面——
       // cfg 有值、formReady 为假、保存与清空全灰，而管理员既看不到原因也没有按钮可点。
       // 判据是「表单到底有没有被回填过」，用 ref 读最新值。
+      // **message 可能是 undefined**：axios 拦截器会造新 Error，但网络层 / JSON
+      // 解析失败等路径抛出的不一定是 Error（可能是字符串、普通对象或 undefined）。
+      // `setLoadErr(undefined)` 会让上面的 `{loadErr && …}` 不渲染——而「重新加载」
+      // 按钮正嵌在那里，于是变成没有任何恢复入口的死界面。必须兜一个非空文案。
+      const errMsg = (e as Error).message || '读取钉钉登录配置失败'
       if (my === cfgSeq.current) {
         reportError(e)
-        setLoadErr((e as Error).message)
+        setLoadErr(errMsg)
       } else if (!formReadyRef.current) {
         // 同样用 functional update：不要覆盖更新的那次已经给出的真实原因。
-        setLoadErr((prev) => prev ?? (e as Error).message)
+        setLoadErr((prev) => prev ?? errMsg)
       }
     } finally {
       // 只让**最后一次发起的 load** 收尾 loading。stale 的那次若也 setLoading(false)，

@@ -40,7 +40,10 @@ describe('buildSaveInput', () => {
     // 注意：对象上 `app_key: undefined` 仍然**建了属性**，`'app_key' in out` 为 true。
     // 真正决定后端看到什么的是 JSON 序列化后的形态（undefined 会被丢掉），
     // 所以断言必须打在线上形态上，否则是恒真。
-    // toStrictEqual 一条同时钉住「多余字段必须缺席」与「四个字段的值」。
+    // ⚠ 这里用 toStrictEqual 与 toEqual **等价**：严格性实际来自 JSON round-trip
+    // （undefined 属性已经被丢掉，wire 上只剩普通对象），toStrictEqual 本身
+    // 在这条断言上并没有多钉住任何东西——真正被钉住的是「wire 里没有 app_key /
+    // app_secret」与四个字段的值。
     const wire = JSON.parse(JSON.stringify(out))
     expect(wire).toStrictEqual({
       enabled: true,
@@ -87,6 +90,7 @@ describe('buildSaveInput', () => {
     })
     // **这条是变异哨兵**：写成 `|| undefined` 就变成 undefined，
     // 后端按「不修改」处理，界面却显示已清空。
+    // （同上：toStrictEqual 与 toEqual 在 wire 上等价，严格性来自 round-trip。）
     const wire = JSON.parse(JSON.stringify(out))
     expect(wire).toStrictEqual({
       enabled: true,

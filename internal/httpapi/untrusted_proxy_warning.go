@@ -28,6 +28,18 @@ const untrustedForwardedForWarnInterval = 10 * time.Minute
 // **间隔由调用方传**，不写死某个常量：这条判定被两条互不相干的告警共用
 // （反代头告警 / 密码登录读超时告警），写死会让「调其中一个的间隔」连带改掉另一个。
 func warnIntervalElapsed(prev, now int64, interval time.Duration) bool {
+	if interval <= 0 {
+		// 防御：间隔为 0 / 负数时 `now-prev >= interval` 恒真，限频会**静默失效**。
+		// 两个调用点都传正常常量，这里只是把「传错」变成显式行为（照常告警）。
+		//
+		// ⚠ 如实说明：这一段**没有变异哨兵**。删掉它行为完全不变——
+		// interval <= 0 时下面三条分支（prev==0 / now<prev / now-prev>=interval）
+		// 同样全部返回 true。它是文档化的防御，不是被测试钉住的行为；
+		// 「调用点传对间隔」由两条告警的间隔取不同值来钉
+		// （TestReadDeadlineWarnIntervalIsDistinct /
+		// TestWarnReadDeadlineUnsupported_UsesItsOwnInterval）。
+		return true
+	}
 	if prev == 0 {
 		return true
 	}

@@ -167,11 +167,15 @@ describe('响应拦截器的 authRedirected 标记', () => {
     const loc = setLocation('/login', '/login?from=%2Fsettings')
     const restore = adapterReturning(401, {})
     try {
-      await httpClient.get('/x').catch(() => undefined)
+      const e = await httpClient.get('/x').catch((err: unknown) => err)
       expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_token')
       expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_user')
       expect(loc.href).toBe('/login?from=%2Fsettings')
       expect(errorSpy).not.toHaveBeenCalled()
+      // 401 分支**从不打 authRedirected 标记**（那是 403 独有的）：
+      // 把 `authRedirected = true` 提到 401 分支里，这条会红。
+      expect((e as { authRedirected?: boolean }).authRedirected).toBeUndefined()
+      expect((e as { status?: number }).status).toBe(401)
     } finally {
       restore()
     }

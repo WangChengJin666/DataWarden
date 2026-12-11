@@ -785,7 +785,7 @@ func TestLoginUsernamePeek_TruncatesLongUsername(t *testing.T) {
 // 前两层（全局预检 / Content-Length 预判）只在「不读 body」时生效；长度已知、
 // 配额充足的请求仍然会进 io.ReadAll，而那正是慢速连接唯一能钉住 goroutine 的地方。
 // 这条用 httptest.NewServer 起一个**真实 conn**，发完头之后只滴 1 字节就不再写，
-// 断言中间件必须在 passwordLoginPeekTimeout + 3 秒内放行到 handler。
+// 断言中间件必须在 passwordLoginPeekTimeout + 5 秒内放行到 handler。
 //
 // 为什么必须用真实服务器：httptest.ResponseRecorder 没有 Unwrap()，
 // SetReadDeadline 在它上面恒返回 ErrNotSupported，测出来的只能是「这层不生效」。
@@ -798,11 +798,14 @@ func TestLoginUsernamePeek_TruncatesLongUsername(t *testing.T) {
 // **必须同时有下界断言**：只判「handler 被调用」的话，一旦某次改动让这条请求
 // 绕开了读 body（Content-Length 预判收紧 / keyOf 改成不读 body / 全局预检改动），
 // 用例会立刻变绿，而它声称守的第三层已经没人守了——正是本批要消灭的
-// 「静默失效」，只是换了个方向。服务端是在它自己的 SetReadDeadline 那一刻起表，
-// 而那必然**晚于**客户端 pw.Write 返回，所以 elapsed >= 2s 是安全的下界。
+// 「静默失效」，只是换了个方向。
 //
-// 上界余量给到 5 秒：服务端的 2 秒起点可能晚于 pw.Write 几百毫秒
-// （请求头还没读完），慢 CI 上留 3 秒有误红风险。
+// 下界为什么安全：`start` 取在**发请求之前**，而服务端是在它自己的
+// `SetReadDeadline` 那一刻（T_d）才开始算 2 秒，T_d 必然 >= start，
+// 所以 elapsed >= passwordLoginPeekTimeout 恒成立。
+//
+// 上界余量给到 5 秒：T_d 可能晚于 start 几百毫秒（请求头还没读完），
+// 慢 CI 上留 3 秒有误红风险。
 //
 // 变异哨兵：把 loginUsernamePeek 里 SetReadDeadline 那段删掉，这条会超时变红
 // （peek 永远卡在 io.ReadAll，handler 永远不会被调用）。
@@ -902,12 +905,13 @@ func TestPasswordLoginRateLimit_WarnsWhenReadDeadlineUnsupported(t *testing.T) {
 	// 后者会顺带把上一条用例泄漏的 httptest goroutine 的日志也收进 buf，
 	// 只会让断言更容易通过，不会更严。
 	var buf bytes.Buffer
-	prevLogf := readDeadlineLogf
-	readDeadlineLogf = func(format string, args ...any) {
+	capture := func(format string, args ...any) {
 		fmt.Fprintf(&buf, format, args...)
 		buf.WriteString("\n")
 	}
-	t.Cleanup(func() { readDeadlineLogf = prevLogf })
+	prevLogf := readDeadlineLogf.Load()
+	readDeadlineLogf.Store(&capture)
+	t.Cleanup(func() { readDeadlineLogf.Store(prevLogf) })
 
 	r := gin.New()
 	r.POST("/login", passwordLoginRateLimit(), func(c *gin.Context) {
@@ -939,5 +943,135 @@ func TestPasswordLoginRateLimit_WarnsWhenReadDeadlineUnsupported(t *testing.T) {
 	after := strings.Count(buf.String(), "SetReadDeadline")
 	if after != before {
 		t.Fatalf("限频必须生效：第二次请求不该再告警（%d → %d 行）", before, after)
+	}
+}
+
+// TestReadDeadlineWarnIntervalIsDistinct 钉住两条告警的间隔**取值不同**。
+//
+// 两条告警共用 warnIntervalElapsed，间隔由调用方传。两个常量同值时，调用点传错
+// （把反代那条的间隔传给读超时告警，或反之）不会改变任何可观测行为，
+// 「间隔是参数」这条约束就完全没有测试钉得住——TestWarnIntervalElapsed 里那两条
+// 「同一对 (prev, now) 在不同间隔下结论相反」用的都是字面量，钉不住调用点。
+//
+// 变异哨兵：把 readDeadlineWarnInterval 改回 10 * time.Minute，这条会红。
+func TestReadDeadlineWarnIntervalIsDistinct(t *testing.T) {
+	if readDeadlineWarnInterval == untrustedForwardedForWarnInterval {
+		t.Fatalf("两条告警的间隔必须取不同值，否则调用点传错参数查不出来（都是 %v）",
+			readDeadlineWarnInterval)
+	}
+}
+
+// TestWarnReadDeadlineUnsupported_UsesItsOwnInterval 钉住调用点真的传了
+// **自己那条**间隔，而不是另一条告警的。
+//
+// 有了上一条（两个常量不同值）之后这条才成立：把 readDeadlineWarnAt 拨到
+// 「6 分钟前」，在 5 分钟间隔下必须告警、在 10 分钟间隔下必须被压制。
+// 所以调用点若改成传 untrustedForwardedForWarnInterval，这条立刻变红。
+//
+// 变异哨兵：把 warnReadDeadlineUnsupported 里的 readDeadlineWarnInterval
+// 换成 untrustedForwardedForWarnInterval，这条会红。
+func TestWarnReadDeadlineUnsupported_UsesItsOwnInterval(t *testing.T) {
+	readDeadlineWarnAt.Store(0)
+	t.Cleanup(func() { readDeadlineWarnAt.Store(0) })
+
+	var buf bytes.Buffer
+	capture := func(format string, args ...any) {
+		fmt.Fprintf(&buf, format, args...)
+		buf.WriteString("\n")
+	}
+	prevLogf := readDeadlineLogf.Load()
+	readDeadlineLogf.Store(&capture)
+	t.Cleanup(func() { readDeadlineLogf.Store(prevLogf) })
+
+	// 6 分钟前：readDeadlineWarnInterval（5 分钟）已过，另一条的 10 分钟未过。
+	readDeadlineWarnAt.Store(time.Now().Add(-6 * time.Minute).UnixNano())
+	warnReadDeadlineUnsupported(errors.New("boom"))
+	if !strings.Contains(buf.String(), "SetReadDeadline") {
+		t.Fatalf("6 分钟前告警过、间隔是 %v：必须再告警一次，实际日志为 %q",
+			readDeadlineWarnInterval, buf.String())
+	}
+
+	// 4 分钟前：两条间隔都没过，必须压制。
+	before := strings.Count(buf.String(), "SetReadDeadline")
+	readDeadlineWarnAt.Store(time.Now().Add(-4 * time.Minute).UnixNano())
+	warnReadDeadlineUnsupported(errors.New("boom"))
+	after := strings.Count(buf.String(), "SetReadDeadline")
+	if after != before {
+		t.Fatalf("4 分钟前刚告警过、间隔是 %v：必须压制（%d → %d 行）",
+			readDeadlineWarnInterval, before, after)
+	}
+}
+
+// TestPasswordLoginRateLimit_ChunkedBodyReadIsBounded 钉住第四层：
+// **早退路径（长度未知 / 超限）上 handler 的那次读也必须有上限**。
+//
+// 中间件在 ContentLength < 0 或 > passwordLoginMaxBodyPeek 时一个字节都不读。
+// 早退之前如果一个 deadline 都不设，goroutine 只是从限流中间件挪到了 handler：
+// cmd/server 的 http.Server 只设了 ReadHeaderTimeout、没有 ReadTimeout，而
+// net/http 的 readRequest 在读完请求头之后会
+// `c.rwc.SetReadDeadline(wholeReqDeadline)`——ReadTimeout 为 0 时它是零值，
+// 也就是**把读 deadline 清掉**。于是 handler 的 io.ReadAll 会无期限等一个慢速 body。
+//
+// 判据仍然是「服务端 goroutine 从读里被放出来」，而不是「客户端拿到响应」：
+// 读超时命中后服务端并不主动断开连接，客户端的 Do 会一直阻塞在
+// 「chunked body 没收到结束块」上（与 PeekTimesOutOnSlowBody 同一个坑）。
+//
+// **必须同时有下界断言**：只判「handler 读返回了」的话，一旦某次改动让这条请求
+// 绕开了读 body（handler 改成不读 / 早退路径改成直接 400），用例会立刻变绿，
+// 而它声称守的第四层已经没人守了。start 取在发请求之前，服务端在 T_d >= start
+// 才开始算 passwordLoginBodyReadTimeout，所以下界恒成立。
+//
+// 变异哨兵：把早退路径上的 SetReadDeadline 那一段删掉，这条会超时变红
+// （handler 的读永远不返回）。
+func TestPasswordLoginRateLimit_ChunkedBodyReadIsBounded(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	bodyRead := make(chan error, 1)
+	r := gin.New()
+	r.POST("/login", passwordLoginRateLimit(), func(c *gin.Context) {
+		_, rerr := io.ReadAll(c.Request.Body)
+		bodyRead <- rerr
+		c.String(http.StatusOK, "ok")
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	pr, pw := io.Pipe()
+	// 先关写端再关服务器：客户端的 Do 会一直阻塞到写端关闭，
+	// t.Fatal 提前返回时靠它收尾，srv.Close() 才不会卡在未完成的请求上。
+	defer pw.Close()
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/login", pr)
+	if err != nil {
+		t.Fatalf("构造请求: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// **长度未知**：中间件走早退路径，一个字节都不读，也就没有 peek 那一层兜底。
+	req.ContentLength = -1
+
+	start := time.Now()
+	go func() {
+		resp, derr := srv.Client().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		_ = derr
+	}()
+
+	// 只滴一个字节就停手：chunked 没有长度声明，服务端会一直等结束块。
+	if _, err := pw.Write([]byte("{")); err != nil {
+		t.Fatalf("写入首字节: %v", err)
+	}
+
+	select {
+	case rerr := <-bodyRead:
+		if rerr == nil {
+			t.Fatal("handler 读 chunked body 应当因读超时失败，实际读成功了")
+		}
+		if elapsed := time.Since(start); elapsed < passwordLoginBodyReadTimeout {
+			t.Fatalf("handler 在 %v 就读完了（< %v）：请求根本没走到读超时路径，这条哨兵已空转",
+				elapsed, passwordLoginBodyReadTimeout)
+		}
+	case <-time.After(passwordLoginBodyReadTimeout + 5*time.Second):
+		t.Fatal("chunked 慢速 body 必须被读超时赶走：早退路径上必须给 handler 的读留上限")
 	}
 }
