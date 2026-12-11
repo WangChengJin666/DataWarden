@@ -52,6 +52,13 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		}
 		return
 	}
+	// 钉钉扫码自动建出来的账号没有密码（password_hash 是哨兵）。
+	// bcrypt 对哨兵本来就必然失败，但那样回的是「密码错误」，
+	// 用户会对着一个他从没设过的密码反复重试。这里必须给出可执行的提示。
+	if !auth.IsPasswordSet(hash) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "该账号未设置密码，请使用钉钉扫码登录，或联系管理员重置密码"})
+		return
+	}
 	if !auth.VerifyPassword(hash, req.Password) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "密码错误"})
 		return

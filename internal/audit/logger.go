@@ -343,6 +343,16 @@ var summaryTemplates = map[string]string{
 	"token.disable": "「{name}」· {prefix}",
 	"token.enable":  "「{name}」· {prefix}",
 	"mcp.call":      "{tool} · {ok} · 耗时 {elapsed_ms}",
+
+	// 钉钉扫码登录。五条都必须存在：BuildSummary 查不到模板会返回空串，
+	// 而前端 rowSummary 优先用 r.summary —— 空串会让这一行显示成「—」。
+	// 文案与 web/src/pages/AuditLogPage.tsx 的 actionMeta.summary 逐字一致。
+	"auth.dingtalk_login":       "钉钉扫码登录",
+	"user.dingtalk_auto_create": "手机号 {username} · 自动建号",
+	"user.dingtalk_bind":        "账号 {username} · 绑定钉钉",
+	"user.dingtalk_set_password": "首次设置密码",
+	"user.dingtalk_sync_disabled": "账号 {username} · 钉钉已离职",
+	"dingtalk.config":           "启用 {enabled} · {has_app_key} · {has_app_secret}",
 }
 
 // partLabels 是单占位符段落的前缀（如 {days} → 「有效期 7 天」）。

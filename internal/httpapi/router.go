@@ -49,6 +49,11 @@ type Deps struct {
 	NotifyBaseURL string
 	// NotifyConfig 是通知配置的读写与热替换（仅 superadmin 可访问）。
 	NotifyConfig *NotifyConfigHandler
+	// DingTalkAuth 是钉钉扫码登录（公开的 config / login 与需鉴权的首次设密码）。
+	// 可为 nil：未装配时相关路由不注册，登录页只有密码登录。
+	DingTalkAuth *DingTalkAuthHandler
+	// DingTalkSettings 是钉钉登录配置与手动同步（仅 superadmin）。
+	DingTalkSettings *DingTalkSettingsHandler
 	// Audit 是审计日志的只读查询（仅 superadmin 可访问），可为 nil。
 	// 审计一直在写（Auditor），但直到加了这个 handler 才「看得见」——
 	// 写进表却没有任何读取入口，等于审计只对能连库的人有效。
@@ -75,6 +80,13 @@ func NewRouter(d Deps) *gin.Engine {
 
 	v1 := r.Group("/api/v1")
 	v1.POST("/login", d.AuthHandler.Login)
+
+	// 钉钉扫码登录：前两条是公开的（此时还没有平台身份），
+	// 第三条要 JWT（首次设置密码必须确认是谁在设）。
+	if d.DingTalkAuth != nil {
+		v1.GET("/auth/dingtalk/config", d.DingTalkAuth.Config)
+		v1.POST("/auth/dingtalk/login", d.DingTalkAuth.Login)
+	}
 
 	// MCP 端点：独立的鉴权方式（个人访问令牌），所以不放进 authed 组。
 	// 它自己挂 TokenAuthMiddleware，不依赖 JWT——两条入口共用同一组
@@ -253,6 +265,18 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.POST("/admin/tokens/:id/disable", requireSuperAdminMiddleware(), d.Token.AdminDisable)
 			authed.DELETE("/admin/tokens/:id", requireSuperAdminMiddleware(), d.Token.AdminDelete)
 		}
+		if d.DingTalkAuth != nil {
+			// 首次设置密码挂在鉴权组里：没有 JWT 就不能设。
+			authed.POST("/auth/dingtalk/password", d.DingTalkAuth.SetPassword)
+		}
+
+		// 钉钉登录配置与手动同步：只给 superadmin（凭据能换取企业成员身份）。
+		if d.DingTalkSettings != nil {
+			authed.GET("/dingtalk-login/settings", requireSuperAdminMiddleware(), d.DingTalkSettings.Get)
+			authed.PUT("/dingtalk-login/settings", requireSuperAdminMiddleware(), d.DingTalkSettings.Update)
+			authed.POST("/dingtalk-login/sync", requireSuperAdminMiddleware(), d.DingTalkSettings.Sync)
+		}
+
 		if d.SelfPassword != nil {
 			authed.POST("/me/password", d.SelfPassword.ChangeOwnPassword)
 		}

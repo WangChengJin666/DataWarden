@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/config"
 	"github.com/opensourceprj/datawarden/internal/db"
+	"github.com/opensourceprj/datawarden/internal/dingtalk"
 	"github.com/opensourceprj/datawarden/internal/httpapi"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/notify"
@@ -164,6 +166,47 @@ func main() {
 	}
 	defer notifier.Close()
 
+	// 钉钉扫码登录：配置、state 与账号绑定共用同一个 store。
+	//
+	// 登录链路每次都现读配置（handler 内 GetSettings），所以管理员在页面上改完
+	// 凭据立即生效，不必重启；未配置时扫码整体不可用，密码登录不受影响。
+	dingtalkStore := store.NewDingTalkLoginStore(pool)
+	newDingTalkClient := func(appKey, appSecret string) httpapi.DingTalkExchanger {
+		return &dingtalk.Client{AppKey: appKey, AppSecret: appSecret}
+	}
+	dingtalkAuthHandler := &httpapi.DingTalkAuthHandler{
+		Settings:  dingtalkStore,
+		States:    dingtalkStore,
+		Accounts:  dingtalkStore,
+		Issuer:    issuer,
+		NewClient: newDingTalkClient,
+	}
+	// 离职同步：与工单调度器**刻意分开**——那是「到点执行语句」，
+	// 语义与失败后果完全不同，混用会让「同步失败」和「工单漏跑」共用一套告警。
+	dingtalkSyncer := &dingtalk.Syncer{
+		Settings: dingtalkStore,
+		Members:  dingtalkMemberLister{settings: dingtalkStore},
+		Accounts: dingtalkSyncAccounts{s: dingtalkStore},
+		Purges:   dingtalkStore,
+		OnDisabled: func(ctx context.Context, acc dingtalk.BoundAccount) {
+			// 同步停用是安全事件，必须留痕。走 logger 直写而不是 auditAccountEvent：
+			// 后者需要 gin.Context，而同步不在任何请求里。
+			if err := auditLogger.Record(ctx, querysvc.AuditEvent{
+				ActorID:    0,
+				ActorName:  "system",
+				ActorRole:  "system",
+				Action:     "user.dingtalk_sync_disabled",
+				Object:     "user:" + strconv.FormatInt(acc.UserID, 10),
+				ObjectType: "user",
+				ObjectID:   acc.UserID,
+				Detail:     map[string]any{"username": acc.Username, "union_id": acc.UnionID},
+			}); err != nil {
+				log.Printf("audit user.dingtalk_sync_disabled: %v", err)
+			}
+		},
+	}
+	go dingtalkSyncer.RunDaily(ctx)
+
 	// 以下三个 handler 既挂在路由上，又被 MCP 工具复用（见 httpapi.NewMCPServer）。
 	// 必须先构造成变量：内联在 NewRouter 的 []Deps 里的话，MCP 那侧拿不到它们的指针，
 	// 结果是「网页能查、AI 查不到」，或者更糟——有人为了省事在 mcp 包重写一份。
@@ -250,6 +293,12 @@ func main() {
 		// 这个 handler 只负责把已经落库的记录翻出来。
 		Audit:       &httpapi.AuditLogHandler{Store: store.NewAuditStore(pool)},
 		AuthHandler: &httpapi.AuthHandler{Users: userStore, Issuer: issuer},
+		DingTalkAuth: dingtalkAuthHandler,
+		DingTalkSettings: &httpapi.DingTalkSettingsHandler{
+			Settings: dingtalkStore,
+			Updater:  dingtalkStore,
+			Syncer:   dingtalkSyncer,
+		},
 		Datasource: &httpapi.DatasourceHandler{
 			Store:  dsStore,
 			Tester: adapterProbe{},
@@ -556,4 +605,40 @@ func (a tokenLookupAdapter) FindActiveByHash(ctx context.Context, hash string) (
 // TouchLastUsed 更新最近使用时间（节流由 store 内部的 SQL 条件完成）。
 func (a tokenLookupAdapter) TouchLastUsed(ctx context.Context, id int64, minAge time.Duration) error {
 	return a.s.TouchLastUsed(ctx, id, minAge)
+}
+
+// dingtalkMemberLister 按**当前配置**构造钉钉客户端并拉取在职成员。
+//
+// 不把客户端固定在装配期：管理员在页面上换了凭据之后，同步任务必须用新的，
+// 否则「改了配置却要重启才生效」会让人以为配置没保存。
+type dingtalkMemberLister struct{ settings *store.DingTalkLoginStore }
+
+func (l dingtalkMemberLister) ListActiveUnionIDs(ctx context.Context) (map[string]struct{}, error) {
+	cfg, err := l.settings.GetSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.AppKey == "" || cfg.AppSecret == "" {
+		return nil, errors.New("钉钉登录凭据未配置")
+	}
+	return (&dingtalk.Client{AppKey: cfg.AppKey, AppSecret: cfg.AppSecret}).ListActiveUnionIDs(ctx)
+}
+
+// dingtalkSyncAccounts 把 store 的行类型适配成同步任务要的账号类型。
+type dingtalkSyncAccounts struct{ s *store.DingTalkLoginStore }
+
+func (a dingtalkSyncAccounts) BoundActiveUsers(ctx context.Context) ([]dingtalk.BoundAccount, error) {
+	rows, err := a.s.BoundActiveUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]dingtalk.BoundAccount, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, dingtalk.BoundAccount{UserID: r.UserID, Username: r.Username, UnionID: r.UnionID})
+	}
+	return out, nil
+}
+
+func (a dingtalkSyncAccounts) DisableByUnionID(ctx context.Context, unionID string) (bool, error) {
+	return a.s.DisableByUnionID(ctx, unionID)
 }

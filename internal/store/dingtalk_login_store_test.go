@@ -350,6 +350,10 @@ func TestDingTalkSaveSyncResult(t *testing.T) {
 func TestDingTalkPurgeExpiredStates(t *testing.T) {
 	s, _ := newDingTalkFixture(t)
 	ctx := context.Background()
+	// 先清掉历史用例留下的过期行，否则「清理了几条」的断言会被残留污染。
+	if _, err := s.PurgeExpiredStates(ctx); err != nil {
+		t.Fatalf("pre purge: %v", err)
+	}
 	if _, err := s.NewState(ctx); err != nil {
 		t.Fatalf("new state: %v", err)
 	}
