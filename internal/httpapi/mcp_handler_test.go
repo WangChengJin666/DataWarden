@@ -42,9 +42,12 @@ type fakeTokenLookup struct {
 	valid bool
 	user  int64
 	err   error
+	// calls 记 FindActiveByHash 被调了几次：用来验证「限流排在鉴权之前」。
+	calls int
 }
 
 func (f *fakeTokenLookup) FindActiveByHash(_ context.Context, _ string) (int64, int64, string, string, error) {
+	f.calls++
 	if f.err != nil {
 		return 0, 0, "", "", f.err
 	}
@@ -241,6 +244,61 @@ func TestMCPDeps_AllToolsShareOneExistenceMessage(t *testing.T) {
 				t.Errorf("%s/%s: 文案 = %q, want %q（漏了 ensureVisible 或文案被改）",
 					tool, label, e.Error(), want)
 			}
+		}
+	}
+}
+
+// TestMCP_RateLimitedBeforeTokenAuth 守住 /mcp 的限流**排在令牌鉴权之前**。
+//
+// 这个端点公开无鉴权，而鉴权每个请求都要查一次元数据库（令牌有效时还会
+// UPDATE last_used_at）：格式合法的假令牌（dw_ 前缀 + 43 位 base64url）就能
+// 零成本地把任意 QPS 打到库上。限流若挂在鉴权之后，被限掉的请求仍然先付了
+// 一次查库，限流就白挂了。
+//
+// 变异哨兵：
+//   - 把 mountMCP 里的 `mcpRateLimit()` 删掉 → 状态码不是 429；
+//   - 把它挪到 TokenAuthMiddleware 之后 → 被拒的请求仍然会查库（calls 变化）。
+func TestMCP_RateLimitedBeforeTokenAuth(t *testing.T) {
+	r, lk := buildRouterWithMCP(t, false)
+
+	for i := 0; i < mcpPerIPLimit; i++ {
+		if w := mcpRequest(t, r, `{}`, true); w.Code == http.StatusTooManyRequests {
+			t.Fatalf("第 %d 次不该被限流（配额 %d）：%s", i+1, mcpPerIPLimit, w.Body.String())
+		}
+	}
+	before := lk.calls
+	w := mcpRequest(t, r, `{}`, true)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("超出配额必须 429，实际 %d", w.Code)
+	}
+	if lk.calls != before {
+		t.Fatalf("限流必须排在令牌鉴权之前：被拒的请求不该再查库（before=%d after=%d）",
+			before, lk.calls)
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("429 必须带 Retry-After")
+	}
+}
+
+// TestMCP_RateLimiterIsIndependentOfLogin 守住 MCP 用的**不是**登录那几只限流器。
+//
+// 与登录共用的话，一次撞库就会把 AI 代理的正常调用一起饿死——
+// 而这两条入口的调用量根本不在一个量级上。
+//
+// **断言必须是「MCP 的额度比登录宽」而不是「打满登录之后 MCP 仍放行」**：
+// 后者是空转。路由注册时每调一次工厂就新建一只限流器，登录那只是它自己的实例，
+// 打满它根本碰不到 MCP 这只；而且密码登录的桶键是「IP + 用户名」，
+// MCP 的桶键是纯 IP，就算真共用了同一只也分在两个桶里。
+// 真正能区分「挂的是哪一只」的只有配额本身：登录 perIP 是 10，MCP 是 120。
+//
+// 变异哨兵：把 mcpRateLimit 改成复用 newPasswordLoginLimiter()
+// （或 dingtalkConfigRateLimit 那一类 perIP=10 的），第 11 个 MCP 请求会 429，这条会红。
+func TestMCP_RateLimiterIsIndependentOfLogin(t *testing.T) {
+	r, _ := buildRouterWithMCP(t, false)
+	for i := 0; i < dingtalkPasswordPerIPLimit+1; i++ {
+		if w := mcpRequest(t, r, `{}`, true); w.Code == http.StatusTooManyRequests {
+			t.Fatalf("第 %d 个 MCP 请求被限流：MCP 的限流器必须独立于登录（登录 perIP 只有 %d）：%s",
+				i+1, dingtalkPasswordPerIPLimit, w.Body.String())
 		}
 	}
 }

@@ -93,6 +93,18 @@ describe('withCode', () => {
     expect((e as Error & { data?: unknown }).data).toBeUndefined()
   })
 
+  it('拦截器打下的 authRedirected 标记必须搬到新 Error 上', () => {
+    // 拦截器会把 AxiosError 换成一个新 Error，原始 err 上的标记不搬过来，
+    // reportError 就永远看不到它 → 页面每次都会多弹一条 toast。
+    const e = withCode(new Error('x'), fakeAxiosErr({ config: {}, authRedirected: true }))
+    expect((e as Error & { authRedirected?: boolean }).authRedirected).toBe(true)
+  })
+
+  it('没有标记时不得凭空造一个', () => {
+    const e = withCode(new Error('x'), fakeAxiosErr({ config: {}, response: { status: 403 } }))
+    expect((e as Error & { authRedirected?: boolean }).authRedirected).toBeUndefined()
+  })
+
   it('没有响应（超时 / 断网）时带出 axios 的 code', () => {
     const e = withCode(new Error('x'), fakeAxiosErr({ config: {}, code: 'ECONNABORTED' }))
     expect((e as Error & { code?: string }).code).toBe('ECONNABORTED')
@@ -131,6 +143,15 @@ describe('toBusinessError', () => {
   it('403 没有后端文案时用通用兜底', () => {
     const e = toBusinessError(fakeAxiosErr({ config: {}, response: { status: 403, data: {} } }))
     expect(e.message).toBe('权限不足或权限已变更，请重新登录')
+  })
+
+  it('标了 skipAuthRedirect 的 403 兜底不能说「权限已变更」', () => {
+    // 这类 403 说的是「你本来就没有这个资源的授权」，与登录无关；
+    // 沿用「权限已变更，请重新登录」会把人引去重登，而重登之后依旧如此。
+    const e = toBusinessError(
+      fakeAxiosErr({ config: { skipAuthRedirect: true }, response: { status: 403, data: {} } }),
+    )
+    expect(e.message).toBe('没有该资源的访问权限')
   })
 
   it('503 优先用后端文案，兜底必须是通用措辞', () => {

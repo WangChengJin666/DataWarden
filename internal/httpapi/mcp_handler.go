@@ -54,6 +54,11 @@ func mountMCP(v1 *gin.RouterGroup, d Deps) {
 		},
 	)
 	v1.POST("/mcp",
+		// 限流必须排在令牌鉴权**之前**：鉴权每个请求都要查一次元数据库
+		// （令牌有效时还会 UPDATE last_used_at），而这个端点在没有令牌时
+		// 也照样会走到那次查询之前——格式合法的假令牌（dw_ 前缀 + 43 位
+		// base64url）就能零成本地把任意 QPS 打到库上。
+		mcpRateLimit(),
 		TokenAuthMiddleware(d.TokenAuth),
 		identityBridge(),
 		gin.WrapH(h),

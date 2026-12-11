@@ -159,6 +159,13 @@ http.interceptors.response.use(
       clearSession()
       if (!location.pathname.startsWith('/login')) {
         message.error('你的权限已变更，请重新登录')
+        // 给错误打标记：reportError 靠它判断「拦截器已经弹过了」。
+        //
+        // 页面不该自己按 status === 403 猜拦截器弹没弹——拦截器对 403 有三种
+        // 处理（弹+跳 / skipAuthRedirect 不弹不跳 / /login 上不弹不跳），
+        // 猜错的表现是页面彻底静默：标了 skipAuthRedirect 的请求本来该弹后端
+        // 文案，被按 403 吞掉之后一个提示都没有。
+        ;(err as AxiosError<{ error?: string }> & { authRedirected?: boolean }).authRedirected = true
         location.href = '/login'
       }
     }
@@ -181,7 +188,13 @@ export function toBusinessError(err: AxiosError<{ error?: string }>): Error {
   // 两者指向的排查方向完全不同。status 必须带出去：调用方要靠它区分
   // 「后端明确拒绝」与「结果未知」，只抛一句文案会把这两者混成同一种。
   if (status === 403) {
-    return withCode(new Error(err.response?.data?.error || '权限不足或权限已变更，请重新登录'), err)
+    // 标了 skipAuthRedirect 的 403 说的是「你本来就没有这个资源的授权」，
+    // 与「权限已变更」完全无关——沿用后者的措辞会把人引到重新登录上，
+    // 而重登之后依旧如此。
+    const fallback = err.config?.skipAuthRedirect
+      ? '没有该资源的访问权限'
+      : '权限不足或权限已变更，请重新登录'
+    return withCode(new Error(err.response?.data?.error || fallback), err)
   }
   // 503 在本项目里有两种来源：「等超管集合锁超时」（账号管理）与
   // 「功能未装配」（钉钉登录客户端工厂没接上）。两者后端都会给中文文案，
@@ -211,6 +224,11 @@ export function toBusinessError(err: AxiosError<{ error?: string }>): Error {
  * 根本不可达」，而这种空转在页面上看不出任何异常。
  */
 export function withCode(e: Error, err: AxiosError): Error {
+  // 拦截器在「已经弹过 toast 并跳登录」时打在原始 AxiosError 上的标记。
+  // 必须搬过来：调用方拿到的是这个新 Error，看不到原始的 err。
+  if ((err as AxiosError & { authRedirected?: boolean }).authRedirected) {
+    ;(e as Error & { authRedirected?: boolean }).authRedirected = true
+  }
   // 请求级开关：把后端自己的 JSON 响应体挂上去。
   //
   // **只挂对象形态**：字符串 / 数组（网关的 HTML 错误页、二进制响应）既用不上

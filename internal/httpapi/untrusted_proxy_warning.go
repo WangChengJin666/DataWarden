@@ -16,6 +16,24 @@ import (
 // 不限频的话，一个正常用户点几下就会把日志刷满，反而看不见真正的问题。
 const untrustedForwardedForWarnInterval = 10 * time.Minute
 
+// warnIntervalElapsed 判断「现在能不能再打一条告警」。
+//
+// 抽成纯函数是为了让**挂钟回拨**这条分支测得到：中间件自己取 time.Now()，
+// 用例造不出一个稳定的「now 早于 prev」，只能靠把判定提成参数化函数来钉住。
+//
+// 回拨时 now-prev 是负数，`now-prev < 间隔` 恒成立，告警会被静默压制到时钟
+// 追上来为止——而那一刻正是最需要告警的时候（刚恢复快照 / 刚校时）。
+// 负数一律按「已过间隔」处理，与限流器 bucket.expired 显式处理回拨同一口径。
+func warnIntervalElapsed(prev, now int64) bool {
+	if prev == 0 {
+		return true
+	}
+	if now < prev {
+		return true
+	}
+	return now-prev >= int64(untrustedForwardedForWarnInterval)
+}
+
 // parseTrustedProxyNets 把 TRUSTED_PROXIES 的条目解析成网段。
 //
 // 解析失败（非法 CIDR / 非法 IP）的条目**直接丢弃**：router 那边对整份配置
@@ -78,7 +96,11 @@ func warnUntrustedForwardedFor(nets []*net.IPNet, logf func(string, ...any)) gin
 	var lastWarn atomic.Int64
 	return func(c *gin.Context) {
 		defer c.Next()
-		if c.Request.Header.Get("X-Forwarded-For") == "" {
+		// gin 的 RemoteIPHeaders 默认是 ["X-Forwarded-For", "X-Real-IP"]：
+		// 只设 X-Real-IP 的转发层（部分 k8s ingress / LB）同样会让 ClientIP 退化，
+		// 只看 XFF 会漏报这一整类部署。
+		if c.Request.Header.Get("X-Forwarded-For") == "" &&
+			c.Request.Header.Get("X-Real-IP") == "" {
 			return
 		}
 		ip := peerIP(c.Request.RemoteAddr)
@@ -87,7 +109,7 @@ func warnUntrustedForwardedFor(nets []*net.IPNet, logf func(string, ...any)) gin
 		}
 		now := time.Now().UnixNano()
 		prev := lastWarn.Load()
-		if prev != 0 && now-prev < int64(untrustedForwardedForWarnInterval) {
+		if !warnIntervalElapsed(prev, now) {
 			return
 		}
 		if !lastWarn.CompareAndSwap(prev, now) {
@@ -96,15 +118,23 @@ func warnUntrustedForwardedFor(nets []*net.IPNet, logf func(string, ...any)) gin
 		// 对端地址解析不出 IP 时同样要告警：那一刻我们**无法判断**它在不在受信
 		// 名单里，而它偏偏带着 X-Forwarded-For——这正是「前面有个我们不认识的转发层」
 		// 的信号。静默放过等于把这条路径变成永远看不见的黑洞。
+		// 文案刻意**不下结论**。收到转发头只有两种可能：前面真的有反代而它不在
+		// 受信名单里（此时 ClientIP 会退化成反代那一跳，限流与审计的来源 IP 都失真），
+		// 或者根本没有反代、是客户端自己伪造的头（此时它被忽略，什么都没坏）。
+		// 早先的文案把这两种都写成「per-IP 限流会退化成全组织共用一个桶」，
+		// 运维看到后的第一反应很可能就是把 TRUSTED_PROXIES 放宽成网段——
+		// 恰好是本项目要堵的那个伪造面。
 		if ip == nil {
-			logf("WARNING: 收到带 X-Forwarded-For 的请求，但直连方地址 %q 无法解析为 IP，"+
-				"无法判断它是否在 TRUSTED_PROXIES 里：该头被忽略，per-IP 限流会退化成"+
-				"全组织共用一个桶，审计来源 IP 会退化为反代 IP。请核对 TRUSTED_PROXIES。",
+			logf("WARNING: 收到转发头（X-Forwarded-For / X-Real-IP），但直连方地址 %q "+
+				"无法解析为 IP，无法判断它是否在 TRUSTED_PROXIES 里：该头已被忽略。"+
+				"请核对 TRUSTED_PROXIES（docker 部署还要确认网络是否已按新配置重建）。",
 				c.Request.RemoteAddr)
 			return
 		}
-		logf("WARNING: 收到带 X-Forwarded-For 的请求，但直连方 %s 不在 TRUSTED_PROXIES 里，"+
-			"该头被忽略：per-IP 限流会退化成全组织共用一个桶，审计来源 IP 会退化为反代 IP。"+
-			"请核对 TRUSTED_PROXIES（docker 部署还要确认网络是否已按新配置重建）。", ip.String())
+		logf("WARNING: 收到转发头（X-Forwarded-For / X-Real-IP），但直连方 %s 不在 "+
+			"TRUSTED_PROXIES 里，该头已被忽略。无法确认前面是否真的有反向代理：请核对 "+
+			"TRUSTED_PROXIES（docker 部署还要确认网络是否已按新配置重建）。若确实有反代"+
+			"而它不在名单里，ClientIP 会退化成反代那一跳的 IP，限流与审计的来源 IP 都会失真。",
+			ip.String())
 	}
 }

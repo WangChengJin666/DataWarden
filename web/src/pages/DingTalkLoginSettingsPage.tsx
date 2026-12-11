@@ -123,6 +123,9 @@ export default function DingTalkLoginSettingsPage() {
       // 只有走到这里，表单里的值才真的来自后端（见 formReady 的注释）。
       setFormReady(true)
     } catch (e) {
+      // stale 的失败不该覆盖界面：此刻已经有更新的操作在路上，
+      // 把 loadErr 置上会禁掉保存，而那次更新的操作本来就要回填表单。
+      if (my !== cfgSeq.current) return
       // 加载失败必须**禁用保存**：此时表单是空的，直接保存会把
       // 「启用」关掉、把回调地址清空——一次读失败变成一次静默的配置破坏。
       setLoadErr((e as Error).message)
@@ -189,8 +192,10 @@ export default function DingTalkLoginSettingsPage() {
         sync_enabled: v.sync_enabled,
         sync_hour: v.sync_hour ?? 0,
       })
-      if (my !== cfgSeq.current) return
-      setCfg(next)
+      // stale 时**只跳过 setCfg**：写已经生效了，成功提示与凭据输入框清空
+      // 必须照常。整段 return 会让一次已生效的保存既不提示也不清输入框，
+      // 管理员会以为没保存而再点一次——那是把一次写入变成两次。
+      if (my === cfgSeq.current) setCfg(next)
       form.setFieldsValue({ app_key: '', app_secret: '' })
       if (next.enabled && !next.active) {
         message.warning('已保存，但凭据或回调地址不完整，扫码登录仍然不可用')
@@ -332,8 +337,8 @@ export default function DingTalkLoginSettingsPage() {
     setResetting(true)
     try {
       const next = await resetDingTalkSyncBaseline()
-      if (my !== cfgSeq.current) return
-      setCfg(next)
+      // 同 save：stale 只跳过 setCfg。重置已经生效，必须如实告诉管理员。
+      if (my === cfgSeq.current) setCfg(next)
       message.success('已重置同步基线：下一次同步只记录在职名单、不停用任何账号')
     } catch (e) {
       const err = e as SyncError
@@ -386,18 +391,22 @@ export default function DingTalkLoginSettingsPage() {
         sync_hour: v.sync_hour ?? cfg.sync_hour ?? 0,
         clear: true,
       })
-      if (my !== cfgSeq.current) return
-      setCfg(next)
-      // 按后端回的值整份回填：清空是破坏性动作，表单必须与库里一致，
-      // 只改 enabled 一个字段会留下「界面显示的回调地址 ≠ 库里实际值」。
-      form.setFieldsValue({
-        enabled: next.enabled,
-        app_key: '',
-        app_secret: '',
-        redirect_uri: next.redirect_uri,
-        sync_enabled: next.sync_enabled,
-        sync_hour: next.sync_hour,
-      })
+      // stale 时只跳过「用这份响应覆盖界面状态」：清空已经生效，
+      // 成功提示与凭据输入框清空必须照常——整段 return 会让管理员
+      // 以为没清掉而再点一次。
+      if (my === cfgSeq.current) {
+        setCfg(next)
+        // 按后端回的值整份回填：清空是破坏性动作，表单必须与库里一致，
+        // 只改 enabled 一个字段会留下「界面显示的回调地址 ≠ 库里实际值」。
+        form.setFieldsValue({
+          enabled: next.enabled,
+          redirect_uri: next.redirect_uri,
+          sync_enabled: next.sync_enabled,
+          sync_hour: next.sync_hour,
+        })
+      }
+      // 凭据输入框**无条件**清空：写已经生效，管理员刚输入的明文不该留在屏幕上。
+      form.setFieldsValue({ app_key: '', app_secret: '' })
       message.success('已清空凭据并关闭扫码登录（密码登录不受影响）')
     } catch (e) {
       reportError(e)
@@ -434,7 +443,8 @@ export default function DingTalkLoginSettingsPage() {
               </span>
               {/* 重试必须走 load()：只有它会回填表单并把 formReady 置真。
                   「刷新状态」只更新展示用的 cfg，救不了这个状态。 */}
-              <Button size="small" loading={loading} onClick={() => void load()}>
+              {/* busy 时禁用：load() 会回填整个表单，与正在跑的写操作并发会互相覆盖。 */}
+              <Button size="small" loading={loading} disabled={busy} onClick={() => void load()}>
                 重新加载
               </Button>
             </Space>

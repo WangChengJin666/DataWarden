@@ -1,8 +1,12 @@
 package httpapi
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,11 +44,23 @@ const (
 	dingtalkLoginPerIPLimit  = 20
 	dingtalkLoginGlobalLimit = 240
 	dingtalkLoginWindow      = time.Minute
-	// 密码登录每请求一次 bcrypt（~100ms 量级）：perIP 10 次/分钟足够一个人
-	// 认真重试，全局 240 次/分钟把「全组织同时撞库」的 CPU 开销封在每秒 4 次。
+	// 密码登录每请求一次 bcrypt（~100ms 量级）：单个「来源 IP + 用户名」10 次/分钟
+	// 足够一个人认真重试，全局 240 次/分钟把「全组织同时撞库」的 CPU 开销封在每秒 4 次。
+	//
+	// **密码登录的桶是「来源 IP + 用户名」而不是只有 IP**（见 passwordLoginRateLimit）：
+	// 只按 IP 分桶时，公司出口 NAT 后面的所有人共用 10 次/分钟——上午 9 点 11 个人
+	// 登录就有 1 个被 429；同出口的任何人发 10 个假登录请求，就能让该 IP 上一整分钟
+	// 谁都登不进。更要紧的是 TRUSTED_PROXIES 配错时 ClientIP 会退化成反代 IP，
+	// 纯 IP 分桶等于「全组织共用一个 10 次/分钟的桶」，而那正是本项目最常见的故障形态。
 	dingtalkPasswordPerIPLimit  = 10
 	dingtalkPasswordGlobalLimit = 240
 	dingtalkPasswordWindow      = time.Minute
+	// /mcp：公开无鉴权、每个请求都要查一次元数据库（令牌有效时还会 UPDATE
+	// last_used_at），与钉钉那两条同类。额度刻意比登录宽得多——MCP 客户端
+	// （AI 代理）一次任务会连发好几条 JSON-RPC，60 次/分钟会被正常用法打满。
+	mcpPerIPLimit  = 120
+	mcpGlobalLimit = 600
+	mcpWindow      = time.Minute
 	// dingtalkConfigMaxKeys 给 perIP 表一个硬上限：来源 IP 可以有很多个，
 	// 没有上限时这张表本身就成了内存泄漏。
 	dingtalkConfigMaxKeys = 4096
@@ -142,6 +158,10 @@ func newPasswordLoginLimiter() *dingtalkConfigLimiter {
 		dingtalkPasswordWindow, dingtalkConfigMaxKeys)
 }
 
+func newMCPLimiter() *dingtalkConfigLimiter {
+	return newDingTalkLimiter(mcpPerIPLimit, mcpGlobalLimit, mcpWindow, dingtalkConfigMaxKeys)
+}
+
 // allow 判断这次请求放不放行；被拒时同时给出还要等多久。
 func (l *dingtalkConfigLimiter) allow(ip string) (bool, time.Duration) {
 	l.mu.Lock()
@@ -232,10 +252,10 @@ func (l *dingtalkConfigLimiter) evictLeastRecentlyUsed() {
 	}
 }
 
-// dingtalkRateLimit 把一个限流器包成中间件。
-func dingtalkRateLimit(l *dingtalkConfigLimiter) gin.HandlerFunc {
+// rateLimitWithKey 把一个限流器包成中间件，keyOf 决定这次请求落在哪个桶里。
+func rateLimitWithKey(l *dingtalkConfigLimiter, keyOf func(*gin.Context) string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ok, wait := l.allow(c.ClientIP())
+		ok, wait := l.allow(keyOf(c))
 		if !ok {
 			// Retry-After 必须给，而且要给**剩余**窗口而不是恒定 60 秒：
 			// 窗口刚开始就被限流的人其实只需再等几秒，恒定 60 会让前端与网关
@@ -254,6 +274,11 @@ func dingtalkRateLimit(l *dingtalkConfigLimiter) gin.HandlerFunc {
 	}
 }
 
+// dingtalkRateLimit 按来源 IP 分桶。
+func dingtalkRateLimit(l *dingtalkConfigLimiter) gin.HandlerFunc {
+	return rateLimitWithKey(l, func(c *gin.Context) string { return c.ClientIP() })
+}
+
 // dingtalkConfigRateLimit 返回挂在公开 config 接口上的限流中间件。
 //
 // 每次装配建一个独立的限流器（进程内单例即可，路由只装配一次）。
@@ -269,10 +294,58 @@ func dingtalkLoginRateLimit() gin.HandlerFunc {
 	return dingtalkRateLimit(newDingTalkLoginLimiter())
 }
 
+// passwordLoginMaxBodyPeek 是限流中间件为了取用户名最多读多少字节的请求体。
+//
+// 登录请求体只有用户名与密码两条，4 KiB 绰绰有余；超过就说明这不是正常请求，
+// 不解析它（限流键退化成只有 IP），但读掉的部分必须原样放回去。
+const passwordLoginMaxBodyPeek = 4 << 10
+
+// loginUsernamePeek 从请求体里取用户名，读完把 body 原样放回去（handler 还要读）。
+//
+// 取不到（不是 JSON / 没有 username / body 过大 / 读失败）一律返回空串：
+// 限流键退化成「只有 IP」——宁可少一个维度，也不能把请求体读坏导致登录接口
+// 凭白 400，那是用一个限流器换掉了一个接口。
+func loginUsernamePeek(c *gin.Context) string {
+	if c.Request.Body == nil {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, passwordLoginMaxBodyPeek+1))
+	// 无论解析成不成功都要把读掉的部分放回去：handler 用的是 ShouldBindJSON。
+	c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), c.Request.Body))
+	if err != nil || len(raw) > passwordLoginMaxBodyPeek {
+		return ""
+	}
+	var req struct {
+		Username string `json:"username"`
+	}
+	if json.Unmarshal(raw, &req) != nil {
+		return ""
+	}
+	return strings.TrimSpace(req.Username)
+}
+
 // passwordLoginRateLimit 返回挂在密码登录接口上的限流中间件。
 //
 // 同样是独立的一只：与钉钉那两只共用的话，一个人刷扫码就会把全公司的密码登录
 // 一起饿死，而这两条入口本来互不相干。
+//
+// **桶的键是「来源 IP + 用户名」**：
+//   - 只按 IP 分桶会让公司出口 NAT 后面的所有人共用 10 次/分钟，也会让
+//     TRUSTED_PROXIES 配错时的退化变成「全组织共用一个桶」（见常量处的说明）。
+//   - 加上用户名之后，同一出口的不同人不互相饿死，配错时也退化成「每人一个桶」。
+//   - 代价是攻击者换一个用户名就换一个桶，per-IP 这道防线对密码登录不再成立。
+//     挡住「换用户名轮换」的仍然只有全局配额（240 次/分钟 ≈ 每秒 4 次 bcrypt），
+//     与钉钉那两只的取舍一致。
 func passwordLoginRateLimit() gin.HandlerFunc {
-	return dingtalkRateLimit(newPasswordLoginLimiter())
+	return rateLimitWithKey(newPasswordLoginLimiter(), func(c *gin.Context) string {
+		return c.ClientIP() + "|" + loginUsernamePeek(c)
+	})
+}
+
+// mcpRateLimit 返回挂在 MCP 端点上的限流中间件。
+//
+// 独立的一只：MCP 的正常调用量与登录完全不在一个量级，与登录共用的话，
+// 一次撞库就会把 AI 代理的正常调用一起饿死。
+func mcpRateLimit() gin.HandlerFunc {
+	return dingtalkRateLimit(newMCPLimiter())
 }

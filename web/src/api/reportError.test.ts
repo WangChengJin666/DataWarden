@@ -3,9 +3,13 @@
  *
  * 这个函数现在是十几个页面共用的错误提示入口，它唯一的行为就是「弹不弹」。
  * 两条边界一旦写反，后果都不是报错而是**静默**：
- *   - 该弹的不弹（403 在登录页被吞掉）：用户点了没反应，日志里也没有；
- *   - 不该弹的弹了（403 在业务页再弹一条）：两条互相矛盾的 toast，
- *     跳转之后第二条根本没人看得到。
+ *   - 该弹的不弹（标了 skipAuthRedirect 的 403 被吞掉）：用户点了没反应，
+ *     日志里也没有；
+ *   - 不该弹的弹了（拦截器已经弹过并跳登录，页面再弹一条）：两条互相矛盾的
+ *     toast，跳转之后第二条根本没人看得到。
+ *
+ * 判据必须是拦截器打下的 `authRedirected` 标记，**不能**是 `status === 403`：
+ * 403 在拦截器里有三种处理，只有一种弹过。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -14,25 +18,21 @@ vi.mock('antd', () => ({ message: { error: errorSpy } }))
 
 import { reportError } from './reportError'
 
-function setPath(pathname: string) {
-  ;(globalThis as unknown as { location: { pathname: string } }).location = { pathname }
-}
-
 describe('reportError', () => {
   beforeEach(() => {
     errorSpy.mockReset()
-    setPath('/settings/dingtalk')
   })
 
-  it('403 且拦截器已经弹过并正在跳转：页面不再弹第二条', () => {
-    reportError(Object.assign(new Error('仅超级管理员可用'), { status: 403 }))
+  it('拦截器已经弹过并正在跳转（authRedirected）：页面不再弹第二条', () => {
+    reportError(
+      Object.assign(new Error('仅超级管理员可用'), { status: 403, authRedirected: true }),
+    )
     expect(errorSpy).not.toHaveBeenCalled()
   })
 
-  it('登录页上的 403 仍然要弹：拦截器在 /login 下既不弹也不跳', () => {
-    setPath('/login')
-    reportError(Object.assign(new Error('账号已停用'), { status: 403 }))
-    expect(errorSpy).toHaveBeenCalledWith('账号已停用')
+  it('没有标记的 403 必须照常弹：skipAuthRedirect 与 /login 上拦截器既不弹也不跳', () => {
+    reportError(Object.assign(new Error('仅 DBA 可管理数据源'), { status: 403 }))
+    expect(errorSpy).toHaveBeenCalledWith('仅 DBA 可管理数据源')
   })
 
   it('其它错误照常弹出后端文案', () => {

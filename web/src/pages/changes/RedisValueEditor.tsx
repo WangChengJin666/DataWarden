@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Alert, AutoComplete, Button, Input, InputNumber, Space, Table, Tag, Typography, message } from 'antd'
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
 import { previewRedisKey } from '@/api/client'
+import { reportError } from '@/api/reportError'
 import type { RedisKeyPreview } from '@/api/types'
 import {
   renderListOps,
@@ -370,7 +371,11 @@ export default function RedisValueEditor({
       } else {
         // 其他失败（连不上、超时）：**保留**当前编辑态。
         // 用户可能已经改了几处，一次失败的取值不该把这些改动全丢掉。
-        message.error(msg)
+        //
+        // 走 reportError 而不是 message.error：这条请求**没有**标 skipAuthRedirect，
+        // 它的 403 会被拦截器弹一次「你的权限已变更」并跳登录——这里再弹一次就是
+        // 两条互相矛盾的 toast，且跳转之后没人看得到。
+        reportError(e)
       }
     } finally {
       setLoading(false)

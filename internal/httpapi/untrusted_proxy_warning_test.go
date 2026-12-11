@@ -359,3 +359,69 @@ func TestRouter_InvalidTrustedProxiesFallsBackToNone(t *testing.T) {
 		t.Fatalf("退回「一个都不信」之后，任何对端都必须判为不受信，实际日志：%v", *logs)
 	}
 }
+
+// TestWarnUntrustedForwardedFor_WarnsOnRealIPOnly 守住只带 X-Real-IP 的部署也会告警。
+//
+// gin 的 RemoteIPHeaders 默认是 ["X-Forwarded-For", "X-Real-IP"]：只设 X-Real-IP 的
+// 转发层（部分 k8s ingress / LB）同样会让 ClientIP 退化，只看 XFF 会漏报这一整类部署。
+//
+// 变异哨兵：把中间件里的 `c.Request.Header.Get("X-Real-IP") == ""` 那个条件去掉，
+// 这条会红。
+func TestWarnUntrustedForwardedFor_WarnsOnRealIPOnly(t *testing.T) {
+	nets := parseTrustedProxyNets([]string{"172.28.0.10/32"})
+	r, logs := newWarnEngine(nets)
+
+	req := httptest.NewRequest(http.MethodGet, "/x", nil)
+	req.Header.Set("X-Real-IP", "1.2.3.4")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("告警中间件绝不能拦截请求：实际 %d", w.Code)
+	}
+	if len(*logs) != 1 {
+		t.Fatalf("只带 X-Real-IP 同样必须告警，实际 %d 条：%v", len(*logs), *logs)
+	}
+}
+
+// TestWarnUntrustedForwardedFor_NeitherHeaderIsSilent 守住两个头都没有时仍然静默。
+//
+// 变异哨兵：把 `&&` 改成 `||`（任一头存在就告警的反面）不会红，但把整段
+// 判空去掉会红——这条与 WarnsOnRealIPOnly 一起把「两个头都看」钉死。
+func TestWarnUntrustedForwardedFor_NeitherHeaderIsSilent(t *testing.T) {
+	nets := parseTrustedProxyNets([]string{"172.28.0.10/32"})
+	r, logs := newWarnEngine(nets)
+
+	req := httptest.NewRequest(http.MethodGet, "/x", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("请求必须正常放行：%d", w.Code)
+	}
+	if len(*logs) != 0 {
+		t.Fatalf("两个转发头都没有时不该告警，实际：%v", *logs)
+	}
+}
+
+// TestWarnIntervalElapsed 守住告警限频的四条分支，尤其是**挂钟回拨**。
+//
+// 中间件自己取 time.Now()，用例造不出一个稳定的「now 早于 prev」，
+// 所以判定必须提成参数化函数才能钉住——见 warnIntervalElapsed 的注释。
+//
+// 变异哨兵：把 `if now < prev { return true }` 去掉，这条会红。
+func TestWarnIntervalElapsed(t *testing.T) {
+	iv := int64(untrustedForwardedForWarnInterval)
+	if !warnIntervalElapsed(0, 100) {
+		t.Fatal("从未告警过（prev=0）必须放行")
+	}
+	if warnIntervalElapsed(100, 100+iv-1) {
+		t.Fatal("间隔未到必须压制")
+	}
+	if !warnIntervalElapsed(100, 100+iv) {
+		t.Fatal("间隔正好到了必须放行")
+	}
+	if !warnIntervalElapsed(100, 50) {
+		t.Fatal("挂钟回拨（now < prev）必须放行，否则告警会被静默压制到时钟追上来为止")
+	}
+}

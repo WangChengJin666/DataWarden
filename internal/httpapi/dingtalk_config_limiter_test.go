@@ -3,8 +3,10 @@ package httpapi
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -467,5 +469,171 @@ func TestRouter_PasswordLoginIsRateLimited(t *testing.T) {
 		map[string]string{"username": "u", "password": "p"})
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("超出配额必须 429，实际 %d（body=%s）", w.Code, w.Body.String())
+	}
+}
+
+// TestPasswordLoginRateLimit_SameIPDifferentUsernamesDoNotStarve 守住密码登录的桶
+// 键是「来源 IP + 用户名」而不是只有 IP。
+//
+// 只按 IP 分桶时，公司出口 NAT 后面的所有人共用 10 次/分钟：上午 9 点 11 个人
+// 登录就有 1 个被 429；同出口的任何人发 10 个假登录请求，就能让该 IP 上一整分钟
+// 谁都登不进。更要紧的是 TRUSTED_PROXIES 配错时 ClientIP 会退化成反代 IP，
+// 纯 IP 分桶等于「全组织共用一个 10 次/分钟的桶」——而那正是本项目最常见的故障形态。
+//
+// 变异哨兵：把 passwordLoginRateLimit 的 keyOf 改回 `c.ClientIP()`，这条会红
+// （bob 会被 alice 用光的额度连累）。
+func TestPasswordLoginRateLimit_SameIPDifferentUsernamesDoNotStarve(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer: issuer,
+		AuthHandler: &AuthHandler{
+			Users:  &failingLookup{err: errors.New("no such user")},
+			Issuer: issuer,
+		},
+	})
+
+	// postDingTalkJSON 的直连方固定是 192.0.2.1：下面全程是**同一个 IP**。
+	for i := 0; i < dingtalkPasswordPerIPLimit; i++ {
+		w := postDingTalkJSON(t, r, "/api/v1/login",
+			map[string]string{"username": "alice", "password": "p"})
+		if w.Code == http.StatusTooManyRequests {
+			t.Fatalf("alice 第 %d 次不该被限流：%s", i+1, w.Body.String())
+		}
+	}
+	if w := postDingTalkJSON(t, r, "/api/v1/login",
+		map[string]string{"username": "alice", "password": "p"}); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("alice 超出配额必须 429，实际 %d", w.Code)
+	}
+	// 同一 IP 的另一个人必须照常放行。
+	if w := postDingTalkJSON(t, r, "/api/v1/login",
+		map[string]string{"username": "bob", "password": "p"}); w.Code == http.StatusTooManyRequests {
+		t.Fatalf("同一 IP 的不同用户名不该互相饿死：%s", w.Body.String())
+	}
+}
+
+// TestLoginUsernamePeek_RestoresBody 守住限流中间件读完请求体之后**原样放回**。
+//
+// 这是复合键方案里最容易出事的一处：读掉不还，登录接口会凭白 400——
+// 相当于为了一个限流器换掉了一个接口。
+//
+// 变异哨兵：把 `c.Request.Body = io.NopCloser(io.MultiReader(...))` 那行删掉，
+// 这条会红（第二次读到的是空 body）。
+func TestLoginUsernamePeek_RestoresBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const body = `{"username":"  alice  ","password":"secret"}`
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(body))
+
+	if got := loginUsernamePeek(c); got != "alice" {
+		t.Fatalf("应取出并 trim 用户名，实际 %q", got)
+	}
+	rest, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		t.Fatalf("放回的 body 必须可读：%v", err)
+	}
+	if string(rest) != body {
+		t.Fatalf("body 必须原样放回（handler 还要读）：实际 %q", rest)
+	}
+}
+
+// TestLoginUsernamePeek_DegradesToEmptyKey 守住「取不到用户名时退化成只有 IP」
+// 的每一条分支，而且**每一条都不能把 body 弄坏**。
+//
+// 取不到一律返回空串而不是报错：宁可少一个维度，也不能让登录接口凭白 400。
+func TestLoginUsernamePeek_DegradesToEmptyKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oversize := `{"username":"alice","password":"` + strings.Repeat("x", passwordLoginMaxBodyPeek) + `"}`
+
+	cases := []struct {
+		name string
+		body string
+		// nilBody 模拟完全没有 body 的请求（中间件必须判空，不能 panic）。
+		nilBody bool
+	}{
+		{name: "非 JSON", body: "not json at all"},
+		{name: "没有 username 字段", body: `{"password":"p"}`},
+		{name: "username 不是字符串", body: `{"username":123}`},
+		{name: "body 超过 peek 上限", body: oversize},
+		{name: "完全没有 body", nilBody: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(tc.body))
+			if tc.nilBody {
+				c.Request.Body = nil
+			}
+			if got := loginUsernamePeek(c); got != "" {
+				t.Fatalf("应退化成空串，实际 %q", got)
+			}
+			if tc.nilBody {
+				return
+			}
+			rest, err := io.ReadAll(c.Request.Body)
+			if err != nil {
+				t.Fatalf("放回的 body 必须可读：%v", err)
+			}
+			if string(rest) != tc.body {
+				t.Fatalf("body 必须原样放回：实际 %d 字节，原文 %d 字节", len(rest), len(tc.body))
+			}
+		})
+	}
+}
+
+// TestRouter_PasswordLoginSurvivesDingTalkExhaustion 守住**装配**这一层：
+// 把钉钉 config 的**全局**配额彻底打满之后，密码登录必须照常放行。
+//
+// TestPasswordLoginLimiter_IsIndependent 验的是两只限流器的数据结构互不相干，
+// 但它从不经过 passwordLoginRateLimit() 工厂、更不经过路由——
+// 「写好了却挂错/共用同一只」这类装配错误它一条都抓不到。
+// 这条走真实 NewRouter，从路由表上钉住两件事：
+//   - 钉钉 config 的全局配额真的被用尽了（否则「仍放行」是空转）；
+//   - 此刻密码登录仍然不是 429。
+//
+// **这条抓不到「/login 上挂错限流器」**：路由注册时每调一次工厂都新建一只实例，
+// config 那只是它自己的，打满它碰不到 /login 上的那只。真正守住「挂的是密码登录
+// 那一只」的是 TestPasswordLoginRateLimit_SameIPDifferentUsernamesDoNotStarve——
+// 三只限流器里只有密码登录用「IP + 用户名」复合键，挂了别的那只 bob 会被连累。
+// 本条守的是另一件事：两条入口的限流状态互不影响。
+func TestRouter_PasswordLoginSurvivesDingTalkExhaustion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer: issuer,
+		AuthHandler: &AuthHandler{
+			Users:  &failingLookup{err: errors.New("no such user")},
+			Issuer: issuer,
+		},
+		DingTalkAuth: &DingTalkAuthHandler{
+			Settings: fakeDTSettings{cfg: model.DingTalkLoginSettings{}},
+			States:   &fakeDTStates{},
+			Accounts: &fakeDTAccounts{},
+			Issuer:   issuer,
+		},
+	})
+
+	// 每个请求换一个来源 IP：只按 perIP 根本打不满全局配额，
+	// 而这条用例要验的正是「全局被打满」之后的状态。
+	getConfig := func(ip string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/dingtalk/config", nil)
+		req.RemoteAddr = ip
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+	for i := 0; i < dingtalkConfigGlobalLimit; i++ {
+		if w := getConfig(fmt.Sprintf("10.2.0.%d:1234", i)); w.Code == http.StatusTooManyRequests {
+			t.Fatalf("钉钉 config 第 %d 次不该被限流（全局配额 %d）：%s",
+				i+1, dingtalkConfigGlobalLimit, w.Body.String())
+		}
+	}
+	if w := getConfig("10.3.0.1:1234"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("钉钉 config 全局配额此刻必须已用尽，否则本用例是空转：实际 %d", w.Code)
+	}
+
+	if w := postDingTalkJSON(t, r, "/api/v1/login",
+		map[string]string{"username": "u", "password": "p"}); w.Code == http.StatusTooManyRequests {
+		t.Fatalf("钉钉接口被打满不该连累密码登录：%s", w.Body.String())
 	}
 }
