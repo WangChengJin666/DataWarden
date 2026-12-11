@@ -146,7 +146,12 @@ func TestChangeOwnPassword_Validation(t *testing.T) {
 		{"太短", changePasswordBody("correct", "short"), "至少 8 个字符"},
 		{"与旧密码相同", changePasswordBody("correctcorrect", "correctcorrect"), "不能与当前密码相同"},
 		{"首尾有空白", changePasswordBody("correct", " newpassword1 "), "首尾不能有空白"},
-		{"超长", changePasswordBody("correct", strings.Repeat("a", 73)), "不能超过 72 个字符"},
+		{"超长", changePasswordBody("correct", strings.Repeat("a", 73)), "72 字节"},
+		// 变异哨兵：把上限判据改回按 rune 数（`utf8.RuneCountInString(pw) > 72`），
+		// 这条会红。bcrypt 的硬限是 **72 字节**（x/crypto bcrypt.go），25 个汉字是
+		// 25 rune / 75 字节：按 rune 判会放行，随后 HashPassword 必然报错，
+		// 表现是用户提交合法密码却拿到 500。
+		{"中文超长", changePasswordBody("correct", strings.Repeat("汉", 25)), "72 字节"},
 		{"缺字段", `{"old_password":"correct"}`, "new_password 必填"},
 	}
 	for _, tc := range cases {

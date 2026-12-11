@@ -7,6 +7,17 @@ import { changeOwnPassword } from '@/api/client'
 const MIN_LEN = 8
 const MAX_LEN = 72
 
+/**
+ * 上限按 **UTF-8 字节**判，与后端 validNewPassword 同一口径。
+ *
+ * bcrypt 的硬限是 72 字节（x/crypto bcrypt.go），不是 72 个字符：
+ * 按字符数判，25 个汉字（25 字符 / 75 字节）会被前端放行，后端按字节拦住回 400，
+ * 用户看到的是「明明没超长却不让我改」。下限仍按字符数，与后端一致。
+ */
+function tooLongByBytes(value: string): boolean {
+  return new TextEncoder().encode(value).length > MAX_LEN
+}
+
 interface Props {
   open: boolean
   onClose: () => void
@@ -108,8 +119,10 @@ export default function PasswordChangeModal({ open, onClose }: Props) {
                 if (value.length < MIN_LEN) {
                   return Promise.reject(new Error(`至少 ${MIN_LEN} 个字符`))
                 }
-                if (value.length > MAX_LEN) {
-                  return Promise.reject(new Error(`不能超过 ${MAX_LEN} 个字符`))
+                if (tooLongByBytes(value)) {
+                  return Promise.reject(
+                    new Error(`过长：按 UTF-8 编码不能超过 ${MAX_LEN} 字节（中文约 24 个字）`),
+                  )
                 }
                 if (value === form.getFieldValue('old_password')) {
                   return Promise.reject(new Error('不能与当前密码相同'))

@@ -191,6 +191,15 @@ func main() {
 		OnDisabled: func(ctx context.Context, acc dingtalk.BoundAccount) {
 			// 同步停用是安全事件，必须留痕。走 logger 直写而不是 auditAccountEvent：
 			// 后者需要 gin.Context，而同步不在任何请求里。
+			//
+			// **必须 recover**：这条回调在 run() 的停用循环里，panic 会直接掀掉
+			// 整个进程（没有任何一层接得住），留下一批「停了一半」的账号和一个
+			// 没有结论的 last_sync_*。审计失败只该丢一条记录。
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("audit user.dingtalk_sync_disabled: recovered panic (ignored): %v", r)
+				}
+			}()
 			if err := auditLogger.Record(ctx, querysvc.AuditEvent{
 				ActorID:    0,
 				ActorName:  "system",

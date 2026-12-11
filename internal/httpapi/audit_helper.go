@@ -70,7 +70,9 @@ func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName
 		ip = c.ClientIP()
 		ua = c.Request.UserAgent()
 	}
-	_ = auditDeps.Record(ctx, querysvc.AuditEvent{
+	// 写失败必须留一行日志：`_ =` 会把它彻底吞掉，表现为「动作生效了、
+	// 审计一条没落」，而事后没有任何线索能解释为什么少了这条记录。
+	if err := auditDeps.Record(ctx, querysvc.AuditEvent{
 		ActorID:    actorID,
 		ActorName:  actorName,
 		ActorRole:  role,
@@ -81,7 +83,9 @@ func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName
 		Detail:     detail,
 		IP:         ip,
 		UserAgent:  ua,
-	})
+	}); err != nil {
+		log.Printf("audit %s: record failed (ignored): %v", action, err)
+	}
 }
 
 // auditObjectFor 推导一条审计的 object / object_type / object_id。
@@ -228,6 +232,17 @@ func parseQueryID(c *gin.Context, name, raw string) (int64, bool) {
 // 而这里要记 group:<id> / user:<id>。硬塞进旧函数会让它变成
 // 「猜对象类型」的函数，比多几行代码更糟。
 func auditAccountEvent(c *gin.Context, actorID int64, actorName, action, object string, detail map[string]any) {
+	auditAccountEventCtx(c.Request.Context(), c, actorID, actorName, action, object, detail)
+}
+
+// auditAccountEventCtx 是 auditAccountEvent 的带 ctx 版本。
+//
+// 用在「操作已经脱离请求生命周期」的地方：手动离职同步跑的是独立 ctx
+// （管理员关页面或网关超时都不该中断它），它的审计也必须用同一个独立 ctx——
+// 否则客户端一超时，同步照常跑完、账号照常被停用，唯独「这次同步发生过」
+// 这条记录因为请求 ctx 已取消而丢掉；而越耗时（上限 10 分钟）、越需要留痕的
+// 那一次越容易丢。与 auditEventCtx 同一约定。
+func auditAccountEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName, action, object string, detail map[string]any) {
 	if auditDeps == nil {
 		return
 	}
@@ -243,18 +258,30 @@ func auditAccountEvent(c *gin.Context, actorID int64, actorName, action, object 
 		}
 	}()
 	objectType, objectID := splitAuditObject(object)
-	_ = auditDeps.Record(c.Request.Context(), querysvc.AuditEvent{
+	// 与 auditEventCtx 同口径判空：c / c.Request 为 nil 时直接取 ClientIP() 会 panic，
+	// 而上面的 recover 会把 panic 吞成一行日志——表现是「动作生效了，审计一条没落」。
+	role, ip, ua := "", "", ""
+	if c != nil && c.Request != nil {
+		role = roleOf(c)
+		ip = c.ClientIP()
+		ua = c.Request.UserAgent()
+	}
+	// 写失败必须留一行日志：`_ =` 会把它彻底吞掉，表现为「动作生效了、
+	// 审计一条没落」，而事后没有任何线索能解释为什么少了这条记录。
+	if err := auditDeps.Record(ctx, querysvc.AuditEvent{
 		ActorID:    actorID,
 		ActorName:  actorName,
-		ActorRole:  roleOf(c),
+		ActorRole:  role,
 		Action:     action,
 		Object:     object,
 		ObjectType: objectType,
 		ObjectID:   objectID,
 		Detail:     detail,
-		IP:         c.ClientIP(),
-		UserAgent:  c.Request.UserAgent(),
-	})
+		IP:         ip,
+		UserAgent:  ua,
+	}); err != nil {
+		log.Printf("audit %s: record failed (ignored): %v", action, err)
+	}
 }
 
 // writeBindError 把 JSON 绑定失败转成对用户可读的中文提示。

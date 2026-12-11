@@ -19,12 +19,36 @@ import { SyncOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import {
   getDingTalkLoginSettings,
+  resetDingTalkSyncBaseline,
   saveDingTalkLoginSettings,
   syncDingTalkNow,
 } from '@/api/client'
 import type { DingTalkLoginSettings } from '@/api/types'
 
 const { Text, Paragraph } = Typography
+
+interface SettingsFormValues {
+  enabled: boolean
+  app_key: string
+  app_secret: string
+  redirect_uri: string
+  sync_enabled: boolean
+  sync_hour: number
+}
+
+/**
+ * 带后端响应体的业务错误：失败时 body 里的「已停用人数」是既成事实，必须说出来。
+ *
+ * - code：axios 的网络错误码（ECONNABORTED / ERR_NETWORK），有它就说明**没有响应**。
+ * - status：HTTP 状态码。409 = 后端明确拒绝；502 / 504 且没有 JSON body =
+ *   网关 / 反代替后端回的，后端那一轮很可能照跑不误。
+ * - data：后端自己的 JSON 响应体。**它在不在，是「后端有没有给结论」的唯一判据**。
+ */
+type SyncError = Error & {
+  code?: string
+  status?: number
+  data?: { disabled?: number; active_count?: number }
+}
 
 /**
  * 钉钉扫码登录配置（/settings/dingtalk，仅超级管理员）。
@@ -44,23 +68,24 @@ const { Text, Paragraph } = Typography
  */
 export default function DingTalkLoginSettingsPage() {
   const [cfg, setCfg] = useState<DingTalkLoginSettings | null>(null)
+  const [loadErr, setLoadErr] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [clearing, setClearing] = useState(false)
   const [syncing, setSyncing] = useState(false)
-  const [form] = Form.useForm<{
-    enabled: boolean
-    app_key: string
-    app_secret: string
-    redirect_uri: string
-    sync_enabled: boolean
-    sync_hour: number
-  }>()
+  const [resetting, setResetting] = useState(false)
+  const [form] = Form.useForm<SettingsFormValues>()
+
+  // 三个写按钮任一在跑时，其余全部禁用：并发写会互相覆盖
+  // （保存与清空发的都是完整表单，后写的赢，管理员看到的是「我明明改了」）。
+  const busy = saving || clearing || syncing || resetting
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
       const c = await getDingTalkLoginSettings()
       setCfg(c)
+      setLoadErr(null)
       // 凭据字段恒为空：后端不回显，这里也不保留上一次输入
       form.setFieldsValue({
         enabled: c.enabled,
@@ -71,6 +96,9 @@ export default function DingTalkLoginSettingsPage() {
         sync_hour: c.sync_hour,
       })
     } catch (e) {
+      // 加载失败必须**禁用保存**：此时表单是空的，直接保存会把
+      // 「启用」关掉、把回调地址清空——一次读失败变成一次静默的配置破坏。
+      setLoadErr((e as Error).message)
       message.error((e as Error).message)
     } finally {
       setLoading(false)
@@ -82,7 +110,17 @@ export default function DingTalkLoginSettingsPage() {
   }, [load])
 
   const save = async () => {
-    const v = await form.validateFields()
+    if (!cfg) return // 还没读到配置：绝不能用空表单去覆盖库里的值
+    // 校验单独一个 try：antd 5 的 validateFields 拒绝时抛出的是
+    // {values, errorFields, outOfDate} 普通对象，**不是 Error**，
+    // 落到下面的 catch 里 (e as Error).message 是 undefined，
+    // 结果是字段下已经有红字了，旁边还多弹一个空 toast。
+    let v: SettingsFormValues
+    try {
+      v = await form.validateFields()
+    } catch {
+      return // 校验失败，antd 已在字段下展示原因
+    }
     setSaving(true)
     try {
       const next = await saveDingTalkLoginSettings({
@@ -115,39 +153,184 @@ export default function DingTalkLoginSettingsPage() {
     setSyncing(true)
     try {
       const r = await syncDingTalkNow()
-      message.success(`同步完成，本次停用 ${r.disabled} 个已离职的账号`)
-      await load()
+      // 首次同步只建立基线、一个账号都不停用：必须说清楚，否则「停用 0 个」
+      // 会被读成「没人离职」，而这恰好发生在「刚配好凭据点一下验证」的时候。
+      if (r.first_sync) {
+        // 不写「首次」：后端判据是 last_sync_at 为空，而「重置同步基线」正好清空它，
+        // 这时它明明是第二次跑。说「首次」会让管理员以为平台从没同步过。
+        message.success(
+          `没有可用的上次同步基线：已记录在职 ${r.active_count} 人，本次未停用任何账号（从下一轮起才会按离职名单停用）`,
+        )
+      } else {
+        message.success(
+          `同步完成，本次停用 ${r.disabled} 个已离职的账号（在职 ${r.active_count} 人）`,
+        )
+      }
+      // 只刷新展示用的 cfg，**不要**调 load()：load 会回填整个表单，
+      // 把管理员正在改、还没保存的输入直接抹掉。
+      //
+      // 这次刷新必须**单独** try/catch：同步此时已经成功执行过了，
+      // 落到下面那个 catch 里会弹出「离职同步没有执行」的 Modal.error，
+      // 把一次成功的同步报成失败——管理员会照着去钉钉后台重查凭据与权限。
+      try {
+        const c = await getDingTalkLoginSettings()
+        setCfg(c)
+      } catch {
+        message.warning('同步已完成，但最新状态刷新失败，请手动刷新页面')
+      }
     } catch (e) {
-      // 失败原因来自钉钉（凭据错 / 通讯录权限没开 / 名单异常），
-      // 是管理员当下唯一能据此修配置的东西。用 Modal 而不是 toast：
-      // 这段文字往往要照着去钉钉后台逐项核对，几秒就消失不够用。
+      const err = e as SyncError
+      // 401 / 403 = 后端**明确拒绝**，这次请求一个账号都没动。
+      // 必须排在「结果未知」前面：403 分支过去只抛一句文案、不带 status/data，
+      // 落到下面会被判成「同步结果未知，可能仍在后台执行」——把一次确定的拒绝
+      // 说成不确定，管理员会去审计日志里白找一轮。
+      if (err.status === 401 || err.status === 403) {
+        message.error(err.message)
+        return
+      }
+      // 有没有拿到**后端自己的 JSON 响应体**，是「后端明确给了结论」的唯一判据。
+      // 三种形态都属于「结果未知」，绝不能断言「没有执行」：
+      //   1. 完全没有响应（超时 / 断网）——后端用的是独立 ctx，前端断开并不会取消它；
+      //   2. 网关 / 反代回的 502 / 504——有 response，但 body 是网关的 HTML，
+      //      不是后端的 JSON；后端那一轮同样可能已经跑完，甚至已经停了人；
+      //   3. 其它任何非 JSON 响应体。
+      if (!err.data) {
+        const why = err.code
+          ? '请求没有拿到响应（超时或网络中断）。'
+          : `网关或代理返回了非 JSON 响应（HTTP ${err.status ?? '未知'}），后端可能根本没有收到这次请求，也可能已经执行完。`
+        let hint = `${why}后端使用独立上下文，同步很可能仍在后台执行，甚至已经完成。`
+        try {
+          const c = await getDingTalkLoginSettings()
+          setCfg(c)
+          hint += c.sync_running
+            ? '当前后台仍有同步在进行，请稍后刷新本页或到审计日志确认结果。'
+            : '当前后台已无同步在跑，请到审计日志确认这次同步的结论。'
+        } catch {
+          hint += '刷新状态也失败了，请到审计日志确认结果。'
+        }
+        Modal.warning({
+          title: '同步结果未知，可能仍在后台执行',
+          width: 560,
+          content: (
+            <Text copyable style={{ whiteSpace: 'pre-wrap' }}>
+              {hint}
+            </Text>
+          ),
+        })
+        return
+      }
+
+      // 409 = 后端明确拒绝：这次请求一个账号都没动，但「有一轮在跑」必须说出来，
+      // 并且要立刻重读设置把 sync_running 显示出来——否则第二个管理员看到的
+      // 界面是「没在跑」，只会反复点。
+      if (err.status === 409) {
+        let hint = err.message
+        try {
+          const c = await getDingTalkLoginSettings()
+          setCfg(c)
+          hint += c.sync_running
+            ? '页面已刷新：后台那一轮仍在进行，完成后请刷新本页或到审计日志确认结果。'
+            : '页面已刷新：后台此刻已无同步在跑（那一轮可能刚刚结束），请到审计日志确认它的结论。'
+        } catch {
+          hint += '刷新状态也失败了，请到审计日志确认结果。'
+        }
+        Modal.warning({
+          title: '已有一次离职同步在进行，本次请求没有执行',
+          width: 560,
+          content: (
+            <Text copyable style={{ whiteSpace: 'pre-wrap' }}>
+              {hint}
+            </Text>
+          ),
+        })
+        return
+      }
+
+      // 其余有响应：后端把「已经停用了多少人」放在 body 里（与审计同口径）。
+      // 标题必须跟着变——只说「没有执行」会让管理员以为一个账号都没动过。
+      const n = typeof err.data?.disabled === 'number' ? err.data.disabled : 0
       Modal.error({
-        title: '离职同步没有执行',
+        title: n > 0 ? `离职同步中断，已停用 ${n} 个账号` : '离职同步没有执行',
         width: 560,
-        content: <Text copyable style={{ whiteSpace: 'pre-wrap' }}>{(e as Error).message}</Text>,
+        content: (
+          <Text copyable style={{ whiteSpace: 'pre-wrap' }}>
+            {err.message}
+          </Text>
+        ),
       })
     } finally {
       setSyncing(false)
     }
   }
 
-  const clear = async () => {
-    setSaving(true)
+  const resetBaseline = async () => {
+    setResetting(true)
     try {
+      const next = await resetDingTalkSyncBaseline()
+      setCfg(next)
+      message.success('已重置同步基线：下一次同步只记录在职名单、不停用任何账号')
+    } catch (e) {
+      const err = e as SyncError
+      // 409 = 有同步在跑、后端拒绝了这次重置：必须立刻重读 sync_running，
+      // 否则第二个管理员看到的界面仍是「没在跑」，只会反复点。
+      if (err.status === 409) {
+        let hint = err.message
+        try {
+          const c = await getDingTalkLoginSettings()
+          setCfg(c)
+          hint += c.sync_running
+            ? '页面已刷新：后台那一轮仍在进行，请等它结束后再重置。'
+            : '页面已刷新：后台此刻已无同步在跑，请稍后重试。'
+        } catch {
+          hint += '刷新状态也失败了，请手动刷新页面。'
+        }
+        Modal.warning({
+          title: '基线重置没有执行',
+          width: 560,
+          content: (
+            <Text copyable style={{ whiteSpace: 'pre-wrap' }}>
+              {hint}
+            </Text>
+          ),
+        })
+        return
+      }
+      message.error((e as Error).message)
+    } finally {
+      setResetting(false)
+    }
+  }
+
+  const clear = async () => {
+    if (!cfg) return
+    setClearing(true)
+    try {
+      // 后端会把同请求的非凭据字段一起落库（回调地址 / 同步开关 / 同步小时），
+      // 这里必须按**当前表单**传，而不是照抄 cfg：管理员可能刚改了还没保存。
+      const v = form.getFieldsValue()
       const next = await saveDingTalkLoginSettings({
         enabled: false,
-        redirect_uri: cfg?.redirect_uri ?? '',
-        sync_enabled: false,
-        sync_hour: cfg?.sync_hour ?? 0,
+        redirect_uri: v.redirect_uri?.trim() ?? cfg.redirect_uri ?? '',
+        sync_enabled: v.sync_enabled ?? cfg.sync_enabled,
+        sync_hour: v.sync_hour ?? cfg.sync_hour ?? 0,
         clear: true,
       })
       setCfg(next)
-      form.setFieldsValue({ enabled: false, app_key: '', app_secret: '' })
+      // 按后端回的值整份回填：清空是破坏性动作，表单必须与库里一致，
+      // 只改 enabled 一个字段会留下「界面显示的回调地址 ≠ 库里实际值」。
+      form.setFieldsValue({
+        enabled: next.enabled,
+        app_key: '',
+        app_secret: '',
+        redirect_uri: next.redirect_uri,
+        sync_enabled: next.sync_enabled,
+        sync_hour: next.sync_hour,
+      })
       message.success('已清空凭据并关闭扫码登录（密码登录不受影响）')
     } catch (e) {
       message.error((e as Error).message)
     } finally {
-      setSaving(false)
+      setClearing(false)
     }
   }
 
@@ -165,6 +348,38 @@ export default function DingTalkLoginSettingsPage() {
           </span>
         }
       />
+
+      {loadErr && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="读取钉钉登录配置失败"
+          description={`${loadErr}。为避免用空表单覆盖库里的配置，保存与清空已禁用，请刷新页面重试。`}
+        />
+      )}
+
+      {cfg?.baseline_broken && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="同步基线已失效，离职同步会一直被拒绝"
+          description="上次同步记录了时间却没有人数，「名单骤降一半」这条保护因此形同虚设，平台不会在这种情况下停用任何人。请确认钉钉凭据与通讯录权限无误后，点下方「重置同步基线」——重置后下一轮只记录在职名单、不停用任何账号。"
+        />
+      )}
+
+      {cfg?.sync_running && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="后台正在执行一次离职同步"
+          description={`起始于 ${
+            cfg.sync_started_at ? dayjs(cfg.sync_started_at).format('YYYY-MM-DD HH:mm:ss') : '未知时间'
+          }。它不会因为关闭页面而中断，完成后请刷新本页或到审计日志查看结果。`}
+        />
+      )}
 
       {cfg && (
         <Descriptions size="small" column={3} style={{ marginBottom: 16 }}>
@@ -251,17 +466,37 @@ export default function DingTalkLoginSettingsPage() {
           name="sync_hour"
           label="同步时间（小时）"
           extra="0 到 23 的整数，按服务器本地时间。"
+          // 不加 required 的话，清空输入框会被 `v.sync_hour ?? 0` 静默变成「0 点」：
+          // 管理员以为没改，实际把每天的离职同步从原定时间挪到了半夜 0 点，
+          // 而保存照样提示成功。
+          rules={[{ required: true, message: '请填写同步时间（0 到 23 的整数）' }]}
         >
           <InputNumber min={0} max={23} precision={0} style={{ width: 120 }} />
         </Form.Item>
 
         <Space wrap>
-          <Button type="primary" loading={saving} onClick={() => void save()}>
+          <Button type="primary" loading={saving} disabled={!cfg || busy} onClick={() => void save()}>
             保存
           </Button>
-          <Button icon={<SyncOutlined />} loading={syncing} onClick={() => void sync()}>
+          <Button
+            icon={<SyncOutlined />}
+            loading={syncing}
+            // sync_running 时也禁用：点下去只会拿到 409，而界面上明明已经
+            // 有一条「后台正在执行一次离职同步」的提示。
+            disabled={!cfg || busy || cfg.sync_running}
+            onClick={() => void sync()}
+          >
             立即同步离职状态
           </Button>
+          <Popconfirm
+            title="重置同步基线？"
+            description="会清空「上次同步的时间与人数」。下一次同步按首次处理：只记录在职名单、不停用任何账号。"
+            onConfirm={() => void resetBaseline()}
+          >
+            <Button disabled={!cfg || busy} loading={resetting}>
+              重置同步基线
+            </Button>
+          </Popconfirm>
           {(cfg?.has_app_key || cfg?.has_app_secret) && (
             <Popconfirm
               title="清空钉钉凭据？"
@@ -270,7 +505,7 @@ export default function DingTalkLoginSettingsPage() {
               okText="清空"
               onConfirm={() => void clear()}
             >
-              <Button danger type="text">
+              <Button danger type="text" loading={clearing} disabled={busy}>
                 清空凭据
               </Button>
             </Popconfirm>

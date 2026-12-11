@@ -84,7 +84,9 @@ func NewRouter(d Deps) *gin.Engine {
 	// 钉钉扫码登录：前两条是公开的（此时还没有平台身份），
 	// 第三条要 JWT（首次设置密码必须确认是谁在设）。
 	if d.DingTalkAuth != nil {
-		v1.GET("/auth/dingtalk/config", d.DingTalkAuth.Config)
+		// config 是**公开无鉴权**接口，且每次成功调用都往库里写一条一次性 state。
+		// 不限流等于把「无限往表里插行」的能力交给任何人。
+		v1.GET("/auth/dingtalk/config", dingtalkConfigRateLimit(), d.DingTalkAuth.Config)
 		v1.POST("/auth/dingtalk/login", d.DingTalkAuth.Login)
 	}
 
@@ -275,6 +277,7 @@ func NewRouter(d Deps) *gin.Engine {
 			authed.GET("/dingtalk-login/settings", requireSuperAdminMiddleware(), d.DingTalkSettings.Get)
 			authed.PUT("/dingtalk-login/settings", requireSuperAdminMiddleware(), d.DingTalkSettings.Update)
 			authed.POST("/dingtalk-login/sync", requireSuperAdminMiddleware(), d.DingTalkSettings.Sync)
+			authed.POST("/dingtalk-login/reset-baseline", requireSuperAdminMiddleware(), d.DingTalkSettings.ResetBaseline)
 		}
 
 		if d.SelfPassword != nil {

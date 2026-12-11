@@ -418,7 +418,22 @@ export interface DingTalkLoginSettings {
   last_sync_at?: string
   /** 上次成功同步时的在职人数。名单骤降一半以内才会真的执行停用。 */
   last_sync_count: number
-  updated_at: string
+  /**
+   * 「骤降一半」这条 fail-safe 的判据已失效（last_sync_at 有值而人数 <= 0）。
+   * 此时同步会**一直**被拒，页面必须给出「重置同步基线」这个出口。
+   */
+  baseline_broken: boolean
+  /**
+   * 后台是否还有一轮同步在跑。
+   *
+   * 手动同步用的是后端独立 ctx，前端超时断开并不会取消它。没有这个字段，
+   * 第二个管理员只会拿到 409「已有同步正在进行」，而他看到的界面是「没在跑」。
+   */
+  sync_running: boolean
+  /** 正在跑的那一轮的起始时间（仅 sync_running 为真时有值）。 */
+  sync_started_at?: string
+  /** 配置行被手工删掉时后端不返回这个字段（omitempty）。 */
+  updated_at?: string
 }
 
 /** PUT /dingtalk-login/settings 的请求体。凭据留空 = 不修改。 */

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -73,10 +74,29 @@ func (h *DingTalkAuthHandler) Config(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取钉钉登录配置失败"})
 		return
 	}
-	if !cfg.Active() || h.NewClient == nil {
+	if !cfg.Active() {
 		// 未启用就只回一个 false，登录页据此不渲染二维码。
 		// 不回错误：这不是「出错了」，而是「本平台没开这个功能」。
 		c.JSON(http.StatusOK, gin.H{"enabled": false})
+		return
+	}
+	if h.NewClient == nil {
+		// 「没装配工厂」是服务端装配缺失，不是「本平台没开这个功能」：
+		// 回 200 {enabled:false} 会让登录页安静地不渲染二维码，管理员以为是
+		// 自己没配好，去配置页反复检查，而真正的原因在装配里。
+		// 与 Login 侧同一口径：装配缺失一律 500 + 日志。
+		log.Printf("dingtalk config: client factory not wired")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "钉钉登录客户端未装配，请查看服务端日志"})
+		return
+	}
+
+	client := h.NewClient(cfg.AppKey, cfg.AppSecret)
+	if isNilExchanger(client) {
+		// 工厂返回 nil（含「带类型的 nil 指针」）：authorize_url 拼不出来。
+		// 不判空就是登录页照常显示二维码、扫完必然失败，而配置页一切正常——
+		// 没人知道该去看装配。
+		log.Printf("dingtalk config: client factory returned nil")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "钉钉登录客户端未装配，请查看服务端日志"})
 		return
 	}
 
@@ -88,7 +108,7 @@ func (h *DingTalkAuthHandler) Config(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"enabled":       true,
-		"authorize_url": h.NewClient(cfg.AppKey, cfg.AppSecret).AuthorizeURL(cfg.RedirectURI, state),
+		"authorize_url": client.AuthorizeURL(cfg.RedirectURI, state),
 		"state":         state,
 	})
 }
@@ -109,7 +129,9 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求体格式不正确，应为 JSON 对象"})
 		return
 	}
-	if strings.TrimSpace(req.Code) == "" || strings.TrimSpace(req.State) == "" {
+	code := strings.TrimSpace(req.Code)
+	state := strings.TrimSpace(req.State)
+	if code == "" || state == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少授权码或登录状态，请刷新二维码重试"})
 		return
 	}
@@ -121,13 +143,32 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取钉钉登录配置失败"})
 		return
 	}
-	if !cfg.Active() || h.NewClient == nil {
+	if !cfg.Active() {
 		c.JSON(http.StatusConflict, gin.H{"error": "钉钉登录未启用，请使用用户名密码登录"})
+		return
+	}
+	if h.NewClient == nil {
+		// 装配缺失一律 500：与 Config 同口径（见 Config 里的说明）。
+		// 混在「未启用」里回 409，会让管理员去查钉钉后台，而不是查装配。
+		log.Printf("dingtalk login: client factory not wired")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "钉钉登录客户端未装配，请稍后重试"})
+		return
+	}
+	// 客户端必须**在消费 state 之前**构造并判空：state 是一次性的，
+	// 构造失败时若已经消费过，用户刷新二维码也拿不到新的可用 state——
+	// 一次装配故障会白烧掉一次登录机会。
+	client := h.NewClient(cfg.AppKey, cfg.AppSecret)
+	if isNilExchanger(client) {
+		log.Printf("dingtalk login: client factory returned nil")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "钉钉登录客户端未装配，请稍后重试"})
 		return
 	}
 
 	// 先消费 state 再换 code：state 无效时不必去打扰钉钉。
-	if err := h.States.ConsumeState(ctx, req.State); err != nil {
+	//
+	// 消费的是**trim 后**的值，与上面的空值校验同一口径：校验放过带首尾空白的
+	// state、消费却用原值，会让请求白白通过校验再拿一个必然的 400。
+	if err := h.States.ConsumeState(ctx, state); err != nil {
 		if errors.Is(err, model.ErrOAuthStateInvalid) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "二维码已失效，请刷新后重试"})
 			return
@@ -137,7 +178,7 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	identity, err := h.NewClient(cfg.AppKey, cfg.AppSecret).ExchangeCode(ctx, req.Code)
+	identity, err := client.ExchangeCode(ctx, code)
 	if err != nil {
 		switch {
 		case errors.Is(err, dingtalk.ErrRejected):
@@ -157,6 +198,12 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 	res, err := h.Accounts.ResolveLogin(ctx, *identity)
 	if err != nil {
 		switch {
+		case errors.Is(err, model.ErrDingTalkUnionIDRequired):
+			// 与手机号缺失分开：两者的修法完全不同，共用一个哨兵会让管理员
+			// 照着错误的提示去钉钉后台排查。
+			c.JSON(http.StatusConflict, gin.H{
+				"error": "未能从钉钉获取到 unionId，无法识别身份，请联系管理员确认应用已开通通讯录权限",
+			})
 		case errors.Is(err, model.ErrDingTalkMobileRequired):
 			c.JSON(http.StatusConflict, gin.H{
 				"error": "未能从钉钉获取到手机号，无法创建账号，请联系管理员确认应用已开通通讯录个人信息读权限",
@@ -237,7 +284,11 @@ func (h *DingTalkAuthHandler) SetPassword(c *gin.Context) {
 
 	hash, err := auth.HashPassword(req.NewPassword)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "hash password failed"})
+		// 走到这里只可能是内部故障：长度与首尾空白已由 validNewPassword 拦过，
+		// 而它现在按**字节**卡上限，bcrypt 的 72 字节硬限不会再被绕过。
+		// 文案用中文：万一还是触发，管理员至少知道该看日志而不是让用户重试。
+		log.Printf("dingtalk set password: hash: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "设置密码失败，请稍后重试"})
 		return
 	}
 
@@ -252,6 +303,26 @@ func (h *DingTalkAuthHandler) SetPassword(c *gin.Context) {
 		return
 	}
 
-	auditAccountEvent(c, uid, username, "user.dingtalk_set_password", "user:"+itoaInt64(uid), nil)
+	// detail 不能为 nil：BuildSummary 在空 map 时直接返回空串（查库 / 导出的 DBA
+	// 会看到一条没有摘要的记录），而这条模板本身没有占位符，给个 username 就能渲染。
+	auditAccountEvent(c, uid, username, "user.dingtalk_set_password", "user:"+itoaInt64(uid),
+		map[string]any{"username": username})
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// isNilExchanger 同时挡住 nil 接口与「带类型的 nil 指针」。
+//
+// `client == nil` 只对**接口本身**为 nil 成立；工厂返回 `(*impl)(nil)` 时接口里
+// 带着类型信息，比较结果是非 nil，随后调用方法会直接 panic。扫码入口是公开
+// 接口，panic 会被 gin.Recovery 兜成 500，但那条一次性 state 已经被烧掉了。
+func isNilExchanger(c DingTalkExchanger) bool {
+	if c == nil {
+		return true
+	}
+	v := reflect.ValueOf(c)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return v.IsNil()
+	}
+	return false
 }

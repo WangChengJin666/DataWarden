@@ -164,7 +164,14 @@ const actionMeta: Record<string, ActionMeta> = {
   'user.dingtalk_bind': { label: '绑定钉钉', color: 'cyan', summary: '账号 {username} · 绑定钉钉' },
   'user.dingtalk_set_password': { label: '首次设置密码', color: 'default', summary: '首次设置密码' },
   'user.dingtalk_sync_disabled': { label: '钉钉离职停用', color: 'orange', summary: '账号 {username} · 钉钉已离职' },
-  'dingtalk.config': { label: '修改钉钉登录配置', color: 'purple', summary: '启用 {enabled} · {has_app_key} · {has_app_secret}' },
+  // 与后端 logger.go 的模板逐字一致。**不能写成 solo 段**（整段就是一个 {key}）：
+  // solo 段后端查 partLabels 补前缀、前端查 summaryPrefix 再回落 detailLabels，
+  // 两张表不一致就会让同一动作在新旧记录里读成两句话。
+  'dingtalk.config': { label: '修改钉钉登录配置', color: 'purple', summary: '启用 {enabled} · AppKey {has_app_key} · AppSecret {has_app_secret}' },
+  // 手动同步单独两个 action：与「改配置」混在一起，按动作筛选会把同步算成配置变更。
+  'dingtalk.sync': { label: '钉钉离职同步', color: 'blue', summary: '手动同步 · 停用 {disabled}' },
+  'dingtalk.sync_failed': { label: '钉钉离职同步失败', color: 'red', summary: '手动同步失败 · 原因 {reason}' },
+  'dingtalk.baseline_reset': { label: '重置钉钉同步基线', color: 'orange', summary: '重置同步基线 · 原在职 {previous_count}' },
 }
 
 /**
@@ -254,8 +261,12 @@ const detailLabels: Record<string, string> = {
   app_secret_changed: 'AppSecret 有变更',
   sync_enabled: '离职同步已启用',
   sync_hour: '同步小时',
-  manual_sync: '手动触发同步',
+  // 键名刻意是 login_active 而不是 active：`active` 已被通知配置占用
+  // （标签是「当前会发送」），沿用会让钉钉记录读成通知语义。
+  login_active: '当前可扫码登录',
   disabled: '本次停用账号数',
+  active_count: '本次在职人数',
+  previous_count: '重置前在职人数',
   created: '本次新建账号',
   bound: '本次绑定钉钉',
 }
@@ -505,6 +516,10 @@ function friendlyBool(key: string, v: boolean): string {
       return v ? '发送成功' : '发送失败'
     case 'has_webhook':
     case 'has_secret':
+    // 与后端 valueText 逐字一致：钉钉凭据的存在性也读成「已配置 / 未配置」，
+    // 退回「是 / 否」会让同一行在列表与详情里两种口径。
+    case 'has_app_key':
+    case 'has_app_secret':
       return v ? '已配置' : '未配置'
     case 'enabled':
       return v ? '已启用' : '未启用'
@@ -512,7 +527,12 @@ function friendlyBool(key: string, v: boolean): string {
       return v ? '会发送' : '不会发送'
     case 'webhook_changed':
     case 'secret_changed':
+    case 'app_key_changed':
+    case 'app_secret_changed':
       return v ? '有变更' : ''
+    // 钉钉专用：不能沿用 active（「会发送 / 不会发送」），那是通知配置的语义。
+    case 'login_active':
+      return v ? '可扫码登录' : '不可扫码登录'
     case 'cleared':
       return v ? '已清空凭据' : ''
     case 'apply_enabled':
@@ -611,6 +631,13 @@ const detailOrder = [
   'days', 'can_export', 'password_reset', 'apply_enabled', 'max_apply_days',
   'enabled', 'before_enabled', 'active', 'base_url', 'has_webhook', 'has_secret',
   'webhook_changed', 'secret_changed', 'cleared',
+  // 钉钉登录 / 离职同步的键：主体在前、结果在后，读起来才是「谁 → 什么 → 多少」。
+  // username / before_enabled 已在上面的主体段登记过：这里再写一遍会让
+  // 详情面板渲染出两行同名条目（React key 也冲突）。
+  'union_id', 'has_app_key', 'has_app_secret',
+  'app_key_changed', 'app_secret_changed', 'login_active',
+  'sync_enabled', 'sync_hour',
+  'created', 'bound', 'previous_count', 'active_count', 'disabled',
   'description', 'comment',
   'statements', 'sql', 'sql_list', 'args', 'query',
   'row_count', 'affected_rows', 'truncated', 'row_limit', 'elapsed_ms', 'bytes',
@@ -694,12 +721,17 @@ function sameFilter(a: DraftFilter, b: DraftFilter): boolean {
 function detailRows(detail: Record<string, unknown>): DetailRow[] {
   if (!detail || typeof detail !== 'object') return []
   const seen = new Set<string>()
+  // done 记「已经渲染过」：detailOrder 里同一个键登记两次时（历史遗留），
+  // 没有它详情面板会出现两行同名条目，React 也会报 key 冲突。
+  const done = new Set<string>()
   const rows: DetailRow[] = []
   const push = (key: string) => {
+    if (done.has(key)) return
     const v = detail[key]
     if (v === null || v === undefined || v === '') return
     const text = typeof v === 'object' ? JSON.stringify(v, null, 2) : friendlyValue(key, v)
     if (!text) return
+    done.add(key)
     rows.push({
       key,
       label: detailLabels[key] ?? key,

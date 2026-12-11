@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/opensourceprj/datawarden/internal/model"
@@ -15,6 +17,13 @@ import (
 // 它是**拒绝执行**而不是警告：一旦按残缺名单禁用账号，一批在职的人
 // 会在第二天早上发现自己登不进平台，而平台没有任何办法自证名单是对的。
 var ErrSyncSuspicious = errors.New("钉钉在职名单异常，本次不同步")
+
+// ErrSyncBusy 表示已有一次同步在进行中（定时或手动）。
+//
+// 互斥必须放在 **run()** 而不是某个入口上：手动与定时是唯一会自动发生的并发
+// 组合，只锁手动入口，两轮仍会交错写 last_sync_* 与逐条停用审计，事后没人说得清
+// 某一刀是哪一轮停的。
+var ErrSyncBusy = errors.New("钉钉离职同步正在进行，请等它结束后再试")
 
 // SyncSettingsReader 是同步任务需要的配置读写。
 type SyncSettingsReader interface {
@@ -66,6 +75,16 @@ type Syncer struct {
 	Now func() time.Time
 	// Logger 可注入。
 	Logf func(format string, args ...any)
+
+	// mu 串行化**所有**入口（定时 tick 与手动 RunNow）。
+	// 放在这里而不是 httpapi：手动 vs 定时才是唯一会自动发生的并发组合，
+	// 只锁手动入口管不到定时那一轮。
+	mu sync.Mutex
+	// running / startedAt 让接口能如实回答「后台是否还有一轮在跑、跑了多久」。
+	// 手动同步用的是独立 ctx，前端超时断开并不会取消它；没有这两个字段，
+	// 接口只能说「这次请求失败了」，而后台其实还在跑、甚至已经停了人。
+	running   atomic.Bool
+	startedAt atomic.Int64
 }
 
 func (s *Syncer) now() time.Time {
@@ -83,7 +102,19 @@ func (s *Syncer) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-// RunOnce 跑一轮同步，返回被停用的账号数。
+// SyncResult 是一轮同步的结论。
+type SyncResult struct {
+	// Disabled 是本次真的被停用的账号数。
+	Disabled int
+	// FirstRun 为真表示这是**第一次**成功同步：本次只记录在职名单，
+	// 一个账号都没停用。调用方必须把这件事说给管理员听，
+	// 否则「停用 0 个」会被读成「没人离职」。
+	FirstRun bool
+	// ActiveCount 是本次拉到的在职人数。
+	ActiveCount int
+}
+
+// RunOnce 跑一轮定时同步，返回被停用的账号数。
 //
 // 三条 fail-safe，缺一不可：
 //  1. 钉钉调用失败 → 零改动
@@ -92,32 +123,81 @@ func (s *Syncer) logf(format string, args ...any) {
 //
 // **顺序也不能换**：必须先拿到完整名单再动账号，绝不能边拉边禁用。
 func (s *Syncer) RunOnce(ctx context.Context) (int, error) {
+	res, err := s.run(ctx, false)
+	return res.Disabled, err
+}
+
+// RunNow 手动跑一轮，**忽略「每天同步」开关**。
+//
+// 手动入口存在的唯一理由是让管理员不必等到晚上就能验证凭据与通讯录权限。
+// 如果它也受 sync_enabled 管，管理员关着开关点「立即同步」会拿到
+// 200 {"disabled":0} ——「成功且什么都没做」，会被读成「配置已验证通过」，
+// 而实际上一个请求都没发出去。所以手动路径必须绕开这个开关。
+func (s *Syncer) RunNow(ctx context.Context) (SyncResult, error) {
+	return s.run(ctx, true)
+}
+
+func (s *Syncer) run(ctx context.Context, force bool) (SyncResult, error) {
+	if !s.mu.TryLock() {
+		return SyncResult{}, ErrSyncBusy
+	}
+	s.startedAt.Store(s.now().UnixNano())
+	s.running.Store(true)
+	// 合成一个 defer，顺序**不能反**：必须先把 running 清成 false 再 Unlock。
+	// 反过来的话，新一轮可能已经拿到锁并把 running 置成 true，这条迟到的
+	// defer 再把它抹掉，SyncRunning 就会在有同步在跑时回答「没在跑」——
+	// ResetBaseline 的前置判断因此形同虚设。
+	defer func() {
+		s.running.Store(false)
+		s.mu.Unlock()
+	}()
+
 	cfg, err := s.Settings.GetSettings(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("read dingtalk settings: %w", err)
+		return SyncResult{}, fmt.Errorf("read dingtalk settings: %w", err)
 	}
-	if !cfg.SyncEnabled {
+	if !force && !cfg.SyncEnabled {
 		// 没开同步就什么都不做——不是错误。
-		return 0, nil
+		return SyncResult{}, nil
 	}
 
 	members, err := s.Members.ListActiveUnionIDs(ctx)
 	if err != nil {
 		// fail-safe 1：拉不到名单就一个都不改。
-		return 0, fmt.Errorf("list dingtalk members: %w", err)
+		return SyncResult{}, fmt.Errorf("list dingtalk members: %w", err)
 	}
 
 	// fail-safe 2：名单为空或骤降。
 	if len(members) == 0 {
-		return 0, fmt.Errorf("%w：名单为空", ErrSyncSuspicious)
+		return SyncResult{}, fmt.Errorf("%w：名单为空", ErrSyncSuspicious)
 	}
 	if cfg.LastSyncCount > 0 && len(members)*2 < cfg.LastSyncCount {
-		return 0, fmt.Errorf("%w：在职 %d 人，上次 %d 人", ErrSyncSuspicious, len(members), cfg.LastSyncCount)
+		return SyncResult{}, fmt.Errorf("%w：在职 %d 人，上次 %d 人", ErrSyncSuspicious, len(members), cfg.LastSyncCount)
+	}
+	// 判据本身失效也要拒：`LastSyncAt` 有值而 `LastSyncCount` 为 0，说明上次记录
+	// 被手工改过或写坏了，此时「骤降一半」整条形同虚设。宁可今晚不同步，
+	// 也不能在没有任何基线的情况下按一份可能残缺的名单停用人。
+	if cfg.LastSyncAt != nil && cfg.LastSyncCount <= 0 {
+		return SyncResult{}, fmt.Errorf("%w：上次同步人数为 0，无法判断名单是否骤降", ErrSyncSuspicious)
+	}
+
+	// fail-safe 3：**第一次**同步只记录名单，不停用任何人。
+	//
+	// 「骤降一半」这道兜底需要上一次的数字才成立，而第一次没有。
+	// 此时若应用只覆盖了部分部门（权限没配全是最常见的原因），拿到的就是一份
+	// 残缺名单：按它停用会把一批在职的人关在门外，而这份残缺人数还会被写进
+	// last_sync_count，永久污染后续判据。代价只是离职生效晚一个晚上。
+	if cfg.LastSyncAt == nil {
+		if err := s.Settings.SaveSyncResult(ctx, s.now(), len(members)); err != nil {
+			return SyncResult{}, fmt.Errorf("save sync result: %w", err)
+		}
+		s.logf("dingtalk sync: 首次同步，只记录在职 %d 人，本次不停用任何账号", len(members))
+		return SyncResult{FirstRun: true, ActiveCount: len(members)}, nil
 	}
 
 	bound, err := s.Accounts.BoundActiveUsers(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("list bound users: %w", err)
+		return SyncResult{}, fmt.Errorf("list bound users: %w", err)
 	}
 
 	disabled := 0
@@ -130,7 +210,8 @@ func (s *Syncer) RunOnce(ctx context.Context) (int, error) {
 			// 中途失败必须整体失败：此时名单已经可信（fail-safe 都过了），
 			// 但半途而废会留下「一部分停了、一部分没停」且没有结论的状态。
 			// 不写 SaveSyncResult，下一轮会重新处理剩下的。
-			return disabled, fmt.Errorf("disable %s: %w", acc.Username, err)
+			return SyncResult{Disabled: disabled, ActiveCount: len(members)},
+				fmt.Errorf("disable %s: %w", acc.Username, err)
 		}
 		if !changed {
 			continue
@@ -142,9 +223,66 @@ func (s *Syncer) RunOnce(ctx context.Context) (int, error) {
 	}
 
 	if err := s.Settings.SaveSyncResult(ctx, s.now(), len(members)); err != nil {
-		return disabled, fmt.Errorf("save sync result: %w", err)
+		return SyncResult{Disabled: disabled, ActiveCount: len(members)}, fmt.Errorf("save sync result: %w", err)
 	}
-	return disabled, nil
+	return SyncResult{Disabled: disabled, ActiveCount: len(members)}, nil
+}
+
+// SyncRunning 报告当前是否有一轮同步在跑，以及它的起始时间。
+//
+// 存在的理由：手动同步跑的是**独立 ctx**，前端超时或管理员关页面都不会取消它。
+// 没有这个查询，接口只能如实说「这次请求没拿到结论」，而后台可能仍在停用人。
+func (s *Syncer) SyncRunning() (bool, time.Time) {
+	if !s.running.Load() {
+		return false, time.Time{}
+	}
+	return true, time.Unix(0, s.startedAt.Load())
+}
+
+// dingtalkScheduledSyncTimeout 是**定时**同步一轮的硬上限。
+//
+// 定时那一轮用的是根 ctx（进程活多久它就活多久）：拉取一旦卡住（钉钉不响应、
+// 连接挂死），这一轮会永远占着互斥锁，手动同步与之后每一分钟的 tick 都只会
+// 拿到 ErrSyncBusy，而没有任何地方会报出「定时同步卡住了」。
+const dingtalkScheduledSyncTimeout = 30 * time.Minute
+
+// dingtalkBusyWarnAfter 是「手动那一轮占着锁」多久之后，tick 才开始打日志。
+//
+// 忙时静默跳过是对的（不算失败，下一分钟再试），但不能永远静默：手动那一轮
+// 最长 10 分钟，这段时间里每一条日志都被吞掉，运维会以为定时同步根本没配。
+const dingtalkBusyWarnAfter = 10 * time.Minute
+
+// dingtalkPurgeTimeout 是清理过期 state 的硬上限。
+//
+// 它跑在 tick 里、用的是根 ctx：一旦卡住（库连接挂死），RunDaily 会永久停在
+// 这一次调用上，之后每一条 tick 都不会被执行，而没有任何日志能说明
+// 「定时任务为什么不跑了」。
+const dingtalkPurgeTimeout = time.Minute
+
+// ResetBaseline 在**持同一把互斥锁**的前提下执行基线重置。
+//
+// 为什么不能只做「先查 SyncRunning、再调 store」：那是 check-then-act。
+// 定时 tick 完全可能插在「查到没在跑」与「UPDATE 清空基线」之间启动，
+// 那一轮会把刚被清掉的 last_sync_* 用旧名单写回去——管理员看到「重置成功」，
+// 下一轮却仍然按旧基线判「骤降」被拦下，永久停摆依旧。
+//
+// reset 由调用方提供（它要拿自己的 store 与操作人 id），这里只负责互斥。
+func (s *Syncer) ResetBaseline(ctx context.Context, reset func(context.Context) error) error {
+	if !s.mu.TryLock() {
+		return ErrSyncBusy
+	}
+	// 持锁期间必须同样把 running / startedAt 置上：否则 GET 的 sync_running 会在
+	// 「正在重置」时回答「没在跑」，第二个管理员拿到的 409 也会说成「已有一次离职
+	// 同步正在进行」——而此刻根本没有同步在跑，只有一次重置。
+	// 顺序与 run() 一致：先清 running 再 Unlock。反过来的话，新一轮可能已经拿到锁
+	// 并把 running 置成 true，这条迟到的 defer 会把它抹掉。
+	s.startedAt.Store(s.now().UnixNano())
+	s.running.Store(true)
+	defer func() {
+		s.running.Store(false)
+		s.mu.Unlock()
+	}()
+	return reset(ctx)
 }
 
 // RunDaily 每分钟检查一次：到了 sync_hour 且今天还没成功同步过就跑一轮。
@@ -181,14 +319,32 @@ func (s *Syncer) tick(ctx context.Context) {
 		return
 	}
 	if s.Purges != nil {
-		if n, err := s.Purges.PurgeExpiredStates(ctx); err != nil {
+		// 清理也必须自带上限（见 dingtalkPurgeTimeout）。
+		purgeCtx, purgeCancel := context.WithTimeout(ctx, dingtalkPurgeTimeout)
+		n, err := s.Purges.PurgeExpiredStates(purgeCtx)
+		purgeCancel()
+		if err != nil {
 			s.logf("dingtalk sync: purge states: %v", err)
 		} else if n > 0 {
 			s.logf("dingtalk sync: purged %d expired oauth state(s)", n)
 		}
 	}
-	n, err := s.RunOnce(ctx)
+	// 定时这一轮必须自带上限：它用的是根 ctx，卡住就会永远占着互斥锁
+	// （见 dingtalkScheduledSyncTimeout）。
+	runCtx, cancel := context.WithTimeout(ctx, dingtalkScheduledSyncTimeout)
+	defer cancel()
+	n, err := s.RunOnce(runCtx)
 	if err != nil {
+		if errors.Is(err, ErrSyncBusy) {
+			// 手动那一轮还在跑：这一分钟直接跳过，不算失败，下一分钟再试。
+			// 但超过阈值要如实打一条，否则这段时间里没有任何日志能说明
+			// 「定时同步为什么一直没跑」。
+			if running, at := s.SyncRunning(); running && s.now().Sub(at) > dingtalkBusyWarnAfter {
+				s.logf("dingtalk sync: 手动同步已占用 %s，本轮定时同步继续跳过",
+					s.now().Sub(at).Round(time.Second))
+			}
+			return
+		}
 		// 失败**不写** last_sync_at：下一分钟会重试，直到这一小时过去。
 		// 「名单异常」时重试是安全的，因为 RunOnce 的 fail-safe 保证零改动。
 		s.logf("dingtalk sync: %v", err)

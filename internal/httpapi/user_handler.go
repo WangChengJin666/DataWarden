@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 
@@ -128,7 +129,10 @@ func (h *SelfPasswordHandler) ChangeOwnPassword(c *gin.Context) {
 
 	newHash, err := auth.HashPassword(req.NewPassword)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "hash password failed"})
+		// validNewPassword 已按字节卡住 72，bcrypt 的硬限不会再被绕过；
+		// 走到这里只可能是内部故障。文案用中文，别让用户以为是自己填错了。
+		log.Printf("change own password: hash: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "修改密码失败，请稍后重试"})
 		return
 	}
 
@@ -166,12 +170,16 @@ func validNewPassword(pw string) string {
 	if strings.TrimSpace(pw) != pw {
 		return "新密码首尾不能有空白字符"
 	}
-	n := len([]rune(pw))
-	if n < minPasswordLen {
+	// 下限按 **rune**：8 个汉字是 24 字节，跟着改成字节会把中文用户的 8 字密码误拒。
+	if len([]rune(pw)) < minPasswordLen {
 		return "新密码至少 8 个字符"
 	}
-	if n > maxPasswordLen {
-		return "新密码不能超过 72 个字符"
+	// 上限必须按**字节**：bcrypt 的硬限是 72 字节（x/crypto bcrypt.go：len(password) > 72
+	// → ErrPasswordTooLong），与 rune 数不是一回事。25 个汉字 = 25 rune（过校验）/
+	// 75 字节（bcrypt 直接拒绝）→ 调用点会回 500 "hash password failed"，
+	// 英文、无下一步、用户重试永远失败。中文用户填 25 字以上密码是很正常的事。
+	if len(pw) > maxPasswordLen {
+		return "新密码过长：按 UTF-8 编码不能超过 72 字节（中文约 24 个字）"
 	}
 	return ""
 }

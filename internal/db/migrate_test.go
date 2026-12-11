@@ -1130,3 +1130,90 @@ type dropIndexFinding struct {
 	Stmt      string
 	Violation bool
 }
+
+// TestMigrate_UnionIDIndexNotRebuiltEveryRun 守住 0030 的形状判据不会每次启动都失配。
+//
+// db.Migrate 没有版本表、每次启动重跑全部脚本：形状判据一旦失配（逐字匹配 btrim
+// 参数、列类型从 text 变成 varchar），索引会被无条件 DROP + CREATE，pg_class 的 OID
+// 单调增长——而这种重建不报任何错，只会让「每次启动都重建一次索引」成为常态。
+//
+// 变异哨兵：把 0030 的形状判据改得**永远不成立**（例如把 indrelid 那一条换成
+// `FALSE`），这条会红——索引会被每次启动重建一次。
+//
+// 注意：只删掉 `btrim(...)` 那两条**不会**让它红（判据反而更容易成立，索引不重建）。
+// 「形状不对必须重建」是另一条用例 TestMigrate_UnionIDIndexRebuiltWhenShapeWrong。
+func TestMigrate_UnionIDIndexNotRebuiltEveryRun(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("first migrate: %v", err)
+	}
+	read := func() (oid, def string) {
+		t.Helper()
+		if err := pool.QueryRow(ctx,
+			`SELECT c.oid::text, pg_get_indexdef(c.oid)
+			   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			  WHERE n.nspname = 'public' AND c.relname = 'idx_app_user_dingtalk_unionid'`,
+		).Scan(&oid, &def); err != nil {
+			t.Fatalf("read index: %v", err)
+		}
+		return oid, def
+	}
+	before, def := read()
+	if !strings.Contains(def, "btrim(") || !strings.Contains(def, "dingtalk_unionid") {
+		t.Fatalf("索引谓词形状不对（0030 没有生效？）：%s", def)
+	}
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+	after, _ := read()
+	if after != before {
+		t.Fatalf("索引被重建了：oid %s -> %s（0030 的形状判据失配）", before, after)
+	}
+}
+
+// TestMigrate_UnionIDIndexRebuiltWhenShapeWrong 守住 0030 存在的理由：
+// **形状不对必须被换成新形状**。
+//
+// 上一版索引只判 `dingtalk_unionid IS NOT NULL`，空串与纯空白串会被当成一个
+// 「已绑定的 unionId」：两个空串不能并存，而读 / 写路径早已把它们当「从未绑定」。
+// 判据若判不出「形状不对」，0030 就只是一句空话，而现有用例只守了「不每次重建」。
+//
+// 变异哨兵：把 0030 的 DO 块整个删掉（或把 NOT(...) 恒置 false），这条会红。
+func TestMigrate_UnionIDIndexRebuiltWhenShapeWrong(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("first migrate: %v", err)
+	}
+	// 造一个 0029 形状的索引：只有 IS NOT NULL，没有 btrim。
+	if _, err := pool.Exec(ctx, `DROP INDEX public.idx_app_user_dingtalk_unionid`); err != nil {
+		t.Fatalf("drop index: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`CREATE UNIQUE INDEX idx_app_user_dingtalk_unionid
+		   ON public.app_user (dingtalk_unionid)
+		 WHERE dingtalk_unionid IS NOT NULL`); err != nil {
+		t.Fatalf("create old-shape index: %v", err)
+	}
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("migrate over old shape: %v", err)
+	}
+
+	var def string
+	if err := pool.QueryRow(ctx,
+		`SELECT pg_get_indexdef(c.oid)
+		   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		  WHERE n.nspname = 'public' AND c.relname = 'idx_app_user_dingtalk_unionid'`,
+	).Scan(&def); err != nil {
+		t.Fatalf("read index: %v", err)
+	}
+	if !strings.Contains(def, "btrim(dingtalk_unionid, ") &&
+		!strings.Contains(def, "btrim((dingtalk_unionid)::text, ") {
+		t.Fatalf("旧形状的索引必须被 0030 换成带空白集的 btrim 谓词：%s", def)
+	}
+}

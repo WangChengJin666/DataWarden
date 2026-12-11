@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -273,5 +274,105 @@ func TestAuthorizeURL(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("授权地址缺少 %q：%s", want, got)
 		}
+	}
+}
+
+// TestErrorTextHasNoAccessToken 守住 **oapi 的 access_token** 不进错误文本。
+//
+// 与 TestErrorTextHasNoCredential 互补：那条只覆盖 gettoken 的 appsecret
+// （URL query），这条覆盖 callOAPI 的 access_token。两者都是 query 参数，
+// 都会整段出现在 *url.Error 里。
+//
+// 变异哨兵：把 doJSON 里的 redactURLErr 换回 err.Error()，这条会红。
+func TestErrorTextHasNoAccessToken(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	base := dead.URL
+	dead.Close()
+
+	c := &Client{AppKey: "k", AppSecret: "SECRET-VALUE", HTTP: http.DefaultClient}
+	var out struct{}
+	err := c.doJSON(context.Background(), http.MethodGet,
+		base+"/topapi/v2/user/list?access_token=corp-token-LEAK", nil, nil, &out)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "corp-token-LEAK") {
+		t.Fatalf("错误文本泄露了 access_token：%s", err.Error())
+	}
+}
+
+// TestRedirectToOtherHostRejected 守住「access token 不被转发到别的主机」。
+//
+// 钉钉的 users/me 用的是**自定义头** x-acs-dingtalk-access-token，
+// Go 的 http.Client 在重定向时只剥离 Authorization / Cookie 等标准头，
+// 自定义头会原样带过去。
+//
+// 这条用例刻意注入 http.DefaultClient（它没有 CheckRedirect）：
+// 守卫必须装在**每次请求**上，而不是只装在默认客户端里——
+// 否则任何人注入自定义 client（代理、链路追踪）就会静默丢掉这道防护。
+//
+// 变异哨兵：把 doJSON 里的 `cl.CheckRedirect = denyUnsafeRedirect` 去掉，
+// 这条会红（请求会被跟随到 evil 主机）。
+func TestRedirectToOtherHostRejected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://evil.example.com/steal", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := &Client{AppKey: "k", AppSecret: "SECRET-VALUE", HTTP: http.DefaultClient}
+	var out struct{}
+	err := c.doJSON(context.Background(), http.MethodGet, srv.URL+"/v1.0/contact/users/me",
+		http.Header{"x-acs-dingtalk-access-token": []string{"user-token-LEAK"}}, nil, &out)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if strings.Contains(err.Error(), "user-token-LEAK") {
+		t.Fatalf("错误文本泄露了用户 access token：%s", err.Error())
+	}
+}
+
+// TestDenyUnsafeRedirect 直接验守卫函数的判据。
+//
+// 为什么不用 httptest 端到端验降级：https → http 的同主机重定向在测试服务器上
+// 必然握手失败，守卫被去掉时**也会**得到 ErrUnavailable，断言恒真。
+// 所以这里直接喂 URL 对，把三个判据（scheme / host / 次数）各自钉住。
+//
+// 变异哨兵：去掉 scheme 比较 → 「降级」这条会红；去掉 host 比较 → 「换主机」会红。
+func TestDenyUnsafeRedirect(t *testing.T) {
+	must := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return u
+	}
+	from := &http.Request{URL: must("https://api.dingtalk.com/v1.0/contact/users/me")}
+
+	cases := []struct {
+		name string
+		to   string
+		via  int
+		want bool // 是否应当被拒
+	}{
+		{"同主机同 scheme", "https://api.dingtalk.com/next", 1, false},
+		{"换主机", "https://evil.example.com/steal", 1, true},
+		{"同主机降级成 http", "http://api.dingtalk.com/next", 1, true},
+		{"重定向次数过多", "https://api.dingtalk.com/next", 5, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			to := &http.Request{URL: must(tc.to)}
+			via := make([]*http.Request, tc.via)
+			for i := range via {
+				via[i] = from
+			}
+			err := denyUnsafeRedirect(to, via)
+			if tc.want && !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("应当被拒，实际 %v", err)
+			}
+			if !tc.want && err != nil {
+				t.Fatalf("不应被拒，实际 %v", err)
+			}
+		})
 	}
 }

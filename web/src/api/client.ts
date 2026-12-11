@@ -141,7 +141,9 @@ http.interceptors.response.use(
         message.error('你的权限已变更，请重新登录')
         location.href = '/login'
       }
-      return Promise.reject(new Error('权限不足或权限已变更，请重新登录'))
+      // 仍然走 withCode：调用方要靠 status 区分「后端明确拒绝」与
+      // 「结果未知」，只抛一句文案会把这两者混成同一种。
+      return Promise.reject(withCode(new Error('权限不足或权限已变更，请重新登录'), err))
     }
     // 503 + Retry-After 是本项目「等超管集合锁超时」的信号。
     // 后端返回的中文已经可以直接展示，这里保留后端文案。
@@ -159,6 +161,15 @@ http.interceptors.response.use(
 function withCode(e: Error, err: AxiosError): Error {
   if (!err.response && err.code) {
     ;(e as Error & { code?: string }).code = err.code
+  }
+  // **不**在这里挂后端响应体：拦截器是全局的，整份 body 挂到每一个 Error 上
+  // 会把后端的错误体（含内部字段）扩散到所有调用方。只有「离职同步」那条路径
+  // 需要 body 里的既成事实（已停用人数），它在 syncDingTalkNow 里单独透传。
+  // 状态码也要带出去：调用方要区分「后端明确拒绝（409）」与
+  // 「网关 / 反代替后端回的 502 / 504」——后者有 response，却不代表
+  // 后端没执行（手动同步用的是独立 ctx，前端断开并不会取消它）。
+  if (err.response?.status) {
+    ;(e as Error & { status?: number }).status = err.response.status
   }
   return e
 }
@@ -182,8 +193,10 @@ export async function login(username: string, password: string): Promise<LoginRe
  * 页面挂载时取一份放着，用户喝口水再点，state 已经失效，扫码后只会拿到
  * 「二维码已失效，请刷新后重试」。
  *
- * 这是公开接口（此时还没有身份），失败时调用方应当**静默降级成「不显示扫码入口」**，
- * 而不是弹错误——它只是登录页的一个可选入口，挂了不该挡住密码登录。
+ * 这是公开接口（此时还没有身份）。调用方**不要**因为它失败就把扫码入口藏起来：
+ * 登录页的按钮是刻意常显的，藏掉只会让人以为平台根本不支持扫码。
+ * 正确做法是照常显示按钮，点击时提示「扫码登录暂不可用，请用密码登录」——
+ * 密码登录这条路必须始终可用。
  */
 export async function getDingTalkLoginConfig(): Promise<DingTalkLoginConfig> {
   const { data } = await http.get<DingTalkLoginConfig>('/auth/dingtalk/config')
@@ -238,13 +251,67 @@ export async function saveDingTalkLoginSettings(
 }
 
 /**
- * 手动触发一次离职同步，返回本次停用的账号数。
+ * 手动触发一次离职同步。
  *
  * 存在的意义是让管理员不必等到晚上就能验证凭据与通讯录权限：
  * 这类问题只有在真正拉一次名单时才会暴露。失败时后端回 502 并带上（已脱敏的）原因。
+ *
+ * **first_sync 必须被调用方说出来**：第一次成功同步只记录在职名单、一个账号都不停用
+ * （后端 sync.go 的 fail-safe 3：没有「上次人数」作基线时，残缺名单会把在职的人关在门外）。
+ * 此时 disabled 必然是 0，只提示「本次停用 0 个」会被读成「没人离职」，
+ * 而这恰好发生在「刚配好凭据、点这个按钮验证配置」的那一刻。
  */
-export async function syncDingTalkNow(): Promise<{ disabled: number }> {
-  const { data } = await http.post<{ disabled: number }>('/dingtalk-login/sync')
+export async function syncDingTalkNow(): Promise<{
+  disabled: number
+  first_sync: boolean
+  active_count: number
+}> {
+  try {
+    const { data } = await http.post<{
+      disabled: number
+      first_sync: boolean
+      active_count: number
+    }>('/dingtalk-login/sync', {}, { timeout: DINGTALK_SYNC_TIMEOUT_MS })
+    return data
+  } catch (e) {
+    // 只有这条路径需要后端响应体：失败时 body 里的「已停用人数」是既成事实，
+    // 只留一句 error 文案会把它丢掉（审计里记了「停用 2 个」，界面却说
+    // 「同步未执行」）。收窄到这一处，避免全局拦截器把 body 挂给所有调用方。
+    //
+    // 只挂**对象**形态的 body：字符串 / 数组（网关的 HTML 错误页、二进制响应）
+    // 既用不上又扩大敏感面，而「有没有后端自己的 JSON 响应体」正是调用方判断
+    // 「后端明确给了结论」的唯一判据——非对象一律当作没有。
+    const err = e as Error & { data?: unknown }
+    const resp = (e as { response?: { data?: unknown } }).response
+    if (resp?.data && typeof resp.data === 'object' && !Array.isArray(resp.data)) {
+      err.data = resp.data
+    }
+    throw err
+  }
+}
+
+/**
+ * 手动离职同步的前端超时。
+ *
+ * 后端跑的是**独立 ctx**（上限 10 分钟），前端断开并不会取消它。用 axios 默认的
+ * 60s，组织稍大就必然先超时：界面报「同步没有执行」，而后台正在/已经停用人，
+ * 第二个管理员点「立即同步」只会拿到 409——他看到的界面是「没在跑」，实际在跑。
+ *
+ * 必须比后端上限更长，让后端自己先给结论。
+ */
+const DINGTALK_SYNC_TIMEOUT_MS = 11 * 60 * 1000
+
+/**
+ * 重置「上次同步」判据。
+ *
+ * 判据失效（last_sync_at 有值而人数 <= 0）或名单骤降被拦下之后，同步会**永久**
+ * 停摆：后端只在成功时写 last_sync_*，而这两条路径永远不成功。这是唯一受支持的
+ * 恢复路径——否则只能手工连库 UPDATE。
+ *
+ * 重置本身不停用任何人：下一轮按「首次同步」处理，只记录在职名单。
+ */
+export async function resetDingTalkSyncBaseline(): Promise<DingTalkLoginSettings> {
+  const { data } = await http.post<DingTalkLoginSettings>('/dingtalk-login/reset-baseline')
   return data
 }
 

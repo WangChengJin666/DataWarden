@@ -344,7 +344,7 @@ var summaryTemplates = map[string]string{
 	"token.enable":  "「{name}」· {prefix}",
 	"mcp.call":      "{tool} · {ok} · 耗时 {elapsed_ms}",
 
-	// 钉钉扫码登录。五条都必须存在：BuildSummary 查不到模板会返回空串，
+	// 钉钉扫码登录。每一条都必须存在：BuildSummary 查不到模板会返回空串，
 	// 而前端 rowSummary 优先用 r.summary —— 空串会让这一行显示成「—」。
 	// 文案与 web/src/pages/AuditLogPage.tsx 的 actionMeta.summary 逐字一致。
 	"auth.dingtalk_login":       "钉钉扫码登录",
@@ -352,7 +352,16 @@ var summaryTemplates = map[string]string{
 	"user.dingtalk_bind":        "账号 {username} · 绑定钉钉",
 	"user.dingtalk_set_password": "首次设置密码",
 	"user.dingtalk_sync_disabled": "账号 {username} · 钉钉已离职",
-	"dingtalk.config":           "启用 {enabled} · {has_app_key} · {has_app_secret}",
+	"dingtalk.config":           "启用 {enabled} · AppKey {has_app_key} · AppSecret {has_app_secret}",
+	// 手动同步单独两个 action：成功只带 disabled，失败只带分类后的 reason。
+	// 模板里**刻意不放任何布尔占位符**——ok 在两边都被硬编码成通知语义
+	// （「发送成功 / 发送失败」），只给一边加语义化 case 会让同一动作的
+	// 新记录与历史记录出现两种口径。
+	"dingtalk.sync":        "手动同步 · 停用 {disabled}",
+	"dingtalk.sync_failed": "手动同步失败 · 原因 {reason}",
+	// 重置同步基线：判据失效 / 名单骤降被拦下之后唯一的受支持恢复路径，
+	// 事后必须能查到「是谁在什么时候把基线清掉的」。
+	"dingtalk.baseline_reset": "重置同步基线 · 原在职 {previous_count}",
 }
 
 // partLabels 是单占位符段落的前缀（如 {days} → 「有效期 7 天」）。
@@ -442,6 +451,33 @@ func valueText(key string, raw any, units map[string]string) (string, bool) {
 				return "已配置", true
 			}
 			return "未配置", true
+		case "has_app_key", "has_app_secret":
+			if v {
+				return "已配置", true
+			}
+			return "未配置", true
+		case "login_active":
+			// 钉钉配置的专用键：不能沿用通知的 active（「会发送 / 不会发送」），
+			// 那会让钉钉记录读成通知语义。前端 friendlyBool 有同名 case，逐字一致。
+			if v {
+				return "可扫码登录", true
+			}
+			return "不可扫码登录", true
+		case "cleared":
+			// 与前端 friendlyBool 同名 case 逐字一致：凭据被清空是一件事，
+			// 没清空就不该在摘要里出现「否」。当前模板没引用它，
+			// 补上是为了以后有人写进模板时两边口径不分叉。
+			if v {
+				return "已清空凭据", true
+			}
+			return "", false
+		case "app_key_changed", "app_secret_changed":
+			// false 渲染成空：这两个键描述「发生了什么」，没变更就不该出现「否」
+			// ——与 password_reset 同一口径。前端 friendlyBool 同步。
+			if v {
+				return "有变更", true
+			}
+			return "", false
 		case "enabled":
 			if v {
 				return "已启用", true

@@ -75,7 +75,31 @@ func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: defaultTimeout}
+	return &http.Client{
+		Timeout:       defaultTimeout,
+		CheckRedirect: denyUnsafeRedirect,
+	}
+}
+
+// denyUnsafeRedirect 拒绝跨主机与降级重定向。
+//
+// Go 的 http.Client 只在重定向时剥离 Authorization / Cookie 等标准头，
+// **不会**剥离自定义头，而 users/me 用的正是自定义头
+// `x-acs-dingtalk-access-token`。钉钉若把请求 30x 到别的主机（或同主机降级成
+// http），用户的 access token 会被原样、明文转发出去。
+//
+// scheme 也要比：只比 Host 拦不住 https → http 的同主机降级。
+func denyUnsafeRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 0 {
+		first := via[0].URL
+		if req.URL.Scheme != first.Scheme || req.URL.Host != first.Host {
+			return fmt.Errorf("%w：拒绝重定向到 %s://%s", ErrUnavailable, req.URL.Scheme, req.URL.Host)
+		}
+	}
+	if len(via) >= 5 {
+		return fmt.Errorf("%w：重定向次数过多", ErrUnavailable)
+	}
+	return nil
 }
 
 func (c *Client) apiBase() string   { return orDefault(c.APIBase, DefaultAPIBase) }
@@ -267,10 +291,13 @@ func (c *Client) collectDeptUsers(ctx context.Context, token string, dept int64,
 	for {
 		var page userListResp
 		if err := c.callOAPI(ctx, token, "/topapi/v2/user/list", map[string]any{
-			"dept_id":              dept,
-			"cursor":               cursor,
-			"size":                 pageSize,
-			"contain_access_limit": false,
+			"dept_id": dept,
+			"cursor":  cursor,
+			"size":    pageSize,
+			// **必须包含受限成员**：这个名单的用途是判断「谁离职了」，
+			// 受限成员并没有离职。传 false 会把他们排除在外，于是这些人在平台上
+			// 建过的账号会被当成离职停用——而他们明天还要用。
+			"contain_access_limit": true,
 		}, &page); err != nil {
 			return err
 		}
@@ -308,7 +335,13 @@ func (c *Client) callOAPI(ctx context.Context, token, path string, body any, res
 	if outer.ErrCode != 0 {
 		return fmt.Errorf("%w：%s errcode=%d %s", ErrRejected, path, outer.ErrCode, truncate(outer.ErrMsg, 200))
 	}
-	if len(outer.Result) == 0 {
+	// `len == 0` 远远不够：`"result": null` 的长度是 4，而 json.Unmarshal("null", &x)
+	// **不报错也不改动 x**——于是「没有子部门」「本部门没有成员」会被当成正常结果，
+	// ListActiveUnionIDs 拿到一份残缺名单却返回成功。残缺名单在调用方眼里等价于
+	// 「这些人离职了」，会把他们全部停用，只剩「骤降一半」一道兜底。
+	// 空对象 {} 同理：它不可能是任何 topapi 接口的合法 result。
+	raw := bytes.TrimSpace(outer.Result)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) || bytes.Equal(raw, []byte("{}")) {
 		return fmt.Errorf("%w：%s 未返回 result", ErrBadResponse, path)
 	}
 	if err := json.Unmarshal(outer.Result, result); err != nil {
@@ -332,7 +365,9 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, header http.
 	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, rdr)
 	if err != nil {
-		return fmt.Errorf("build dingtalk request: %w", err)
+		// 这里的错误是 *url.Error{Op:"parse", URL: rawURL}，Error() 会打印完整 URL：
+		// getToken 的带 appsecret=，callOAPI 的带 access_token=。redactURLErr 必须覆盖这条路径。
+		return fmt.Errorf("%w：build request: %s", ErrUnavailable, redactURLErr(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, vs := range header {
@@ -341,7 +376,14 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, header http.
 		}
 	}
 
-	resp, err := c.httpClient().Do(req)
+	// **每次请求都装上重定向守卫**，而不是只在默认客户端上装：
+	// 调用方注入自定义 http.Client（代理、链路追踪、测试替身）时，
+	// 默认客户端里的 CheckRedirect 会被整个绕过，而 access token 走的是自定义头，
+	// Go 不会替我们剥离——防护静默消失。浅拷贝一份再覆盖 CheckRedirect。
+	cl := *c.httpClient()
+	cl.CheckRedirect = denyUnsafeRedirect
+
+	resp, err := cl.Do(req)
 	if err != nil {
 		// 不能带上 rawURL：oapi 的 token 是 query 参数，
 		// http.Client 的错误串会把完整 URL 塞进 *url.Error。
@@ -359,7 +401,12 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, header http.
 		return fmt.Errorf("%w：%s %s", ErrRejected, truncate(e.Code, 100), truncate(e.Message, 200))
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("%w：HTTP %d %s", ErrBadResponse, resp.StatusCode, truncate(string(raw), 200))
+		// **不回显响应体**：gettoken 的响应体里是企业 access_token，
+		// userAccessToken 的响应体里是用户 access token。被网关截断或回半截 JSON 时，
+		// 把 body 塞进错误文本等于把凭据写进日志（文件头注释承诺过不发生）。
+		// 状态码与 Content-Type 已经足够定位「谁在中间拦了一道」。
+		return fmt.Errorf("%w：HTTP %d 的响应不是合法 JSON（Content-Type=%s）",
+			ErrBadResponse, resp.StatusCode, truncate(resp.Header.Get("Content-Type"), 60))
 	}
 	return nil
 }

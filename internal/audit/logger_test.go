@@ -344,3 +344,52 @@ func TestSplitObject(t *testing.T) {
 		}
 	}
 }
+
+// TestDingTalkTemplates_HaveNoSoloSegment 守住钉钉的三条模板里没有 solo 段。
+//
+// solo 段（整段就是一个 {key}）在两边的渲染路径不同：后端查 partLabels 补前缀，
+// 前端查 summaryPrefix 再回落 detailLabels。两张表只要有一处不一致，同一条记录
+// 就会在列表与详情里读成两句话，而审计从不报错——这类漂移只能靠这条断言挡住。
+//
+// 变异哨兵：把任一模板改回 solo 形态（如 "手动同步失败 · {reason}"），这条会红。
+func TestDingTalkTemplates_HaveNoSoloSegment(t *testing.T) {
+	for _, action := range []string{
+		"dingtalk.config", "dingtalk.sync", "dingtalk.sync_failed", "dingtalk.baseline_reset",
+	} {
+		tpl, ok := summaryTemplates[action]
+		if !ok {
+			t.Fatalf("%s 缺少模板：BuildSummary 查不到会返回空串，列表里这一行会显示成「—」", action)
+		}
+		for _, part := range summarySep.Split(tpl, -1) {
+			if key, solo := singlePlaceholder(part); solo {
+				t.Fatalf("%s 的模板段 %q 是 solo 占位符（key=%s），前后端补前缀的表不同，必然漂移", action, part, key)
+			}
+		}
+	}
+}
+
+// TestBuildSummary_DingTalk 钉住三条钉钉摘要的最终文案。
+//
+// 与 web/src/pages/AuditLogPage.tsx 的 actionMeta.summary 逐字对应：
+// 任何一边改了措辞而另一边没跟，这条会红。
+func TestBuildSummary_DingTalk(t *testing.T) {
+	cases := []struct {
+		action string
+		detail map[string]any
+		want   string
+	}{
+		{"dingtalk.config", map[string]any{
+			"enabled": true, "has_app_key": true, "has_app_secret": false,
+		}, "启用 已启用 · AppKey 已配置 · AppSecret 未配置"},
+		{"dingtalk.sync", map[string]any{"disabled": 0}, "手动同步 · 停用 0"},
+		{"dingtalk.sync_failed", map[string]any{"reason": "钉钉服务暂时不可用"},
+			"手动同步失败 · 原因 钉钉服务暂时不可用"},
+		{"dingtalk.baseline_reset", map[string]any{"previous_count": 120},
+			"重置同步基线 · 原在职 120"},
+	}
+	for _, c := range cases {
+		if got := BuildSummary(c.action, c.detail); got != c.want {
+			t.Errorf("%s: want %q, got %q", c.action, c.want, got)
+		}
+	}
+}
