@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -776,5 +778,109 @@ func TestLoginUsernamePeek_TruncatesLongUsername(t *testing.T) {
 	// 正常长度的用户名不受影响。
 	if code := post("alice"); code == http.StatusTooManyRequests {
 		t.Fatal("短用户名不该被超长用户名连累")
+	}
+}
+
+// TestPasswordLoginRateLimit_PeekTimesOutOnSlowBody 钉住第三层：读超时。
+//
+// 前两层（全局预检 / Content-Length 预判）只在「不读 body」时生效；长度已知、
+// 配额充足的请求仍然会进 io.ReadAll，而那正是慢速连接唯一能钉住 goroutine 的地方。
+// 这条用 httptest.NewServer 起一个**真实 conn**，发完头之后只滴 1 字节就不再写，
+// 断言中间件必须在 passwordLoginPeekTimeout + 3 秒内放行到 handler。
+//
+// 为什么必须用真实服务器：httptest.ResponseRecorder 没有 Unwrap()，
+// SetReadDeadline 在它上面恒返回 ErrNotSupported，测出来的只能是「这层不生效」。
+//
+// 为什么**不能断言客户端拿到响应**（实测踩过）：读超时命中之后，connReader 取消了
+// 请求的 context，但服务端并不会因此主动断开连接，客户端的 Do 会一直阻塞在
+// 「Body 长度不足 ContentLength」上，直到写端关闭。所以判据只能是
+// **服务端那个 goroutine 从 io.ReadAll 里被放出来了**——这恰好就是安全属性本身。
+//
+// 变异哨兵：把 loginUsernamePeek 里 SetReadDeadline 那段删掉，这条会超时变红
+// （peek 永远卡在 io.ReadAll，handler 永远不会被调用）。
+func TestPasswordLoginRateLimit_PeekTimesOutOnSlowBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	reached := make(chan struct{}, 1)
+	r := gin.New()
+	r.POST("/login", passwordLoginRateLimit(), func(c *gin.Context) {
+		// 走到这里 = 中间件已经从 peek 的 io.ReadAll 里出来了。
+		reached <- struct{}{}
+		c.String(http.StatusOK, "ok")
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	pr, pw := io.Pipe()
+	// 先关写端再关服务器：客户端的 Do 会一直阻塞到写端关闭，
+	// t.Fatal 提前返回时靠它收尾，srv.Close() 才不会卡在未完成的请求上。
+	defer pw.Close()
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/login", pr)
+	if err != nil {
+		t.Fatalf("构造请求: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// 长度已知且在 peek 上限内：前两层都不会挡它，一定会进 io.ReadAll。
+	req.ContentLength = 64
+
+	go func() {
+		resp, derr := srv.Client().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		_ = derr
+	}()
+
+	// 只滴一个字节就停手：服务端会一直等剩下的 63 字节。
+	if _, err := pw.Write([]byte("{")); err != nil {
+		t.Fatalf("写入首字节: %v", err)
+	}
+
+	select {
+	case <-reached:
+	case <-time.After(passwordLoginPeekTimeout + 3*time.Second):
+		t.Fatal("慢速 body 必须被读超时赶走：中间件在 peek 超时 + 3 秒内仍未放行到 handler")
+	}
+}
+
+// TestPasswordLoginRateLimit_WarnsWhenReadDeadlineUnsupported 钉住
+// 「读超时这一层失效时必须留痕」。
+//
+// 这一层是**静默**失效的：中间件链里只要多包一层没有实现 Unwrap() 的 writer
+// （metrics / access-log / 压缩），SetReadDeadline 就恒返回 ErrNotSupported，
+// 2 秒上限整层消失，而编译与全部测试照样通过。没有这条断言，
+// 把 loginUsernamePeek 里的 warnReadDeadlineUnsupported(err) 那一行删掉，
+// 不会有任何测试变红——告警本身就是这一层唯一的失效信号。
+//
+// 用 httptest.ResponseRecorder：它没有 Unwrap()，正好就是「这层失效」的现场。
+//
+// 变异哨兵：删掉 warnReadDeadlineUnsupported(err) 那一行，这条会红。
+func TestPasswordLoginRateLimit_WarnsWhenReadDeadlineUnsupported(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	// 限频是包级状态，测试之间必须显式复位，否则跑在别的用例后面就被静默跳过。
+	readDeadlineWarnAt.Store(0)
+	t.Cleanup(func() { readDeadlineWarnAt.Store(0) })
+
+	var buf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	r := gin.New()
+	r.POST("/login", passwordLoginRateLimit(), func(c *gin.Context) {
+		c.String(http.StatusOK, "ok")
+	})
+	raw := `{"username":"alice","password":"p"}`
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(raw))
+	req.ContentLength = int64(len(raw))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	// 告警不能反过来影响可用性：读超时设不上，登录照样要放行。
+	if w.Code != http.StatusOK {
+		t.Fatalf("请求本身必须放行，实际 %d", w.Code)
+	}
+	if !strings.Contains(buf.String(), "SetReadDeadline") {
+		t.Fatalf("读超时这一层失效时必须留痕，实际日志为 %q", buf.String())
 	}
 }

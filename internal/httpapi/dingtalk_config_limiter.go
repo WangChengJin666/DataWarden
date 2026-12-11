@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -338,6 +340,12 @@ const passwordLoginMaxBodyPeek = 4 << 10
 // 无限期钉在 io.ReadAll 里——cmd/server 的 http.Server 只设了 ReadHeaderTimeout，
 // 没有 ReadTimeout，而限流中间件在 handler 之前，没有任何别的东西会把它赶走。
 // 2 秒对「读一个几十字节的登录请求体」绰绰有余。
+//
+// ⚠ **超时一旦命中，整个请求就废了**：net/http 的 connReader 对**任何**读错误
+// （包括 deadline exceeded）都会 cancelCtx()，于是 c.Request.Context() 已经被取消，
+// 后面 handler 拿它查库必然 500。这是有意的 fail-closed——一个按 1 字节/分钟
+// 滴 body 的连接本来就不该拿到登录结果。「读完清零、handler 还能接着读」只在
+// **字节**层面成立，context 这一层是回不来的。
 const passwordLoginPeekTimeout = 2 * time.Second
 
 // passwordLoginMaxUsernameLen 是桶键里用户名部分的上限。
@@ -347,6 +355,32 @@ const passwordLoginPeekTimeout = 2 * time.Second
 // evictLeastRecentlyUsed 的全表迭代代价同比放大。截到 64 字节远超正常长度
 // （账号名是 11 位手机号），代价只是「前 64 字节相同的超长用户名共用一个桶」。
 const passwordLoginMaxUsernameLen = 64
+
+// readDeadlineWarnAt 是上一次为「读超时设置失败」打日志的 Unix 秒。
+var readDeadlineWarnAt atomic.Int64
+
+// readDeadlineWarnInterval 是这条告警的最小间隔。
+const readDeadlineWarnInterval = 10 * time.Minute
+
+// warnReadDeadlineUnsupported 在 SetReadDeadline 不可用时打一条限频日志。
+//
+// **这一层是静默失效的**：http.NewResponseController 要靠 ResponseWriter 逐层
+// Unwrap() 才能拿到 *http.response。将来只要在 router.go 的中间件链里插入一个
+// 没有实现 Unwrap() 的 writer（metrics / access-log / 压缩），SetReadDeadline 就
+// 恒返回 ErrNotSupported，2 秒读超时整层消失，而编译与全部测试照样通过。
+// 所以 err 不能直接忽略：必须留一条日志，让「慢速 body 又能钉住限流中间件」
+// 这件事在部署后还看得见。
+func warnReadDeadlineUnsupported(err error) {
+	now := time.Now().Unix()
+	prev := readDeadlineWarnAt.Load()
+	// 显式处理挂钟回拨：now 早于 prev 时按「间隔已过」处理，照常告警。
+	if prev != 0 && now >= prev && now-prev < int64(readDeadlineWarnInterval/time.Second) {
+		return
+	}
+	readDeadlineWarnAt.Store(now)
+	log.Printf("password login rate limiter: SetReadDeadline unsupported (%v); "+
+		"读超时这一层已失效，慢速 body 可以重新钉住限流中间件", err)
+}
 
 // loginUsernamePeek 从请求体里取用户名，读完把 body 原样放回去（handler 还要读）。
 //
@@ -359,16 +393,24 @@ func loginUsernamePeek(c *gin.Context) string {
 	}
 	// **长度未知（chunked）或超限时直接放弃，连读都不读**：
 	// 这类请求本来就不是正常登录，为它读 body 只会给慢速连接多一个落点。
+	// 代价是限流键退化成纯 IP，正好回到引入复合键之前的 NAT 共享弱点
+	// （同出口的所有人共用一个 10 次/分钟的桶）。这条退化只影响正常登录被误伤，
+	// 不影响「廉价地拒绝」——长度未知时我们连 body 都不碰。
 	if c.Request.ContentLength < 0 || c.Request.ContentLength > passwordLoginMaxBodyPeek {
 		return ""
 	}
 	// 读 body 会被慢速连接钉住，所以给这一步单独设读超时。
-	// ResponseController 在不支持 SetReadDeadline 的 ResponseWriter 上
-	// （httptest.ResponseRecorder）返回 ErrNotSupported，忽略即可——真实服务器一定支持。
+	//
+	// **本层依赖 ResponseWriter 能逐层 Unwrap() 到 *http.response**：
+	// 中间件链里只要多包一层没有实现 Unwrap() 的 writer（metrics / access-log /
+	// 压缩），SetReadDeadline 就恒返回 ErrNotSupported，2 秒上限整层静默消失，
+	// 而编译与全部测试照样通过。所以 err 不能直接忽略，见 warnReadDeadlineUnsupported。
 	rc := http.NewResponseController(c.Writer)
 	if err := rc.SetReadDeadline(time.Now().Add(passwordLoginPeekTimeout)); err == nil {
-		// 必须清零：handler 还要接着读同一个 body（凭据字段）。
+		// 读完清零：handler 还要接着读同一个 body（凭据字段）。
 		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+	} else {
+		warnReadDeadlineUnsupported(err)
 	}
 	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, passwordLoginMaxBodyPeek+1))
 	// 无论解析成不成功都要把读掉的部分放回去：handler 用的是 ShouldBindJSON。

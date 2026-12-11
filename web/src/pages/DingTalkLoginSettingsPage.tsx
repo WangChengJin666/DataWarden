@@ -83,6 +83,11 @@ export default function DingTalkLoginSettingsPage() {
   // 而此时表单仍是空的——保存会把「启用」关掉、把回调地址清空，
   // 一次读失败变成一次静默的配置破坏。
   const [formReady, setFormReady] = useState(false)
+  // formReadyRef 是 formReady 的同步镜像，专门给 load() 的 catch 用。
+  //
+  // catch 里读到的是**发起时**的闭包值，而判断「更新的那次有没有成功回填表单」
+  // 需要此刻的最新值；setState 是异步的，state 在 catch 里不可靠。
+  const formReadyRef = useRef(false)
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [syncing, setSyncing] = useState(false)
@@ -121,18 +126,26 @@ export default function DingTalkLoginSettingsPage() {
         sync_hour: c.sync_hour,
       })
       // 只有走到这里，表单里的值才真的来自后端（见 formReady 的注释）。
+      formReadyRef.current = true
       setFormReady(true)
     } catch (e) {
-      // stale 时**只跳过 reportError，不跳过 setLoadErr**。
-      //
-      // loadErr 是这里唯一的恢复入口：「重新加载」按钮嵌在 `{loadErr && …}` 里，
-      // 把 loadErr 留在 null 会造出一个死界面——cfg 有值、formReady 为假、
-      // 保存与清空全灰，而管理员既看不到原因也没有按钮可点，只能整页刷新。
-      // 置上 loadErr 最多是「多禁用了保存」，那是 fail-safe 方向。
-      if (my === cfgSeq.current) reportError(e)
       // 加载失败必须**禁用保存**：此时表单是空的，直接保存会把
       // 「启用」关掉、把回调地址清空——一次读失败变成一次静默的配置破坏。
-      setLoadErr((e as Error).message)
+      //
+      // stale 时**不能无条件置 loadErr**：React 18 StrictMode（main.tsx）开发环境下
+      // effect 会跑两遍，#2 先成功、#1 后失败，此时置上 loadErr 会造出一条**假报错**——
+      // 界面显示「读取失败、保存与清空已禁用」，而表单其实已被 #2 正确回填过。
+      //
+      // 但也**不能一律跳过**：更新的那次若同样失败，loadErr 是唯一的恢复入口
+      // （「重新加载」按钮嵌在 `{loadErr && …}` 里），留 null 会造出死界面——
+      // cfg 有值、formReady 为假、保存与清空全灰，而管理员既看不到原因也没有按钮可点。
+      // 判据是「表单到底有没有被回填过」，用 ref 读最新值。
+      if (my === cfgSeq.current) {
+        reportError(e)
+        setLoadErr((e as Error).message)
+      } else if (!formReadyRef.current) {
+        setLoadErr((e as Error).message)
+      }
     } finally {
       setLoading(false)
     }
@@ -208,6 +221,12 @@ export default function DingTalkLoginSettingsPage() {
         // 降级提示而不是 success：更新的操作在路上或已完成，
         // 连弹两条互相矛盾的「已保存」会让管理员以为只生效了一次。
         message.info('保存已生效，页面状态可能已更新，请刷新确认')
+        // 但 stale 不改变这次保存的**事实**：凭据 / 回调地址不完整是既成事实，
+        // 吞掉它等于让管理员以为扫码登录可用了。可达序列：点「保存」后立刻点
+        // 「刷新状态」（该按钮刻意不进 busy），保存先回、刷新后回。
+        if (next.enabled && !next.active) {
+          message.warning('已保存，但凭据或回调地址不完整，扫码登录仍然不可用')
+        }
       } else if (next.enabled && !next.active) {
         message.warning('已保存，但凭据或回调地址不完整，扫码登录仍然不可用')
       } else {

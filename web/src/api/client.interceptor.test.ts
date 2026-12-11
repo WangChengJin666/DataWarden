@@ -24,19 +24,33 @@ import { httpClient } from './client'
 
 type Loc = { pathname: string; href: string }
 
-function setLocation(pathname: string): Loc {
-  const loc = { pathname, href: pathname }
+/**
+ * href 可以与 pathname 不同，**必须**这样才能测 /login 上的 403：
+ * 拦截器在那里不改 href，而 `href` 初值若就是 `/login`，`expect(loc.href).toBe('/login')`
+ * 会是一条永远为真的空转断言。
+ */
+function setLocation(pathname: string, href = pathname): Loc {
+  const loc = { pathname, href }
   ;(globalThis as unknown as { location: Loc }).location = loc
   return loc
 }
 
+/**
+ * 会话清理的观测点。
+ *
+ * `removeItem` 必须是 spy：项目红线「skipAuthRedirect 的 403 不能清会话」就落在这里，
+ * 而此前它是匿名空函数——把 `clearSession()` 提到 `if (status === 403 && !skipAuthRedirect)`
+ * 之外，三条用例仍全绿。
+ */
+const storageSpies = {
+  getItem: vi.fn(() => null),
+  setItem: vi.fn(),
+  removeItem: vi.fn(),
+}
+
 function stubStorage() {
   const g = globalThis as unknown as { localStorage?: unknown }
-  g.localStorage = {
-    getItem: () => null,
-    setItem: () => {},
-    removeItem: () => {},
-  }
+  g.localStorage = storageSpies
 }
 
 /** 让下一次请求以 403 失败；config 里的 skipAuthRedirect 透传给拦截器。 */
@@ -63,6 +77,8 @@ function adapterReturning403(config: Record<string, unknown>) {
 describe('响应拦截器的 authRedirected 标记', () => {
   beforeEach(() => {
     errorSpy.mockReset()
+    storageSpies.setItem.mockReset()
+    storageSpies.removeItem.mockReset()
     stubStorage()
     setLocation('/settings/dingtalk')
   })
@@ -74,6 +90,8 @@ describe('响应拦截器的 authRedirected 标记', () => {
       const e = await httpClient.get('/x').catch((err: unknown) => err)
       expect(errorSpy).toHaveBeenCalledWith('你的权限已变更，请重新登录')
       expect(loc.href).toBe('/login')
+      // 身份确实过期：会话必须被清掉。
+      expect(storageSpies.removeItem).toHaveBeenCalled()
       // 页面靠这个标记决定不再弹第二条。
       expect((e as { authRedirected?: boolean }).authRedirected).toBe(true)
       expect((e as { status?: number }).status).toBe(403)
@@ -89,6 +107,9 @@ describe('响应拦截器的 authRedirected 标记', () => {
       const e = await httpClient.get('/x').catch((err: unknown) => err)
       expect(errorSpy).not.toHaveBeenCalled()
       expect(loc.href).toBe('/envs')
+      // **红线**：「本来就没有这个库的授权」不是身份过期，清会话会把没授权的人
+      // 反复踢出登录。这条断言的哨兵就是把 clearSession() 提到 if 之外。
+      expect(storageSpies.removeItem).not.toHaveBeenCalled()
       // **没有标记**：reportError 必须照常弹后端文案，否则 EnvPage 空白零提示。
       expect((e as { authRedirected?: boolean }).authRedirected).toBeUndefined()
       expect((e as Error).message).toBe('仅超级管理员可用')
@@ -98,12 +119,13 @@ describe('响应拦截器的 authRedirected 标记', () => {
   })
 
   it('/login 上的 403：拦截器不弹不跳，也不打标记', async () => {
-    const loc = setLocation('/login')
+    // href 初值刻意不等于 `/login`：否则下面的 href 断言是空转的。
+    const loc = setLocation('/login', '/login?from=%2Fsettings')
     const restore = adapterReturning403({})
     try {
       const e = await httpClient.get('/x').catch((err: unknown) => err)
       expect(errorSpy).not.toHaveBeenCalled()
-      expect(loc.href).toBe('/login')
+      expect(loc.href).toBe('/login?from=%2Fsettings')
       expect((e as { authRedirected?: boolean }).authRedirected).toBeUndefined()
     } finally {
       restore()
