@@ -800,6 +800,115 @@ func TestDingTalkSettings_ResetBaselineRejectsWhileRunning(t *testing.T) {
 	}
 }
 
+// resetBusySyncer 让 ResetBaseline 直接回 ErrResetBusy（另一个重置正在持锁）。
+type resetBusySyncer struct{ fakeDTSyncer }
+
+func (f *resetBusySyncer) ResetBaseline(context.Context, func(context.Context) error) error {
+	return dingtalk.ErrResetBusy
+}
+
+// TestDingTalkSettings_ResetBaselineReportsResetBusy 守住「锁被另一个重置占着」
+// 不会被说成「已有一次离职同步正在进行」。
+//
+// 两者给管理员的指引完全不同：同步在跑要「等它结束」，重置在跑只要「稍后重试」。
+// 说成同步会让他去审计里找一条根本不存在的同步记录。
+//
+// 变异哨兵：把 handler 里 `errors.Is(resetErr, dingtalk.ErrResetBusy)` 那个分支
+// 删掉（或把它放到 ErrSyncBusy 之后），这条会因为文案里出现「离职同步」而红。
+func TestDingTalkSettings_ResetBaselineReportsResetBusy(t *testing.T) {
+	up := &fakeDTUpdater{}
+	h := &DingTalkSettingsHandler{
+		Settings: fakeDTSettings{cfg: syncedDTSettings()},
+		Updater:  up,
+		Syncer:   &resetBusySyncer{},
+	}
+	w := postDingTalkJSON(t, newDTSettingsRouter(h, "superadmin"),
+		"/api/v1/dingtalk-login/reset-baseline", map[string]any{})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("另一个重置在跑时应回 409，实际 %d（body=%s）", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "离职同步正在进行") {
+		t.Fatalf("重置忙不能被说成同步在跑：%s", body)
+	}
+	if !strings.Contains(body, "基线重置") {
+		t.Fatalf("必须说明是另一个重置在跑：%s", body)
+	}
+	if up.resetBy != 0 {
+		t.Fatal("被拒的请求不该写库")
+	}
+}
+
+// rowProbeSettings 额外实现「配置种子行在不在」的探针。
+type rowProbeSettings struct {
+	fakeDTSettings
+	exists    bool
+	probeErr  error
+	probeCall int
+}
+
+func (f *rowProbeSettings) SettingsRowExists(context.Context) (bool, error) {
+	f.probeCall++
+	return f.exists, f.probeErr
+}
+
+// TestDingTalkSettings_ResetBaselineReportsMissingSeedRow 守住「配置种子行缺失」
+// 不会被报成「当前没有同步基线，无需重置」。
+//
+// 读路径对缺失的行是容忍的（回全关闭的默认值），所以 handler 读到的 before
+// 与「从未同步过」一模一样。报成「无需重置」会让管理员以为一切正常，
+// 而配置行根本不在——之后的保存与同步都会失败。
+//
+// 变异哨兵：把 handler 里那个 dingtalkSettingsRowProbe 前置检查删掉，
+// 这条会因为拿到 409 而红。
+func TestDingTalkSettings_ResetBaselineReportsMissingSeedRow(t *testing.T) {
+	up := &fakeDTUpdater{}
+	probe := &rowProbeSettings{fakeDTSettings: fakeDTSettings{cfg: syncedDTSettings()}, exists: false}
+	h := &DingTalkSettingsHandler{
+		Settings: probe,
+		Updater:  up,
+		Syncer:   &fakeDTSyncer{},
+	}
+	w := postDingTalkJSON(t, newDTSettingsRouter(h, "superadmin"),
+		"/api/v1/dingtalk-login/reset-baseline", map[string]any{})
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("种子行缺失是数据问题，应回 500，实际 %d（body=%s）", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "种子行缺失") {
+		t.Fatalf("必须说明是种子行缺失：%s", w.Body.String())
+	}
+	if up.resetBy != 0 {
+		t.Fatal("种子行缺失时不该写库")
+	}
+	if probe.probeCall != 1 {
+		t.Fatalf("必须真的问一次行在不在：probeCall=%d", probe.probeCall)
+	}
+}
+
+// TestDingTalkSettings_ResetBaselineProbeErrorIs500 守住探针本身报错时不放行。
+//
+// 查环境本身报错必须回 500，不能当「不存在」放行——放行会写出一次假的重置。
+func TestDingTalkSettings_ResetBaselineProbeErrorIs500(t *testing.T) {
+	up := &fakeDTUpdater{}
+	probe := &rowProbeSettings{
+		fakeDTSettings: fakeDTSettings{cfg: syncedDTSettings()},
+		probeErr:       errors.New("db down"),
+	}
+	h := &DingTalkSettingsHandler{
+		Settings: probe,
+		Updater:  up,
+		Syncer:   &fakeDTSyncer{},
+	}
+	w := postDingTalkJSON(t, newDTSettingsRouter(h, "superadmin"),
+		"/api/v1/dingtalk-login/reset-baseline", map[string]any{})
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("探针报错应回 500，实际 %d（body=%s）", w.Code, w.Body.String())
+	}
+	if up.resetBy != 0 {
+		t.Fatal("探针报错时不该写库")
+	}
+}
+
 // TestDingTalkSettings_ResetBaselineRequiresSuperAdmin 守住写路径的权限档位。
 func TestDingTalkSettings_ResetBaselineRequiresSuperAdmin(t *testing.T) {
 	up := &fakeDTUpdater{}

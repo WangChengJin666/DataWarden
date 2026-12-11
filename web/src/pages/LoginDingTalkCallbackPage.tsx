@@ -33,10 +33,18 @@ function rememberFailure(msg: string) {
   }
 }
 
-function takeFailure(): string | null {
+/**
+ * 读存因，**不删除**。
+ *
+ * 读后即删是错的：用户失败后按 F5 看到原因，再按一次 F5（或者 React 18 StrictMode
+ * 把 effect 跑了两遍）原因就没了，页面退化成一句毫无线索的「缺少授权码」——
+ * 而真正的失败原因（手机号已绑别人 / 账号停用）恰恰是用户要拿去问管理员的东西。
+ * 存因的失效由两件事负责：TTL（见 FAIL_TTL_MS）与「下一次尝试开始时清掉」
+ * （见 effect 里的 forgetFailure）。
+ */
+function peekFailure(): string | null {
   try {
     const raw = sessionStorage.getItem(FAIL_KEY)
-    sessionStorage.removeItem(FAIL_KEY)
     if (!raw) return null
     const p = JSON.parse(raw) as { at?: unknown; msg?: unknown }
     if (typeof p?.msg !== 'string' || typeof p?.at !== 'number') return null
@@ -133,11 +141,15 @@ export default function LoginDingTalkCallbackPage() {
     setError(null)
     setNeedPassword(false)
 
+    // 参数齐了就是一次**新的**尝试：上一次失败留下的原因必须清掉，
+    // 否则它会在这次尝试也失败时盖掉真正的结论。
+    if (code && state) forgetFailure()
+
     if (!code || !state) {
-      // **必须先取存因**：已登录用户扫码失败后按 F5，若先判「已登录就送回系统」，
-      // 失败原因永远不会被消费，页面只会静默把人送回系统——用户看到的是
+      // **必须先读存因**：已登录用户扫码失败后按 F5，若先判「已登录就送回系统」，
+      // 失败原因永远不会被读到，页面只会静默把人送回系统——用户看到的是
       // 「扫码没反应」，而真正的失败原因（手机号已绑别人 / 账号停用）被吞掉了。
-      const saved = takeFailure()
+      const saved = peekFailure()
       if (saved) {
         setError(saved)
         return
@@ -216,6 +228,10 @@ export default function LoginDingTalkCallbackPage() {
   }
 
   if (error) {
+    // 已登录的人扫码失败（最常见的是「想用另一个钉钉号扫一下」），卡片上必须留
+    // 一个回系统的出口：只给「返回登录页」等于逼他先登出，而他的会话明明还有效。
+    const cur = getCurrentUser()
+    const backHome = getToken() && cur ? homeOf(cur.role) : null
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#f0f2f5' }}>
         <Card style={{ width: 460 }}>
@@ -224,9 +240,21 @@ export default function LoginDingTalkCallbackPage() {
             title="钉钉登录没有完成"
             subTitle={error}
             extra={[
-              <Link key="back" to="/login">
-                <Button type="primary">返回登录页</Button>
-              </Link>,
+              backHome ? (
+                <Button key="home" type="primary" onClick={() => nav(backHome, { replace: true })}>
+                  返回系统
+                </Button>
+              ) : (
+                <Link key="back" to="/login">
+                  <Button type="primary">返回登录页</Button>
+                </Link>
+              ),
+              // 已登录时两个出口都给：回系统是主路径，换账号登录是次路径。
+              backHome ? (
+                <Link key="back" to="/login">
+                  <Button>返回登录页</Button>
+                </Link>
+              ) : null,
             ]}
           />
         </Card>

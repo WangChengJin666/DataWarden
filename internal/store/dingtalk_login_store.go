@@ -187,11 +187,38 @@ func (s *DingTalkLoginStore) ResetSyncBaseline(ctx context.Context, by int64) er
 	}
 	if tag.RowsAffected() == 0 {
 		// 命中 0 行只有两种可能：种子行不存在，或本来就没有基线。
-		// 统一回「没有基线」——handler 读 before 时种子行缺失已经先回 409 了，
-		// 走到这里说明是并发窗口里基线被写没了之外的正常「无需重置」。
+		// **必须分开报**：种子行缺失是「迁移没跑完整」，管理员要去查迁移；
+		// 回「没有基线，无需重置」会让他以为一切正常，而实际上配置行根本不在，
+		// 之后的保存与同步都会失败。
+		var exists bool
+		if err := s.pool.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM dingtalk_login_settings WHERE id = $1)`,
+			dingtalkSettingsRow,
+		).Scan(&exists); err != nil {
+			return fmt.Errorf("probe dingtalk settings row: %w", err)
+		}
+		if !exists {
+			return ErrDingTalkSettingsRowMissing
+		}
 		return ErrDingTalkBaselineMissing
 	}
 	return nil
+}
+
+// SettingsRowExists 回答「配置种子行在不在」。
+//
+// 读路径（GetSettings）对缺失的行是**容忍**的（回全关闭的默认值），因此调用方
+// 拿不到「行不存在」这个事实；而写路径必须区分它——把「迁移没跑完整」报成
+// 「没有同步基线，无需重置」会让管理员以为一切正常。
+func (s *DingTalkLoginStore) SettingsRowExists(ctx context.Context) (bool, error) {
+	var exists bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM dingtalk_login_settings WHERE id = $1)`,
+		dingtalkSettingsRow,
+	).Scan(&exists); err != nil {
+		return false, fmt.Errorf("probe dingtalk settings row: %w", err)
+	}
+	return exists, nil
 }
 
 // NewState 生成一个一次性 state 并落库，顺带清掉已过期的行。

@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"log"
+
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/auth"
 	"github.com/opensourceprj/datawarden/internal/notify"
@@ -54,6 +56,14 @@ type Deps struct {
 	DingTalkAuth *DingTalkAuthHandler
 	// DingTalkSettings 是钉钉登录配置与手动同步（仅 superadmin）。
 	DingTalkSettings *DingTalkSettingsHandler
+	// TrustedProxies 是**被信任的反向代理**网段（CIDR 或 IP），用于取真实客户端 IP。
+	//
+	// 默认为空 = **不信任任何代理**：gin 的 ClientIP() 只认 RemoteAddr。
+	// gin 的出厂默认是「信任所有代理」，也就是无条件采信 X-Forwarded-For——
+	// 任何人加一个头就能伪造来源 IP。审计里的 IP 会变成伪造值，
+	// 公开接口的 per-IP 限流会被「每个请求换一个头」绕开。
+	// 只有真的部署在反代后面时，才把反代的网段填进来。
+	TrustedProxies []string
 	// Audit 是审计日志的只读查询（仅 superadmin 可访问），可为 nil。
 	// 审计一直在写（Auditor），但直到加了这个 handler 才「看得见」——
 	// 写进表却没有任何读取入口，等于审计只对能连库的人有效。
@@ -77,6 +87,14 @@ func NewRouter(d Deps) *gin.Engine {
 
 	r := gin.New()
 	r.Use(gin.Recovery())
+	// 必须显式设置：gin 默认信任**所有**代理，ClientIP() 会无条件采信
+	// X-Forwarded-For。空切片表示不信任任何代理，只用 RemoteAddr。
+	// 失败（非法 CIDR）时退回到「不信任任何代理」而不是保留 gin 的出厂默认：
+	// 默认值是「信任所有人」，比「一个都不可信」危险得多。
+	if err := r.SetTrustedProxies(d.TrustedProxies); err != nil {
+		log.Printf("router: invalid TRUSTED_PROXIES, falling back to trusting none: %v", err)
+		_ = r.SetTrustedProxies(nil)
+	}
 
 	v1 := r.Group("/api/v1")
 	v1.POST("/login", d.AuthHandler.Login)

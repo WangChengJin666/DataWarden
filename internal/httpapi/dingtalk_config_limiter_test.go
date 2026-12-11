@@ -93,6 +93,53 @@ func TestDingTalkConfigLimiter_MaxKeys(t *testing.T) {
 	}
 }
 
+// TestDingTalkConfigLimiter_FullTableStillServesKnownIP 守住「表满只挡新来源」。
+//
+// 表满是在**新增 key** 时才判的。早先的写法把判断放在查 bucket 之前，
+// 后果是：攻击者用伪造 IP 把表挤满之后，**已经在表里、配额还没用完的正常来源
+// 也会被永久 429**——全公司的登录二维码都刷不出来，而攻击者只需要一分钟。
+//
+// 变异哨兵：把 `if len(l.perIP) >= dingtalkConfigMaxKeys` 那个判断挪回
+// `b, ok := l.perIP[ip]` 之前，这条会红。
+func TestDingTalkConfigLimiter_FullTableStillServesKnownIP(t *testing.T) {
+	l, _ := fixedLimiterNow(t)
+	l.mu.Lock()
+	for i := 0; i < dingtalkConfigMaxKeys; i++ {
+		l.perIP[fmt.Sprintf("10.1.%d.%d", i/256, i%256)] = &dingtalkConfigBucket{start: l.now()}
+	}
+	// 一个「正常来源」：表满之前就已经在表里，且一次都没用过配额。
+	l.perIP["9.9.9.9"] = &dingtalkConfigBucket{start: l.now()}
+	l.mu.Unlock()
+
+	if !l.allow("9.9.9.9") {
+		t.Fatal("表满时已在表内、配额未用完的来源必须继续放行")
+	}
+	if l.allow("8.8.8.8") {
+		t.Fatal("表满时新来源必须被拒，否则这张表会无界增长")
+	}
+}
+
+// TestDingTalkConfigLimiter_ClockRollback 守住挂钟回拨不会把桶永久封死。
+//
+// `now.Sub(b.start) >= window` 在 now 早于 start 时（NTP 校时、虚拟机快照恢复）
+// 得到的是负数，永远不成立——这个桶再也不会过期，一个已经被限流的人会被永久封死。
+//
+// 变异哨兵：把 expired 里的 `now.Before(b.start)` 去掉，这条会红。
+func TestDingTalkConfigLimiter_ClockRollback(t *testing.T) {
+	l, now := fixedLimiterNow(t)
+	for i := 0; i < dingtalkConfigPerIPLimit; i++ {
+		l.allow("1.1.1.1")
+	}
+	if l.allow("1.1.1.1") {
+		t.Fatal("窗口内超配额必须拒绝")
+	}
+	// 挂钟往回拨 10 秒：窗口必须视为作废，而不是「还差 70 秒才过期」。
+	*now = now.Add(-10 * time.Second)
+	if !l.allow("1.1.1.1") {
+		t.Fatal("挂钟回拨后桶必须重新计时，否则会被永久封死")
+	}
+}
+
 // TestDingTalkConfigRateLimit_Returns429 守住中间件真的挡住请求。
 //
 // 变异哨兵：把 Middleware 里的 AbortWithStatusJSON 换成 c.Next()，这条会红。
@@ -118,5 +165,9 @@ func TestDingTalkConfigRateLimit_Returns429(t *testing.T) {
 	}
 	if hits != dingtalkConfigPerIPLimit {
 		t.Fatalf("被拒的请求不该进 handler：hits=%d", hits)
+	}
+	// Retry-After 必须给：没有它，前端与网关只能盲目重试，而窗口是 1 分钟。
+	if got := w.Header().Get("Retry-After"); got != "60" {
+		t.Fatalf("429 必须带 Retry-After=60，实际 %q", got)
 	}
 }

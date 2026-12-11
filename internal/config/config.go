@@ -74,6 +74,14 @@ type Config struct {
 	// 与网页的 QUERY_ROW_LIMIT 分开：模型不需要 500 行，行数越多越贵，
 	// 也越容易把敏感数据带进对话。
 	MCPMaxRows int
+
+	// TrustedProxies 是被信任的反向代理网段（CIDR 或 IP，逗号分隔）。
+	//
+	// **默认为空 = 不信任任何代理**：gin 出厂默认信任所有代理，ClientIP() 会
+	// 无条件采信 X-Forwarded-For，任何人都能伪造来源 IP——审计里记的是假 IP，
+	// 公开接口的 per-IP 限流被「每个请求换一个头」绕开。
+	// 只有真的部署在 nginx / LB 后面时，才把那一跳的网段填进来。
+	TrustedProxies []string
 }
 
 // DefaultChangeSnapshotMaxRows 是 CHANGE_SNAPSHOT_MAX_ROWS 缺省时的值，
@@ -98,6 +106,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		NotifyBaseURL:         strings.TrimRight(strings.TrimSpace(getenv("NOTIFY_BASE_URL")), "/"),
 		MCPEnabled:            orDefaultBool(getenv("MCP_ENABLED"), true),
 		MCPMaxRows:            orDefaultInt(getenv("MCP_MAX_ROWS"), 200),
+		TrustedProxies:        splitCSV(getenv("TRUSTED_PROXIES")),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -229,6 +238,20 @@ func loadSingleEnvFile(path string) error {
 		return err
 	}
 	return nil
+}
+
+// splitCSV 把逗号分隔的环境变量拆成去空白的非空片段。
+//
+// 空串返回 nil（不是空切片）：调用方用 len() 判「有没有配」，两者等价，
+// 但 nil 在传给 gin.SetTrustedProxies 时语义更明确。
+func splitCSV(v string) []string {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func orDefault(v, def string) string {

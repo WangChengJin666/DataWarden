@@ -635,6 +635,120 @@ func TestSync_ResetBaselineReportsRunning(t *testing.T) {
 	}
 }
 
+// ctxProbeSettings 逐次记录**读配置**拿到的 ctx 有没有 deadline。
+//
+// **必须记全部而不是只记最后一次**：tick 自己读一次（要守的就是这一次），
+// 随后 RunOnce 内部还会用带 deadline 的 runCtx 再读一次——只记最后一次的话，
+// tick 那一次无论有没有超时都测不出来（实测踩过：把 tick 的超时去掉，用例照样绿）。
+type ctxProbeSettings struct {
+	fakeSettings
+	deadlines []bool
+}
+
+func (p *ctxProbeSettings) GetSettings(ctx context.Context) (*model.DingTalkLoginSettings, error) {
+	_, has := ctx.Deadline()
+	p.deadlines = append(p.deadlines, has)
+	c := p.cfg
+	return &c, nil
+}
+
+// TestTick_GetSettingsGetsDeadline 守住 tick 里读配置也自带超时。
+//
+// 这是每一分钟都会执行的第一步，用的是**根 ctx**：读配置一旦卡死（库连接挂死），
+// RunDaily 就永久停在这一次调用上，之后每一条 tick 都不会被执行，
+// 而没有任何日志能说明「定时任务为什么不跑了」。与 purge / RunOnce 同一理由。
+//
+// 变异哨兵：把 tick 里传给 GetSettings 的 settingsCtx 改回 ctx，这条会红。
+func TestTick_GetSettingsGetsDeadline(t *testing.T) {
+	s := &ctxProbeSettings{fakeSettings: fakeSettings{cfg: syncedSettings()}}
+	sy := &Syncer{Settings: s, Members: fakeMembers{out: map[string]struct{}{"x": {}}}, Accounts: &fakeAccounts{}}
+	sy.Now = func() time.Time { return time.Date(2026, 12, 11, 2, 5, 0, 0, time.Local) }
+
+	sy.tick(context.Background())
+	if len(s.deadlines) == 0 {
+		t.Fatal("tick 必须真的读过配置")
+	}
+	// 第一次就是 tick 自己那一次；后面的是 RunOnce 内部用 runCtx 读的。
+	if !s.deadlines[0] {
+		t.Fatalf("tick 读配置必须自带 deadline，否则卡住会让 RunDaily 永久阻塞且零日志：%v", s.deadlines)
+	}
+}
+
+// TestSync_ResetBaselineGetsDeadline 守住持锁执行的那条 UPDATE 自带超时。
+//
+// 重置是在**持互斥锁**的状态下执行的：这条 UPDATE 一旦卡住，手动同步与之后
+// 每一分钟的定时同步都只会拿到 ErrSyncBusy，而没有任何地方会报出「重置卡住了」。
+// 请求 ctx 只在客户端断开时取消，给不了上限。
+//
+// 变异哨兵：把 ResetBaseline 里传给 reset 的 resetCtx 改回 ctx，这条会红。
+func TestSync_ResetBaselineGetsDeadline(t *testing.T) {
+	sy := newSyncer(&fakeSettings{cfg: syncedSettings()},
+		fakeMembers{out: map[string]struct{}{"x": {}}}, &fakeAccounts{})
+
+	hasDead := false
+	if err := sy.ResetBaseline(context.Background(), func(ctx context.Context) error {
+		_, hasDead = ctx.Deadline()
+		return nil
+	}); err != nil {
+		t.Fatalf("ResetBaseline: %v", err)
+	}
+	if !hasDead {
+		t.Fatal("持锁执行的重置必须自带 deadline，否则卡住会永久占着互斥锁")
+	}
+}
+
+// TestSync_ResetBaselineReportsResetBusy 守住「锁被另一个重置占着」与
+// 「锁被一轮同步占着」能被区分开。
+//
+// 两者给管理员的指引完全不同：同步在跑要「等它结束」，重置在跑只要「稍后重试」。
+// 共用一个哨兵会让第二个管理员对着「已有一次离职同步正在进行」去审计里
+// 找一条根本不存在的同步记录。
+//
+// 变异哨兵：把 ResetBaseline 里 `if s.resetting.Load() { return ErrResetBusy }`
+// 去掉（或把 defer 里的 resetting.Store(false) 去掉），这条会红。
+func TestSync_ResetBaselineReportsResetBusy(t *testing.T) {
+	sy := newSyncer(&fakeSettings{cfg: syncedSettings()},
+		fakeMembers{out: map[string]struct{}{"x": {}}}, &fakeAccounts{})
+
+	// 模拟「另一个重置正在持锁」。
+	sy.mu.Lock()
+	sy.resetting.Store(true)
+	err := sy.ResetBaseline(context.Background(), func(context.Context) error { return nil })
+	sy.resetting.Store(false)
+	sy.mu.Unlock()
+
+	if !errors.Is(err, ErrResetBusy) {
+		t.Fatalf("锁被另一个重置占着时必须回 ErrResetBusy，实际 %v", err)
+	}
+	if errors.Is(err, ErrSyncBusy) {
+		t.Fatal("ErrResetBusy 不该同时满足 ErrSyncBusy，否则 handler 无法区分")
+	}
+}
+
+// TestSync_ResetBaselineClearsResetting 守住重置结束后 resetting 归零。
+//
+// 不归零的话，之后每一次「锁被同步占着」都会被误报成「锁被重置占着」。
+//
+// 变异哨兵：把 ResetBaseline 的 defer 里的 `s.resetting.Store(false)` 去掉，这条会红。
+func TestSync_ResetBaselineClearsResetting(t *testing.T) {
+	sy := newSyncer(&fakeSettings{cfg: syncedSettings()},
+		fakeMembers{out: map[string]struct{}{"x": {}}}, &fakeAccounts{})
+
+	if err := sy.ResetBaseline(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("ResetBaseline: %v", err)
+	}
+	if sy.resetting.Load() {
+		t.Fatal("重置结束后 resetting 必须归零")
+	}
+	// 归零之后，锁被同步占着时要回 ErrSyncBusy 而不是 ErrResetBusy。
+	sy.mu.Lock()
+	err := sy.ResetBaseline(context.Background(), func(context.Context) error { return nil })
+	sy.mu.Unlock()
+	if !errors.Is(err, ErrSyncBusy) {
+		t.Fatalf("锁被同步占着时必须回 ErrSyncBusy，实际 %v", err)
+	}
+}
+
 // ctxProbePurger 记录清理拿到的 ctx 有没有 deadline。
 type ctxProbePurger struct{ hasDead bool }
 

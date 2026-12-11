@@ -25,6 +25,13 @@ var ErrSyncSuspicious = errors.New("钉钉在职名单异常，本次不同步")
 // 某一刀是哪一轮停的。
 var ErrSyncBusy = errors.New("钉钉离职同步正在进行，请等它结束后再试")
 
+// ErrResetBusy 表示已有一次**基线重置**在持锁，而不是同步。
+//
+// 两者共用一把锁，但给管理员的指引完全不同：同步在跑要「等它结束」，
+// 重置在跑只要「稍后重试」。共用一个哨兵会让第二个管理员对着「已有一次离职
+// 同步正在进行」去审计里找一条根本不存在的同步记录。
+var ErrResetBusy = errors.New("钉钉同步基线正在被重置，请稍后重试")
+
 // SyncSettingsReader 是同步任务需要的配置读写。
 type SyncSettingsReader interface {
 	GetSettings(ctx context.Context) (*model.DingTalkLoginSettings, error)
@@ -85,6 +92,9 @@ type Syncer struct {
 	// 接口只能说「这次请求失败了」，而后台其实还在跑、甚至已经停了人。
 	running   atomic.Bool
 	startedAt atomic.Int64
+	// resetting 区分「锁被谁占着」：只有 ResetBaseline 会置它。
+	// 只在持锁期间为真，读取方不需要再加锁。
+	resetting atomic.Bool
 }
 
 func (s *Syncer) now() time.Time {
@@ -259,6 +269,20 @@ const dingtalkBusyWarnAfter = 10 * time.Minute
 // 「定时任务为什么不跑了」。
 const dingtalkPurgeTimeout = time.Minute
 
+// dingtalkTickSettingsTimeout 是 tick 里**读配置**的硬上限。
+//
+// tick 用的是根 ctx，而这是每一分钟都会执行的第一步：读配置一旦卡死（库连接
+// 挂死），RunDaily 就永久停在这一次调用上，之后每一条 tick 都不会被执行，
+// 而没有任何日志能说明「定时任务为什么不跑了」。与 purge 同一理由。
+const dingtalkTickSettingsTimeout = 30 * time.Second
+
+// dingtalkBaselineResetTimeout 是持锁执行「重置基线」那条 UPDATE 的硬上限。
+//
+// 重置是在**持互斥锁**的状态下执行的：这条 UPDATE 一旦卡住（库连接挂死），
+// 手动同步与之后每一分钟的定时同步都只会拿到 ErrSyncBusy，而没有任何地方会
+// 报出「重置卡住了」。请求 ctx 只在客户端断开时取消，给不了上限。
+const dingtalkBaselineResetTimeout = 30 * time.Second
+
 // ResetBaseline 在**持同一把互斥锁**的前提下执行基线重置。
 //
 // 为什么不能只做「先查 SyncRunning、再调 store」：那是 check-then-act。
@@ -269,6 +293,10 @@ const dingtalkPurgeTimeout = time.Minute
 // reset 由调用方提供（它要拿自己的 store 与操作人 id），这里只负责互斥。
 func (s *Syncer) ResetBaseline(ctx context.Context, reset func(context.Context) error) error {
 	if !s.mu.TryLock() {
+		// 锁被占着时如实说明是谁占着：另一个重置，还是一轮同步。
+		if s.resetting.Load() {
+			return ErrResetBusy
+		}
 		return ErrSyncBusy
 	}
 	// 持锁期间必须同样把 running / startedAt 置上：否则 GET 的 sync_running 会在
@@ -278,11 +306,17 @@ func (s *Syncer) ResetBaseline(ctx context.Context, reset func(context.Context) 
 	// 并把 running 置成 true，这条迟到的 defer 会把它抹掉。
 	s.startedAt.Store(s.now().UnixNano())
 	s.running.Store(true)
+	s.resetting.Store(true)
 	defer func() {
+		s.resetting.Store(false)
 		s.running.Store(false)
 		s.mu.Unlock()
 	}()
-	return reset(ctx)
+	// 持锁执行必须自带上限（见 dingtalkBaselineResetTimeout）：请求 ctx 只在
+	// 客户端断开时取消，卡在库连接上时它永远不结束，而这把锁是全局的。
+	resetCtx, cancel := context.WithTimeout(ctx, dingtalkBaselineResetTimeout)
+	defer cancel()
+	return reset(resetCtx)
 }
 
 // RunDaily 每分钟检查一次：到了 sync_hour 且今天还没成功同步过就跑一轮。
@@ -303,7 +337,12 @@ func (s *Syncer) RunDaily(ctx context.Context) {
 }
 
 func (s *Syncer) tick(ctx context.Context) {
-	cfg, err := s.Settings.GetSettings(ctx)
+	// 读配置也必须自带上限（见 dingtalkTickSettingsTimeout）：这是每一分钟都会
+	// 执行的第一步，卡在这里与卡在后面任何一步的后果完全一样——RunDaily 永久
+	// 停摆且零日志。
+	settingsCtx, settingsCancel := context.WithTimeout(ctx, dingtalkTickSettingsTimeout)
+	cfg, err := s.Settings.GetSettings(settingsCtx)
+	settingsCancel()
 	if err != nil {
 		s.logf("dingtalk sync: read settings: %v", err)
 		return

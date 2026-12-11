@@ -67,6 +67,15 @@ type dingtalkSyncState interface {
 	SyncRunning() (bool, time.Time)
 }
 
+// dingtalkSettingsRowProbe 回答「配置种子行在不在」（可选能力）。
+//
+// 读路径对缺失的行是容忍的（回全关闭的默认值），所以 handler 读到的 before
+// 无法区分「从未同步过」与「配置行根本不存在」。后者是迁移没跑完整，
+// 报成「当前没有同步基线，无需重置」会让管理员以为一切正常。
+type dingtalkSettingsRowProbe interface {
+	SettingsRowExists(ctx context.Context) (bool, error)
+}
+
 // dingtalkBaselineResetter 把「重置基线」下沉到 Syncer，与同步共用同一把锁。
 //
 // 只做「先查 SyncRunning 再写库」是不够的：那是 check-then-act，定时 tick
@@ -328,6 +337,22 @@ func (h *DingTalkSettingsHandler) ResetBaseline(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取钉钉登录配置失败"})
 		return
 	}
+	if probe, ok := h.Settings.(dingtalkSettingsRowProbe); ok {
+		// 种子行缺失必须**先**判：GetSettings 对它返回的是零值配置，
+		// 落到下面的 `before.LastSyncAt == nil` 会回 409「无需重置」——
+		// 管理员以为一切正常，而配置行根本不在，之后的保存与同步都会失败。
+		exists, err := probe.SettingsRowExists(ctx)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "读取钉钉登录配置失败"})
+			return
+		}
+		if !exists {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "钉钉登录配置行不存在（配置表的种子行缺失），无法重置基线。请检查数据库迁移是否执行完整",
+			})
+			return
+		}
+	}
 	if before.LastSyncAt == nil {
 		// 没有基线就没什么可重置的：此时下一轮本来就按首次同步处理。
 		// 照样放行会让审计里多出一条「重置基线 · 原在职 0 人」，
@@ -355,6 +380,14 @@ func (h *DingTalkSettingsHandler) ResetBaseline(c *gin.Context) {
 		}
 		resetErr = reset(ctx)
 	}
+	if errors.Is(resetErr, dingtalk.ErrResetBusy) {
+		// 锁被另一个**重置**占着：不是同步，说成「已有一次离职同步正在进行」
+		// 会让管理员去审计里找一条根本不存在的同步记录。
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "已有另一次基线重置正在进行，请稍后重试",
+		})
+		return
+	}
 	if errors.Is(resetErr, dingtalk.ErrSyncBusy) {
 		c.JSON(http.StatusConflict, gin.H{
 			"error": "已有一次离职同步正在进行（定时或手动），请等它结束后再重置基线",
@@ -365,6 +398,14 @@ func (h *DingTalkSettingsHandler) ResetBaseline(c *gin.Context) {
 	// 上面的前置检查只是省掉一次无谓的写库与审计，并发窗口由 store 兜住。
 	if errors.Is(resetErr, store.ErrDingTalkBaselineMissing) {
 		c.JSON(http.StatusConflict, gin.H{"error": "当前没有同步基线，无需重置"})
+		return
+	}
+	// 种子行在并发窗口里消失了（或前置探针没实现、store 自己判出来的）：
+	// 这是迁移/数据问题，不能报成「无需重置」。
+	if errors.Is(resetErr, store.ErrDingTalkSettingsRowMissing) {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "钉钉登录配置行不存在（配置表的种子行缺失），无法重置基线。请检查数据库迁移是否执行完整",
+		})
 		return
 	}
 	if resetErr != nil {

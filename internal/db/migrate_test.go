@@ -1212,8 +1212,59 @@ func TestMigrate_UnionIDIndexRebuiltWhenShapeWrong(t *testing.T) {
 	).Scan(&def); err != nil {
 		t.Fatalf("read index: %v", err)
 	}
+	if !strings.Contains(def, "btrim(dingtalk_unionid, ") &&
+		!strings.Contains(def, "btrim((dingtalk_unionid)::text, ") {
+		t.Fatalf("旧形状的索引必须被 0030 换成带空白集的 btrim 谓词：%s", def)
+	}
+}
+
+// TestMigrate_UnionIDIndexRebuiltWhenDefaultBtrim 守住「**默认单参数 btrim** 的旧索引
+// 必须被重建」这条独立路径。
+//
+// 上一版索引写的是 `btrim(dingtalk_unionid) <> ''`：默认 btrim 只裁 ASCII 空格，
+// 而 Go 的 strings.TrimSpace 还裁 \t \n \v \f \r 与一串 Unicode 空白。口径不一致时，
+// 只含这些字符的 unionId 会在读（Go）与写 / 索引（SQL）之间分叉：
+// Go 判「从未绑定」→ 继续 UPDATE → SQL 守卫判「已绑定」→ 命中 0 行 → 永久 500。
+//
+// 这条与 TestMigrate_UnionIDIndexRebuiltWhenShapeWrong **不能合并**：那条造的是
+// 「完全没有 btrim」的形状，把判据里的 `btrim(dingtalk_unionid, ` 放宽成
+// `btrim(dingtalk_unionid`（去掉逗号与空格）时它照样绿——只有这条会红。
+//
+// 变异哨兵：把 0030 判据里的 `btrim(dingtalk_unionid, ` 放宽成 `btrim(dingtalk_unionid`
+// （或把整个 DO 块删掉），这条会红。
+func TestMigrate_UnionIDIndexRebuiltWhenDefaultBtrim(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("first migrate: %v", err)
+	}
+	// 造一个「默认单参数 btrim」形状的索引：与目标形状只差第二参数。
+	if _, err := pool.Exec(ctx, `DROP INDEX public.idx_app_user_dingtalk_unionid`); err != nil {
+		t.Fatalf("drop index: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`CREATE UNIQUE INDEX idx_app_user_dingtalk_unionid
+		   ON public.app_user (dingtalk_unionid)
+		 WHERE dingtalk_unionid IS NOT NULL AND btrim(dingtalk_unionid) <> ''`); err != nil {
+		t.Fatalf("create default-btrim index: %v", err)
+	}
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("migrate over default-btrim shape: %v", err)
+	}
+
+	var def string
+	if err := pool.QueryRow(ctx,
+		`SELECT pg_get_indexdef(c.oid)
+		   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		  WHERE n.nspname = 'public' AND c.relname = 'idx_app_user_dingtalk_unionid'`,
+	).Scan(&def); err != nil {
+		t.Fatalf("read index: %v", err)
+	}
+	// 必须**带第二参数**：只判 `btrim(` 会被默认 btrim 的旧索引骗过去。
 	if !strings.Contains(def, "btrim(dingtalk_unionid, ") &&
 		!strings.Contains(def, "btrim((dingtalk_unionid)::text, ") {
-		t.Fatalf("旧形状的索引必须被 0030 换成带空白集的 btrim 谓词：%s", def)
+		t.Fatalf("默认单参数 btrim 的旧索引必须被 0030 重建为带空白集的谓词：%s", def)
 	}
 }

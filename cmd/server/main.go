@@ -294,6 +294,8 @@ func main() {
 
 	router := httpapi.NewRouter(httpapi.Deps{
 		Issuer:        issuer,
+		// 不配 = 不信任任何代理（见 Deps.TrustedProxies 的注释）。
+		TrustedProxies: cfg.TrustedProxies,
 		Auditor:       auditLogger,
 		Notifier:      notifier,
 		NotifyBaseURL: cfg.NotifyBaseURL,

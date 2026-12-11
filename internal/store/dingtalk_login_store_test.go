@@ -731,6 +731,38 @@ func TestDingTalkResetSyncBaseline(t *testing.T) {
 	}
 }
 
+// TestDingTalkResetSyncBaseline_ReportsMissingSeedRow 守住「种子行缺失」与
+// 「没有基线」在 store 这一层就能分开。
+//
+// 命中 0 行只有两种可能，而它们给管理员的指引完全不同：种子行缺失是
+// 「迁移没跑完整」，要去查迁移；回「没有基线，无需重置」会让他以为一切正常，
+// 而配置行根本不在——之后的保存与同步都会失败。
+//
+// 变异哨兵：把 ResetSyncBaseline 里那段 EXISTS 探测删掉（直接回
+// ErrDingTalkBaselineMissing），这条会红。
+func TestDingTalkResetSyncBaseline_ReportsMissingSeedRow(t *testing.T) {
+	s, _ := newDingTalkFixture(t)
+	ctx := context.Background()
+
+	if _, err := s.pool.Exec(ctx, `DELETE FROM dingtalk_login_settings`); err != nil {
+		t.Fatalf("删种子行: %v", err)
+	}
+	resetErr := s.ResetSyncBaseline(ctx, 1)
+	if !errors.Is(resetErr, ErrDingTalkSettingsRowMissing) {
+		t.Fatalf("种子行缺失必须回 ErrDingTalkSettingsRowMissing，实际 %v", resetErr)
+	}
+	if errors.Is(resetErr, ErrDingTalkBaselineMissing) {
+		t.Fatal("种子行缺失不能同时满足 ErrDingTalkBaselineMissing，否则上层无法区分")
+	}
+	exists, err := s.SettingsRowExists(ctx)
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if exists {
+		t.Fatal("行已被删掉，探针必须回 false")
+	}
+}
+
 // TestDingTalkResolveLogin_UnknownUniqueViolationHidesDetail 守住「认不出撞了哪个
 // 唯一索引」时不把裸 pgx 错误抛给上层。
 //

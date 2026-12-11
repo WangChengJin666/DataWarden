@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -36,7 +37,7 @@ type dingtalkConfigBucket struct {
 }
 
 func (b *dingtalkConfigBucket) allow(now time.Time, limit int) bool {
-	if b.start.IsZero() || now.Sub(b.start) >= dingtalkConfigWindow {
+	if b.expired(now) {
 		b.start, b.n = now, 0
 	}
 	if b.n >= limit {
@@ -44,6 +45,15 @@ func (b *dingtalkConfigBucket) allow(now time.Time, limit int) bool {
 	}
 	b.n++
 	return true
+}
+
+// expired 判断这个桶的窗口是否已经作废。
+//
+// **必须显式处理挂钟回拨**：`now.Sub(b.start) >= window` 在 now 早于 start 时
+// （NTP 校时、虚拟机快照恢复）得到的是**负数**，永远不成立——这个桶就再也不会
+// 过期，一个已经被限流的人会被永久封死，而时间其实在正常往前走。
+func (b *dingtalkConfigBucket) expired(now time.Time) bool {
+	return b.start.IsZero() || now.Before(b.start) || now.Sub(b.start) >= dingtalkConfigWindow
 }
 
 type dingtalkConfigLimiter struct {
@@ -69,17 +79,21 @@ func (l *dingtalkConfigLimiter) allow(ip string) bool {
 
 	// 先扫掉过期条目：来源 IP 可以是伪造的，不清理这张表会一直长。
 	for k, b := range l.perIP {
-		if now.Sub(b.start) >= dingtalkConfigWindow {
+		if b.expired(now) {
 			delete(l.perIP, k)
 		}
 	}
-	if len(l.perIP) >= dingtalkConfigMaxKeys {
-		// 扫完仍然超限（大量伪造 IP 挤在同一分钟里）：拒绝新来源，
-		// 宁可少放行几个正常请求，也不让这张表无界增长。
-		return false
-	}
 	b, ok := l.perIP[ip]
 	if !ok {
+		// **表满只在「要新增一个来源」时才拒绝**。
+		//
+		// 早先的写法是在查 bucket 之前就判 `len >= maxKeys`，后果是：一旦攻击者
+		// 用伪造 IP 把表挤满，**表里已有的正常来源也会被永久 429**——登录页的
+		// 二维码对全公司都刷不出来了，而攻击者只需要一分钟。表满只该挡住
+		// 「继续往里塞新 key」，不该连累已经在表里、且配额还没用完的人。
+		if len(l.perIP) >= dingtalkConfigMaxKeys {
+			return false
+		}
 		b = &dingtalkConfigBucket{}
 		l.perIP[ip] = b
 	}
@@ -98,6 +112,9 @@ func dingtalkConfigRateLimit() gin.HandlerFunc {
 	l := newDingTalkConfigLimiter()
 	return func(c *gin.Context) {
 		if !l.allow(c.ClientIP()) {
+			// Retry-After 必须给：没有它，前端与网关只能盲目重试，
+			// 而这个接口的窗口是 1 分钟，盲目重试只会把配额继续占满。
+			c.Header("Retry-After", strconv.Itoa(int(dingtalkConfigWindow/time.Second)))
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 				"error": "请求过于频繁，请稍后再试",
 			})

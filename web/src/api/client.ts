@@ -105,6 +105,17 @@ const http = axios.create({
 declare module 'axios' {
   export interface AxiosRequestConfig {
     skipAuthRedirect?: boolean
+    /**
+     * 请求级「把后端响应体挂到 Error 上」开关。
+     *
+     * 拦截器会把 axios 的 AxiosError 换成一个**新的 Error**（只留一句文案），
+     * 原始的 `response` 随之丢失。调用方因此读不到 body——而「后端有没有给
+     * 结论」恰恰只能靠 body 判断（网关的 HTML 错误页 vs 后端自己的 JSON）。
+     *
+     * 只有标注了这个开关的请求才会拿到 `err.data`，避免把后端错误体扩散给
+     * 所有调用方。
+     */
+    exposeErrorBody?: boolean
   }
 }
 
@@ -143,14 +154,27 @@ http.interceptors.response.use(
       }
       // 仍然走 withCode：调用方要靠 status 区分「后端明确拒绝」与
       // 「结果未知」，只抛一句文案会把这两者混成同一种。
-      return Promise.reject(withCode(new Error('权限不足或权限已变更，请重新登录'), err))
+      //
+      // 后端有中文文案就优先用它：它说的是**这次为什么被拒**（例如
+      // 「仅超级管理员可用」），而固定文案说的是「你的权限变了」，
+      // 两者指向的排查方向完全不同。
+      const backendMsg = err.response?.data?.error
+      return Promise.reject(
+        withCode(new Error(backendMsg || '权限不足或权限已变更，请重新登录'), err),
+      )
     }
     // 503 + Retry-After 是本项目「等超管集合锁超时」的信号。
     // 后端返回的中文已经可以直接展示，这里保留后端文案。
     if (err.response?.status === 503) {
       return Promise.reject(withCode(new Error(err.response.data?.error || '账号管理操作繁忙，请稍后重试'), err))
     }
-    const msg = err.response?.data?.error || err.message || '请求失败'
+    // 有响应但后端没给 error 字段（5xx 的空体、反代的纯文本页）：
+    // axios 的 err.message 是英文（`Request failed with status code 502`），
+    // 直接抛给用户就是一句看不懂的话。翻成带状态码的中文。
+    const msg =
+      err.response?.data?.error ||
+      (err.response ? `请求失败（HTTP ${err.response.status}），请稍后重试` : err.message) ||
+      '请求失败'
     // 没有响应（超时 / 断网）时把 axios 的 code 带出去：调用方要区分「请求超时」
     // 与「后端拒绝了」，前者的操作可能已经在服务端执行了。
     return Promise.reject(withCode(new Error(msg), err))
@@ -159,6 +183,17 @@ http.interceptors.response.use(
 
 /** 把 axios 错误码（ECONNABORTED / ETIMEDOUT / ERR_NETWORK）挂到业务错误上。 */
 function withCode(e: Error, err: AxiosError): Error {
+  // 请求级开关：把后端自己的 JSON 响应体挂上去。
+  //
+  // **只挂对象形态**：字符串 / 数组（网关的 HTML 错误页、二进制响应）既用不上
+  // 又扩大敏感面，而「有没有后端自己的 JSON 响应体」正是调用方判断
+  // 「后端明确给了结论」的唯一判据——非对象一律当作没有。
+  if (err.config?.exposeErrorBody) {
+    const body = err.response?.data
+    if (body && typeof body === 'object' && !Array.isArray(body)) {
+      ;(e as Error & { data?: unknown }).data = body
+    }
+  }
   if (!err.response && err.code) {
     ;(e as Error & { code?: string }).code = err.code
   }
@@ -271,22 +306,15 @@ export async function syncDingTalkNow(): Promise<{
       disabled: number
       first_sync: boolean
       active_count: number
-    }>('/dingtalk-login/sync', {}, { timeout: DINGTALK_SYNC_TIMEOUT_MS })
+    }>('/dingtalk-login/sync', {}, { timeout: DINGTALK_SYNC_TIMEOUT_MS, exposeErrorBody: true })
     return data
   } catch (e) {
-    // 只有这条路径需要后端响应体：失败时 body 里的「已停用人数」是既成事实，
-    // 只留一句 error 文案会把它丢掉（审计里记了「停用 2 个」，界面却说
-    // 「同步未执行」）。收窄到这一处，避免全局拦截器把 body 挂给所有调用方。
+    // body 由拦截器按 exposeErrorBody 开关挂上来（见 withCode）。
     //
-    // 只挂**对象**形态的 body：字符串 / 数组（网关的 HTML 错误页、二进制响应）
-    // 既用不上又扩大敏感面，而「有没有后端自己的 JSON 响应体」正是调用方判断
-    // 「后端明确给了结论」的唯一判据——非对象一律当作没有。
-    const err = e as Error & { data?: unknown }
-    const resp = (e as { response?: { data?: unknown } }).response
-    if (resp?.data && typeof resp.data === 'object' && !Array.isArray(resp.data)) {
-      err.data = resp.data
-    }
-    throw err
+    // **不能在这里读 `e.response`**：拦截器已经把 AxiosError 换成了一个新的
+    // Error，原始的 response 早就没了——早先这段代码因此恒不命中，
+    // 409 与「已停用 N 个」两个分支在生产里根本不可达。
+    throw e
   }
 }
 

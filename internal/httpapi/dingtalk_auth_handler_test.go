@@ -525,6 +525,36 @@ func TestDingTalkLogin_ClientFactoryReturnsNil(t *testing.T) {
 	}
 }
 
+// TestDingTalkLogin_TypedNilClient 守住 Login 侧对「带类型的 nil 指针」的判空。
+//
+// 与 Config 侧那条对称：Login 是公开接口，工厂返回 `(*impl)(nil)` 时接口里带着
+// 类型信息，`client == nil` 判不出来，随后调用方法会 panic——被 gin.Recovery
+// 兜成 500，但那条**一次性 state 已经被烧掉了**，用户刷新二维码也没用。
+//
+// 变异哨兵：把 Login 里的 isNilExchanger 换回 `client == nil`，这条会红
+// （newDTRouter 用的是 gin.New()，没有 Recovery，变异后直接 panic）。
+func TestDingTalkLogin_TypedNilClient(t *testing.T) {
+	st := &fakeDTStates{}
+	h := &DingTalkAuthHandler{
+		Settings: fakeDTSettings{cfg: activeDTSettings()},
+		States:   st,
+		Accounts: &fakeDTAccounts{},
+		Issuer:   auth.NewTokenIssuer("secret", time.Hour),
+		NewClient: func(string, string) DingTalkExchanger {
+			var p *fakeDTExchanger
+			return p
+		},
+	}
+	w := postDingTalkJSON(t, newDTRouter(h, false), "/api/v1/auth/dingtalk/login",
+		map[string]string{"code": "c", "state": "s"})
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("code = %d, want 500 (body=%s)", w.Code, w.Body.String())
+	}
+	if len(st.consumed) != 0 {
+		t.Fatalf("客户端拼不出来时不该消费一次性 state：%v", st.consumed)
+	}
+}
+
 // TestDingTalkConfig_NewClientNotWired 守住 Config 侧「工厂没装配」这条独立路径。
 //
 // 与 Login 侧同口径：装配缺失一律 500。回 200 {enabled:false} 会让登录页安静地

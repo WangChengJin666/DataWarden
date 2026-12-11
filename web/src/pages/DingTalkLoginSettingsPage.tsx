@@ -109,6 +109,26 @@ export default function DingTalkLoginSettingsPage() {
     void load()
   }, [load])
 
+  /**
+   * 只刷新展示用的 cfg，**不回填表单**。
+   *
+   * 「后台是否还有同步在跑」是唯一会自己变化的状态：手动同步跑的是独立 ctx，
+   * 关掉页面它照跑。没有这个入口，管理员看到「后台正在执行一次离职同步」之后
+   * 只能整页刷新——而整页刷新会把他正在改、还没保存的输入全部抹掉。
+   */
+  const refreshState = async () => {
+    setLoading(true)
+    try {
+      const c = await getDingTalkLoginSettings()
+      setCfg(c)
+      setLoadErr(null)
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
   const save = async () => {
     if (!cfg) return // 还没读到配置：绝不能用空表单去覆盖库里的值
     // 校验单独一个 try：antd 5 的 validateFields 拒绝时抛出的是
@@ -477,6 +497,9 @@ export default function DingTalkLoginSettingsPage() {
         <Space wrap>
           <Button type="primary" loading={saving} disabled={!cfg || busy} onClick={() => void save()}>
             保存
+          </Button>
+          <Button onClick={() => void refreshState()} disabled={busy}>
+            刷新状态
           </Button>
           <Button
             icon={<SyncOutlined />}
