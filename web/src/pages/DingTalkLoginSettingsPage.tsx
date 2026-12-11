@@ -123,13 +123,16 @@ export default function DingTalkLoginSettingsPage() {
       // 只有走到这里，表单里的值才真的来自后端（见 formReady 的注释）。
       setFormReady(true)
     } catch (e) {
-      // stale 的失败不该覆盖界面：此刻已经有更新的操作在路上，
-      // 把 loadErr 置上会禁掉保存，而那次更新的操作本来就要回填表单。
-      if (my !== cfgSeq.current) return
+      // stale 时**只跳过 reportError，不跳过 setLoadErr**。
+      //
+      // loadErr 是这里唯一的恢复入口：「重新加载」按钮嵌在 `{loadErr && …}` 里，
+      // 把 loadErr 留在 null 会造出一个死界面——cfg 有值、formReady 为假、
+      // 保存与清空全灰，而管理员既看不到原因也没有按钮可点，只能整页刷新。
+      // 置上 loadErr 最多是「多禁用了保存」，那是 fail-safe 方向。
+      if (my === cfgSeq.current) reportError(e)
       // 加载失败必须**禁用保存**：此时表单是空的，直接保存会把
       // 「启用」关掉、把回调地址清空——一次读失败变成一次静默的配置破坏。
       setLoadErr((e as Error).message)
-      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -147,6 +150,9 @@ export default function DingTalkLoginSettingsPage() {
    * 只能整页刷新——而整页刷新会把他正在改、还没保存的输入全部抹掉。
    */
   const refreshState = async () => {
+    // 首次加载还在飞行中时直接返回：load() 正在回填表单，
+    // 这条路径并发进去会把它的失败变成 stale，反过来也一样。
+    if (loading) return
     const my = ++cfgSeq.current
     setRefreshing(true)
     try {
@@ -195,9 +201,14 @@ export default function DingTalkLoginSettingsPage() {
       // stale 时**只跳过 setCfg**：写已经生效了，成功提示与凭据输入框清空
       // 必须照常。整段 return 会让一次已生效的保存既不提示也不清输入框，
       // 管理员会以为没保存而再点一次——那是把一次写入变成两次。
-      if (my === cfgSeq.current) setCfg(next)
+      const stale = my !== cfgSeq.current
+      if (!stale) setCfg(next)
       form.setFieldsValue({ app_key: '', app_secret: '' })
-      if (next.enabled && !next.active) {
+      if (stale) {
+        // 降级提示而不是 success：更新的操作在路上或已完成，
+        // 连弹两条互相矛盾的「已保存」会让管理员以为只生效了一次。
+        message.info('保存已生效，页面状态可能已更新，请刷新确认')
+      } else if (next.enabled && !next.active) {
         message.warning('已保存，但凭据或回调地址不完整，扫码登录仍然不可用')
       } else {
         message.success('已保存，立即生效（凭据出于安全不回显，输入框已清空）')
@@ -338,8 +349,13 @@ export default function DingTalkLoginSettingsPage() {
     try {
       const next = await resetDingTalkSyncBaseline()
       // 同 save：stale 只跳过 setCfg。重置已经生效，必须如实告诉管理员。
-      if (my === cfgSeq.current) setCfg(next)
-      message.success('已重置同步基线：下一次同步只记录在职名单、不停用任何账号')
+      const stale = my !== cfgSeq.current
+      if (!stale) setCfg(next)
+      if (stale) {
+        message.info('基线重置已生效，页面状态可能已更新，请刷新确认')
+      } else {
+        message.success('已重置同步基线：下一次同步只记录在职名单、不停用任何账号')
+      }
     } catch (e) {
       const err = e as SyncError
       // 409 = 有同步在跑、后端拒绝了这次重置：必须立刻重读 sync_running，
@@ -391,23 +407,26 @@ export default function DingTalkLoginSettingsPage() {
         sync_hour: v.sync_hour ?? cfg.sync_hour ?? 0,
         clear: true,
       })
-      // stale 时只跳过「用这份响应覆盖界面状态」：清空已经生效，
-      // 成功提示与凭据输入框清空必须照常——整段 return 会让管理员
-      // 以为没清掉而再点一次。
-      if (my === cfgSeq.current) {
-        setCfg(next)
-        // 按后端回的值整份回填：清空是破坏性动作，表单必须与库里一致，
-        // 只改 enabled 一个字段会留下「界面显示的回调地址 ≠ 库里实际值」。
-        form.setFieldsValue({
-          enabled: next.enabled,
-          redirect_uri: next.redirect_uri,
-          sync_enabled: next.sync_enabled,
-          sync_hour: next.sync_hour,
-        })
-      }
+      // stale 时只跳过 setCfg。**表单回填必须照常**：清空已经生效，库里此刻是
+      // 「已关闭 + 回调地址按后端口径」，表单若停在旧值，下一次保存会把旧值原样
+      // 写回（enabled=true 且无凭据 = 「已启用但不可用」）。后端回值一定比旧表单新。
+      const stale = my !== cfgSeq.current
+      if (!stale) setCfg(next)
+      // 按后端回的值整份回填：清空是破坏性动作，表单必须与库里一致，
+      // 只改 enabled 一个字段会留下「界面显示的回调地址 ≠ 库里实际值」。
+      form.setFieldsValue({
+        enabled: next.enabled,
+        redirect_uri: next.redirect_uri,
+        sync_enabled: next.sync_enabled,
+        sync_hour: next.sync_hour,
+      })
       // 凭据输入框**无条件**清空：写已经生效，管理员刚输入的明文不该留在屏幕上。
       form.setFieldsValue({ app_key: '', app_secret: '' })
-      message.success('已清空凭据并关闭扫码登录（密码登录不受影响）')
+      if (stale) {
+        message.info('凭据已清空，页面状态可能已更新，请刷新确认')
+      } else {
+        message.success('已清空凭据并关闭扫码登录（密码登录不受影响）')
+      }
     } catch (e) {
       reportError(e)
     } finally {
@@ -582,7 +601,12 @@ export default function DingTalkLoginSettingsPage() {
           >
             保存
           </Button>
-          <Button loading={refreshing} onClick={() => void refreshState()} disabled={busy || refreshing}>
+          {/* loading 时也禁用：首次加载正在回填表单，并发进去会让它的失败变 stale。 */}
+          <Button
+            loading={refreshing}
+            onClick={() => void refreshState()}
+            disabled={busy || refreshing || loading}
+          >
             刷新状态
           </Button>
           <Button

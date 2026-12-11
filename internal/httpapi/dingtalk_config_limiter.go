@@ -252,22 +252,54 @@ func (l *dingtalkConfigLimiter) evictLeastRecentlyUsed() {
 	}
 }
 
+// globalExhausted 只回答「此刻全局配额还能不能放行」，**不计数、不改状态、不扫表**。
+//
+// rateLimitWithKey 用它在「可能要读请求体」之前先做一次 O(1) 预检：密码登录的桶键
+// 要读 body（见 loginUsernamePeek），而读 body 是这条链上唯一会被**慢速连接**卡住
+// 的一步。全局配额用尽时直接 429、连 body 都不碰——
+// 否则「廉价地拒绝」这条不变量对 /login 就不成立了：
+// 攻击者开 N 条连接、发完头之后按 1 字节/分钟滴 body，每条都卡在限流中间件的
+// io.ReadAll 里，而配额一个都没消耗，也不会 429（cmd/server 的 http.Server 只设了
+// ReadHeaderTimeout，没有 ReadTimeout）。
+//
+// 预检与 allow 之间有 TOCTOU（并发的另一个请求可能刚好把全局用尽），但 allow 内部
+// 会再判一次，所以它只影响「少拒绝一次」，不影响正确性。
+func (l *dingtalkConfigLimiter) globalExhausted() (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if !l.global.exhausted(now, l.globalLimit, l.window) {
+		return false, 0
+	}
+	return true, l.global.retryAfter(now, l.window)
+}
+
+// abortRateLimited 回 429，并带上**剩余**窗口的 Retry-After 而不是恒定 60 秒：
+// 窗口刚开始就被限流的人其实只需再等几秒，恒定 60 会让前端与网关白白多等一轮。
+func abortRateLimited(c *gin.Context, wait time.Duration) {
+	secs := int(wait / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	c.Header("Retry-After", strconv.Itoa(secs))
+	c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+		"error": "请求过于频繁，请稍后再试",
+	})
+}
+
 // rateLimitWithKey 把一个限流器包成中间件，keyOf 决定这次请求落在哪个桶里。
 func rateLimitWithKey(l *dingtalkConfigLimiter, keyOf func(*gin.Context) string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// **全局预检排在 keyOf 之前**：keyOf 可能要读请求体（密码登录取用户名），
+		// 而读 body 是这条链上唯一会被慢速连接钉住的一步。全局配额用尽时直接 429，
+		// 连 body 都不碰。
+		if exhausted, wait := l.globalExhausted(); exhausted {
+			abortRateLimited(c, wait)
+			return
+		}
 		ok, wait := l.allow(keyOf(c))
 		if !ok {
-			// Retry-After 必须给，而且要给**剩余**窗口而不是恒定 60 秒：
-			// 窗口刚开始就被限流的人其实只需再等几秒，恒定 60 会让前端与网关
-			// 白白多等一轮。
-			secs := int(wait / time.Second)
-			if secs < 1 {
-				secs = 1
-			}
-			c.Header("Retry-After", strconv.Itoa(secs))
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"error": "请求过于频繁，请稍后再试",
-			})
+			abortRateLimited(c, wait)
 			return
 		}
 		c.Next()
@@ -300,14 +332,43 @@ func dingtalkLoginRateLimit() gin.HandlerFunc {
 // 不解析它（限流键退化成只有 IP），但读掉的部分必须原样放回去。
 const passwordLoginMaxBodyPeek = 4 << 10
 
+// passwordLoginPeekTimeout 是限流中间件为了取用户名最多等多久。
+//
+// 没有它，一个「发完头之后按 1 字节/分钟滴 body」的连接能把一个 goroutine
+// 无限期钉在 io.ReadAll 里——cmd/server 的 http.Server 只设了 ReadHeaderTimeout，
+// 没有 ReadTimeout，而限流中间件在 handler 之前，没有任何别的东西会把它赶走。
+// 2 秒对「读一个几十字节的登录请求体」绰绰有余。
+const passwordLoginPeekTimeout = 2 * time.Second
+
+// passwordLoginMaxUsernameLen 是桶键里用户名部分的上限。
+//
+// 用户名取自**未鉴权**的请求体，可以长达 4 KiB，直接当 map key 会让 perIP 表
+// （硬上限 4096 条）最坏驻留从 ~60 KiB 涨到 ~16 MiB，sweepExpired 与
+// evictLeastRecentlyUsed 的全表迭代代价同比放大。截到 64 字节远超正常长度
+// （账号名是 11 位手机号），代价只是「前 64 字节相同的超长用户名共用一个桶」。
+const passwordLoginMaxUsernameLen = 64
+
 // loginUsernamePeek 从请求体里取用户名，读完把 body 原样放回去（handler 还要读）。
 //
-// 取不到（不是 JSON / 没有 username / body 过大 / 读失败）一律返回空串：
+// 取不到（不是 JSON / 没有 username / body 过大 / 长度未知 / 读失败）一律返回空串：
 // 限流键退化成「只有 IP」——宁可少一个维度，也不能把请求体读坏导致登录接口
 // 凭白 400，那是用一个限流器换掉了一个接口。
 func loginUsernamePeek(c *gin.Context) string {
 	if c.Request.Body == nil {
 		return ""
+	}
+	// **长度未知（chunked）或超限时直接放弃，连读都不读**：
+	// 这类请求本来就不是正常登录，为它读 body 只会给慢速连接多一个落点。
+	if c.Request.ContentLength < 0 || c.Request.ContentLength > passwordLoginMaxBodyPeek {
+		return ""
+	}
+	// 读 body 会被慢速连接钉住，所以给这一步单独设读超时。
+	// ResponseController 在不支持 SetReadDeadline 的 ResponseWriter 上
+	// （httptest.ResponseRecorder）返回 ErrNotSupported，忽略即可——真实服务器一定支持。
+	rc := http.NewResponseController(c.Writer)
+	if err := rc.SetReadDeadline(time.Now().Add(passwordLoginPeekTimeout)); err == nil {
+		// 必须清零：handler 还要接着读同一个 body（凭据字段）。
+		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	}
 	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, passwordLoginMaxBodyPeek+1))
 	// 无论解析成不成功都要把读掉的部分放回去：handler 用的是 ShouldBindJSON。
@@ -321,7 +382,11 @@ func loginUsernamePeek(c *gin.Context) string {
 	if json.Unmarshal(raw, &req) != nil {
 		return ""
 	}
-	return strings.TrimSpace(req.Username)
+	name := strings.TrimSpace(req.Username)
+	if len(name) > passwordLoginMaxUsernameLen {
+		name = name[:passwordLoginMaxUsernameLen]
+	}
+	return name
 }
 
 // passwordLoginRateLimit 返回挂在密码登录接口上的限流中间件。
@@ -336,6 +401,12 @@ func loginUsernamePeek(c *gin.Context) string {
 //   - 代价是攻击者换一个用户名就换一个桶，per-IP 这道防线对密码登录不再成立。
 //     挡住「换用户名轮换」的仍然只有全局配额（240 次/分钟 ≈ 每秒 4 次 bcrypt），
 //     与钉钉那两只的取舍一致。
+//   - 另一个固有代价：**攻击者与受害者共用出口 NAT（或 TRUSTED_PROXIES 配错、
+//     ClientIP 退化成反代 IP）时，攻击者对 `username=<管理员>` 发 10 个假登录就能
+//     精准锁住该管理员并持续续期**，而改动前这类攻击锁的是整个 IP
+//     （连攻击者自己一起锁）。**不采用「只对失败计数」来缓解**：限流中间件在
+//     handler 之前，拿不到结果；改成 handler 之后计数，等于让每个本该被拒的请求
+//     先跑完一次 bcrypt——那正是限流器要避免的事。
 func passwordLoginRateLimit() gin.HandlerFunc {
 	return rateLimitWithKey(newPasswordLoginLimiter(), func(c *gin.Context) string {
 		return c.ClientIP() + "|" + loginUsernamePeek(c)

@@ -637,3 +637,144 @@ func TestRouter_PasswordLoginSurvivesDingTalkExhaustion(t *testing.T) {
 		t.Fatalf("钉钉接口被打满不该连累密码登录：%s", w.Body.String())
 	}
 }
+
+// countingBody 记录自己被读过多少次、读了多少字节。
+//
+// 用来验证「全局配额用尽时，限流中间件连 body 都不碰」——
+// 没有这条，慢速连接（发完头之后 1 字节/分钟滴 body）能把任意多个 goroutine
+// 钉在限流中间件里，而配额一个都没消耗。
+type countingBody struct {
+	r      *strings.Reader
+	reads  int
+	nbytes int
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	b.reads++
+	n, err := b.r.Read(p)
+	b.nbytes += n
+	return n, err
+}
+
+func (b *countingBody) Close() error { return nil }
+
+// TestPasswordLoginRateLimit_GlobalExhaustedSkipsBodyRead 守住「全局配额用尽时
+// 直接 429，连请求体都不读」。
+//
+// 密码登录的桶键要读 body（取用户名），而读 body 是这条链上唯一会被慢速连接
+// 卡住的一步。cmd/server 的 http.Server 只设了 ReadHeaderTimeout、没有 ReadTimeout，
+// 所以一个「发完头之后按 1 字节/分钟滴 body」的连接能把一个 goroutine 无限期
+// 钉在 io.ReadAll 里——而且它**不消耗任何配额**，perIP 与全局都拦不住它。
+// 全局预检（globalExhausted）必须在 keyOf 之前跑。
+//
+// 变异哨兵：把 rateLimitWithKey 里那段 `if exhausted, wait := l.globalExhausted()`
+// 删掉，这条会红（reads != 0）。
+func TestPasswordLoginRateLimit_GlobalExhaustedSkipsBodyRead(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	l := newPasswordLoginLimiter()
+	now := time.Date(2026, 12, 11, 2, 0, 0, 0, time.Local)
+	l.now = func() time.Time { return now }
+
+	// 把全局配额直接打满（绕过 allow 是刻意的：要验的是「用尽之后」的行为）。
+	l.mu.Lock()
+	l.global = dingtalkConfigBucket{start: now, n: dingtalkPasswordGlobalLimit, last: now}
+	l.mu.Unlock()
+
+	r := gin.New()
+	r.POST("/login", rateLimitWithKey(l, func(c *gin.Context) string {
+		return c.ClientIP() + "|" + loginUsernamePeek(c)
+	}), func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+
+	body := &countingBody{r: strings.NewReader(`{"username":"u","password":"p"}`)}
+	req := httptest.NewRequest(http.MethodPost, "/login", body)
+	req.ContentLength = int64(body.r.Len())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("全局配额用尽必须 429，实际 %d", w.Code)
+	}
+	if body.reads != 0 {
+		t.Fatalf("被全局配额挡下的请求不该读请求体：读了 %d 次共 %d 字节", body.reads, body.nbytes)
+	}
+}
+
+// TestLoginUsernamePeek_UnknownLengthIsNotRead 守住「长度未知（chunked）或超限的
+// 请求体连读都不读」。
+//
+// chunked 传输没有 Content-Length：攻击者可以声明一个很小的长度再慢慢滴，
+// 而没有这个判断的话它会落到 io.ReadAll 上（读超时是第二道，不是第一道）。
+func TestLoginUsernamePeek_UnknownLengthIsNotRead(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name   string
+		length int64
+	}{
+		{name: "chunked（长度未知）", length: -1},
+		{name: "声明长度超过 peek 上限", length: passwordLoginMaxBodyPeek + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &countingBody{r: strings.NewReader(`{"username":"alice","password":"p"}`)}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/login", body)
+			c.Request.ContentLength = tc.length
+
+			if got := loginUsernamePeek(c); got != "" {
+				t.Fatalf("应退化成空串，实际 %q", got)
+			}
+			if body.reads != 0 {
+				t.Fatalf("长度未知或超限时不该读请求体：读了 %d 次", body.reads)
+			}
+		})
+	}
+}
+
+// TestLoginUsernamePeek_TruncatesLongUsername 守住桶键里的用户名被截到固定长度。
+//
+// 用户名取自未鉴权的请求体，可以长达 4 KiB；直接当 map key 会让 perIP 表
+// （硬上限 4096 条）最坏驻留从 ~60 KiB 涨到 ~16 MiB，扫表与淘汰的代价同比放大。
+//
+// 断言写成「前 64 字节相同的两个超长用户名共用一个桶」——这是截断的直接后果，
+// 也只有截断才会产生。
+//
+// 变异哨兵：把 `if len(name) > passwordLoginMaxUsernameLen` 那段删掉，这条会红
+// （第二个用户名会落到另一个桶、被放行）。
+func TestLoginUsernamePeek_TruncatesLongUsername(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prefix := strings.Repeat("a", passwordLoginMaxUsernameLen)
+
+	l := newPasswordLoginLimiter()
+	now := time.Date(2026, 12, 11, 2, 0, 0, 0, time.Local)
+	l.now = func() time.Time { return now }
+	r := gin.New()
+	r.POST("/login", rateLimitWithKey(l, func(c *gin.Context) string {
+		return c.ClientIP() + "|" + loginUsernamePeek(c)
+	}), func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+
+	post := func(username string) int {
+		raw := `{"username":"` + username + `","password":"p"}`
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(raw))
+		req.ContentLength = int64(len(raw))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	// 把「前缀 + 1」的桶打满。
+	for i := 0; i < dingtalkPasswordPerIPLimit; i++ {
+		if code := post(prefix + "1"); code == http.StatusTooManyRequests {
+			t.Fatalf("第 %d 次不该被限流：%d", i+1, code)
+		}
+	}
+	if code := post(prefix + "1"); code != http.StatusTooManyRequests {
+		t.Fatalf("超出配额必须 429，实际 %d", code)
+	}
+	// 前缀相同的另一个超长用户名必须落在**同一个桶**里：只有截断才会这样。
+	if code := post(prefix + "2"); code != http.StatusTooManyRequests {
+		t.Fatalf("截断后前 %d 字节相同的用户名必须共用一个桶，实际 %d", passwordLoginMaxUsernameLen, code)
+	}
+	// 正常长度的用户名不受影响。
+	if code := post("alice"); code == http.StatusTooManyRequests {
+		t.Fatal("短用户名不该被超长用户名连累")
+	}
+}

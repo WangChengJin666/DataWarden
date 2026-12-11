@@ -1,0 +1,36 @@
+-- 「pgx 按分号切分」这句错误说法的完整勘误（0032 已提交，不就地改）
+--
+-- 0032 第 1 条把范围写成了「0029 与 0030 的开头都这么写」，两处都不准：
+--   * 0029 确实写了（0029_dingtalk_login.sql:38）；
+--   * **0030 从未写过任何机制说法**，它只写了结论「注释只能放在文件开头这一块，
+--     语句之间不要夹 `--`」，所以谈不上「与 0031 自相矛盾」。
+-- 而真正仍在传播这句错误机制的另有六个文件：
+--   0017:10、0018:40、0019:29、0023:18、0025:18、0026:26。
+-- 读这六个文件的人拿不到 0032 的勘误，仍会按「切分后 `--` 段被整段丢弃」去推断。
+--
+-- 事实（与 0032 第 1 条相同，这里只补范围）：
+--   internal/db/pool.go 的 Migrate 是 `conn.Exec(ctx, string(sqlBytes))`，零参数；
+--   pgx 在没有参数时**总是走简单协议**（conn.go: "Always use simple protocol when
+--   there are no arguments"），整份文件作为**一条** Query 发给服务端，
+--   由 PostgreSQL 自己解析多语句，客户端不做任何切分。
+--   证据一：0030 里的 `DO $dw$ … END $dw$;` 块内部就有分号，按分号切必碎。
+--   证据二：0031 整份只有注释，跑起来得到 EmptyQueryResponse 而不是报错。
+--   所以「语句之间夹 `--` 注释会被整段当注释丢掉」不成立——简单协议下它是安全的。
+--   **约定继续保留**（注释集中在文件开头，语句区保持干净）：理由不是「会坏」，
+--   而是读迁移的人不需要在语句中间找说明；而且这条约定不依赖对 pgx 行为的推断。
+--
+-- 另一条：0032:26 说「五处代码 + 一处索引」，而 0032:47 的库内注释写的是
+-- 「读、写、唯一索引**三处**同口径」。实际是 6 处（5 处代码 + 1 处索引谓词）：
+--   a. resolveOnce 分支 1 的 SELECT（带 `btrim(...) <> ''`，让规划器用上部分索引）；
+--   b. resolveOnce 分支 2 的 Go 判据 `strings.TrimSpace(*bound) != ""`；
+--   c. resolveOnce 分支 2 绑定 UPDATE 的守卫 `IS NULL OR btrim(...) = ''`；
+--   d. BoundActiveUsers 的 WHERE；
+--   e. DisableByUnionID 的 WHERE；
+--   f. 0030 自己的索引谓词。
+-- 库内注释会随迁移写进 pg_description，比文件注释活得更久，所以在这里覆盖掉。
+--
+-- ⚠ db.Migrate 没有版本表，每次启动都会重跑本脚本：语句必须幂等。
+--   `COMMENT ON` 只写 pg_description，重跑安全、不动对象、不产生 OID 增长。
+
+COMMENT ON COLUMN app_user.dingtalk_unionid IS
+    '绑定的钉钉 unionId。NULL、空串与纯空白串一律表示该账号从未走过钉钉登录；读、写、索引共六处代码与迁移（resolveOnce 分支 1 与分支 2、BoundActiveUsers、DisableByUnionID、迁移 0030 的索引谓词，见 0032 与 0033）同口径，同步任务不会碰它';
