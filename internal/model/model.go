@@ -623,3 +623,45 @@ func (s NotifySettings) Mask() NotifySettings {
 	out.Secret = ""
 	return out
 }
+
+// DingTalkIdentity 是钉钉返回的扫码用户身份。
+type DingTalkIdentity struct {
+	// UnionID 是绑定键：同一企业内稳定、不会复用。
+	// 不用手机号当绑定键的理由见迁移 0029 的头注释（号码会被二次放号）。
+	UnionID string
+	// Mobile 只用于生成初始 username，之后不跟随钉钉变化。
+	Mobile string
+	Name   string
+}
+
+// DingTalkLoginSettings 是钉钉扫码登录的单行配置（id 恒为 1）。
+type DingTalkLoginSettings struct {
+	Enabled     bool
+	AppKey      string
+	AppSecret   string
+	RedirectURI string
+	SyncEnabled bool
+	SyncHour    int
+	// LastSyncAt / LastSyncCount 是上次**成功**同步的时间与在职人数。
+	// LastSyncCount 不是展示字段，而是「名单骤降」那条 fail-safe 的判据。
+	LastSyncAt    *time.Time
+	LastSyncCount int
+	UpdatedAt     time.Time
+	UpdatedBy     *int64
+}
+
+// Active 判断此刻是否真的能扫码登录：开关打开且凭据与回调地址齐全。
+func (s DingTalkLoginSettings) Active() bool {
+	return s.Enabled && s.AppKey != "" && s.AppSecret != "" && s.RedirectURI != ""
+}
+
+// 钉钉登录链路的分类错误。放在 model 的理由与 ErrLoginUserNotFound 相同：
+// httpapi 与 store 都要用，放 store 会成环。
+var (
+	// ErrDingTalkMobileRequired 表示钉钉没有返回手机号，无法生成账号名。
+	ErrDingTalkMobileRequired = errors.New("dingtalk mobile required")
+	// ErrDingTalkMobileBoundToOther 表示该手机号对应的账号已绑定另一个钉钉身份。
+	ErrDingTalkMobileBoundToOther = errors.New("dingtalk mobile bound to another union id")
+	// ErrOAuthStateInvalid 表示 state 不存在、已过期或已被消费。
+	ErrOAuthStateInvalid = errors.New("oauth state invalid")
+)

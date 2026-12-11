@@ -59,3 +59,15 @@ func GeneratePassword(n int) (string, error) {
 	}
 	return string(out), nil
 }
+
+// PasswordNotSetSentinel 是「这个账号没有密码」的占位哈希。
+//
+// 钉钉扫码自动建出来的账号没有密码，而 password_hash 是 NOT NULL，用它占位。
+// bcrypt 对它必然校验失败，所以「未设密码的账号用任何密码都登不进」是结构上
+// 成立的，不依赖谁记得在登录链路里先判断一遍。
+const PasswordNotSetSentinel = "!nopassword"
+
+// IsPasswordSet 判断哈希是否代表一个真实密码。
+func IsPasswordSet(hash string) bool {
+	return hash != "" && hash != PasswordNotSetSentinel
+}
