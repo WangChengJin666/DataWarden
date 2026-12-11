@@ -51,3 +51,27 @@ export function buildClearInput(
     clear: true,
   }
 }
+
+/**
+ * 读取钉钉登录配置失败时，界面上给管理员看的文案。
+ *
+ * 抽成纯函数是因为它必须与 `reportError` 同口径（`reportError.test.ts` 钉着
+ * 「null / undefined 也不能让页面崩」）：`(e as Error).message` 在 `e` 本身是
+ * null / undefined 时会抛 TypeError，而调用点在 catch 里、排在 `reportError(e)`
+ * **之前**——抛出去就是「没有原因、也没有恢复入口」的死界面，正是它要防的那件事。
+ *
+ * 返回空串同样不行：页面把「重新加载」按钮嵌在 `{loadErr && …}` 里，
+ * 空串等于把唯一的恢复入口渲染掉。
+ *
+ * 走全局响应拦截器时 `e` 一定是被 `withCode` 归一过的 Error（`client.ts` 的
+ * `toBusinessError` 末尾还有 `|| '请求失败'` 兜底），所以非 Error 的兜底实际
+ * **不可达**；保留它只是为了不依赖「拦截器一定会归一」这个前提。
+ *
+ * 变异哨兵：把 `?.` 去掉（改回 `(e as Error).message`），null / undefined 两条
+ * 用例会因 TypeError 变红；把 `typeof raw === 'string' && raw` 去掉，
+ * 「message 为空串 / 非字符串」几条会红。
+ */
+export function toLoadErrorMessage(e: unknown): string {
+  const raw = (e as { message?: unknown } | null | undefined)?.message
+  return typeof raw === 'string' && raw ? raw : '读取钉钉登录配置失败'
+}

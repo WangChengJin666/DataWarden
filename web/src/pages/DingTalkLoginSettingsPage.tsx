@@ -29,6 +29,7 @@ import {
   buildClearInput,
   buildSaveInput,
   type SettingsFormValues,
+  toLoadErrorMessage,
 } from './dingtalkSettingsInput'
 
 const { Text, Paragraph } = Typography
@@ -176,11 +177,10 @@ export default function DingTalkLoginSettingsPage() {
       // （「重新加载」按钮嵌在 `{loadErr && …}` 里），留 null 会造出死界面——
       // cfg 有值、formReady 为假、保存与清空全灰，而管理员既看不到原因也没有按钮可点。
       // 判据是「表单到底有没有被回填过」，用 ref 读最新值。
-      // **message 可能是 undefined**：axios 拦截器会造新 Error，但网络层 / JSON
-      // 解析失败等路径抛出的不一定是 Error（可能是字符串、普通对象或 undefined）。
-      // `setLoadErr(undefined)` 会让上面的 `{loadErr && …}` 不渲染——而「重新加载」
-      // 按钮正嵌在那里，于是变成没有任何恢复入口的死界面。必须兜一个非空文案。
-      const errMsg = (e as Error).message || '读取钉钉登录配置失败'
+      // 文案抽在 `toLoadErrorMessage` 里（与 reportError 同口径：null / undefined
+      // 不能抛，且空串也要兜）。这一行在 catch 里、排在 `reportError(e)` **之前**，
+      // 一旦抛错就是「没有原因、也没有恢复入口」的死界面——正是它要防的那件事。
+      const errMsg = toLoadErrorMessage(e)
       if (my === cfgSeq.current) {
         reportError(e)
         setLoadErr(errMsg)

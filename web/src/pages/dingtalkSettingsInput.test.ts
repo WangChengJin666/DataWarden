@@ -9,7 +9,7 @@
  *     的请求里根本没有这个字段，后端按「不修改」处理，界面却显示已清空。
  */
 import { describe, expect, it } from 'vitest'
-import { buildClearInput, buildSaveInput } from './dingtalkSettingsInput'
+import { buildClearInput, buildSaveInput, toLoadErrorMessage } from './dingtalkSettingsInput'
 import type { SettingsFormValues } from './dingtalkSettingsInput'
 import type { DingTalkLoginSettings } from '@/api/types'
 
@@ -210,5 +210,45 @@ describe('buildClearInput', () => {
   it('cfg 的 redirect_uri 缺失时兜底成空串', () => {
     const out = buildClearInput({}, { ...base, redirect_uri: undefined } as unknown as DingTalkLoginSettings)
     expect(out.redirect_uri).toBe('')
+  })
+})
+
+describe('toLoadErrorMessage', () => {
+  // 契约来自 reportError.test.ts：「null / undefined 也不能让页面崩」。
+  // 这条函数在 catch 里、排在 reportError(e) 之前，抛错就是死界面。
+  it('Error 带 message 时原样透出', () => {
+    expect(toLoadErrorMessage(new Error('仅超级管理员可用'))).toBe('仅超级管理员可用')
+  })
+
+  it('普通对象带 message 字符串时原样透出', () => {
+    expect(toLoadErrorMessage({ message: 'boom' })).toBe('boom')
+  })
+
+  // **变异哨兵**：把 `?.` 去掉（改回 `(e as Error).message`），这两条会因
+  // TypeError 变红——而这正是「兜底没兜住」的真实后果。
+  it('null 不能抛，回退到兜底文案', () => {
+    expect(toLoadErrorMessage(null)).toBe('读取钉钉登录配置失败')
+  })
+
+  it('undefined 不能抛，回退到兜底文案', () => {
+    expect(toLoadErrorMessage(undefined)).toBe('读取钉钉登录配置失败')
+  })
+
+  // 「重新加载」按钮嵌在 `{loadErr && …}` 里：空串等于把唯一的恢复入口渲染掉。
+  it('message 为空串时回退（否则「重新加载」按钮不渲染 = 死界面）', () => {
+    expect(toLoadErrorMessage(new Error(''))).toBe('读取钉钉登录配置失败')
+    expect(toLoadErrorMessage({ message: '' })).toBe('读取钉钉登录配置失败')
+  })
+
+  it('message 不是字符串时回退', () => {
+    expect(toLoadErrorMessage({ message: 123 })).toBe('读取钉钉登录配置失败')
+    expect(toLoadErrorMessage({ message: { nested: 1 } })).toBe('读取钉钉登录配置失败')
+    expect(toLoadErrorMessage({ message: null })).toBe('读取钉钉登录配置失败')
+  })
+
+  it('字符串 / 数字 / 没有 message 的对象一律回退', () => {
+    expect(toLoadErrorMessage('boom')).toBe('读取钉钉登录配置失败')
+    expect(toLoadErrorMessage(42)).toBe('读取钉钉登录配置失败')
+    expect(toLoadErrorMessage({})).toBe('读取钉钉登录配置失败')
   })
 })

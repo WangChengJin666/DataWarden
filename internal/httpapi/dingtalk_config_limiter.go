@@ -369,9 +369,13 @@ const passwordLoginPeekTimeout = 2 * time.Second
 //
 // 10 秒比 peek 的 2 秒宽得多：这里不读 body，body 的合法大小也不受 4 KiB 约束。
 // **刻意不清零**，理由与 peek 路径相同（body 读错误不是粘性的，清零等于撤销防护）。
-// 留着的 deadline 不会污染 keep-alive：conn.serve 在读下一个请求之前会按
-// readHeaderTimeout()（本项目 = 10s）重设读 deadline，IdleTimeout 与 ReadTimeout
-// 都为 0 时更会直接清零（server.go 里 idleTimeout() 分支）。
+// 留着的 deadline 不会污染 keep-alive，三条路径都会覆盖它：
+//   - body 读到 EOF 时 `registerOnHitEOF` 起的 startBackgroundRead 会清零
+//     （server.go:737）——这是最早兜底的一条；
+//   - handler 结束后 conn.serve 的 idle 分支：`idleTimeout()` 返回 0 时走
+//     **else** 清零（server.go:2188-2190）；
+//   - 读下一个请求之前按 `readHeaderTimeout()`（本项目 = 10s）重设
+//     （server.go:2062 / 2201）。
 const passwordLoginBodyReadTimeout = 10 * time.Second
 
 // passwordLoginMaxUsernameLen 是桶键里用户名部分的上限。
@@ -425,9 +429,9 @@ func logReadDeadline(format string, args ...any) {
 // **这一层是静默失效的**：http.NewResponseController 要靠 ResponseWriter 逐层
 // Unwrap() 才能拿到 *http.response。将来只要在 router.go 的中间件链里插入一个
 // 没有实现 Unwrap() 的 writer（metrics / access-log / 压缩），SetReadDeadline 就
-// 恒返回 ErrNotSupported，2 秒读超时整层消失，而编译与全部测试照样通过。
-// 所以 err 不能直接忽略：必须留一条日志，让「慢速 body 又能钉住限流中间件」
-// 这件事在部署后还看得见。
+// 恒返回 ErrNotSupported，2 秒 peek 与 10 秒 handler 两条读超时整层消失，
+// 而编译与全部测试照样通过。所以 err 不能直接忽略：必须留一条日志，让
+// 「慢速 body 又能钉住登录链路上的 goroutine」这件事在部署后还看得见。
 //
 // 限频判定**复用** warnIntervalElapsed（与反代告警同一口径：prev==0 放行、
 // 挂钟回拨按「已过间隔」处理），而不是就地重写一遍——那份纯函数已有用例钉住
@@ -445,7 +449,7 @@ func warnReadDeadlineUnsupported(err error) {
 		return
 	}
 	logReadDeadline("password login rate limiter: SetReadDeadline unsupported (%v); "+
-		"读超时这一层已失效，慢速 body 可以重新钉住限流中间件", err)
+		"读超时这一层已失效，慢速 body 可以重新钉住登录链路上的 goroutine", err)
 }
 
 // loginUsernamePeek 从请求体里取用户名，读完把 body 原样放回去（handler 还要读）。

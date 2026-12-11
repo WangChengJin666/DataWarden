@@ -705,8 +705,20 @@ func TestPasswordLoginRateLimit_GlobalExhaustedSkipsBodyRead(t *testing.T) {
 //
 // chunked 传输没有 Content-Length：攻击者可以声明一个很小的长度再慢慢滴，
 // 而没有这个判断的话它会落到 io.ReadAll 上（读超时是第二道，不是第一道）。
+//
+// **这条用例带包级副作用，必须自己收干净**：早退路径现在会设读 deadline，
+// 而 `httptest.ResponseRecorder` 没有 `Unwrap()`，于是 `SetReadDeadline` 返回
+// ErrNotSupported → 触发 `warnReadDeadlineUnsupported`，它会写包级
+// `readDeadlineWarnAt` 并打一条默认日志。两样都会污染别的用例，
+// 所以这里显式复位时间戳、并注入一个空 logf 把告警吞掉。
 func TestLoginUsernamePeek_UnknownLengthIsNotRead(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	readDeadlineWarnAt.Store(0)
+	t.Cleanup(func() { readDeadlineWarnAt.Store(0) })
+	sink := func(string, ...any) {}
+	prevLogf := readDeadlineLogf.Load()
+	readDeadlineLogf.Store(&sink)
+	t.Cleanup(func() { readDeadlineLogf.Store(prevLogf) })
 	for _, tc := range []struct {
 		name   string
 		length int64
