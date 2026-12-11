@@ -383,6 +383,11 @@ func uniqueViolationOn(err error, constraint string) bool {
 //   4. DisableByUnionID；
 //   5. 迁移 0030 的索引谓词。
 //
+// 另有 resolveOnce 分支 2 的 **Go 判据** `strings.TrimSpace(*bound) != ""`，
+// 用的也是同一份空白集口径——与上面五处 SQL **合起来六处**，与迁移 0034 写进
+// pg_description 的那条注释一致。两个数字（这里是「SQL 五处」、那里是「六处」）
+// 定义不同、都不算错，但改字面量时两处都要看。
+//
 // ⚠ **要改这个字面量，必须新增一个迁移**（不能就地改 0030）：
 //   0030 的形状判据只比对 `btrim(dingtalk_unionid, ` 这个**前缀**，刻意不比对空白集
 //   内容（比对的话，任何对空白集的合法调整都会让索引每次启动重建一次）。所以改完

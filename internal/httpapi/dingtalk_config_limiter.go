@@ -342,10 +342,14 @@ const passwordLoginMaxBodyPeek = 4 << 10
 // 2 秒对「读一个几十字节的登录请求体」绰绰有余。
 //
 // ⚠ **超时一旦命中，整个请求就废了**：net/http 的 connReader 对**任何**读错误
-// （包括 deadline exceeded）都会 cancelCtx()，于是 c.Request.Context() 已经被取消，
-// 后面 handler 拿它查库必然 500。这是有意的 fail-closed——一个按 1 字节/分钟
-// 滴 body 的连接本来就不该拿到登录结果。「读完清零、handler 还能接着读」只在
-// **字节**层面成立，context 这一层是回不来的。
+// （包括 deadline exceeded）都会 cancelCtx()，于是 c.Request.Context() 已经被取消。
+// 实测分两条路径：超时那一刻 body 通常还没到齐（慢速连接本来就只滴了几个字节），
+// 放回去的 MultiReader 之后只会返回同一个读错误，handler 在 ShouldBindJSON
+// （auth_handler.go）就回 400「请输入用户名和密码」；只有 raw 恰好已构成完整
+// JSON、而 deadline 卡在最后几个字节上这种罕见时序，才会带着已取消的 context
+// 进 FindByUsername 拿到 500。**无论哪种都拿不到登录结果**——这是有意的
+// fail-closed，一个按 1 字节/分钟滴 body 的连接本来也不该拿到。
+// 「读完清零、handler 还能接着读」只在**字节**层面成立，context 这一层回不来。
 const passwordLoginPeekTimeout = 2 * time.Second
 
 // passwordLoginMaxUsernameLen 是桶键里用户名部分的上限。
@@ -356,13 +360,15 @@ const passwordLoginPeekTimeout = 2 * time.Second
 // （账号名是 11 位手机号），代价只是「前 64 字节相同的超长用户名共用一个桶」。
 const passwordLoginMaxUsernameLen = 64
 
-// readDeadlineWarnAt 是上一次为「读超时设置失败」打日志的 Unix 秒。
+// readDeadlineWarnAt 是上一次为「读超时设置失败」打日志的时刻（UnixNano，
+// 与 warnUntrustedForwardedFor 同一口径）。
 var readDeadlineWarnAt atomic.Int64
 
-// readDeadlineWarnInterval 是这条告警的最小间隔。
-const readDeadlineWarnInterval = 10 * time.Minute
+// readDeadlineLogf 可注入，让用例捕获告警而不必改进程级标准 logger
+// （同包的 warnUntrustedForwardedFor 走 logf 注入，是同一套先例）。
+var readDeadlineLogf = log.Printf
 
-// warnReadDeadlineUnsupported 在 SetReadDeadline 不可用时打一条限频日志。
+// warnReadDeadlineUnsupported 在 SetReadDeadline 不可用时打一条限频告警。
 //
 // **这一层是静默失效的**：http.NewResponseController 要靠 ResponseWriter 逐层
 // Unwrap() 才能拿到 *http.response。将来只要在 router.go 的中间件链里插入一个
@@ -370,15 +376,22 @@ const readDeadlineWarnInterval = 10 * time.Minute
 // 恒返回 ErrNotSupported，2 秒读超时整层消失，而编译与全部测试照样通过。
 // 所以 err 不能直接忽略：必须留一条日志，让「慢速 body 又能钉住限流中间件」
 // 这件事在部署后还看得见。
+//
+// 限频判定**复用** warnIntervalElapsed（与反代告警同一口径：prev==0 放行、
+// 挂钟回拨按「已过间隔」处理），而不是就地重写一遍——那份纯函数已有用例钉住
+// 三条分支。写入用 CAS 而不是 Load+Store：并发登录时多个 goroutine 会同时通过
+// 判定，把告警刷成每个请求一条（全局配额 240 次/分钟再乘并发），
+// 反而淹没它要保护的信号。
 func warnReadDeadlineUnsupported(err error) {
-	now := time.Now().Unix()
+	now := time.Now().UnixNano()
 	prev := readDeadlineWarnAt.Load()
-	// 显式处理挂钟回拨：now 早于 prev 时按「间隔已过」处理，照常告警。
-	if prev != 0 && now >= prev && now-prev < int64(readDeadlineWarnInterval/time.Second) {
+	if !warnIntervalElapsed(prev, now) {
 		return
 	}
-	readDeadlineWarnAt.Store(now)
-	log.Printf("password login rate limiter: SetReadDeadline unsupported (%v); "+
+	if !readDeadlineWarnAt.CompareAndSwap(prev, now) {
+		return
+	}
+	readDeadlineLogf("password login rate limiter: SetReadDeadline unsupported (%v); "+
 		"读超时这一层已失效，慢速 body 可以重新钉住限流中间件", err)
 }
 

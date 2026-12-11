@@ -63,11 +63,16 @@ const migrationLockKey int64 = 0x64657761726477 // "dewardw" 的十六进制
 // 整个迁移过程持有 advisory lock：多副本同时启动时串行执行，
 // 而不是并发跑 DDL 导致 deadlock。
 //
-// ⚠ 目录内 0017–0026 与 0029 的开头写着「pgx 按分号切分」，**该说法已作废**：
-// 零参数时 pgx 总是走简单协议，整份文件作为一条 Query 发给服务端，客户端不切分。
-// 完整勘误见 migrations/0032_dingtalk_comment_fixes.sql 与
-// 0033_pgx_semicolon_errata.sql。迁移只增不改，无法就地给那七个文件加指针，
-// 所以反向指针落在这里——改迁移的人必经此处。
+// ⚠ 目录内 **0017、0018、0019、0023、0025、0026 与 0029** 这七个文件的注释写着
+// 「pgx 按分号切分」，**该说法已作废**：零参数时 pgx 总是走简单协议，整份文件作为
+// 一条 Query 发给服务端，客户端不切分。（0017 里那句「按反斜杠切分」同源，一并作废。）
+//
+// 完整勘误见 migrations/0032_dingtalk_comment_fixes.sql、
+// 0033_pgx_semicolon_errata.sql 与 0034_errata_line_refs_and_count.sql。
+// **0033 自身又有四处不准**（行号引用、反驳一个 0032 从未提出的论断、漏算 0029、
+// 「共六处」实为 5 项），读它之前先看 0034。
+//
+// 迁移只增不改，无法就地给那七个文件加指针，所以反向指针落在这里——改迁移的人必经此处。
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {

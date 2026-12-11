@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -796,6 +795,15 @@ func TestLoginUsernamePeek_TruncatesLongUsername(t *testing.T) {
 // 「Body 长度不足 ContentLength」上，直到写端关闭。所以判据只能是
 // **服务端那个 goroutine 从 io.ReadAll 里被放出来了**——这恰好就是安全属性本身。
 //
+// **必须同时有下界断言**：只判「handler 被调用」的话，一旦某次改动让这条请求
+// 绕开了读 body（Content-Length 预判收紧 / keyOf 改成不读 body / 全局预检改动），
+// 用例会立刻变绿，而它声称守的第三层已经没人守了——正是本批要消灭的
+// 「静默失效」，只是换了个方向。服务端是在它自己的 SetReadDeadline 那一刻起表，
+// 而那必然**晚于**客户端 pw.Write 返回，所以 elapsed >= 2s 是安全的下界。
+//
+// 上界余量给到 5 秒：服务端的 2 秒起点可能晚于 pw.Write 几百毫秒
+// （请求头还没读完），慢 CI 上留 3 秒有误红风险。
+//
 // 变异哨兵：把 loginUsernamePeek 里 SetReadDeadline 那段删掉，这条会超时变红
 // （peek 永远卡在 io.ReadAll，handler 永远不会被调用）。
 func TestPasswordLoginRateLimit_PeekTimesOutOnSlowBody(t *testing.T) {
@@ -835,11 +843,17 @@ func TestPasswordLoginRateLimit_PeekTimesOutOnSlowBody(t *testing.T) {
 	if _, err := pw.Write([]byte("{")); err != nil {
 		t.Fatalf("写入首字节: %v", err)
 	}
+	// 从这一刻起表：服务端的 2 秒 deadline 必然晚于它才开始。
+	start := time.Now()
 
 	select {
 	case <-reached:
-	case <-time.After(passwordLoginPeekTimeout + 3*time.Second):
-		t.Fatal("慢速 body 必须被读超时赶走：中间件在 peek 超时 + 3 秒内仍未放行到 handler")
+		if elapsed := time.Since(start); elapsed < passwordLoginPeekTimeout {
+			t.Fatalf("handler 在 %v 就被放行（< %v）：请求根本没走到读超时路径，这条哨兵已空转",
+				elapsed, passwordLoginPeekTimeout)
+		}
+	case <-time.After(passwordLoginPeekTimeout + 5*time.Second):
+		t.Fatal("慢速 body 必须被读超时赶走：中间件在 peek 超时 + 5 秒内仍未放行到 handler")
 	}
 }
 
@@ -861,26 +875,44 @@ func TestPasswordLoginRateLimit_WarnsWhenReadDeadlineUnsupported(t *testing.T) {
 	readDeadlineWarnAt.Store(0)
 	t.Cleanup(func() { readDeadlineWarnAt.Store(0) })
 
+	// 注入 logf 而不是改进程级标准 logger（同包 warnUntrustedForwardedFor 的先例）：
+	// 后者会顺带把上一条用例泄漏的 httptest goroutine 的日志也收进 buf，
+	// 只会让断言更容易通过，不会更严。
 	var buf bytes.Buffer
-	prevOut := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prevOut) })
+	prevLogf := readDeadlineLogf
+	readDeadlineLogf = func(format string, args ...any) {
+		fmt.Fprintf(&buf, format, args...)
+		buf.WriteString("\n")
+	}
+	t.Cleanup(func() { readDeadlineLogf = prevLogf })
 
 	r := gin.New()
 	r.POST("/login", passwordLoginRateLimit(), func(c *gin.Context) {
 		c.String(http.StatusOK, "ok")
 	})
 	raw := `{"username":"alice","password":"p"}`
-	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(raw))
-	req.ContentLength = int64(len(raw))
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	post := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(raw))
+		req.ContentLength = int64(len(raw))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
 
 	// 告警不能反过来影响可用性：读超时设不上，登录照样要放行。
-	if w.Code != http.StatusOK {
-		t.Fatalf("请求本身必须放行，实际 %d", w.Code)
+	if code := post(); code != http.StatusOK {
+		t.Fatalf("请求本身必须放行，实际 %d", code)
 	}
 	if !strings.Contains(buf.String(), "SetReadDeadline") {
 		t.Fatalf("读超时这一层失效时必须留痕，实际日志为 %q", buf.String())
+	}
+
+	// **抑制分支**：限频若失效，告警会变成每个登录请求一条（全局配额 240 次/分钟
+	// 再乘并发），把日志刷满、反而淹没它要保护的信号。
+	before := strings.Count(buf.String(), "SetReadDeadline")
+	post()
+	after := strings.Count(buf.String(), "SetReadDeadline")
+	if after != before {
+		t.Fatalf("限频必须生效：第二次请求不该再告警（%d → %d 行）", before, after)
 	}
 }

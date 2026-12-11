@@ -53,26 +53,31 @@ function stubStorage() {
   g.localStorage = storageSpies
 }
 
-/** 让下一次请求以 403 失败；config 里的 skipAuthRedirect 透传给拦截器。 */
-function adapterReturning403(config: Record<string, unknown>) {
+/** 让下一次请求以指定状态码失败；config 里的 skipAuthRedirect 透传给拦截器。 */
+function adapterReturning(status: number, config: Record<string, unknown>) {
   const defaults = httpClient.defaults as { adapter?: unknown }
   const prev = defaults.adapter
   defaults.adapter = async (reqConfig: unknown) => {
-    throw new AxiosError('Request failed with status code 403', 'ERR_BAD_REQUEST', {
-      ...(reqConfig as object),
-      ...config,
-    } as never, null, {
-      status: 403,
-      statusText: 'Forbidden',
-      headers: {},
-      config: reqConfig as never,
-      data: { error: '仅超级管理员可用' },
-    } as never)
+    throw new AxiosError(
+      `Request failed with status code ${status}`,
+      'ERR_BAD_REQUEST',
+      { ...(reqConfig as object), ...config } as never,
+      null,
+      {
+        status,
+        statusText: 'Error',
+        headers: {},
+        config: reqConfig as never,
+        data: { error: '仅超级管理员可用' },
+      } as never,
+    )
   }
   return () => {
     defaults.adapter = prev
   }
 }
+
+const adapterReturning403 = (config: Record<string, unknown>) => adapterReturning(403, config)
 
 describe('响应拦截器的 authRedirected 标记', () => {
   beforeEach(() => {
@@ -90,8 +95,11 @@ describe('响应拦截器的 authRedirected 标记', () => {
       const e = await httpClient.get('/x').catch((err: unknown) => err)
       expect(errorSpy).toHaveBeenCalledWith('你的权限已变更，请重新登录')
       expect(loc.href).toBe('/login')
-      // 身份确实过期：会话必须被清掉。
-      expect(storageSpies.removeItem).toHaveBeenCalled()
+      // 身份确实过期：会话必须被清掉，而且**两个键都要清**——
+      // 只断言「调用过」不看参数的话，漏删 dw_token（跳了登录页但旧令牌还在）
+      // 用例照样绿。
+      expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_token')
+      expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_user')
       // 页面靠这个标记决定不再弹第二条。
       expect((e as { authRedirected?: boolean }).authRedirected).toBe(true)
       expect((e as { status?: number }).status).toBe(403)
@@ -127,6 +135,27 @@ describe('响应拦截器的 authRedirected 标记', () => {
       expect(errorSpy).not.toHaveBeenCalled()
       expect(loc.href).toBe('/login?from=%2Fsettings')
       expect((e as { authRedirected?: boolean }).authRedirected).toBeUndefined()
+      // `clearSession()` 在 `if (!pathname.startsWith('/login'))` **之外**，
+      // 所以登录页上的 403 仍然会清会话——这是有意的（登录页上拿到 403 同样说明
+      // 身份已变）。把 clearSession() 挪进内层 if，这条会红。
+      expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_token')
+      expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_user')
+    } finally {
+      restore()
+    }
+  })
+
+  it('401：拦截器清会话并跳登录，不弹 toast', async () => {
+    const loc = setLocation('/settings/dingtalk')
+    const restore = adapterReturning(401, {})
+    try {
+      const e = await httpClient.get('/x').catch((err: unknown) => err)
+      expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_token')
+      expect(storageSpies.removeItem).toHaveBeenCalledWith('dw_user')
+      expect(loc.href).toBe('/login')
+      // 401 分支刻意不弹 toast：文案交给调用方，拦截器只保留副作用。
+      expect(errorSpy).not.toHaveBeenCalled()
+      expect((e as { status?: number }).status).toBe(401)
     } finally {
       restore()
     }

@@ -25,17 +25,16 @@ import {
 } from '@/api/client'
 import type { DingTalkLoginSettings } from '@/api/types'
 import { reportError } from '@/api/reportError'
+import {
+  buildClearInput,
+  buildSaveInput,
+  type SettingsFormValues,
+} from './dingtalkSettingsInput'
 
 const { Text, Paragraph } = Typography
 
-interface SettingsFormValues {
-  enabled: boolean
-  app_key: string
-  app_secret: string
-  redirect_uri: string
-  sync_enabled: boolean
-  sync_hour: number
-}
+// 抽成常量：stale 与非 stale 两条分支原本各写了一遍，改文案时容易只改一处。
+const INCOMPLETE_CREDENTIALS_WARNING = '已保存，但凭据或回调地址不完整，扫码登录仍然不可用'
 
 /**
  * 带后端响应体的业务错误：失败时 body 里的「已停用人数」是既成事实，必须说出来。
@@ -113,7 +112,16 @@ export default function DingTalkLoginSettingsPage() {
     setLoading(true)
     try {
       const c = await getDingTalkLoginSettings()
-      if (my !== cfgSeq.current) return
+      if (my !== cfgSeq.current) {
+        // stale 成功同样**不能整段丢弃**：更新的操作（StrictMode 的第二次 load、
+        // refreshState、某个写操作）已经在路上或已完成，而这次读恰恰是**唯一会回填
+        // 表单**的那条路径。丢弃的终态是死界面——表单没回填（formReady 为假、
+        // 保存与清空全灰），loadErr 仍是 null，唯一的恢复入口「重新加载」不渲染。
+        if (!formReadyRef.current) {
+          setLoadErr('配置读取被更新的操作打断，请点「重新加载」')
+        }
+        return
+      }
       setCfg(c)
       setLoadErr(null)
       // 凭据字段恒为空：后端不回显，这里也不保留上一次输入
@@ -147,7 +155,11 @@ export default function DingTalkLoginSettingsPage() {
         setLoadErr((e as Error).message)
       }
     } finally {
-      setLoading(false)
+      // 只让**最后一次**发起的 load 收尾 loading。stale 的那次若也 setLoading(false)，
+      // 会在更新的那次仍在飞时把闸门打开——「刷新状态」按钮的 disabled 与
+      // refreshState 里的 `if (loading) return` 双双失效，refreshState 抢走 cfgSeq，
+      // 反过来把那次仍在飞的 load 变成 stale（它的回填被丢弃）。
+      if (my === cfgSeq.current) setLoading(false)
     }
   }, [form])
 
@@ -199,18 +211,9 @@ export default function DingTalkLoginSettingsPage() {
     const my = ++cfgSeq.current
     setSaving(true)
     try {
-      const next = await saveDingTalkLoginSettings({
-        enabled: v.enabled,
-        // 凭据：留空 = 不修改（输入框永远为空）
-        app_key: v.app_key?.trim() || undefined,
-        app_secret: v.app_secret?.trim() || undefined,
-        // 回调地址：**总是传字符串**，删空就是清空。
-        // 不能写 `|| undefined`——那样「删空想清掉」的请求里根本没有这个字段，
-        // 后端按「不修改」处理，界面却显示已清空，管理员被静默误导。
-        redirect_uri: v.redirect_uri?.trim() ?? '',
-        sync_enabled: v.sync_enabled,
-        sync_hour: v.sync_hour ?? 0,
-      })
+      // 入参的「留空 = 不修改 / 删空 = 清空」口径抽在 buildSaveInput 里，
+      // 有单测钉着（改坏了界面上看不出任何异常）。
+      const next = await saveDingTalkLoginSettings(buildSaveInput(v))
       // stale 时**只跳过 setCfg**：写已经生效了，成功提示与凭据输入框清空
       // 必须照常。整段 return 会让一次已生效的保存既不提示也不清输入框，
       // 管理员会以为没保存而再点一次——那是把一次写入变成两次。
@@ -220,15 +223,19 @@ export default function DingTalkLoginSettingsPage() {
       if (stale) {
         // 降级提示而不是 success：更新的操作在路上或已完成，
         // 连弹两条互相矛盾的「已保存」会让管理员以为只生效了一次。
-        message.info('保存已生效，页面状态可能已更新，请刷新确认')
+        //
         // 但 stale 不改变这次保存的**事实**：凭据 / 回调地址不完整是既成事实，
         // 吞掉它等于让管理员以为扫码登录可用了。可达序列：点「保存」后立刻点
         // 「刷新状态」（该按钮刻意不进 busy），保存先回、刷新后回。
+        // 两条**合并成一条**：warning 已经给出确定结论，再叠一句「请刷新确认」
+        // 是多余的信息，antd 会叠两条而管理员只看得到最后那条。
         if (next.enabled && !next.active) {
-          message.warning('已保存，但凭据或回调地址不完整，扫码登录仍然不可用')
+          message.warning(`${INCOMPLETE_CREDENTIALS_WARNING}；页面状态可能已被更新的操作刷新，请确认`)
+        } else {
+          message.info('保存已生效，页面状态可能已更新，请刷新确认')
         }
       } else if (next.enabled && !next.active) {
-        message.warning('已保存，但凭据或回调地址不完整，扫码登录仍然不可用')
+        message.warning(INCOMPLETE_CREDENTIALS_WARNING)
       } else {
         message.success('已保存，立即生效（凭据出于安全不回显，输入框已清空）')
       }
@@ -416,16 +423,8 @@ export default function DingTalkLoginSettingsPage() {
     const my = ++cfgSeq.current
     setClearing(true)
     try {
-      // 后端会把同请求的非凭据字段一起落库（回调地址 / 同步开关 / 同步小时），
-      // 这里必须按**当前表单**传，而不是照抄 cfg：管理员可能刚改了还没保存。
-      const v = form.getFieldsValue()
-      const next = await saveDingTalkLoginSettings({
-        enabled: false,
-        redirect_uri: v.redirect_uri?.trim() ?? cfg.redirect_uri ?? '',
-        sync_enabled: v.sync_enabled ?? cfg.sync_enabled,
-        sync_hour: v.sync_hour ?? cfg.sync_hour ?? 0,
-        clear: true,
-      })
+      // 按**当前表单**而非照抄 cfg 的约定抽在 buildClearInput 里，有单测钉着。
+      const next = await saveDingTalkLoginSettings(buildClearInput(form.getFieldsValue(), cfg))
       // stale 时只跳过 setCfg。**表单回填必须照常**：清空已经生效，库里此刻是
       // 「已关闭 + 回调地址按后端口径」，表单若停在旧值，下一次保存会把旧值原样
       // 写回（enabled=true 且无凭据 = 「已启用但不可用」）。后端回值一定比旧表单新。
