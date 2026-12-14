@@ -28,10 +28,11 @@
 | 语句自动校验 | 查询页与提交工单页边写边校验：`POST /sql/validate` 离线查「必然错」的形态，有授权时再让目标库解析一次，有问题就挡住执行 / 提交按钮 |
 | 授权申请与审批 | 申请粒度为数据源，审批时确定有效期与导出权限；授权即时生效、到期自动回收 |
 | 导出 Excel | 按「单条授权 + 单个数据源」审批，未批的数据源只能在线查看 |
+| 登录与身份 | 账号密码登录；可开启钉钉扫码，组织内成员扫码即自动建号（默认开发者），离职由每日通讯录同步停用 |
 | 消息通知 | 授权申请与工单关键事件推送到钉钉群，配置仅超管可改 |
 | MCP 服务 | AI 客户端 / 脚本按个人访问令牌接入，写能力只到「提工单」 |
 | 全链路审计 | 查询、变更、审批、账号操作、令牌、通知全部留痕，超管可检索 |
-| 账号与角色 | 开发者 / DBA / 超级管理员三角色，账号管理仅超管 |
+| 账号与角色 | 开发者 / DBA / 超级管理员三角色，账号管理仅超管；账号可填姓名（仅展示，不参与鉴权） |
 
 ## 界面与角色
 
@@ -52,6 +53,7 @@
 | 系统管理 | 用户管理 | `/users` | 超管 |
 | 系统管理 | 组管理 | `/groups` | 超管 |
 | 系统管理 | 消息通知 | `/settings/notify` | 超管 |
+| 系统管理 | 钉钉登录 | `/settings/dingtalk` | 超管 |
 | 系统管理 | 审计日志 | `/audit-logs` | 超管 |
 
 > **「授权审批」（`/review`）与「工单审批」（`/changes/review`）是两个页面**：
@@ -333,6 +335,9 @@ Casbin 策略在内存里，靠两条路径维护：
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | POST | `/login` | 公开 | 换取 JWT |
+| GET | `/auth/dingtalk/config` | 公开 | 钉钉扫码开关与回调地址（未配置时 `enabled=false`）；已配 `TRUSTED_PROXIES` 时按来源 IP 限流 |
+| POST | `/auth/dingtalk/login` | 公开 | 用扫码拿到的 code 换取登录态；首次扫码自动建号，随后须调 `/auth/dingtalk/password` 设置密码 |
+| POST | `/auth/dingtalk/password` | 已登录 | 首次扫码建号后设置自己的密码（已有密码的账号走 `/me/password`） |
 | POST | `/me/password` | 已登录 | 修改自己的密码 |
 | GET | `/datasources` | DBA / 超管 | 数据源列表（只返回 `has_password`） |
 | GET | `/datasources/:id` | DBA / 超管 | 数据源详情（含明文 `password`，供编辑回显） |
@@ -371,6 +376,9 @@ Casbin 策略在内存里，靠两条路径维护：
 | GET | `/audit-logs`、`/audit-logs/actions` | 超管 | 审计日志检索 / 可选动作类型 |
 | GET / PUT | `/notify/config` | 超管 | 消息通知配置（凭据永不回显，只回 `has_*`） |
 | POST | `/notify/test` | 超管 | 发一条测试消息 |
+| GET / PUT | `/dingtalk-login/settings` | 超管 | 钉钉扫码登录配置（凭据永不回显，只回 `has_app_key` / `has_app_secret`） |
+| POST | `/dingtalk-login/sync` | 超管 | 立即同步一次钉钉通讯录（手动入口，**忽略每日同步开关**；独立 10 分钟超时） |
+| POST | `/dingtalk-login/reset-baseline` | 超管 | 清空同步基线。名单骤降被拦下或基线判据失效时，同步会一直失败，这是页面上的唯一出口 |
 | ANY | `/mcp` | 个人访问令牌 | MCP 端点（不走 JWT 鉴权组） |
 
 **开发者与 DBA 拿数据源的接口是两套**：`GET /datasources` 只对 DBA 开放（会带 host/port/username），
