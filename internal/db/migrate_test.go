@@ -1268,3 +1268,43 @@ func TestMigrate_UnionIDIndexRebuiltWhenDefaultBtrim(t *testing.T) {
 		t.Fatalf("默认单参数 btrim 的旧索引必须被 0030 重建为带空白集的谓词：%s", def)
 	}
 }
+
+// 用户姓名列必须真的建出来，且是幂等形态。
+//
+// 变异哨兵：删掉 0038、或把 `ADD COLUMN IF NOT EXISTS display_name` 写成不带
+// IF NOT EXISTS（第二次启动迁移会直接报错）→ 本用例红。
+//
+// 为什么需要：这一列是纯展示字段，缺了不会让任何接口报错——
+// 只会让钉钉建出来的账号在页面上继续显示手机号，而这类「静默失效」
+// 靠其它测试永远发现不了。
+func TestMigrate_UserDisplayNameColumn(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("migrations", "0038_user_display_name.sql"))
+	if err != nil {
+		t.Fatalf("read 0038 migration: %v", err)
+	}
+	sql := string(raw)
+	for _, want := range []string{
+		"ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEFAULT ''",
+		"COMMENT ON COLUMN app_user.display_name IS",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("0038 迁移缺少 %q：姓名列缺失或不是幂等形态", want)
+		}
+	}
+
+	pool := testPool(t)
+	ctx := context.Background()
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM information_schema.columns
+		  WHERE table_schema='public' AND table_name='app_user' AND column_name='display_name'`,
+	).Scan(&n); err != nil {
+		t.Fatalf("probe column: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("app_user.display_name 不存在：迁移跑完仍缺这一列")
+	}
+}

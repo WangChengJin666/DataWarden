@@ -21,7 +21,7 @@ import {
   UsergroupAddOutlined,
 } from '@ant-design/icons'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { clearSession, getCurrentUser, isPrivilegedRole } from '@/api/client'
+import { clearSession, getCurrentUser, getMe, isPrivilegedRole } from '@/api/client'
 import PasswordChangeModal from '@/components/PasswordChangeModal'
 
 const { Header, Sider, Content } = Layout
@@ -59,6 +59,23 @@ export default function AppLayout() {
   const loc = useLocation()
   const user = getCurrentUser()
   const isDBA = isPrivilegedRole(user?.role)
+  // 姓名现查而不是读本地会话：超管改了名字后要立刻生效，
+  // 登录时写进 localStorage 的那份会一直旧到下次登录。
+  // 取不到就回落显示用户名——顶栏少个名字不影响任何功能，不该为此报错。
+  const [displayName, setDisplayName] = useState('')
+  useEffect(() => {
+    let alive = true
+    getMe()
+      .then((me) => {
+        if (alive) setDisplayName(me.display_name ?? '')
+      })
+      .catch(() => {
+        if (alive) setDisplayName('')
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
   // 账号管理单独一档权限：dba 不能管账号，否则能把自己提成 superadmin
   const isSuperAdmin = user?.role === 'superadmin'
   // 改密码弹窗的开关。放在顶栏而不是菜单里：这不是一个「页面」，
@@ -293,7 +310,7 @@ export default function AppLayout() {
           >
             <Space style={{ cursor: 'pointer' }}>
               <Avatar size="small" icon={<UserOutlined />} />
-              <Text>{user?.username ?? '未登录'}</Text>
+              <Text>{displayName || user?.username || '未登录'}</Text>
               <Tag color={roleLabels[user?.role ?? '']?.color ?? 'default'}>
                 {roleLabels[user?.role ?? '']?.label ?? user?.role}
               </Tag>

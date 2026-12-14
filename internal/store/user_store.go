@@ -41,9 +41,9 @@ func (s *UserStore) Create(ctx context.Context, u *model.User) (int64, error) {
 
 	var id int64
 	err := s.pool.QueryRow(ctx,
-		`INSERT INTO app_user (username, email, password_hash, role, status, group_id)
-		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		u.Username, u.Email, u.PasswordHash, string(u.Role), orActive(string(u.Status)), u.GroupID,
+		`INSERT INTO app_user (username, display_name, email, password_hash, role, status, group_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		u.Username, u.DisplayName, u.Email, u.PasswordHash, string(u.Role), orActive(string(u.Status)), u.GroupID,
 	).Scan(&id)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -127,7 +127,7 @@ func orActive(status string) string {
 
 // UserFilter 是用户列表的过滤条件。零值表示「全部未删除用户」。
 type UserFilter struct {
-	// Keyword 模糊匹配用户名与邮箱。
+	// Keyword 模糊匹配用户名、姓名与邮箱。
 	Keyword string
 	// Role 精确匹配角色，空表示不限。
 	Role string
@@ -142,7 +142,7 @@ type UserFilter struct {
 }
 
 const userSelect = `
-	SELECT u.id, u.username, u.email, u.role, u.status, u.group_id,
+	SELECT u.id, u.username, u.display_name, u.email, u.role, u.status, u.group_id,
 	       coalesce(g.name, '') AS group_name, u.created_at
 	  FROM app_user u
 	  LEFT JOIN user_group g ON g.id = u.group_id`
@@ -151,7 +151,7 @@ func scanUserView(row interface {
 	Scan(dest ...any) error
 }) (*model.UserView, error) {
 	var v model.UserView
-	if err := row.Scan(&v.ID, &v.Username, &v.Email, &v.Role, &v.Status,
+	if err := row.Scan(&v.ID, &v.Username, &v.DisplayName, &v.Email, &v.Role, &v.Status,
 		&v.GroupID, &v.GroupName, &v.CreatedAt); err != nil {
 		return nil, err
 	}
@@ -180,7 +180,8 @@ func (s *UserStore) List(ctx context.Context, f UserFilter) ([]model.UserView, e
 	if kw := strings.TrimSpace(f.Keyword); kw != "" {
 		args = append(args, "%"+escapeLike(kw)+"%")
 		conds = append(conds, fmt.Sprintf(
-			"(u.username ILIKE $%d OR u.email ILIKE $%d)", len(args), len(args)))
+			"(u.username ILIKE $%d OR u.display_name ILIKE $%d OR u.email ILIKE $%d)",
+			len(args), len(args), len(args)))
 	}
 	if f.Role != "" {
 		args = append(args, f.Role)
@@ -226,12 +227,17 @@ func (s *UserStore) Get(ctx context.Context, id int64) (*model.UserView, error) 
 	return v, nil
 }
 
-// UpdateProfile 改邮箱、角色、所属组。用户名不可改（它是登录凭据的一部分，
+// UpdateProfile 改姓名、邮箱、角色、所属组。用户名不可改（它是登录凭据的一部分，
 // 且历史审计里的 actor_name 已经按当时的名字落库，改名只会让两边对不上）。
+//
+// displayName 是展示名，空串表示「清空」（超管可以在页面上把姓名删掉）。
+// 它不参与登录与鉴权，所以这里不做任何存在性或唯一性校验。
 //
 // 已删除账号直接拒绝：允许改它等于给「删除」留了后门，
 // 而删除的语义是「不可恢复」。
-func (s *UserStore) UpdateProfile(ctx context.Context, id int64, email string, role model.Role, groupID *int64) error {
+func (s *UserStore) UpdateProfile(
+	ctx context.Context, id int64, email string, role model.Role, groupID *int64, displayName string,
+) error {
 	return s.withUserTx(ctx, id, true, true, func(tx pgx.Tx, status model.UserStatus) error {
 		if groupID != nil {
 			var exists bool
@@ -273,8 +279,10 @@ func (s *UserStore) UpdateProfile(ctx context.Context, id int64, email string, r
 		}
 
 		if _, err := tx.Exec(ctx,
-			`UPDATE app_user SET email = $1, role = $2, group_id = $3 WHERE id = $4`,
-			email, string(role), groupID, id); err != nil {
+			`UPDATE app_user
+			    SET display_name = $1, email = $2, role = $3, group_id = $4
+			  WHERE id = $5`,
+			displayName, email, string(role), groupID, id); err != nil {
 			return fmt.Errorf("update user: %w", err)
 		}
 		return nil

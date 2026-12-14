@@ -222,7 +222,7 @@ func TestUserStore_UpdateProfile(t *testing.T) {
 	uid := newUser(t, us, "upd", model.RoleDeveloper)
 	gid, _ := gs.Create(ctx, &model.UserGroup{Name: "运维"})
 
-	if err := us.UpdateProfile(ctx, uid, "upd@example.com", model.RoleDBA, &gid); err != nil {
+	if err := us.UpdateProfile(ctx, uid, "upd@example.com", model.RoleDBA, &gid, ""); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	got, err := us.Get(ctx, uid)
@@ -237,7 +237,7 @@ func TestUserStore_UpdateProfile(t *testing.T) {
 	}
 
 	// 传 nil 表示移到「未分组」。
-	if err := us.UpdateProfile(ctx, uid, "", model.RoleDBA, nil); err != nil {
+	if err := us.UpdateProfile(ctx, uid, "", model.RoleDBA, nil, ""); err != nil {
 		t.Fatalf("update to ungrouped: %v", err)
 	}
 	got, _ = us.Get(ctx, uid)
@@ -253,7 +253,7 @@ func TestUserStore_UpdateProfileMissingGroup(t *testing.T) {
 
 	uid := newUser(t, us, "upd2", model.RoleDeveloper)
 	missing := int64(999999)
-	if err := us.UpdateProfile(ctx, uid, "", model.RoleDeveloper, &missing); !errors.Is(err, ErrGroupMissing) {
+	if err := us.UpdateProfile(ctx, uid, "", model.RoleDeveloper, &missing, ""); !errors.Is(err, ErrGroupMissing) {
 		t.Fatalf("err = %v, want ErrGroupMissing", err)
 	}
 }
@@ -261,7 +261,7 @@ func TestUserStore_UpdateProfileMissingGroup(t *testing.T) {
 func TestUserStore_UpdateProfileMissingUser(t *testing.T) {
 	pool := setupPool(t)
 	us := NewUserStore(pool)
-	err := us.UpdateProfile(context.Background(), 999999, "", model.RoleDeveloper, nil)
+	err := us.UpdateProfile(context.Background(), 999999, "", model.RoleDeveloper, nil, "")
 	if !errors.Is(err, ErrUserNotFound) {
 		t.Fatalf("err = %v, want ErrUserNotFound", err)
 	}
@@ -284,7 +284,7 @@ func TestUserStore_UpdateProfileRollsBackOnMissingGroup(t *testing.T) {
 	}
 
 	missing := int64(999999)
-	_ = us.UpdateProfile(ctx, uid, "x@y.z", model.RoleDBA, &missing)
+	_ = us.UpdateProfile(ctx, uid, "x@y.z", model.RoleDBA, &missing, "")
 
 	got, _ := us.Get(ctx, uid)
 	if got.Email != "" || got.Role != model.RoleDeveloper {

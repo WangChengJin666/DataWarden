@@ -302,13 +302,14 @@ type DingTalkLoginResult struct {
 func (s *DingTalkLoginStore) ResolveLogin(ctx context.Context, id model.DingTalkIdentity) (*DingTalkLoginResult, error) {
 	unionID := strings.TrimSpace(id.UnionID)
 	mobile := strings.TrimSpace(id.Mobile)
+	name := trimDisplayName(id.Name)
 	if unionID == "" {
 		return nil, model.ErrDingTalkUnionIDRequired
 	}
 
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		res, err := s.resolveOnce(ctx, unionID, mobile)
+		res, err := s.resolveOnce(ctx, unionID, mobile, name)
 		if err == nil {
 			return res, nil
 		}
@@ -408,7 +409,20 @@ const (
 // 内部哨兵，不出包：外层据此重试，重试时 SELECT 会看到「已绑别人」并按规则拒绝。
 var errBindRaced = errors.New("dingtalk bind raced")
 
-func (s *DingTalkLoginStore) resolveOnce(ctx context.Context, unionID, mobile string) (*DingTalkLoginResult, error) {
+// trimDisplayName 归一钉钉昵称：去首尾空白，并按 rune 截断到上限。
+//
+// 截断而不是拒绝：昵称长度由钉钉决定，为了一个展示字段把人的登录拒掉
+// 是本末倒置。账号管理接口走的是另一条路（超长直接 400），两条口径不同
+// 但都收在 model.MaxDisplayNameLen 这一个常量上。
+func trimDisplayName(name string) string {
+	name = strings.TrimSpace(name)
+	if r := []rune(name); len(r) > model.MaxDisplayNameLen {
+		return string(r[:model.MaxDisplayNameLen])
+	}
+	return name
+}
+
+func (s *DingTalkLoginStore) resolveOnce(ctx context.Context, unionID, mobile, name string) (*DingTalkLoginResult, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin: %w", err)
@@ -434,6 +448,11 @@ func (s *DingTalkLoginStore) resolveOnce(ctx context.Context, unionID, mobile st
 	if err == nil {
 		if model.UserStatus(status) != model.StatusActive {
 			return nil, model.ErrLoginAccountInactive
+		}
+		// 姓名为空才补写：超管在账号管理页手填的姓名优先，
+		// 每次扫码都覆盖等于让管理员改的名字活不过一次登录。
+		if err := backfillDisplayName(ctx, tx, uid, name); err != nil {
+			return nil, err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("commit: %w", err)
@@ -490,6 +509,10 @@ func (s *DingTalkLoginStore) resolveOnce(ctx context.Context, unionID, mobile st
 		if tag.RowsAffected() == 0 {
 			return nil, errBindRaced
 		}
+		// 绑定成功后再补姓名（同样只在为空时写），与建号走同一份判据。
+		if err := backfillDisplayName(ctx, tx, uid, name); err != nil {
+			return nil, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("commit: %w", err)
 		}
@@ -504,11 +527,12 @@ func (s *DingTalkLoginStore) resolveOnce(ctx context.Context, unionID, mobile st
 
 	// 分支 3：新建账号。role 固定 developer、status 固定 active、
 	// 密码置哨兵（本人首次设置前无法用密码登录）。
+	// display_name 取钉钉昵称（可能为空：通讯录权限没开全时钉钉不返回）。
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO app_user (username, email, password_hash, role, status,
+		`INSERT INTO app_user (username, display_name, email, password_hash, role, status,
 		                       dingtalk_unionid, dingtalk_bound_at)
-		 VALUES ($1, '', $2, $3, $4, $5, now()) RETURNING id`,
-		mobile, auth.PasswordNotSetSentinel, string(model.RoleDeveloper),
+		 VALUES ($1, $2, '', $3, $4, $5, $6, now()) RETURNING id`,
+		mobile, name, auth.PasswordNotSetSentinel, string(model.RoleDeveloper),
 		string(model.StatusActive), unionID,
 	).Scan(&uid); err != nil {
 		// 唯一冲突交给外层重试：可能是并发插入同一 unionId。
@@ -524,6 +548,24 @@ func (s *DingTalkLoginStore) resolveOnce(ctx context.Context, unionID, mobile st
 		UserID: uid, Username: mobile, Role: string(model.RoleDeveloper),
 		Created: true, PasswordSet: false,
 	}, nil
+}
+
+// backfillDisplayName 在姓名为空时写入钉钉昵称。
+//
+// 「只在为空时写」是硬要求：超管在账号管理页手填的姓名优先，
+// 每次扫码都覆盖等于让管理员改的名字活不过一次登录。
+// 条件放在 SQL 的 WHERE 里而不是先读后写：分支 1 没有锁行，
+// 先读后写会与管理员的编辑互相覆盖。
+func backfillDisplayName(ctx context.Context, tx pgx.Tx, uid int64, name string) error {
+	if name == "" {
+		return nil
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE app_user SET display_name = $1 WHERE id = $2 AND btrim(display_name) = ''`,
+		name, uid); err != nil {
+		return fmt.Errorf("backfill display name: %w", err)
+	}
+	return nil
 }
 
 // BoundUser 是一个已绑定钉钉且仍可登录的账号。

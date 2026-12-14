@@ -28,7 +28,7 @@ type UserStore interface {
 	List(ctx context.Context, f store.UserFilter) ([]model.UserView, error)
 	Get(ctx context.Context, id int64) (*model.UserView, error)
 	Create(ctx context.Context, u *model.User) (int64, error)
-	UpdateProfile(ctx context.Context, id int64, email string, role model.Role, groupID *int64) error
+	UpdateProfile(ctx context.Context, id int64, email string, role model.Role, groupID *int64, displayName string) error
 	SetStatus(ctx context.Context, id int64, status model.UserStatus) error
 	ResetPassword(ctx context.Context, id int64, passwordHash string) error
 	SoftDelete(ctx context.Context, id int64) error
@@ -221,16 +221,31 @@ func validUsername(name string) string {
 
 type createUserReq struct {
 	Username string `json:"username" binding:"required"`
-	Email    string `json:"email"`
-	Role     string `json:"role" binding:"required"`
-	Status   string `json:"status"`
-	GroupID  *int64 `json:"group_id"`
+	// DisplayName 是展示用姓名，选填；不参与登录与鉴权。
+	DisplayName string `json:"display_name"`
+	Email       string `json:"email"`
+	Role        string `json:"role" binding:"required"`
+	Status      string `json:"status"`
+	GroupID     *int64 `json:"group_id"`
 }
 
 type updateUserReq struct {
-	Email   string `json:"email"`
-	Role    string `json:"role" binding:"required"`
-	GroupID *int64 `json:"group_id"`
+	DisplayName string `json:"display_name"`
+	Email       string `json:"email"`
+	Role        string `json:"role" binding:"required"`
+	GroupID     *int64 `json:"group_id"`
+}
+
+// validDisplayName 校验展示名，返回空串表示通过。
+//
+// 只卡长度：姓名不做字符集限制（中文、少数民族姓名带间隔号、英文名带空格
+// 都是常态），也不去重（重名的人本来就多）。它不参与登录与鉴权，
+// 没必要拿登录名那套规则去卡。
+func validDisplayName(name string) string {
+	if len([]rune(name)) > model.MaxDisplayNameLen {
+		return "姓名不能超过 64 个字符"
+	}
+	return ""
 }
 
 // normalizeGroupID 把 0 视作「未分组」。
@@ -340,8 +355,14 @@ func (h *UserHandler) Create(c *gin.Context) {
 	}
 
 	groupID := normalizeGroupID(req.GroupID)
+	displayName := strings.TrimSpace(req.DisplayName)
+	if msg := validDisplayName(displayName); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
+	}
 	id, err := h.Store.Create(c.Request.Context(), &model.User{
 		Username:     username,
+		DisplayName:  displayName,
 		Email:        strings.TrimSpace(req.Email),
 		PasswordHash: hash,
 		Role:         role,
@@ -397,7 +418,16 @@ func (h *UserHandler) Update(c *gin.Context) {
 	}
 
 	groupID := normalizeGroupID(req.GroupID)
-	if err := h.Store.UpdateProfile(c.Request.Context(), id, strings.TrimSpace(req.Email), role, groupID); err != nil {
+	displayName := strings.TrimSpace(req.DisplayName)
+	if msg := validDisplayName(displayName); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
+	}
+	// 姓名与邮箱同一口径：**整体替换**，请求里不传就是清空。
+	// 不做「不传即不改」是因为这个接口的其余字段本来就是整体替换，
+	// 混两种语义会让前端在「只改角色」时不小心把姓名抹掉却毫无提示。
+	if err := h.Store.UpdateProfile(c.Request.Context(), id,
+		strings.TrimSpace(req.Email), role, groupID, displayName); err != nil {
 		writeStoreError(c, err)
 		return
 	}

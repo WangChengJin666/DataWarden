@@ -971,13 +971,15 @@ export default function AuditLogPage() {
         width: 130,
         render: (v: string, r) => {
           if (!v) return <Text type="secondary">系统</Text>
+          // 姓名只是让人认得出号码式的登录名；追责仍以 actor_name（写入时快照）为准。
+          const displayName = r.actor_display_name ?? ''
           // 角色显示的是**操作当时**的身份（入库快照），
           // 不查当前账号——否则提权/降权后历史记录会跟着改口。
           const roleText = r.actor_role ? roleLabels[r.actor_role] ?? r.actor_role : ''
           return (
             <Tooltip title={`用户 ID ${r.actor_id}${roleText ? ` · 当时角色：${roleText}` : ''}`}>
               <Space size={4}>
-                <Text>{v}</Text>
+                <Text>{displayName || v}</Text>
                 {roleText && (
                   <Tag color={r.actor_role === 'superadmin' ? 'red' : r.actor_role === 'dba' ? 'blue' : 'default'}>
                     {roleText}

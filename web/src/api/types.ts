@@ -570,6 +570,8 @@ export interface UserGroup {
 export interface UserView {
   id: number
   username: string
+  /** 展示用姓名。空串表示没有姓名来源，界面回落显示 username。 */
+  display_name: string
   email: string
   role: Role
   status: UserStatus
@@ -578,6 +580,15 @@ export interface UserView {
   /** 空串表示未分组 */
   group_name: string
   created_at: string
+}
+
+/** 当前登录者（GET /me）。姓名会随后台修改而变，所以现查现用。 */
+export interface MeProfile {
+  id: number
+  username: string
+  /** 展示用姓名，空串表示没有。 */
+  display_name: string
+  role: Role
 }
 
 export interface UserFilter {
@@ -618,6 +629,13 @@ export interface AuditLogEntry {
   id: number
   actor_id: number
   actor_name: string
+  /**
+   * 操作人**当前**的姓名（列表联表带出，仅供辨认）。
+   *
+   * actor_name 是写入那一刻的 username 快照、永不变化；这里会随后续改名而变，
+   * 账号被删后为空。追责只认 actor_name。
+   */
+  actor_display_name: string
   /** 操作当时的角色。空串表示历史记录（迁移 0021 之前写入）。 */
   actor_role: Role | ''
   /** 动作名，形如 change.execute / query.execute / user.update */

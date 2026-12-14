@@ -286,7 +286,7 @@ func TestUserStore_LastSuperAdminProtected(t *testing.T) {
 	if err := s.SetStatus(ctx, only, model.StatusDisabled); !errors.Is(err, ErrLastSuperAdmin) {
 		t.Errorf("disable last superadmin: err = %v, want ErrLastSuperAdmin", err)
 	}
-	if err := s.UpdateProfile(ctx, only, "", model.RoleDeveloper, nil); !errors.Is(err, ErrLastSuperAdmin) {
+	if err := s.UpdateProfile(ctx, only, "", model.RoleDeveloper, nil, ""); !errors.Is(err, ErrLastSuperAdmin) {
 		t.Errorf("demote last superadmin: err = %v, want ErrLastSuperAdmin", err)
 	}
 
@@ -315,7 +315,7 @@ func TestUserStore_DemoteNonSuperAdminAllowed(t *testing.T) {
 	newUser(t, s, "theroot", model.RoleSuperAdmin)
 	dbaID := newUser(t, s, "somedba", model.RoleDBA)
 
-	if err := s.UpdateProfile(ctx, dbaID, "", model.RoleDeveloper, nil); err != nil {
+	if err := s.UpdateProfile(ctx, dbaID, "", model.RoleDeveloper, nil, ""); err != nil {
 		t.Fatalf("demoting a dba must be allowed: %v", err)
 	}
 }
@@ -408,14 +408,14 @@ func TestUserStore_DemoteDisabledSuperAdminNeedsAnotherActive(t *testing.T) {
 		t.Fatalf("seed disabled: %v", err)
 	}
 
-	err := s.UpdateProfile(ctx, only, "", model.RoleDeveloper, nil)
+	err := s.UpdateProfile(ctx, only, "", model.RoleDeveloper, nil, "")
 	if !errors.Is(err, ErrLastSuperAdmin) {
 		t.Fatalf("降级已停用的唯一超管应被拦，得到 %v", err)
 	}
 
 	// 场景二：有另一个 active 超管时允许
 	newUser(t, s, "rootY", model.RoleSuperAdmin)
-	if err := s.UpdateProfile(ctx, only, "", model.RoleDeveloper, nil); err != nil {
+	if err := s.UpdateProfile(ctx, only, "", model.RoleDeveloper, nil, ""); err != nil {
 		t.Fatalf("有兜底超管时应允许降级，得到 %v", err)
 	}
 }

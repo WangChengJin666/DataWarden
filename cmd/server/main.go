@@ -379,6 +379,7 @@ func main() {
 		MCP:          &httpapi.MCPHandler{Server: mcpServer},
 		MCPDisabled:  !cfg.MCPEnabled,
 		SelfPassword: &httpapi.SelfPasswordHandler{Users: userStore},
+		Me:           &httpapi.MeHandler{Users: userStore},
 		User: &httpapi.UserHandler{
 			Store: userStore,
 			// 改角色 / 停用 / 删除后立刻重建策略：

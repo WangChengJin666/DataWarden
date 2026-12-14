@@ -120,17 +120,17 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 
 	if a := strings.TrimSpace(f.Action); a != "" {
 		args = append(args, a)
-		where = append(where, fmt.Sprintf("action = $%d", len(args)))
+		where = append(where, fmt.Sprintf("a.action = $%d", len(args)))
 	}
 	if a := strings.TrimSpace(f.Actor); a != "" {
 		// 纯数字按 id 匹配：页面上「操作人」列同时显示名字和 id，
 		// 用户复制过来的是哪个都能查。
 		if isDigits(a) {
 			args = append(args, a)
-			where = append(where, fmt.Sprintf("actor_id = $%d::bigint", len(args)))
+			where = append(where, fmt.Sprintf("a.actor_id = $%d::bigint", len(args)))
 		} else {
 			args = append(args, a)
-			where = append(where, fmt.Sprintf("actor_name = $%d", len(args)))
+			where = append(where, fmt.Sprintf("a.actor_name = $%d", len(args)))
 		}
 	}
 	if o := strings.TrimSpace(f.Object); o != "" {
@@ -139,7 +139,7 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 			// object = 原串 的兜底，否则迁移前的记录一条都搜不到）
 			args = append(args, kind, raw, o)
 			where = append(where, fmt.Sprintf(
-				"((object_type = $%d AND object_id = $%d::bigint) OR object = $%d)",
+				"((a.object_type = $%d AND a.object_id = $%d::bigint) OR a.object = $%d)",
 				len(args)-2, len(args)-1, len(args)))
 		} else {
 			// 两种写法走不同的列：
@@ -152,46 +152,46 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 			args = append(args, escapeLike(o)+"%")
 			n := len(args)
 			if strings.HasSuffix(o, ":") {
-				where = append(where, fmt.Sprintf("object LIKE $%d ESCAPE '\\'", n))
+				where = append(where, fmt.Sprintf("a.object LIKE $%d ESCAPE '\\'", n))
 			} else {
 				kw := "%" + escapeLike(o) + "%"
 				args = append(args, kw)
 				where = append(where, fmt.Sprintf(
-					"(object LIKE $%d ESCAPE '\\' OR subject ILIKE $%d ESCAPE '\\' OR detail::text ILIKE $%d ESCAPE '\\')",
+					"(a.object LIKE $%d ESCAPE '\\' OR a.subject ILIKE $%d ESCAPE '\\' OR a.detail::text ILIKE $%d ESCAPE '\\')",
 					n, len(args), len(args)))
 			}
 		}
 	}
 	if src := strings.TrimSpace(f.Source); src != "" {
 		args = append(args, src)
-		where = append(where, fmt.Sprintf("(detail->>'source') = $%d", len(args)))
+		where = append(where, fmt.Sprintf("(a.detail->>'source') = $%d", len(args)))
 	}
 	switch strings.TrimSpace(f.Result) {
 	case auditResultDenied:
-		where = append(where, `action LIKE '%\_denied' ESCAPE '\'`)
+		where = append(where, `a.action LIKE '%\_denied' ESCAPE '\'`)
 	case auditResultFailed:
-		where = append(where, `action LIKE '%\_failed' ESCAPE '\'`)
+		where = append(where, `a.action LIKE '%\_failed' ESCAPE '\'`)
 	case auditResultSuccess:
 		// 「成功」= 既不是 denied 也不是 failed。用 NOT LIKE 而不是枚举动作名：
 		// 动作名会一直增加，而这两个后缀是全站统一的约定。
-		where = append(where, `action NOT LIKE '%\_denied' ESCAPE '\' AND action NOT LIKE '%\_failed' ESCAPE '\'`)
+		where = append(where, `a.action NOT LIKE '%\_denied' ESCAPE '\' AND a.action NOT LIKE '%\_failed' ESCAPE '\'`)
 	}
 	if ip := strings.TrimSpace(f.IP); ip != "" {
 		args = append(args, escapeLike(ip)+"%")
-		where = append(where, fmt.Sprintf("ip LIKE $%d ESCAPE '\\'", len(args)))
+		where = append(where, fmt.Sprintf("a.ip LIKE $%d ESCAPE '\\'", len(args)))
 	}
 	if k := strings.TrimSpace(f.Keyword); k != "" {
 		pat := "%" + escapeLike(k) + "%"
 		args = append(args, pat)
-		where = append(where, fmt.Sprintf("(detail::text ILIKE $%d ESCAPE '\\' OR object ILIKE $%d ESCAPE '\\')", len(args), len(args)))
+		where = append(where, fmt.Sprintf("(a.detail::text ILIKE $%d ESCAPE '\\' OR a.object ILIKE $%d ESCAPE '\\')", len(args), len(args)))
 	}
 	if !f.Since.IsZero() {
 		args = append(args, f.Since)
-		where = append(where, fmt.Sprintf("created_at >= $%d", len(args)))
+		where = append(where, fmt.Sprintf("a.created_at >= $%d", len(args)))
 	}
 	if !f.Until.IsZero() {
 		args = append(args, f.Until)
-		where = append(where, fmt.Sprintf("created_at < $%d", len(args)))
+		where = append(where, fmt.Sprintf("a.created_at < $%d", len(args)))
 	}
 
 	cond := ""
@@ -200,17 +200,22 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 	}
 
 	var total int
-	if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM audit_log"+cond, args...).Scan(&total); err != nil {
+	if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM audit_log a"+cond, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count audit log: %w", err)
 	}
 
 	// LIMIT / OFFSET 拼成位置参数而不是格式化整数：两者已在上面归一为
 	// 非负整数，但仍走绑定，保持「SQL 文本里不出现任何变量」这条纪律。
 	pageArgs := append(append([]any{}, args...), f.Limit, f.Offset)
-	q := "SELECT id, actor_id, actor_name, actor_role, action, object, " +
-		"object_type, coalesce(object_id, 0), subject, summary, detail, ip, user_agent, created_at " +
-		"FROM audit_log" + cond +
-		fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+	// 联表只为带出操作人**当前**的姓名，纯粹是展示：
+	//   - LEFT JOIN：账号被删（甚至手工清掉）时记录仍要能查出来，
+	//     内连接会让「人已经不在了」的那批审计整页消失。
+	//   - 过滤条件与 count 都不碰这张表，所以分页总数与列表口径一致。
+	// actor_name 仍是写入时的快照，姓名只是让人认得出号码式的登录名。
+	q := "SELECT a.id, a.actor_id, a.actor_name, coalesce(u.display_name, ''), a.actor_role, a.action, a.object, " +
+		"a.object_type, coalesce(a.object_id, 0), a.subject, a.summary, a.detail, a.ip, a.user_agent, a.created_at " +
+		"FROM audit_log a LEFT JOIN app_user u ON u.id = a.actor_id" + cond +
+		fmt.Sprintf(" ORDER BY a.id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
 
 	rows, err := s.pool.Query(ctx, q, pageArgs...)
 	if err != nil {
@@ -221,7 +226,7 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 	out := []model.AuditLog{}
 	for rows.Next() {
 		var a model.AuditLog
-		if err := rows.Scan(&a.ID, &a.ActorID, &a.ActorName, &a.ActorRole, &a.Action, &a.Object,
+		if err := rows.Scan(&a.ID, &a.ActorID, &a.ActorName, &a.ActorDisplayName, &a.ActorRole, &a.Action, &a.Object,
 			&a.ObjectType, &a.ObjectID, &a.Subject, &a.Summary,
 			&a.Detail, &a.IP, &a.UserAgent, &a.CreatedAt); err != nil {
 			return nil, 0, fmt.Errorf("scan audit log: %w", err)

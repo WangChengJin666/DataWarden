@@ -27,7 +27,9 @@ type fakeUserStore struct {
 	lastStatus   model.UserStatus
 	lastHash     string
 	lastRole     model.Role
-	err          error
+	// lastDisplayName 是最近一次 Create / UpdateProfile 收到的姓名。
+	lastDisplayName string
+	err             error
 
 	// 以下字段供自己改密码的测试使用。
 	currentHash  string // 库里「当前」的密码哈希
@@ -52,6 +54,7 @@ func (f *fakeUserStore) Get(context.Context, int64) (*model.UserView, error) {
 func (f *fakeUserStore) Create(_ context.Context, u *model.User) (int64, error) {
 	f.createCalled = true
 	f.lastRole = u.Role
+	f.lastDisplayName = u.DisplayName
 	if f.err != nil {
 		return 0, f.err
 	}
@@ -59,8 +62,10 @@ func (f *fakeUserStore) Create(_ context.Context, u *model.User) (int64, error) 
 	return f.nextID, nil
 }
 
-func (f *fakeUserStore) UpdateProfile(_ context.Context, _ int64, _ string, role model.Role, _ *int64) error {
+func (f *fakeUserStore) UpdateProfile(_ context.Context, _ int64, _ string, role model.Role, _ *int64, displayName string) error {
 	f.lastRole = role
+	// 记录姓名：handler 的「传了就替换、不传就清空」这条口径要有地方钉住。
+	f.lastDisplayName = displayName
 	return f.err
 }
 

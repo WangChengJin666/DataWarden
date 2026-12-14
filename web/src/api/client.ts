@@ -29,6 +29,7 @@ import type {
   SqlValidateResult,
   TableColumns,
   TestConnResult,
+  MeProfile,
   UserFilter,
   UserGroup,
   UserStatus,
@@ -911,6 +912,8 @@ export async function listUsers(filter: UserFilter = {}): Promise<UserView[]> {
  */
 export async function createUser(input: {
   username: string
+  /** 展示用姓名，选填；不参与登录与鉴权。 */
+  display_name?: string
   email: string
   role: Role
   status?: Exclude<UserStatus, 'deleted'>
@@ -920,11 +923,28 @@ export async function createUser(input: {
   return data
 }
 
+/**
+ * 修改用户资料。
+ *
+ * **整体替换**：display_name 与 email 一样，不传就是清空。
+ * 只想改角色时也必须把姓名原样带上，否则会把它抹掉。
+ */
 export async function updateUser(
   id: number,
-  input: { email: string; role: Role; group_id?: number | null },
+  input: { display_name: string; email: string; role: Role; group_id?: number | null },
 ): Promise<void> {
   await http.put(`/users/${id}`, input)
+}
+
+/**
+ * 取当前登录者（id / 用户名 / 姓名 / 角色）。
+ *
+ * 姓名是会被超管修改的展示字段，登录时写进本地会话的那份会过期，
+ * 需要展示姓名的地方都应现查，而不是读 getCurrentUser()。
+ */
+export async function getMe(): Promise<MeProfile> {
+  const { data } = await http.get<MeProfile>('/me')
+  return data
 }
 
 export async function setUserStatus(

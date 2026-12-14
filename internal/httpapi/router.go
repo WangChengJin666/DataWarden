@@ -37,6 +37,8 @@ type Deps struct {
 	MCPDisabled bool
 	// SelfPassword 是「修改自己的密码」，所有已登录角色都可用，不挂角色中间件
 	SelfPassword *SelfPasswordHandler
+	// Me 是「当前登录者是谁」，所有已登录角色都可用，不挂角色中间件。
+	Me *MeHandler
 	// Token 是个人访问令牌管理；TokenAuth 是 MCP 端点的令牌鉴权。
 	// 两者分开传：handler 只做管理，中间件只做鉴权，职责不混。
 	Token     *TokenHandler
@@ -327,6 +329,9 @@ func NewRouter(d Deps) *gin.Engine {
 
 		if d.SelfPassword != nil {
 			authed.POST("/me/password", d.SelfPassword.ChangeOwnPassword)
+		}
+		if d.Me != nil {
+			authed.GET("/me", d.Me.Get)
 		}
 	}
 	return r

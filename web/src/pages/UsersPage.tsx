@@ -53,6 +53,7 @@ type StatusFilter = 'default' | UserStatus
 
 interface UserFormValues {
   username: string
+  display_name: string
   email: string
   role: Role
   group_id: number
@@ -150,6 +151,7 @@ export default function UsersPage() {
     if (u) {
       form.setFieldsValue({
         username: u.username,
+        display_name: u.display_name,
         email: u.email,
         role: u.role,
         group_id: u.group_id ?? UNGROUPED,
@@ -158,6 +160,7 @@ export default function UsersPage() {
     } else {
       form.setFieldsValue({
         username: '',
+        display_name: '',
         email: '',
         role: 'developer',
         group_id: UNGROUPED,
@@ -172,6 +175,8 @@ export default function UsersPage() {
     try {
       if (editing) {
         await updateUser(editing.id, {
+          // 整体替换：姓名必须原样带上，漏了就是清空。
+          display_name: v.display_name ?? '',
           email: v.email,
           role: v.role,
           group_id: v.group_id === UNGROUPED ? null : v.group_id,
@@ -182,6 +187,7 @@ export default function UsersPage() {
       } else {
         const res = await createUser({
           username: v.username,
+          display_name: v.display_name ?? '',
           email: v.email,
           role: v.role,
           status: v.status,
@@ -258,6 +264,14 @@ export default function UsersPage() {
           )}
         </Space>
       ),
+    },
+    {
+      title: '姓名',
+      dataIndex: 'display_name',
+      key: 'display_name',
+      // 钉钉建出来的账号 username 是手机号，姓名才是能认人的那一列；
+      // 老账号没有姓名来源，回落到用户名。
+      render: (v: string, u) => v || <Text type="secondary">{u.username}</Text>,
     },
     {
       title: '邮箱',
@@ -382,7 +396,7 @@ export default function UsersPage() {
         <Col flex="220px">
           <Input.Search
             allowClear
-            placeholder="搜索用户名或邮箱"
+            placeholder="搜索用户名、姓名或邮箱"
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             onSearch={() => void load()}
@@ -460,6 +474,14 @@ export default function UsersPage() {
           >
             {/* 用户名不可改：它是登录凭据的一部分，历史审计里的 actor_name 已按当时名字落库 */}
             <Input placeholder="例如：zhangsan" disabled={!!editing} />
+          </Form.Item>
+          <Form.Item
+            name="display_name"
+            label="姓名"
+            rules={[{ max: 64, message: '不能超过 64 个字符' }]}
+          >
+            {/* 展示用，不参与登录与鉴权；留空时列表回落显示用户名 */}
+            <Input placeholder="选填，例如：张三" />
           </Form.Item>
           <Form.Item name="email" label="邮箱">
             <Input placeholder="选填" />

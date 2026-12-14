@@ -43,9 +43,18 @@ func (r Role) Valid() bool {
 	return false
 }
 
+// MaxDisplayNameLen 是展示名的长度上限（按 rune）。
+//
+// 后端两处共用同一份：账号管理接口超过就 400；钉钉建号时超长则截断
+// （钉钉侧的昵称不由我们控制，拒掉登录比截断更糟）。
+const MaxDisplayNameLen = 64
+
 type User struct {
-	ID           int64      `json:"id"`
-	Username     string     `json:"username"`
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+	// DisplayName 是展示用的姓名，不参与登录与鉴权。
+	// 空串表示没有姓名来源（老账号），界面回落显示 Username。
+	DisplayName  string     `json:"display_name"`
 	Email        string     `json:"email"`
 	PasswordHash string     `json:"-"` // 绝不序列化到响应
 	Role         Role       `json:"role"`
@@ -114,14 +123,16 @@ type UserGroup struct {
 // 「登录时多查一次组」这种无意义的开销渗进去。列表还要展示组名，
 // 只有 group_id 没法用。
 type UserView struct {
-	ID        int64      `json:"id"`
-	Username  string     `json:"username"`
-	Email     string     `json:"email"`
-	Role      Role       `json:"role"`
-	Status    UserStatus `json:"status"`
-	GroupID   *int64     `json:"group_id"`
-	GroupName string     `json:"group_name"`
-	CreatedAt time.Time  `json:"created_at"`
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+	// DisplayName 是展示用姓名，空串表示没有（界面回落显示 Username）。
+	DisplayName string     `json:"display_name"`
+	Email       string     `json:"email"`
+	Role        Role       `json:"role"`
+	Status      UserStatus `json:"status"`
+	GroupID     *int64     `json:"group_id"`
+	GroupName   string     `json:"group_name"`
+	CreatedAt   time.Time  `json:"created_at"`
 }
 
 // DatasourceType 决定用哪个 Adapter 实现。
@@ -375,6 +386,12 @@ type AuditLog struct {
 	ID        int64  `json:"id"`
 	ActorID   int64  `json:"actor_id"`
 	ActorName string `json:"actor_name"`
+	// ActorDisplayName 是操作人**当前**的姓名，由列表联表带出，仅供辨认。
+	//
+	// 与 ActorName 的区别是口径：ActorName 是写入那一刻的 username 快照，
+	// 永不随后续变化；这里取的是现在的姓名，账号改名或被删后会跟着变（删了就是空）。
+	// 审计的「谁做的」仍然只认 ActorName，姓名只是让人认得出号码式的登录名。
+	ActorDisplayName string `json:"actor_display_name"`
 	// ActorRole 是操作**当时**的角色，不随账号后续改角色而变。
 	ActorRole string `json:"actor_role"`
 	Action    string `json:"action"`
