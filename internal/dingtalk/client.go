@@ -180,11 +180,30 @@ func (e apiErrResp) requiredScopes() string {
 }
 
 // userMeResp 是 /v1.0/contact/users/me 的响应。
+//
+// **昵称字段是 `nick` 不是 `nickName`**（官方文档「返回参数」里写的是
+// `nick String 用户的钉钉昵称`）。早先这里解析的是 `nickName`，
+// 真实钉钉从不返回它，于是 identity.Name 恒为空——扫码建出来的账号没有姓名，
+// 而所有单测都绿：夹具里写的也是 `nickName`，与错误假设自洽。
+// 这类「夹具复制了 bug」的问题只有对着官方文档核对字段名才能发现。
+//
+// NickName 作为兼容兜底保留：接口若哪天改回这个键（或旧版应用仍返回它），
+// 不至于又静默变成没姓名。两者都空才认为钉钉没给昵称。
 type userMeResp struct {
-	UnionID  string `json:"unionId"`
-	Mobile   string `json:"mobile"`
+	UnionID string `json:"unionId"`
+	Mobile  string `json:"mobile"`
+	Nick    string `json:"nick"`
+	// NickName 是**非官方**的兼容键，见上面的说明。
 	NickName string `json:"nickName"`
 	OpenID   string `json:"openId"`
+}
+
+// displayName 取钉钉给的昵称：官方键 `nick` 优先，兼容键兜底。
+func (r userMeResp) displayName() string {
+	if n := strings.TrimSpace(r.Nick); n != "" {
+		return n
+	}
+	return strings.TrimSpace(r.NickName)
 }
 
 // ExchangeCode 用授权码换取扫码用户的身份。
@@ -240,7 +259,7 @@ func (c *Client) ExchangeCode(ctx context.Context, code string) (*model.DingTalk
 	return &model.DingTalkIdentity{
 		UnionID: strings.TrimSpace(me.UnionID),
 		Mobile:  strings.TrimSpace(me.Mobile),
-		Name:    strings.TrimSpace(me.NickName),
+		Name:    me.displayName(),
 	}, nil
 }
 

@@ -197,6 +197,13 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 		return
 	}
 
+	// 钉钉没给昵称时留一条日志：姓名只是展示字段，拿不到不该拒绝登录，
+	// 但「所有人扫码后都没姓名」这种问题必须能在日志里一眼看到——
+	// 上一次就是解析错了字段名（官方是 nick 不是 nickName），全程零报错。
+	if strings.TrimSpace(identity.Name) == "" {
+		log.Printf("dingtalk login: 钉钉未返回昵称（users/me 的 nick 为空），账号 %s 将没有姓名", identity.Mobile)
+	}
+
 	res, err := h.Accounts.ResolveLogin(ctx, *identity)
 	if err != nil {
 		switch {

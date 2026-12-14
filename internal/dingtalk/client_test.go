@@ -37,7 +37,10 @@ func TestExchangeCode_Success(t *testing.T) {
 			gotUnionIDParam = r.URL.Query().Get("unionId")
 			gotTokenHeader = r.Header.Get("x-acs-dingtalk-access-token")
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"unionId":"union-1","mobile":"13800000000","nickName":"张三"}`))
+			// **必须写官方键 `nick`**：钉钉真实返回的就是它。
+			// 早先夹具写的是 `nickName`，与代码里的错误假设自洽，
+			// 于是「真实环境拿不到姓名」这件事被测试完全掩盖了。
+			_, _ = w.Write([]byte(`{"unionId":"union-1","mobile":"13800000000","nick":"张三"}`))
 		default:
 			t.Errorf("unexpected path %q", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -507,5 +510,75 @@ func TestAPIError_NoScopesField(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "缺失权限点") {
 		t.Fatalf("没有权限点字段时不应出现该后缀：%s", err.Error())
+	}
+}
+
+// 昵称必须从官方键 `nick` 取。
+//
+// 变异哨兵：把 userMeResp 的 `json:"nick"` 改回 `json:"nickName"`（或把
+// displayName 里 nick 的优先级去掉）→ 本用例红。
+//
+// 为什么单独钉一条：真实钉钉只返回 `nick`，而早先的夹具写的是 `nickName`，
+// 两条自洽的错误让「扫码建号没有姓名」在测试全绿的情况下溜进了生产。
+func TestExchangeCode_ReadsOfficialNickField(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1.0/oauth2/userAccessToken":
+			_, _ = w.Write([]byte(`{"accessToken":"user-token","expireIn":7200}`))
+		case "/v1.0/contact/users/me":
+			// 与官方文档的返回参数一致：nick / mobile / openId / unionId。
+			_, _ = w.Write([]byte(`{"nick":"李四","mobile":"13800000000","openId":"open-1","unionId":"union-1"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	id, err := newClient(t, srv.URL, srv.URL).ExchangeCode(context.Background(), "the-code")
+	if err != nil {
+		t.Fatalf("ExchangeCode: %v", err)
+	}
+	if id.Name != "李四" {
+		t.Fatalf("Name = %q, want 李四（应取官方键 nick）", id.Name)
+	}
+}
+
+// 兼容键 `nickName` 仍能兜底；两者都没有时 Name 为空且**不报错**
+// （姓名只是展示字段，拿不到不该把人的登录拒掉）。
+func TestExchangeCode_NickNameFallbackAndMissing(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"兼容键 nickName", `{"unionId":"u","mobile":"13800000000","nickName":"王五"}`, "王五"},
+		{"官方键优先", `{"unionId":"u","mobile":"13800000000","nick":"官方","nickName":"兼容"}`, "官方"},
+		{"都没有", `{"unionId":"u","mobile":"13800000000"}`, ""},
+		{"只有空白", `{"unionId":"u","mobile":"13800000000","nick":"   "}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1.0/oauth2/userAccessToken":
+					_, _ = w.Write([]byte(`{"accessToken":"user-token","expireIn":7200}`))
+				case "/v1.0/contact/users/me":
+					_, _ = w.Write([]byte(tc.body))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			id, err := newClient(t, srv.URL, srv.URL).ExchangeCode(context.Background(), "the-code")
+			if err != nil {
+				t.Fatalf("ExchangeCode: %v", err)
+			}
+			if id.Name != tc.want {
+				t.Fatalf("Name = %q, want %q", id.Name, tc.want)
+			}
+		})
 	}
 }
