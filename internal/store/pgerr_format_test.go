@@ -19,7 +19,7 @@ import (
 // 那些注释里的「防泄漏」理由不成立，已在原处改成如实的口径说明。
 //
 // **范围限定**：`%#v` 会按结构体字段逐个打印，DETAIL 会出来（PgError 没有 GoString）。
-// 生产代码里没有用 `%#v` 的地方，所以当前没有现实风险；本用例也只覆盖上面四种动词。
+// 生产代码里没有用 `%#v` 的地方，所以当前没有现实风险；本用例覆盖上面五种形态。
 //
 // **这是回归保护，不是变异哨兵**：被测代码不在本仓库，改坏它不会让本用例红。
 // 它守的是「升级 pgx 后这个假设是否还成立」——一旦某天 Error() 开始带上
@@ -36,13 +36,14 @@ func TestPgErrorFormat_OmitsDetailAndWhere(t *testing.T) {
 		Where:          `SQL statement "INSERT INTO app_user ..."`,
 	}
 
-	// 四个 key 目前都落到同一个 `Error()` 方法上（PgError 没实现 Formatter），
-	// 所以这不是四层独立防线；保留多个动词是为了在 pgx 将来给 PgError 加
-	// `Format` 方法时，`%v` 这条路径能被单独覆盖到。
+	// 这些 key 目前都落到同一个 `Error()` 方法上（PgError 没实现 Formatter），
+	// 所以这不是多层独立防线；保留多个动词是为了在 pgx 将来给 PgError 加
+	// `Format` 方法时，`%v` / `%+v` 这两条路径能被单独覆盖到。
 	for name, got := range map[string]string{
 		"Error()": pgErr.Error(),
 		"%v":      fmt.Sprintf("%v", pgErr),
 		"%s":      fmt.Sprintf("%s", pgErr),
+		"%+v":     fmt.Sprintf("%+v", pgErr),
 		"wrap":    fmt.Errorf("insert dingtalk user: %w", pgErr).Error(),
 	} {
 		if strings.Contains(got, "13800000001") {

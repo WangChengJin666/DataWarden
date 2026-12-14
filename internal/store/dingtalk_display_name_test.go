@@ -40,8 +40,11 @@ func TestDingTalkResolveLogin_CreatesAccountWithName(t *testing.T) {
 
 // 已绑定账号再次扫码时，姓名为空才补写。
 //
-// 变异哨兵：把 backfillDisplayName 的 WHERE 里的 `btrim(display_name) = ''`
-// 去掉（变成无条件覆盖）→ 「超管手填的姓名被钉钉昵称盖掉」那条断言红。
+// 变异哨兵：把 backfillDisplayName 的整个 WHERE 条件
+// （`btrim(display_name, dingtalkBlankChars) = ''`）去掉，变成无条件覆盖
+// → 「超管手填的姓名被钉钉昵称盖掉」那条断言红。
+// （只把空白集换回默认的 `btrim(display_name)` 不会让本用例红——
+//   那是 TestDingTalkResolveLogin_BackfillsOverNonASCIIBlankName 守的。）
 func TestDingTalkResolveLogin_BackfillsNameOnlyWhenEmpty(t *testing.T) {
 	s, us := newDingTalkFixture(t)
 	ctx := context.Background()

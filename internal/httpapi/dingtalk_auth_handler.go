@@ -204,7 +204,8 @@ func (h *DingTalkAuthHandler) Login(c *gin.Context) {
 	// **不要把手机号 / unionId 写进这条日志**：手机号是个人信息，unionId 是
 	// 跨应用稳定标识，两者都不该出现在会长期保留、可能被整体导出的服务日志里。
 	// 而且此刻账号还不一定存在（新建分支在下面才落库），记「账号 X 将没有姓名」
-	// 本身就是误导。要定位具体是谁，去审计日志按 actor 查那次 `dingtalk.login`。
+	// 本身就是误导。要定位具体是谁，去审计日志按 actor 查那次 `auth.dingtalk_login`
+	// （审计的 action 过滤是精确匹配，写别的名字一条都查不到）。
 	if strings.TrimSpace(identity.Name) == "" {
 		log.Printf("dingtalk login: 钉钉未返回昵称（users/me 的 nick 为空），该账号将没有姓名")
 	}
