@@ -1,7 +1,6 @@
 package store
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -15,8 +14,12 @@ import (
 // 早先的注释声称「23505 的 DETAIL 里带着用户名与 unionId，会被打进日志 / 吐给前端」。
 // 核实 pgx v5.13.0 的 `pgconn/errors.go`：`Error()` 返回
 // `Severity + ": " + Message + " (SQLSTATE " + Code + ")"`，**不含** DETAIL、
-// Hint、Where。行数据只在 DETAIL 字段里，而它不出现在任何格式化输出中。
-// 所以那些注释里的「防泄漏」理由不成立，已在原处改成如实的口径说明。
+// Hint、Where；`*PgError` 也没有实现 `Format` / `GoString`。
+// 所以 `Error()` / `%v` / `%s` / `%+v` 都不会带出行数据，
+// 那些注释里的「防泄漏」理由不成立，已在原处改成如实的口径说明。
+//
+// **范围限定**：`%#v` 会按结构体字段逐个打印，DETAIL 会出来（PgError 没有 GoString）。
+// 生产代码里没有用 `%#v` 的地方，所以当前没有现实风险；本用例也只覆盖上面四种动词。
 //
 // **这是回归保护，不是变异哨兵**：被测代码不在本仓库，改坏它不会让本用例红。
 // 它守的是「升级 pgx 后这个假设是否还成立」——一旦某天 Error() 开始带上
@@ -33,6 +36,9 @@ func TestPgErrorFormat_OmitsDetailAndWhere(t *testing.T) {
 		Where:          `SQL statement "INSERT INTO app_user ..."`,
 	}
 
+	// 四个 key 目前都落到同一个 `Error()` 方法上（PgError 没实现 Formatter），
+	// 所以这不是四层独立防线；保留多个动词是为了在 pgx 将来给 PgError 加
+	// `Format` 方法时，`%v` 这条路径能被单独覆盖到。
 	for name, got := range map[string]string{
 		"Error()": pgErr.Error(),
 		"%v":      fmt.Sprintf("%v", pgErr),
@@ -51,11 +57,8 @@ func TestPgErrorFormat_OmitsDetailAndWhere(t *testing.T) {
 	}
 
 	// 反向确认这条用例不是恒真：DETAIL 字段本身确实装着行数据，
-	// 用例红不红完全取决于 Error() 有没有把它拼进去。
+	// 用例红不红完全取决于格式化输出有没有把它拼进去。
 	if !strings.Contains(pgErr.Detail, "13800000001") {
 		t.Fatal("夹具的 Detail 字段里没有手机号——本用例的判据失去意义")
-	}
-	if !errors.As(error(pgErr), new(*pgconn.PgError)) {
-		t.Fatal("夹具应当是 *pgconn.PgError")
 	}
 }

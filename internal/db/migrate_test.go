@@ -1316,18 +1316,20 @@ func TestMigrate_UserDisplayNameColumn(t *testing.T) {
 	}
 }
 
-// app_user.display_name 的**库内**列注释必须以 0039 为最终写入者，且说对昵称来源。
+// app_user.display_name 的**库内**列注释必须以勘误迁移为最终写入者，且说对昵称来源。
 //
 // 两条断言分工不同：
-//   - 文件断言：0039 里必须写「官方键是 nick」。改错来源（写回 nickName）→ 红。
-//   - 库内断言：跑完 Migrate 后 pg_description 里那条注释必须含「官方键」。
-//     这条钉的是**顺序**：迁移按文件名升序重跑，0039 排在 0038 之后才覆盖成功。
-//     只做文件断言的话，把 0039 改名成 0037_…（排到 0038 前面）测试照样绿，
-//     而库里最终生效的仍是 0038 那条说错来源的注释。
+//   - 文件断言：只守**语句形态**——勘误迁移里确实有一条
+//     `COMMENT ON COLUMN app_user.display_name IS`。不查任何语义短语，
+//     因为短语挪进 `--` 头注释也能让文件断言绿，而头注释不进 pg_description。
+//   - 库内断言：跑完 Migrate 后 col_description 必须含「官方键」「nickName 兜底」
+//     「姓名为空时补写」三条。它同时钉住**顺序**：迁移按文件名升序重跑，
+//     勘误迁移必须排在 0038 之后才覆盖成功。
 //
 // 变异哨兵：
-//   - 把 0039 的 COMMENT 里的「官方键」改掉 → 文件断言与库内断言都红；
-//   - 把 0039 文件名改成排序在 0038 之前的名字 → 只有库内断言红。
+//   - 把勘误迁移的 COMMENT 正文里的「官方键」改掉 → 库内断言红（文件断言仍绿，
+//     这正是它只守形态的代价，也是刻意的分工）；
+//   - 把勘误迁移文件名改成排序在 0038 之前的名字 → 库内三条断言全红。
 func TestMigrate_DisplayNameCommentFinalWriterIs0039(t *testing.T) {
 	// 按 glob 定位而不是写死 "0039_…"：写死的话，「把文件改名到 0038 之前」
 	// 这个变异会先让 os.ReadFile 失败，文件断言先红，库内那条顺序断言
@@ -1339,8 +1341,10 @@ func TestMigrate_DisplayNameCommentFinalWriterIs0039(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("找不到 *_user_display_name_errata.sql")
 	}
-	// 取排序最大的那个：将来再开 0040 勘误时不必改这条用例，
-	// 而「最终写入者」本来就该是编号最大的那个。
+	// 取排序最大的那个：「最终写入者」本来就该是编号最大的那个。
+	// 注意这只在「新增的勘误迁移也写 display_name 的 COMMENT」时才省事；
+	// 若将来开的是纯注释文件（像 0036/0037 那样），文件断言会因为它不含
+	// `COMMENT ON COLUMN app_user.display_name IS` 而红——那时应当改 glob 前缀。
 	sort.Strings(files)
 	files = files[len(files)-1:]
 	raw, err := os.ReadFile(files[0])

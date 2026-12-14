@@ -336,14 +336,16 @@ func (s *DingTalkLoginStore) ResolveLogin(ctx context.Context, id model.DingTalk
 			return nil, model.ErrDingTalkMobileBoundToOther
 		}
 		// 认不出撞的是哪个索引（将来加了新的唯一约束就会走到这里）：
-		// 不把裸 pgx 错误抛给上层——它会带着约束名与表名进日志/响应，
-		// 排查时反而看不出「这是并发冲突」。统一成一句固定文案。
+		// 不把裸 pgx 错误抛给上层——返回固定的 errResolveConflict，
+		// 让上层一眼知道「这是并发冲突」而不是某个看不懂的数据库错误；
+		// 原始错误（含约束名）只留在下面这条日志里。
 		log.Printf("dingtalk resolve login: unknown unique violation: %v", err)
 		return nil, errResolveConflict
 	}
 	// 重试耗尽：不要把内部哨兵（errBindRaced）或裸 pgx 错误原样抛给上层——
-	// 它们的文本会进 handler 的 500 响应。这里统一成一句不带内部细节的话，
-	// 真实原因（并发竞争 / 唯一冲突）留给日志。
+	// handler 认不出它们，只会落进 default 分支回一句「登录服务暂时不可用」，
+	// 对排查毫无增量。这里统一成 errResolveConflict，
+	// 真实原因（并发竞争 / 唯一冲突）留给下面这条日志。
 	log.Printf("dingtalk resolve login: retries exhausted: %v", lastErr)
 	return nil, errResolveConflict
 }

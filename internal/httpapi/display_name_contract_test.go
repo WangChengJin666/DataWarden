@@ -210,8 +210,12 @@ func TestUserCreate_AuditRecordsDisplayName(t *testing.T) {
 //
 // 变异哨兵：
 //   - 把 `len([]rune(name))` 改成 `len(name)`（按字节）→ 64 个 emoji 那条红；
-//   - 把 `>` 改成 `>=`（恰好上限被拒）→ 第 1 条红；
-//   - 把 model.MaxDisplayNameLen 改小 → 三条里的边界整体错位红。
+//   - 把 `>` 改成 `>=`（恰好上限被拒）→ 第 1 条红。
+//
+// **本用例抓不到「把 model.MaxDisplayNameLen 改小」**：四条断言的输入全由该常量
+// 符号推导（`strings.Repeat("名", model.MaxDisplayNameLen)`），常量改成 32
+// 边界跟着一起挪，用例照样全绿。要钉住取值本身得另写一条断言常量值的用例，
+// 本用例不声称能抓住它。
 func TestValidDisplayName_BoundaryIsRuneCounted(t *testing.T) {
 	if got := validDisplayName(strings.Repeat("名", model.MaxDisplayNameLen)); got != "" {
 		t.Errorf("恰好 %d 个 rune 应通过，实际 %q", model.MaxDisplayNameLen, got)
