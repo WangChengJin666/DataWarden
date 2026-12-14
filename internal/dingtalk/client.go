@@ -135,9 +135,48 @@ type tokenResp struct {
 }
 
 // apiErrResp 是 v1.0 接口的错误体：非 2xx + {"code","message"}。
+//
+// accessdenieddetail.requiredScopes 是钉钉在「没有调用该接口的权限」时给出的
+// **缺失权限点清单**。不带它，管理员只能看到一句「没有调用该接口的权限」，
+// 得自己去翻文档反推缺的是哪一个；带上之后可以直接拿权限点 code 去后台搜。
+//
+// 权限点只是标识（如 Contact.User.Read），不是凭据，进日志是安全的。
 type apiErrResp struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// 指针而不是值：钉钉大多数错误体里没有这个字段，用值结构体时
+	// 判空要写成 `len(AccessDeniedDetail.RequiredScopes) == 0`，
+	// 语义上与「根本没这个字段」混在一起，读的人分不清。
+	AccessDeniedDetail *struct {
+		RequiredScopes []string `json:"requiredScopes"`
+	} `json:"accessdenieddetail"`
+}
+
+// maxRequiredScopes 限制回显的权限点个数。
+//
+// 钉钉异常时可能回一段超长内容；不加上限会把它们整段写进日志与用户可见的错误提示。
+const maxRequiredScopes = 8
+
+// requiredScopes 把缺失权限点整理成可直接追加到错误文本的后缀，没有时返回空串。
+func (e apiErrResp) requiredScopes() string {
+	if e.AccessDeniedDetail == nil {
+		return ""
+	}
+	names := make([]string, 0, len(e.AccessDeniedDetail.RequiredScopes))
+	for _, s := range e.AccessDeniedDetail.RequiredScopes {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if len(names) >= maxRequiredScopes {
+			break
+		}
+		names = append(names, truncate(s, 100))
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "（缺失权限点：" + strings.Join(names, "、") + "）"
 }
 
 // userMeResp 是 /v1.0/contact/users/me 的响应。
@@ -156,6 +195,11 @@ type userMeResp struct {
 //
 // unionId 默认不返回，必须显式带 unionId=true（钉钉的坑），
 // 所以这里固定追加该参数。
+//
+// **两跳的失败各自带标签**（「换取用户访问凭证失败」/「获取扫码用户信息失败」）。
+// 不加标签时，两跳的报错在日志里长得一模一样（都是 `钉钉拒绝了本次请求：code message`），
+// 排查的人得靠猜是凭据/回调地址错了，还是应用权限/授权范围没配对——这两类问题的修法完全不同。
+// 标签用 %w 包住原错误，`errors.Is(err, ErrRejected)` 等分类判据不受影响。
 func (c *Client) ExchangeCode(ctx context.Context, code string) (*model.DingTalkIdentity, error) {
 	if strings.TrimSpace(code) == "" {
 		return nil, fmt.Errorf("%w：缺少授权码", ErrRejected)
@@ -170,10 +214,10 @@ func (c *Client) ExchangeCode(ctx context.Context, code string) (*model.DingTalk
 	var tok tokenResp
 	if err := c.doJSON(ctx, http.MethodPost, c.apiBase()+"/v1.0/oauth2/userAccessToken",
 		nil, body, &tok); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("换取用户访问凭证失败：%w", err)
 	}
 	if tok.AccessToken == "" {
-		return nil, fmt.Errorf("%w：未返回访问凭证", ErrBadResponse)
+		return nil, fmt.Errorf("换取用户访问凭证失败：%w：未返回访问凭证", ErrBadResponse)
 	}
 
 	// 头名是自定义的 x-acs-dingtalk-access-token，不是 Authorization: Bearer。
@@ -181,11 +225,11 @@ func (c *Client) ExchangeCode(ctx context.Context, code string) (*model.DingTalk
 	var me userMeResp
 	if err := c.doJSON(ctx, http.MethodGet, meURL,
 		http.Header{"x-acs-dingtalk-access-token": []string{tok.AccessToken}}, nil, &me); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("获取扫码用户信息失败：%w", err)
 	}
 	if strings.TrimSpace(me.UnionID) == "" {
 		// 没有 unionId 就没法绑定：宁可报错，也不能退化成按 openId 或手机号认人。
-		return nil, fmt.Errorf("%w：未返回 unionId（请确认应用已开通通讯录个人信息读权限）", ErrRejected)
+		return nil, fmt.Errorf("获取扫码用户信息失败：%w：未返回 unionId（请确认应用已开通通讯录个人信息读权限）", ErrRejected)
 	}
 	return &model.DingTalkIdentity{
 		UnionID: strings.TrimSpace(me.UnionID),
@@ -398,7 +442,7 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, header http.
 		if e.Code == "" && e.Message == "" {
 			return fmt.Errorf("%w：HTTP %d", ErrRejected, resp.StatusCode)
 		}
-		return fmt.Errorf("%w：%s %s", ErrRejected, truncate(e.Code, 100), truncate(e.Message, 200))
+		return fmt.Errorf("%w：%s %s%s", ErrRejected, truncate(e.Code, 100), truncate(e.Message, 200), e.requiredScopes())
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		// **不回显响应体**：gettoken 的响应体里是企业 access_token，

@@ -376,3 +376,99 @@ func TestDenyUnsafeRedirect(t *testing.T) {
 		})
 	}
 }
+
+// TestExchangeCode_StepLabeled 守住两跳的失败各自带可区分的标签。
+//
+// 不带标签时两跳的报错在日志里完全一样（`钉钉拒绝了本次请求：code message`），
+// 排查的人分不清是「凭据/回调地址配错」还是「应用权限/授权范围没配对」。
+//
+// 变异哨兵：把 ExchangeCode 里任一跳的 `fmt.Errorf("…：%w", err)` 改回
+// 直接 `return nil, err`，对应子用例会因为找不到标签而红。
+func TestExchangeCode_StepLabeled(t *testing.T) {
+	cases := []struct {
+		name    string
+		failAt  string
+		wantTag string
+	}{
+		{"第一跳失败", "/v1.0/oauth2/userAccessToken", "换取用户访问凭证失败"},
+		{"第二跳失败", "/v1.0/contact/users/me", "获取扫码用户信息失败"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == tc.failAt {
+					// 第二跳用真实线上见过的 notFound，第一跳用凭据类错误。
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"code":"invalidParameter.user.notFound","message":"找不到该用户"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"accessToken":"user-token","expireIn":7200}`))
+			}))
+			defer srv.Close()
+
+			_, err := newClient(t, srv.URL, srv.URL).ExchangeCode(context.Background(), "the-code")
+			if !errors.Is(err, ErrRejected) {
+				t.Fatalf("want ErrRejected, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantTag) {
+				t.Fatalf("错误文本必须标明是哪一跳失败（缺少 %q）：%s", tc.wantTag, err.Error())
+			}
+		})
+	}
+}
+
+// TestAPIError_RequiredScopes 守住「缺失权限点」进错误文本。
+//
+// 钉钉在权限不足时的 message 只有一句「没有调用该接口的权限」，真正有用的是
+// accessdenieddetail.requiredScopes——带上它，管理员可以直接拿权限点 code
+// 去开发者后台搜，不必翻文档反推。
+//
+// 变异哨兵：把 doJSON 里的 `e.requiredScopes()` 后缀去掉，这条会红。
+func TestAPIError_RequiredScopes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"code":"Forbidden.AccessDenied.AccessTokenPermissionDenied",` +
+			`"message":"没有调用该接口的权限",` +
+			`"accessdenieddetail":{"requiredScopes":["Contact.User.Read","Contact.User.mobile"]}}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{AppKey: "k", AppSecret: "SECRET-VALUE", HTTP: http.DefaultClient}
+	var out struct{}
+	err := c.doJSON(context.Background(), http.MethodGet,
+		srv.URL+"/v1.0/contact/users/me", nil, nil, &out)
+	if !errors.Is(err, ErrRejected) {
+		t.Fatalf("want ErrRejected, got %v", err)
+	}
+	for _, want := range []string{"Contact.User.Read", "Contact.User.mobile"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误文本缺少权限点 %q：%s", want, err.Error())
+		}
+	}
+}
+
+// TestAPIError_NoScopesField 守住「没有 accessdenieddetail 时不追加后缀」。
+//
+// 没有这条，requiredScopes() 把 nil 指针当成有值、或在空数组时拼出
+// 「（缺失权限点：）」这种半截话，日志会误导人去后台搜不存在的权限点。
+func TestAPIError_NoScopesField(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":"invalidParameter.code.expired","message":"code 已过期"}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{AppKey: "k", AppSecret: "SECRET-VALUE", HTTP: http.DefaultClient}
+	var out struct{}
+	err := c.doJSON(context.Background(), http.MethodGet,
+		srv.URL+"/v1.0/oauth2/userAccessToken", nil, nil, &out)
+	if !errors.Is(err, ErrRejected) {
+		t.Fatalf("want ErrRejected, got %v", err)
+	}
+	if strings.Contains(err.Error(), "缺失权限点") {
+		t.Fatalf("没有权限点字段时不应出现该后缀：%s", err.Error())
+	}
+}
