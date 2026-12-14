@@ -1,5 +1,9 @@
 # 安全策略
 
+**简体中文** | [English](SECURITY.en.md)
+
+> `SECURITY.en.md` 是本文件的英文版。**以本文件为准**：两者不一致时，以中文版与代码的实际行为为准。
+
 ## 报告安全漏洞
 
 **请勿通过公开 Issue 报告安全漏洞。**
@@ -44,7 +48,7 @@
 
 | 版本 | 安全更新 |
 |---|---|
-| 最新 Release（当前 [`v0.1.0`](https://github.com/WangChengJin666/DataWarden/releases/tag/v0.1.0)） | ✅ 支持 |
+| 最新 Release（当前 [`v0.6.0`](https://github.com/WangChengJin666/DataWarden/releases/tag/v0.6.0)） | ✅ 支持 |
 | `main` 分支最新提交 | ⚠️ 尽力而为，不保证回溯 |
 | 更早的 tag / 已 fork 的旧版本 | ❌ 不支持，请升级 |
 

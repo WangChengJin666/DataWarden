@@ -1,423 +1,468 @@
 # DataWarden
 
-面向研发团队的数据审计工单平台。为开发人员提供生产数据库的**受控只读查询**，
-写操作必须走**审批工单**（回滚语句由平台按执行前快照自动生成），所有操作留痕可审计。
-支持 MySQL、PostgreSQL、Redis、MongoDB 四类数据源。
+**English** | [简体中文](README.zh-CN.md)
 
-## 目录
+A data audit and change-ticket platform for engineering teams. It gives developers
+**controlled, read-only access** to production databases; every write must go through an
+**approval ticket**, and the platform generates the rollback statements automatically from
+the pre-execution snapshot. Everything is logged and auditable.
 
-- [核心能力](#核心能力)
-- [界面与角色](#界面与角色)
-- [快速开始](#快速开始)
-- [使用流程](#使用流程)
-- [关键概念](#关键概念)
-- [安全须知](#安全须知)
+Supported data sources: MySQL, PostgreSQL, Redis, MongoDB.
+
+> DataWarden connects to — and can modify — production databases. Read
+> [SECURITY.md](SECURITY.md) before deploying.
+
+## Table of Contents
+
+- [Features](#features)
+- [UI and Roles](#ui-and-roles)
+- [Getting Started](#getting-started)
+- [Workflow](#workflow)
+- [Key Concepts](#key-concepts)
+- [Security Notes](#security-notes)
 - [API](#api)
-- [技术栈](#技术栈)
-- [文档与许可证](#文档与许可证)
+- [Tech Stack](#tech-stack)
+- [Documentation and License](#documentation-and-license)
 
-## 核心能力
+## Features
 
-| 能力 | 说明 |
+| Feature | Description |
 |---|---|
-| 四类数据源只读查询 | SQL（MySQL / PostgreSQL）、MongoDB、Redis。白名单语句、强制限行、超时中断、结果脱敏 |
-| 数据更新工单 | 提交 → DBA 审批 → 自动执行；平台按执行前快照生成回滚语句，失败自动逆序回滚 |
-| 定时执行 | 提交时可指定计划时间（平台本地时间，上限 30 天），审批通过后到点由后台自动执行；错过 24 小时内仍补跑 |
-| 跨数据源流转 | 已执行成功的工单可一键转到**任意同类型**的另一个数据源（如测试 → 生产），生成待审批新单（旧名「跨环境流转」） |
-| 环境标识 | 数据源可打「测试 / 预发 / 生产」标签（`/envs` 由 DBA 维护），只做展示与配色，不参与任何判定 |
-| 语句自动校验 | 查询页与提交工单页边写边校验：`POST /sql/validate` 离线查「必然错」的形态，有授权时再让目标库解析一次，有问题就挡住执行 / 提交按钮 |
-| 授权申请与审批 | 申请粒度为数据源，审批时确定有效期与导出权限；授权即时生效、到期自动回收 |
-| 导出 Excel | 按「单条授权 + 单个数据源」审批，未批的数据源只能在线查看 |
-| 登录与身份 | 账号密码登录；可开启钉钉扫码，组织内成员扫码即自动建号（默认开发者），离职由每日通讯录同步停用 |
-| 消息通知 | 授权申请与工单关键事件推送到钉钉群，配置仅超管可改 |
-| MCP 服务 | AI 客户端 / 脚本按个人访问令牌接入，写能力只到「提工单」 |
-| 全链路审计 | 查询、变更、审批、账号操作、令牌、通知全部留痕，超管可检索 |
-| 账号与角色 | 开发者 / DBA / 超级管理员三角色，账号管理仅超管；账号可填姓名（仅展示，不参与鉴权） |
+| Read-only queries on four data source types | SQL (MySQL / PostgreSQL), MongoDB, Redis. Statement allowlist, enforced row limits, timeouts, result masking |
+| Change tickets | Submit → DBA approval → automatic execution. Rollback statements are generated from the pre-execution snapshot; a failure triggers automatic reverse-order rollback |
+| Scheduled execution | Optionally set a planned time at submission (platform-local time, max 30 days ahead); after approval the background worker executes it on time, with a 24-hour catch-up window |
+| Cross-datasource promotion | A successfully executed ticket can be promoted to **any other datasource of the same type** (e.g. staging → production), producing a new ticket that still needs approval |
+| Environment labels | Datasources can be tagged Test / Staging / Production (`/envs`, maintained by DBAs). Labels are display-only and take part in no validation |
+| Live statement validation | The query page and the ticket page validate as you type: `POST /sql/validate` runs a zero-cost offline check, then asks the target database to parse the statement if you have a grant. Blocking errors disable the Execute / Submit button |
+| Grant requests and approval | Grants are per datasource; the approver sets the expiry and the export permission. Grants take effect immediately and expire automatically |
+| Excel export | Approved per (grant, datasource). Datasources without an approved export can only be viewed online |
+| Login and identity | Username/password login; optional DingTalk QR login, where organization members are auto-provisioned (as `developer`). A nightly directory sync disables accounts of people who have left |
+| Notifications | Grant requests and ticket events are pushed to a DingTalk group. Configuration is superadmin-only |
+| MCP server | AI clients and scripts connect with a personal access token. The write capability stops at "submit a ticket" |
+| End-to-end audit | Queries, changes, approvals, account operations, tokens and notifications are all recorded and searchable by superadmins |
+| Accounts and roles | Developer / DBA / Superadmin. Account management is superadmin-only. Accounts may carry a display name (display only, never used for authorization) |
 
-## 界面与角色
+## UI and Roles
 
-侧边栏按「一级分类 + 二级页面」两层组织，按角色裁剪：
+The sidebar is organized as two levels (category → page) and is filtered by role:
 
-| 一级菜单 | 页面 | 路由 | 可见角色 |
+| Category | Page | Route | Visible to |
 |---|---|---|---|
-| 日常查询 | 数据查询 | `/query` | 全部 |
-| 日常查询 | 申请授权 | `/apply` | 开发者（管理角色免授权，不渲染） |
-| 数据变更 | 提交工单 | `/changes/new` | 全部 |
-| 数据变更 | 我的工单 | `/changes/mine` | 全部 |
-| 数据变更 | 工单审批 | `/changes/review` | DBA / 超管 |
-| 安全管控 | 授权审批 | `/review` | DBA / 超管 |
-| 安全管控 | 授权管理 | `/grants` | DBA / 超管 |
-| 安全管控 | 数据源管理 | `/datasources` | DBA / 超管 |
-| 安全管控 | 环境管理 | `/envs` | DBA / 超管 |
-| 系统管理 | 访问令牌 | `/tokens` | 全部 |
-| 系统管理 | 用户管理 | `/users` | 超管 |
-| 系统管理 | 组管理 | `/groups` | 超管 |
-| 系统管理 | 消息通知 | `/settings/notify` | 超管 |
-| 系统管理 | 钉钉登录 | `/settings/dingtalk` | 超管 |
-| 系统管理 | 审计日志 | `/audit-logs` | 超管 |
+| Daily query | Query | `/query` | All |
+| Daily query | Request access | `/apply` | Developers (admin roles are exempt from grants, so the entry is not rendered) |
+| Data change | New ticket | `/changes/new` | All |
+| Data change | My tickets | `/changes/mine` | All |
+| Data change | Ticket review | `/changes/review` | DBA / superadmin |
+| Security | Grant review | `/review` | DBA / superadmin |
+| Security | Grants | `/grants` | DBA / superadmin |
+| Security | Datasources | `/datasources` | DBA / superadmin |
+| Security | Environments | `/envs` | DBA / superadmin |
+| System | Access tokens | `/tokens` | All |
+| System | Users | `/users` | Superadmin |
+| System | Groups | `/groups` | Superadmin |
+| System | Notifications | `/settings/notify` | Superadmin |
+| System | DingTalk login | `/settings/dingtalk` | Superadmin |
+| System | Audit log | `/audit-logs` | Superadmin |
 
-> **「授权审批」（`/review`）与「工单审批」（`/changes/review`）是两个页面**：
-> 前者批的是查询授权，后者批的是数据变更工单。
+> **"Grant review" (`/review`) and "Ticket review" (`/changes/review`) are two different pages**:
+> the first approves query grants, the second approves data change tickets.
 
-开发者只有「日常查询」和「数据变更」两组；DBA 额外看到「安全管控」；
-「系统管理」分组对全部角色可见，组内页面按角色过滤。
+Developers see only "Daily query" and "Data change"; DBAs additionally see "Security".
+The "System" category is visible to every role, with pages filtered by role.
 
-## 快速开始
+## Getting Started
 
-### 方式一：Docker（推荐，先跑起来看看）
+### Option 1: Docker (recommended, quickest look)
 
-只需要 Docker 与 Docker Compose。
+You only need Docker and Docker Compose.
 
 ```bash
 cp .env.docker.example .env.docker
-openssl rand -base64 48        # 输出填给 JWT_SECRET，同时设置 POSTGRES_PASSWORD
+openssl rand -base64 48        # put the output into JWT_SECRET, and set POSTGRES_PASSWORD
 docker compose --env-file .env.docker up -d --build
-docker compose --env-file .env.docker ps   # 等 backend 变成 healthy
+docker compose --env-file .env.docker ps   # wait until backend is healthy
 ```
 
-访问 http://localhost:8081，用演示账号登录：
+Open http://localhost:8081 and log in with a demo account:
 
-| 用户名 | 密码 | 角色 |
+| Username | Password | Role |
 |---|---|---|
 | `admin` | `admin123` | superadmin |
 | `dba` | `dba123` | dba |
 | `dev` | `dev123` | developer |
 
-> ⚠️ 这三个是**公开的演示账号，仅用于本地试用**。生产部署请按
-> [SECURITY.md](SECURITY.md) 的清单改掉密码、启用 TLS，并只给数据源配最小权限账号。
-> 种子脚本用 `ON CONFLICT DO NOTHING`，改过密码不会被冲掉；
-> 想清空重来用 `docker compose --env-file .env.docker down -v`。
+> ⚠️ These are **public demo accounts, for local evaluation only**. For production,
+> follow the checklist in [SECURITY.md](SECURITY.md): change the passwords, enable TLS,
+> and give every datasource a least-privilege account.
+> The seed script uses `ON CONFLICT DO NOTHING`, so changing a password will not be reverted;
+> to start over, run `docker compose --env-file .env.docker down -v`.
 
-默认端口：前端 `8081`、后端 `8080`、PostgreSQL `5432`。冲突时改 `.env.docker` 里的
-`FRONTEND_PORT` / `BACKEND_PORT` / `POSTGRES_PORT`。
+Default ports: frontend `8081`, backend `8080`, PostgreSQL `5432`. If they conflict, change
+`FRONTEND_PORT` / `BACKEND_PORT` / `POSTGRES_PORT` in `.env.docker`.
 
-### 方式二：本地源码运行
+### Option 2: Run from source
 
-**前置要求**：Go 1.27+（`go.mod` 声明 `go 1.27.4`）、PostgreSQL 16、Redis 7、Node.js 20+。
+**Prerequisites**: Go 1.27+ (`go.mod` declares `go 1.27.4`), PostgreSQL 16, Redis 7, Node.js 20+.
 
 ```bash
-# 后端
-cp .env.example .env.local     # 填 DATABASE_URL / TEST_DATABASE_URL / TEST_REDIS_ADDR
-go run ./cmd/server            # 自动执行迁移，监听 :8080
+# Backend
+cp .env.example .env.local     # fill in DATABASE_URL / TEST_DATABASE_URL / TEST_REDIS_ADDR
+go run ./cmd/server            # migrations run automatically; listens on :8080
 
-# 前端（另开终端）
-cd web && npm install && npm run dev   # :5173，/api 已代理到 :8080
+# Frontend (in a second terminal)
+cd web && npm install && npm run dev   # :5173, /api is proxied to :8080
 ```
 
-**准备首个账号**（应用本身不创建任何账号）：
+**Create the first account** (the application itself never creates accounts):
 
 ```bash
-# A. 用迁移建表 + 手工插一条 superadmin（推荐）
+# A. Let migrations create the schema, then insert a superadmin by hand (recommended)
 createdb -h <host> -U <user> datawarden
 psql -h <host> -U <user> -d datawarden -c "
 INSERT INTO app_user (username, email, password_hash, role, status)
 VALUES ('admin', 'admin@example.com', '<bcrypt-hash>', 'superadmin', 'active');"
 
-# B. 用 scripts/init.sql（需超级用户权限，会建库建表并插入演示账号）
+# B. Use scripts/init.sql (requires superuser; creates the database, schema and demo accounts)
 psql -h <host> -p 5432 -U <superuser> -f scripts/init.sql
 ```
 
-拿到超管后，其余账号都在「用户管理」页面创建，不需要再碰 SQL。
+Once you have a superadmin, create all other accounts from the "Users" page — no more SQL needed.
 
-**常用命令**：
+**Common commands**:
 
 ```bash
-go build ./...                 # 编译
-go vet ./...                   # 静态检查
-go test ./...                  # 全量测试（未配 PG / Redis 时集成测试自动 Skip）
-go test ./... -short           # 只跑无外部依赖的单元测试
-cd web && npm run lint         # 实为 tsc --noEmit
-cd web && npm run build        # 产物 web/dist
+go build ./...                 # build
+go vet ./...                   # static analysis
+go test ./...                  # full test suite (integration tests skip when PG / Redis are unset)
+go test ./... -short           # unit tests only, no external dependencies
+cd web && npm run lint         # actually tsc --noEmit
+cd web && npm run build        # output in web/dist
 ```
 
-> `go test` 不读 `.env.local`，跑集成测试前需 `source .env.local`。
-> `TEST_DATABASE_URL` 必须与 `DATABASE_URL` 不同——测试会建表删表。
+> `go test` does not read `.env.local`; run `source .env.local` before integration tests.
+> `TEST_DATABASE_URL` must differ from `DATABASE_URL` — the tests create and drop tables.
 
-### 冒烟验证
+### Smoke test
 
 ```bash
-# 未带令牌应返回 401
+# Without a token this must return 401
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/api/v1/datasources
 
 TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/login \
   -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"<你的密码>"}' | jq -r .token)
+  -d '{"username":"admin","password":"<your-password>"}' | jq -r .token)
 
 curl -s http://localhost:8080/api/v1/datasources -H "Authorization: Bearer $TOKEN"
 ```
 
-## 使用流程
+## Workflow
 
-1. **超管建组与账号**：用户管理 → 新建用户，选角色与所属组；初始密码只展示一次
-2. **DBA 配置数据源**：数据源管理 → 新增，填连接信息，勾选「开放申请」并设最长天数
-3. **开发者申请**：申请授权 → 选数据源 → 填天数与理由 → 提交（不需选库）
-4. **DBA 审批**：授权审批 → 通过 → 授权立即生效，无需重启
-5. **开发者查询**：数据查询 → 选数据源与库 → 执行（库下所有表可查）
-6. **需要改数据时**：提交工单 → DBA 审批并执行 → 执行结果与回滚入口都在工单上
+1. **Superadmin creates groups and accounts**: Users → New user, pick a role and a group; the initial password is shown once
+2. **DBA configures a datasource**: Datasources → New, fill in the connection, enable "open for requests" and set a maximum duration
+3. **Developer requests access**: Request access → pick a datasource → enter duration and reason → submit (no database selection)
+4. **DBA approves**: Grant review → approve → the grant takes effect immediately, no restart
+5. **Developer queries**: Query → pick datasource and database → execute (all tables in that database are readable)
+6. **When data must change**: New ticket → DBA approves and executes → results and the rollback entry live on the ticket
 
-## 关键概念
+## Key Concepts
 
-### 授权粒度是「数据源」，不是库表
+### The grant granularity is the datasource, not the database or table
 
-审批通过即拥有该数据源下所有库、所有表的查询权限，落库 scope 固定为 `*`，
-生成 Casbin 策略 `ds:<数据源ID>:*:*`。理由：库里有什么表由数据库决定，
-逐库申请只会让拼错库名表现为「审批通过后换库就 403」，双方都看不出原因，
-而它给不出更强的安全保证。
+Approval grants read access to every database and table under that datasource. The stored
+scope is fixed to `*`, producing the Casbin policy `ds:<datasource-id>:*:*`. Rationale: which
+tables exist is decided by the database, and applying per database only turns a typo in a
+database name into "403 after switching databases", which neither side can explain — while
+giving no stronger security guarantee.
 
-SQL 请求体里的 `tables` 是**选填的审计信息，不参与鉴权**——
-SQL 实际访问哪些表由数据库决定，按请求体鉴权等于允许用户少报一张表绕过。
+The `tables` field in a SQL request body is **optional audit metadata and does not participate
+in authorization** — the tables a SQL statement actually touches are decided by the database,
+and authorizing by request body would let a user under-report one table to bypass checks.
 
-### 授权什么时候失效
+### When a grant expires
 
-Casbin 策略在内存里，靠两条路径维护：
+Casbin policies live in memory and are maintained through two paths:
 
-| 场景 | 触发方式 | 生效延迟 |
+| Scenario | Trigger | Latency |
 |---|---|---|
-| 到期 | 后台定时按 `grant_record` 全量重建（`AUTHZ_REFRESH_SEC`，默认 60 秒） | ≤ 1 分钟 |
-| 立即收回 | 授权管理页点「收回」 | 立即 |
+| Expiry | Background full rebuild from `grant_record` (`AUTHZ_REFRESH_SEC`, default 60s) | ≤ 1 minute |
+| Immediate revocation | "Revoke" on the Grants page | Immediate |
 
-### 环境标识与跨环境流转
+### Environment labels and cross-datasource promotion
 
-> 下文的「跨环境流转」（本功能开发时的旧名，代码注释与迁移脚本里仍沿用）
-> 指的是**跨数据源流转**：目标只要求同类型，不要求跨环境。目标可以是同一环境
-> 里的另一套库，也可以是没设环境标签的库。
+> "Cross-environment promotion" is the old name used while the feature was being built, and
+> the code comments and migrations still use it. It means **cross-datasource promotion**: the
+> target only has to be of the same type, not in a different environment. The target can be
+> another database in the same environment, or one with no environment label at all.
 
-数据源带一个**环境标签**（`datasource_env`，值由 DBA 自定义，如 测试 / 预发 / 生产）。
-标签上的 `sort` **只决定下拉与列表的显示顺序，不参与任何校验**——平台不判断
-「哪个环境更该先上」，流转目标由操作人自选。
+A datasource carries an **environment label** (`datasource_env`, values defined by DBAs, e.g.
+Test / Staging / Production). The `sort` column **only controls display order and takes part in
+no validation** — the platform does not decide "which environment should come first"; the
+operator picks the target.
 
-流转**不要求**任何分组或配对关系：目标可以是任意数据源，唯一硬约束是**类型相同**。
+Promotion requires **no** grouping or pairing relationship: the target can be any datasource,
+and the only hard constraint is that the **type must match**.
 
-- **同类型**：MySQL 的变更语句与平台生成的 MySQL 形态回滚，发到 PostgreSQL 目标库
-  语法与回滚形态都跑不通，所以类型必须一致（`promoteTicket` 里判）。
-- **不按名字配对**：不用实例组、不用环境名、也不用库名去推断「这两个库是同一套」。
-  一个环境里有两个同名库是常态，按名字配对会把 A 团队的测试单流转到 B 团队的
-  生产库。「该不该往那台库走」由操作人判断、由审批人把关。
-- **环境标签只做展示**：工单列表与弹窗里显示「测试 → 生产」这类轨迹，方便审批人
-  识别风险；它不参与任何校验。
+- **Same type**: a MySQL change statement and the MySQL-shaped rollback generated by the
+  platform would not run against a PostgreSQL target — neither the syntax nor the rollback
+  form. So the type must match (checked in `promoteTicket`).
+- **No matching by name**: no instance groups, no environment names, no database names are
+  used to infer "these two are the same system". Two databases with the same name in one
+  environment are normal, and matching by name would promote Team A's staging ticket into
+  Team B's production database. "Should this go to that database" is a judgement for the
+  operator and the approver.
+- **Environment labels are display only**: the ticket list and dialogs show trajectories like
+  "Staging → Production" to help approvers spot risk; labels take part in no validation.
 
-流转的规则：
+Promotion rules:
 
-| 项 | 规则 |
+| Item | Rule |
 |---|---|
-| 前置 | 原单**全部语句执行成功**、没有任何子单回滚过、还没流转过；目标数据源类型相同 |
-| 产物 | 目标环境上一张**待审批**的新工单，不立即执行 |
-| 回滚语句 | 在目标库上**重新采集生成**，不照搬原单的快照（那是另一台机器） |
-| 重复流转 | 禁止。`change_ticket_promotion.source_ticket_id` 的唯一约束是唯一事实 |
-| 说明 | 平台追加「由工单 #N 从「测试」流转到「生产」」一行，不接受前端传入 |
-| 并发撞车 | 两个请求同时流转同一张原单时，只有一路成功（`source_ticket_id` 唯一约束）；另一路建出的重复单会立刻尝试作废，**作废失败**（那张单在几毫秒内已被推过审批、进了执行态，或只是一次数据库瞬断）时回 **201 + `warning` + `duplicate: true`**——新单确实建成了，回 500 会诱使人再点一次，那才是真正的危害 |
-| 审计 | 成功记 `change.promote`（含 `warning` 字段，两种降级都留痕）；**被拒的流转也留痕**，记 `change.promote_denied`，不混进成功记录 |
+| Preconditions | All statements of the source ticket succeeded, no child ticket was ever rolled back, it has not been promoted before, and the target datasource has the same type |
+| Result | A new **pending-approval** ticket on the target datasource. It is not executed immediately |
+| Rollback statements | **Regenerated** against the target database, not copied from the source snapshot (that is a different machine) |
+| Duplicate promotion | Forbidden. The unique constraint on `change_ticket_promotion.source_ticket_id` is the single source of truth |
+| Note | The platform appends a line such as "Promoted from ticket #N (Test → Production)"; it does not accept this from the client |
+| Concurrent collision | When two requests promote the same ticket at once, only one succeeds (unique constraint on `source_ticket_id`); the duplicate ticket created by the other request is immediately discarded, and if that discard **fails** (the ticket was pushed past approval into execution within milliseconds, or a transient database error) the response is **201 + `warning` + `duplicate: true`** — the new ticket does exist, and returning 500 would only invite the operator to click again, which is the real hazard |
+| Audit | Success records `change.promote` (including the `warning` field, so both degradations leave a trace); **rejected promotions are also recorded**, as `change.promote_denied`, never mixed into success records |
 
-### 语句自动校验（查询页 / 提交工单页）
+### Live statement validation (query page / ticket page)
 
-输入 SQL 时编辑器下方会实时给出「这条写得对不对」，**有问题就禁用执行 / 提交按钮**。
-校验分两层，先说清楚它**不是**什么：它不是权限闸门，也不是唯一防线——
-`/query/sql` 与 `/change-tickets` 仍各自做最终校验，直接调接口绕不过去。
+As you type SQL, the editor shows whether the statement is well-formed, and **a blocking
+problem disables the Execute / Submit button**. Validation has two layers, and it is important
+to state what it is **not**: it is not an authorization gate and not the only line of defence —
+`/query/sql` and `/change-tickets` still perform their own final validation, so calling the API
+directly cannot bypass anything.
 
-| 层 | 触发条件 | 做什么 |
+| Layer | Trigger | What it does |
 |---|---|---|
-| 离线检查 | 总是执行，零成本 | 只报**必然**错的形态：引号 / 块注释 / 美元引用 / 括号不闭合、括号或逗号前后缺一项、`FROM` `WHERE` 后面缺内容等。判断不了的（拼写错误、表名写错）一律放过 |
-| 连库检查 | 数据源类型已知、选了库、且**对该库有 read 授权** | PG 走 `PREPARE` + `DEALLOCATE`，MySQL 走 `EXPLAIN`，**都不执行语句**，用数据库自己的解析器确认语法与对象是否存在 |
+| Offline check | Always runs, zero cost | Reports only shapes that are **necessarily** wrong: unbalanced quotes / block comments / dollar-quoting / parentheses, a missing item around parentheses or commas, empty content after `FROM` / `WHERE`. Anything undecidable (typos, wrong table names) is let through |
+| Database check | Datasource type known, a database selected, and you **hold a read grant on that database** | PostgreSQL uses `PREPARE` + `DEALLOCATE`, MySQL uses `EXPLAIN`. **Neither executes the statement**; the database's own parser confirms syntax and object existence |
 
-- **连不上目标库不等于语句错**：探测失败（超时、没有授权、工厂建连失败）时响应里
-  `probed=false` 并给出 `probed_reason`，前端展示「基础检查通过」而**不是**「校验通过」——
-  两者对用户的承诺不同，不能混成一个绿勾。
-- **有授权才连库**，沿用查询页同一把闸门（`ds:<id>:<库>:*` 的 `read`）。不这么做的话，
-  数据库的报错能区分「表不存在」与「语法错误」，任何登录用户逐个试 `datasource_id`
-  就能当表名 / 库名 oracle 用，而且这条路不落业务审计。
-- 探测**不执行**语句，也不写业务审计：用户每改几个字就打一次，写进审计会把真正的操作记录冲淡。
-- 单次请求上限 100 条语句、单条 10 万字符，超出回 400。
+- **Being unable to reach the target database is not a statement error**: when probing fails
+  (timeout, no grant, connection factory failure) the response has `probed=false` plus a
+  `probed_reason`, and the UI says "basic checks passed" rather than "validation passed" —
+  the two promise different things and must not collapse into one green check.
+- **The database is contacted only when a grant exists**, reusing the same gate as the query
+  page (the `read` action on `ds:<id>:<database>:*`). Otherwise database error messages, which
+  distinguish "table does not exist" from "syntax error", would let any logged-in user probe
+  `datasource_id` values as a table/database-name oracle — and that path writes no business audit.
+- Probing **does not execute** the statement and writes no business audit: users trigger it
+  every few keystrokes, and recording it would drown out real operations.
+- Limits: 100 statements per request, 100,000 characters per statement; beyond that returns 400.
 
-### 导出权限跟着单条授权走
+### Export permission follows the individual grant
 
-不是跟着人走：同一个人在 A 数据源批了导出、B 没批，查 B 时按钮直接消失，
-后端也会拒绝。同一数据源上有多条生效授权时取「或」。
-审批时没勾就默认关闭，**存量授权一律为关闭**——事后自动放开等于把没人审查过的能力发出去。
+Not the person: if the same person has export approved on datasource A but not on B, the
+button disappears on B and the backend refuses as well. Multiple active grants on the same
+datasource are combined with OR. If the approver does not tick the box it defaults to off, and
+**all pre-existing grants are off** — silently enabling it later would hand out a capability
+nobody reviewed.
 
-导出后端会**重新执行**查询而不是接收前端回传的表格：前端那份是当前分页且可被篡改，
-重新执行后导出的内容可复现，审计才说得清，脱敏规则也同样生效。
-行数上限默认 5000、最大 20000，超出时响应头带 `X-Export-Truncated: 1`。
+On export the backend **re-executes** the query instead of accepting a table from the client:
+the client-side copy is the current page and can be tampered with, whereas re-execution makes
+the exported content reproducible and auditable, and masking rules apply identically.
+Row limits default to 5000 and cap at 20000; when truncated, the response carries
+`X-Export-Truncated: 1`.
 
-### 数据更新工单
+### Change tickets
 
-一张工单可含多条语句（上限 20 条），按书写顺序执行、一次审批、一次回滚。
-界面上分三页：**提交工单**、**我的工单**、**工单审批**（仅 DBA / 超管）。
+One ticket can contain up to 20 statements, executed in written order, approved once and
+rolled back once. The UI has three pages: **New ticket**, **My tickets**, and **Ticket review**
+(DBA / superadmin only).
 
-| 约束 | 说明 |
+| Constraint | Description |
 |---|---|
-| 支持的语句 | SQL：`UPDATE` / `DELETE` / `INSERT`（含多表更新、多表删除），以及「新增」类结构变更（`ADD COLUMN` / `ADD INDEX` / `ADD PRIMARY KEY` / `CREATE TABLE` / `CREATE INDEX`）<br>MongoDB：`insert*` / `update*` / `replaceOne` / `delete*` / `drop` / `createIndex`<br>Redis：`SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` 等白名单命令 |
-| 拒绝的语句 | 一律是「平台生成不了回滚」的那一类：删列 / 改列类型 / `TRUNCATE` / `DROP` / 改索引、`ON DUPLICATE KEY UPDATE` / `REPLACE INTO`、带 `RETURNING`、空条件的 `updateMany` / `deleteMany`、命中行超过可回滚上限……均在**提交时**拒绝并说明原因 |
-| 执行顺序 | 遇错即停并**自动逆序回滚**此前已生效的语句，工单落 `rolled_back`；申请人修正后重新提交 |
-| 回滚语句 | **平台自动生成，无人可填**。SQL 按主键还原行、MongoDB 按 `_id` 还原文档、Redis 按 key 重建原值与 TTL；生成不了的语句在提交时就被拒 |
-| 谁能提交 | 开发者需对目标库有查询授权；DBA / 超管免授权 |
-| 谁能审批 / 回滚 | 仅 DBA / 超管。回滚不走审批，整张工单仅一次 |
-| 定时执行 | 可选。提交时指定计划时间（平台本地时间，须晚于当前、上限 30 天），审批通过后**不立即执行**，由后台到点自动跑；任何角色都能定时 |
-| 关键配置 | `CHANGE_EXEC_TIMEOUT_SEC`（默认 300 秒）、`CHANGE_SNAPSHOT_MAX_ROWS`（默认 50000）、`CHANGE_SCHEDULE_SEC`（定时轮询间隔，默认 30 秒，最小 5） |
+| Supported statements | SQL: `UPDATE` / `DELETE` / `INSERT` (including multi-table update and delete) and "additive" DDL (`ADD COLUMN` / `ADD INDEX` / `ADD PRIMARY KEY` / `CREATE TABLE` / `CREATE INDEX`)<br>MongoDB: `insert*` / `update*` / `replaceOne` / `delete*` / `drop` / `createIndex`<br>Redis: allowlisted commands such as `SET` / `HSET` / `DEL` / `LPUSH` / `ZADD` / `INCR` |
+| Rejected statements | Anything the platform cannot roll back: dropping or retyping a column, `TRUNCATE`, `DROP`, index changes, `ON DUPLICATE KEY UPDATE`, `REPLACE INTO`, `RETURNING`, `updateMany` / `deleteMany` without a filter, more affected rows than the rollback limit… all rejected **at submission** with an explanation |
+| Execution order | Stops at the first error and **rolls back the already-applied statements in reverse order**; the ticket ends as `rolled_back` and the requester fixes and resubmits |
+| Rollback statements | **Generated by the platform; nobody can type them.** SQL restores rows by primary key, MongoDB restores documents by `_id`, Redis rebuilds values and TTLs by key. Statements that cannot be generated are rejected at submission |
+| Who can submit | Developers need a query grant on the target database; DBAs / superadmins are exempt |
+| Who can approve / roll back | DBA / superadmin only. Rollback does not go through approval and happens at most once per ticket |
+| Scheduled execution | Optional. Set a planned time at submission (platform-local time, must be in the future, max 30 days ahead); after approval it is **not executed immediately** but run by the background worker at that time. Any role may schedule |
+| Key settings | `CHANGE_EXEC_TIMEOUT_SEC` (default 300s), `CHANGE_SNAPSHOT_MAX_ROWS` (default 50000), `CHANGE_SCHEDULE_SEC` (scheduler poll interval, default 30s, minimum 5) |
 
-**回滚不是行镜像**，取的是**提交那一刻**的原值：审批期间这些行若被别人改过，
-回滚会把它们还原成提交时的样子而非执行前的一瞬间。所以快照只在工单留存期间有意义，
-不是数据备份。更大的批量改动请走备份与恢复流程。
+**A rollback is not a row mirror.** It restores the values captured **at submission time**: if
+those rows were changed by someone else during approval, the rollback restores the
+submission-time state, not the state an instant before execution. The snapshot is therefore
+meaningful only while the ticket is retained — it is not a backup. For larger batches, use your
+backup and restore process.
 
-**一张工单不是事务**：多条语句逐条执行，第 3 条失败时前 2 条已生效——
-这正是自动逆序回滚存在的原因。
+**A ticket is not a transaction**: statements run one by one, so when statement 3 fails,
+statements 1 and 2 have already been applied — that is exactly why automatic reverse-order
+rollback exists.
 
-**执行失败不是 500**：语句已经在目标库跑过，接口返回 200 + 工单最终状态与目标库报错原文。
-回 500 只会让人以为「没执行」而再点一次。
+**Execution failure is not a 500**: the statements have already run against the target database,
+so the API returns 200 with the ticket's final state and the target's error message. Returning
+500 would make people think nothing ran and click again.
 
-#### 定时执行
+#### Scheduled execution
 
-提交工单时可指定计划执行时间（`scheduled_at`），审批通过后工单**停在「已通过待执行」**，
-由后台轮询（`CHANGE_SCHEDULE_SEC`，默认 30 秒）到点自动执行。**不新增工单状态**——
-定时语义完全由 `scheduled_at` / `scheduled_fired_at` 两个时间字段表达，
-所以撤销、回收、状态重算等既有路径都不用改。
+At submission you may set a planned execution time (`scheduled_at`). After approval the ticket
+**stays in "approved, waiting to execute"** and the background poller (`CHANGE_SCHEDULE_SEC`,
+default 30s) executes it when due. **No new ticket status is introduced** — the scheduling
+semantics are expressed entirely by `scheduled_at` / `scheduled_fired_at`, so cancellation,
+revocation and status recomputation all keep working unchanged.
 
-| 情形 | 行为 |
+| Situation | Behaviour |
 |---|---|
-| 到点时仍在审批中 | 不执行。审批通过后若已过点但没超过 24 小时，下一轮自动补跑 |
-| 已到点、超过 24 小时窗口 | 平台**不再自动执行**，工单停在待执行并告警，需人工点「执行」 |
-| 改了计划时间 | 不支持。**只能撤销后重新提交**——拿一个三天前的意图去改生产库，风险高于停下来等人 |
-| 执行中进程被杀 | 认领后最多 30 分钟（`ReleaseStaleClaims` 宽限）被回收重新认领，不会永久卡死 |
+| Still pending approval when the time arrives | Not executed. If approval lands after the time but within 24 hours, the next poll catches up |
+| Time passed, beyond the 24-hour window | The platform **stops auto-executing**; the ticket stays pending-execution with a warning and someone must click Execute |
+| Changing the planned time | Not supported. **Cancel and resubmit** — reusing a three-day-old intent against production is riskier than stopping and waiting for a human |
+| Process killed during execution | After claiming, the ticket is reclaimed within at most 30 minutes (`ReleaseStaleClaims` grace) and never stuck forever |
 
-时间基准是**平台服务器时区**，不是浏览器本地时间（提交页在时间输入框下方就写着这句话）。
-审批通过的提示与钉钉群消息都会带上「执行时间：定时 X」，并按计划时间分档说明
-「审批通过后自动执行」/「已到点，仍在补跑窗口内会补跑」/「已超窗口，需手动点执行」——
-不会让人误以为语句已经跑过。
+The time base is the **platform server's timezone**, not the browser's local time (the
+submission page says so under the time input). Approval notices and DingTalk messages include
+"execution time: scheduled X" and explain the situation by case — "will execute automatically
+after approval" / "already due, will catch up within the window" / "window passed, click Execute
+manually" — so nobody assumes the statements already ran.
 
-### 账号删除是逻辑删除
+### Account deletion is soft deletion
 
-删除用户只把 `status` 置为 `deleted`，并把用户名改写为 `<原名>#deleted#<id>`：
-历史授权、审批单、审计日志全部按 `user_id` 保留且不会认错人，用户名可立即复用。
-查看已删账号用 `SELECT * FROM v_deleted_user;`。**不要** `DELETE FROM app_user`。
+Deleting a user only sets `status = 'deleted'` and rewrites the username as
+`<name>#deleted#<id>`: historical grants, approvals and audit entries are all kept by `user_id`
+and can never be misattributed, and the username becomes immediately reusable. Inspect deleted
+accounts with `SELECT * FROM v_deleted_user;`. **Do not** run `DELETE FROM app_user`.
 
-**停用与删除不是即时踢出**：数据查询会立刻 403（策略即时重建），
-但已签发的 JWT 在 12 小时有效期内仍能通过鉴权中间件。
-需要即时踢出目前只能等令牌过期。
+**Disabling and deleting are not immediate ejections**: data queries return 403 immediately
+(policies are rebuilt at once), but an already-issued JWT still passes the auth middleware for
+its 12-hour lifetime. Immediate ejection currently means waiting for the token to expire.
 
-### 组不承载数据权限
+### Groups carry no data permissions
 
-组是纯归类的组织单元（类似部门），不生成任何 Casbin 策略。
-用户能查什么只取决于自己的 `grant_record`。
+A group is a purely organizational unit (like a department) and generates no Casbin policy.
+What a user can query depends only on their own `grant_record`.
 
-### 有意不做的事
+### Deliberately out of scope
 
-平台连接的是生产数据库，以下能力是**刻意不提供**的，不是没做：
+The platform connects to production databases, so the following are **deliberately not
+provided**, not merely missing:
 
-| 不做的事 | 原因 |
+| Not provided | Reason |
 |---|---|
-| 绕过工单审批直接执行写语句 | 审批是写操作的唯一闸门 |
-| 为 MCP / 自动化提供「能提即执行」 | 能提单即等于能改库，等于拆掉审批 |
-| 数据源密码做应用层加密 | 已评估并放弃，理由见 [SECURITY.md](SECURITY.md)。改进方向是收紧库权限与备份加密 |
-| 用 Redis `KEYS` 替代 `SCAN` | `KEYS` 是 O(N) 且阻塞单线程主循环 |
-| 按请求体里的表名鉴权 | 见上文「授权粒度」 |
-| 在生产部署中内置默认管理员 | 内置弱口令等于公开后门。Docker 试用环境的演示账号仅用于本地 |
+| Executing writes while bypassing ticket approval | Approval is the only gate for writes |
+| "Submit-and-execute" for MCP / automation | Being able to submit a ticket equals being able to modify the database, which removes the gate |
+| Application-level encryption of datasource passwords | Evaluated and rejected; see [SECURITY.md](SECURITY.md). The better direction is tighter database privileges and encrypted backups |
+| Redis `KEYS` instead of `SCAN` | `KEYS` is O(N) and blocks the single-threaded main loop |
+| Authorizing by the table names in a request body | See "Grant granularity" above |
+| A built-in default admin in production deployments | A built-in weak password is a public backdoor. The demo accounts in the Docker trial environment are local-only |
 
-## 安全须知
+## Security Notes
 
-本项目会连接生产数据库，部署前请务必了解：
+This project connects to production databases. Before deploying:
 
-- **数据源密码明文存储**：平台必须把明文交给驱动去连目标库，应用层加密只增加一步解密，
-  挡不住拿到整机权限的人。保护责任放在外部：元数据库访问控制与网络隔离、
-  **备份与 dump 文件加密**（`pg_dump` 里就有明文密码）、连接账号按用途做最小权限授权。
-  完整分析见 [SECURITY.md](SECURITY.md)
-- **连接账号按用途区分**：只为查询的数据源配只读账号；**需要提交数据更新工单的数据源必须配可写账号**，
-  否则审批执行阶段必然失败
-- **Redis 查询绝不使用 `KEYS`**，只允许 `SCAN`；这条约束由自动化测试护栏保证
-- **不要用生产库做测试库**，测试会建表删表
-- **账号管理只对超管开放**：DBA 已能改数据源与审批，再给账号管理就能自我提权
-- **工单允许审批自己提交的单子**：单人运维时这道闸门只是留痕、不是双人复核。
-  需要双人复核请约定「自提单由另一名管理角色审批」，并定期查
-  `change_ticket` 里 `reviewer_id = user_id` 的记录
+- **Datasource passwords are stored in plaintext**: the platform must hand the plaintext to the
+  driver to connect, and application-level encryption only adds a decryption step that does not
+  stop someone with host access. Protection belongs outside the app: metadata-database access
+  control and network isolation, **encrypted backups and dump files** (`pg_dump` contains the
+  plaintext passwords), and least-privilege accounts per purpose. Full analysis in
+  [SECURITY.md](SECURITY.md)
+- **Use separate accounts per purpose**: read-only accounts for query-only datasources;
+  **datasources that accept change tickets must have a writable account**, otherwise execution
+  after approval will always fail
+- **Redis queries never use `KEYS`**, only `SCAN`; this constraint is enforced by a test guard
+- **Do not use a production database as a test database** — the tests create and drop tables
+- **Account management is superadmin-only**: DBAs can already change datasources and approve, and
+  giving them account management would allow self-escalation
+- **Approvers may approve their own tickets**: for single-person operations this gate is a paper
+  trail, not a two-person check. If you need dual control, agree that "self-submitted tickets are
+  approved by another admin role" and periodically query `change_ticket` for
+  `reviewer_id = user_id`
 
 ## API
 
-所有接口挂在 `/api/v1` 下，除 `POST /login` 外均需 `Authorization: Bearer <token>`。
+All endpoints live under `/api/v1`. Except for `POST /login`, they require
+`Authorization: Bearer <token>`.
 
-| 方法 | 路径 | 权限 | 说明 |
+| Method | Path | Permission | Description |
 |---|---|---|---|
-| POST | `/login` | 公开 | 换取 JWT |
-| GET | `/auth/dingtalk/config` | 公开 | 钉钉扫码开关与回调地址（未配置时 `enabled=false`）；已配 `TRUSTED_PROXIES` 时按来源 IP 限流 |
-| POST | `/auth/dingtalk/login` | 公开 | 用扫码拿到的 code 换取登录态；首次扫码自动建号，随后须调 `/auth/dingtalk/password` 设置密码 |
-| POST | `/auth/dingtalk/password` | 已登录 | 首次扫码建号后设置自己的密码（已有密码的账号走 `/me/password`） |
-| POST | `/me/password` | 已登录 | 修改自己的密码 |
-| GET | `/datasources` | DBA / 超管 | 数据源列表（只返回 `has_password`） |
-| GET | `/datasources/:id` | DBA / 超管 | 数据源详情（含明文 `password`，供编辑回显） |
-| POST / PUT / DELETE | `/datasources`、`/datasources/:id` | DBA / 超管 | 新增 / 修改 / 删除数据源 |
-| POST | `/datasources/test` | DBA / 超管 | 测试连接（不写库） |
-| GET / POST / PUT / DELETE | `/datasource-envs`、`/datasource-envs/:id` | DBA / 超管 | 环境标签（测试 / 预发 / 生产…） |
-| GET | `/datasources/:id/databases` | 已登录 | 列出可见的库 |
-| GET | `/datasources/:id/tables?db=` | 已登录 | 列出库下可见的表 |
-| GET | `/datasources/:id/columns?db=&table=` | 已登录 | 列出表的字段（编辑器补全） |
-| GET | `/datasources/:id/schema?db=` | 已登录 | 整库表结构（编辑器补全） |
-| POST | `/sql/validate` | 已登录 | 校验语句写法（不执行、不写业务审计）；无该库 read 授权时降级为离线检查 |
-| POST | `/query/sql`、`/query/mongo` | 需库级授权 | 执行只读查询 |
-| POST | `/query/redis` | 需 key 前缀授权 | 执行 Redis 查询（精确 key 或 SCAN） |
-| POST | `/query/export` | 需授权 **且** 该数据源批了导出 | 重新执行查询并导出 xlsx |
-| GET | `/grants` | DBA / 超管 | 生效中的授权 |
-| GET | `/grants/mine` | 已登录 | 自己当前生效的数据源 |
-| POST | `/grants/:id/revoke` | DBA / 超管 | 立即收回授权 |
-| POST | `/grants/:id/export` | DBA / 超管 | 单独开关某条授权的导出 |
-| GET | `/grant/applyable` | 已登录 | 开放申请的数据源 |
-| GET / POST | `/grant/requests`、`/grant/requests/mine` | 已登录 | 提交 / 查看授权申请 |
-| GET | `/grant/requests?status=` | DBA / 超管 | 按状态列出申请 |
-| POST | `/grant/requests/:id/approve`、`/reject`、`/cancel` | 见路由权限 | 审批通过 / 驳回 / 申请人撤销 |
-| POST | `/change-tickets` | 已登录（开发者需目标库授权） | 提交工单，1..20 条语句，**不接收回滚语句** |
-| GET | `/change-tickets/mine`、`/change-tickets?status=` | 已登录 / DBA | 我的工单 / 全部工单 |
-| GET | `/change-tickets/:id` | 申请人或 DBA | 工单详情（其他人 404） |
-| POST | `/change-tickets/:id/approve`、`/reject`、`/cancel` | 见路由权限 | 审批通过并执行 / 驳回 / 撤销 |
-| POST | `/change-tickets/:id/promote` | 申请人或 DBA | 流转到任意**同类型**的另一个数据源，生成待审批新单 |
-| POST | `/change-tickets/:id/execute` | DBA / 超管 | 首跑或失败后继续执行 |
-| POST | `/change-tickets/:id/rollback` | DBA / 超管 | 整单逆序回滚（不走审批，仅一次） |
-| POST | `/change-tickets/:id/items/:seq/recover` | DBA / 超管 | 把停在「执行中」的语句放回待执行 |
-| POST | `/change-tickets/:id/items/:seq/skip-rollback` | DBA / 超管 | 标记一条「结果未定」的语句无需回滚 |
-| GET / POST / DELETE | `/tokens/mine`、`/tokens`、`/tokens/:id` | 已登录 | 查看 / 创建 / 删除自己的访问令牌 |
-| GET | `/admin/tokens` | 超管 | 全平台令牌列表（只读，排查用） |
-| POST / DELETE | `/admin/tokens/:id/disable`、`/admin/tokens/:id` | 超管 | 禁用（保留可再启用）/ 删除他人令牌 |
-| ANY | `/users`、`/groups` 及其子路径 | **超管** | 账号与组管理 |
-| GET | `/audit-logs`、`/audit-logs/actions` | 超管 | 审计日志检索 / 可选动作类型 |
-| GET / PUT | `/notify/config` | 超管 | 消息通知配置（凭据永不回显，只回 `has_*`） |
-| POST | `/notify/test` | 超管 | 发一条测试消息 |
-| GET / PUT | `/dingtalk-login/settings` | 超管 | 钉钉扫码登录配置（凭据永不回显，只回 `has_app_key` / `has_app_secret`） |
-| POST | `/dingtalk-login/sync` | 超管 | 立即同步一次钉钉通讯录（手动入口，**忽略每日同步开关**；独立 10 分钟超时） |
-| POST | `/dingtalk-login/reset-baseline` | 超管 | 清空同步基线。名单骤降被拦下或基线判据失效时，同步会一直失败，这是页面上的唯一出口 |
-| ANY | `/mcp` | 个人访问令牌 | MCP 端点（不走 JWT 鉴权组） |
+| POST | `/login` | Public | Exchange credentials for a JWT |
+| GET | `/auth/dingtalk/config` | Public | DingTalk QR login switch and callback URL (`enabled=false` when unconfigured); rate-limited per source IP when `TRUSTED_PROXIES` is set |
+| POST | `/auth/dingtalk/login` | Public | Exchange the QR code for a session. The first scan auto-provisions the account, which must then call `/auth/dingtalk/password` |
+| POST | `/auth/dingtalk/password` | Authenticated | Set your own password after first-time QR provisioning (accounts that already have a password use `/me/password`) |
+| POST | `/me/password` | Authenticated | Change your own password |
+| GET | `/datasources` | DBA / superadmin | Datasource list (returns only `has_password`) |
+| GET | `/datasources/:id` | DBA / superadmin | Datasource detail (includes the plaintext `password` for edit forms) |
+| POST / PUT / DELETE | `/datasources`, `/datasources/:id` | DBA / superadmin | Create / update / delete a datasource |
+| POST | `/datasources/test` | DBA / superadmin | Test a connection (writes nothing) |
+| GET / POST / PUT / DELETE | `/datasource-envs`, `/datasource-envs/:id` | DBA / superadmin | Environment labels |
+| GET | `/datasources/:id/databases` | Authenticated | List visible databases |
+| GET | `/datasources/:id/tables?db=` | Authenticated | List visible tables in a database |
+| GET | `/datasources/:id/columns?db=&table=` | Authenticated | List columns of a table (editor completion) |
+| GET | `/datasources/:id/schema?db=` | Authenticated | Whole-database schema (editor completion) |
+| POST | `/sql/validate` | Authenticated | Validate statement syntax (executes nothing, writes no business audit); degrades to the offline check without a read grant on that database |
+| POST | `/query/sql`, `/query/mongo` | Requires a database grant | Execute a read-only query |
+| POST | `/query/redis` | Requires a key-prefix grant | Execute a Redis query (exact key or SCAN) |
+| POST | `/query/export` | Requires a grant **and** export approved on that datasource | Re-execute the query and export xlsx |
+| GET | `/grants` | DBA / superadmin | Active grants |
+| GET | `/grants/mine` | Authenticated | Datasources you currently have access to |
+| POST | `/grants/:id/revoke` | DBA / superadmin | Revoke a grant immediately |
+| POST | `/grants/:id/export` | DBA / superadmin | Toggle export for a single grant |
+| GET | `/grant/applyable` | Authenticated | Datasources open for requests |
+| GET / POST | `/grant/requests`, `/grant/requests/mine` | Authenticated | Submit / list your grant requests |
+| GET | `/grant/requests?status=` | DBA / superadmin | List requests by status |
+| POST | `/grant/requests/:id/approve`, `/reject`, `/cancel` | See router permissions | Approve / reject / requester cancels |
+| POST | `/change-tickets` | Authenticated (developers need a grant on the target) | Submit a ticket, 1..20 statements; **rollback statements are not accepted** |
+| GET | `/change-tickets/mine`, `/change-tickets?status=` | Authenticated / DBA | My tickets / all tickets |
+| GET | `/change-tickets/:id` | Requester or DBA | Ticket detail (404 for anyone else) |
+| POST | `/change-tickets/:id/approve`, `/reject`, `/cancel` | See router permissions | Approve and execute / reject / cancel |
+| POST | `/change-tickets/:id/promote` | Requester or DBA | Promote to any other datasource of the **same type**, creating a new pending ticket |
+| POST | `/change-tickets/:id/execute` | DBA / superadmin | First run, or continue after a failure |
+| POST | `/change-tickets/:id/rollback` | DBA / superadmin | Roll back the whole ticket in reverse order (no approval, once only) |
+| POST | `/change-tickets/:id/items/:seq/recover` | DBA / superadmin | Put a statement stuck in "executing" back to pending |
+| POST | `/change-tickets/:id/items/:seq/skip-rollback` | DBA / superadmin | Mark a statement with an indeterminate outcome as not needing rollback |
+| GET / POST / DELETE | `/tokens/mine`, `/tokens`, `/tokens/:id` | Authenticated | List / create / delete your own access tokens |
+| GET | `/admin/tokens` | Superadmin | Platform-wide token list (read-only, for troubleshooting) |
+| POST / DELETE | `/admin/tokens/:id/disable`, `/admin/tokens/:id` | Superadmin | Disable (re-enable later) / delete someone else's token |
+| ANY | `/users`, `/groups` and sub-paths | **Superadmin** | Account and group management |
+| GET | `/audit-logs`, `/audit-logs/actions` | Superadmin | Audit log search / available action types |
+| GET / PUT | `/notify/config` | Superadmin | Notification settings (credentials are never echoed; only `has_*`) |
+| POST | `/notify/test` | Superadmin | Send a test message |
+| GET / PUT | `/dingtalk-login/settings` | Superadmin | DingTalk QR login settings (credentials never echoed; only `has_app_key` / `has_app_secret`) |
+| POST | `/dingtalk-login/sync` | Superadmin | Sync the DingTalk directory now (manual entry point, **ignores the daily-sync switch**; separate 10-minute timeout) |
+| POST | `/dingtalk-login/reset-baseline` | Superadmin | Clear the sync baseline. When a sudden headcount drop blocks the sync, or the baseline criterion is broken, sync keeps failing — this is the only way out in the UI |
+| ANY | `/mcp` | Personal access token | MCP endpoint (outside the JWT auth group) |
 
-**开发者与 DBA 拿数据源的接口是两套**：`GET /datasources` 只对 DBA 开放（会带 host/port/username），
-开发者用 `GET /grants/mine` 看自己能查哪些数据源。
+**Developers and DBAs use different datasource endpoints**: `GET /datasources` is DBA-only (it
+includes host/port/username); developers use `GET /grants/mine` to see what they can query.
 
-**业务性拒绝统一返回 409 而不是 403**：前端对任何 403 都会清会话跳登录页，
-用 403 会把「身份不需要这个操作」误报成「登录已失效」。
+**Business-level rejections return 409, not 403**: the frontend clears the session and redirects
+to login on any 403, which would misreport "this identity does not need this operation" as
+"your session expired".
 
-### 数据源配置要点
+### Datasource configuration notes
 
-| 类型 | 账号 | 密码 | 库名 / db 号 | 认证库 |
+| Type | Account | Password | Database / db number | Auth database |
 |---|---|---|---|---|
-| PostgreSQL | 必填 | 必填 | **必填**（库名是连接串的一部分） | — |
-| MySQL | 必填 | 必填 | 可选（留空表示连接但不选库） | — |
-| MongoDB | 必填 | 必填 | **必填** | 留空 = `admin`（与 mongosh 一致） |
-| Redis | 可选（支持 ACL 账号） | 视实例而定 | **不绑定 db**，查询 / 工单时选 db 号 | — |
+| PostgreSQL | Required | Required | **Required** (part of the connection string) | — |
+| MySQL | Required | Required | Optional (empty means connect without selecting a database) | — |
+| MongoDB | Required | Required | **Required** | Empty = `admin` (same as mongosh) |
+| Redis | Optional (ACL accounts supported) | Depends on the instance | **Not bound to a db**; pick the db number at query / ticket time | — |
 
-**高级连接参数**以白名单透传：MongoDB 支持 `replicaSet` / `directConnection` / `tls*` /
-`readPreference` / `authMechanism` / `appName`；PostgreSQL 支持 `sslmode`；MySQL 支持 `tls`。
-未知键直接报错而不是静默忽略。
+**Advanced connection parameters** pass through a whitelist: MongoDB supports `replicaSet` /
+`directConnection` / `tls*` / `readPreference` / `authMechanism` / `appName`; PostgreSQL supports
+`sslmode`; MySQL supports `tls`. Unknown keys raise an error instead of being silently ignored.
 
-### Redis 查询
+### Redis queries
 
-Redis 没有表的概念，鉴权用 key 前缀，授权粒度同样是数据源。前缀授权自动向下覆盖：
-授权 `user:1001` 后可查 `user:1001:name` 等子 key，但查不到 `user:1002:name`。
+Redis has no tables, so authorization uses key prefixes and the grant granularity is still the
+datasource. Prefix grants cover descendants: after being granted `user:1001` you can read
+`user:1001:name` but not `user:1002:name`.
 
 ```json
 { "datasource_id": 2, "db": 3, "key": "user:1001:name" }
 { "datasource_id": 2, "db": 3, "pattern": "user:1001:*" }
 ```
 
-模糊查询走 `SCAN` 游标遍历，模式去掉分隔符后不足 2 个字符会被拒绝，
-避免退化成接近全库扫描。**Redis 数据源不绑定 db**，一个数据源覆盖整个实例，
-db 号在查询 / 导出 / 工单时选择，连接按「数据源 + db」缓存。
+Fuzzy queries use `SCAN` cursor iteration, and a pattern with fewer than 2 characters after
+removing separators is rejected, so it cannot degrade into a near-full keyspace scan. **A Redis
+datasource is not bound to a db**: one datasource covers the whole instance, the db number is
+chosen at query / export / ticket time, and connections are cached per (datasource, db).
 
-### MCP 服务
+### MCP server
 
-`POST /api/v1/mcp`（Streamable HTTP，无状态），凭证是**个人访问令牌**，
-在「系统管理 → 访问令牌」创建（需输入当前密码，明文只显示一次）。
+`POST /api/v1/mcp` (Streamable HTTP, stateless). The credential is a **personal access token**
+created under "System → Access tokens" (requires your current password; the plaintext is shown
+once).
 
 ```json
 {
@@ -431,46 +476,53 @@ db 号在查询 / 导出 / 工单时选择，连接按「数据源 + db」缓存
 }
 ```
 
-暴露 8 个工具：`list_datasources`、`list_databases`、`list_tables`、`describe_table`、
-`query_sql`、`query_mongo`、`query_redis`、`submit_change_ticket`。
+Eight tools are exposed: `list_datasources`, `list_databases`, `list_tables`, `describe_table`,
+`query_sql`, `query_mongo`, `query_redis`, `submit_change_ticket`.
 
-边界：
+Boundaries:
 
-- **鉴权沿用人本人**，走与网页完全同一条代码，没有「MCP 专用」放行分支，也没有平台级令牌
-- **只读通道约束一条不少**：白名单、限行、超时、脱敏、审计
-- **写能力只到「提工单」**：不提供审批 / 执行 / 回滚
-- **令牌即时生效**：本人删除、超管禁用或删除、停用账号、删除账号都是每次调用查一次库，
-  不像 JWT 要等 12 小时
-- 行数上限 `MCP_MAX_ROWS`（默认 200）；`MCP_ENABLED=false` 可整体关闭端点
+- **Authorization follows the person** and goes through exactly the same code path as the web UI.
+  There is no "MCP-only" bypass and no platform-level token
+- **Every read-channel constraint still applies**: allowlist, row limits, timeouts, masking, audit
+- **The write capability stops at "submit a ticket"**: no approve / execute / rollback
+- **Tokens take effect immediately**: deletion by the owner, disabling or deletion by a
+  superadmin, disabled accounts and deleted accounts are all checked against the database on
+  every call — unlike a JWT, which lasts 12 hours
+- Row limit `MCP_MAX_ROWS` (default 200); `MCP_ENABLED=false` disables the endpoint entirely
 
-## 技术栈
+## Tech Stack
 
-| 层 | 选型 |
+| Layer | Choice |
 |---|---|
-| 后端 | Go 1.27+ / Gin |
-| 元数据库 | PostgreSQL 16 |
-| 数据源驱动 | pgx v5、go-sql-driver/mysql、go-redis v9、mongo-driver v2 |
-| 权限 | Casbin v2 |
-| 认证 | golang-jwt v5 + bcrypt |
+| Backend | Go 1.27+ / Gin |
+| Metadata database | PostgreSQL 16 |
+| Data source drivers | pgx v5, go-sql-driver/mysql, go-redis v9, mongo-driver v2 |
+| Authorization | Casbin v2 |
+| Authentication | golang-jwt v5 + bcrypt |
 | MCP | modelcontextprotocol/go-sdk |
-| 前端 | React 18 + TypeScript + Ant Design 5 + CodeMirror 6 + Vite |
+| Frontend | React 18 + TypeScript + Ant Design 5 + CodeMirror 6 + Vite |
 
-> **没有 Trino。** 早期规划里提过跨库联邦查询，代码中不存在相关依赖或实现。
-> 同一数据源内的跨库查询可自己写 `库名.表名`。
+> **There is no Trino.** Early planning mentioned cross-database federated queries; no related
+> dependency or implementation exists in the code. Cross-database queries within one datasource
+> can be written manually as `database.table`.
 
-## 文档与许可证
+## Documentation and License
 
-| 文件 | 内容 |
+| File | Contents |
 |---|---|
-| `CONTRIBUTING.md` | 贡献流程、代码规范、提交信息格式（**代码规范唯一权威来源**） |
-| `SECURITY.md` | 安全策略、已知风险分析、部署检查清单、漏洞报告流程 |
-| `CHANGELOG.md` | 版本变更与升级注意 |
+| [`README.zh-CN.md`](README.zh-CN.md) | Chinese README |
+| [`SECURITY.md`](SECURITY.md) | Security policy, risk analysis, deployment checklist, vulnerability reporting |
+| [`SECURITY.en.md`](SECURITY.en.md) | English version of the security policy (summary) |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contribution workflow, code standards, commit format (**authoritative source for code standards**, Chinese only) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and upgrade notes (Chinese only) |
+| [`public-docs/README.md`](public-docs/README.md) | Index of public documents and the documentation language policy |
 
-部署文件：`docker-compose.yml`（本地试用环境）、`Dockerfile` 与 `web/Dockerfile`（多阶段镜像）、
-`docker/nginx.conf`（SPA 回退 + `/api` 反代）、`docker/seed-users.sql`（演示账号）、
-`.env.docker.example`（试用环境变量模板）。
+Deployment files: `docker-compose.yml` (local trial environment), `Dockerfile` and
+`web/Dockerfile` (multi-stage images), `docker/nginx.conf` (SPA fallback + `/api` reverse proxy),
+`docker/seed-users.sql` (demo accounts), `.env.docker.example` (trial environment template).
 
-本项目基于 [Apache License 2.0](LICENSE) 发布，Copyright 2026 WangChengJin。
-可商业使用、修改、分发；须保留版权与许可证声明、标注修改过的文件。
-含专利授权条款，**不含商标授权**，无任何担保——
-**本项目会连接并可能修改生产数据库，部署前请自行评估风险。**
+Released under the [Apache License 2.0](LICENSE). Copyright 2026 WangChengJin.
+Commercial use, modification and distribution are permitted; you must retain the copyright and
+license notices and state which files you changed. It includes a patent grant but **no trademark
+grant**, and comes with no warranty — **this project connects to and may modify production
+databases; assess the risk before deploying.**

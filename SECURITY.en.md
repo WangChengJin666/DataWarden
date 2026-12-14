@@ -1,0 +1,381 @@
+# Security Policy
+
+**English** | [简体中文](SECURITY.md)
+
+> This is the English translation of [`SECURITY.md`](SECURITY.md). The Chinese version is the
+> authoritative one; if the two ever disagree, the Chinese file and the code win.
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities through public issues.**
+
+### Channels
+
+**Preferred: [GitHub private vulnerability reporting](https://github.com/WangChengJin666/DataWarden/security/advisories/new)**
+(`Security` tab → `Report a vulnerability`)
+
+Advantages: only maintainers can see the report, the fix can be coordinated inside the advisory,
+a CVE can be published together with the disclosure, and you can be credited.
+
+Backup channel: email `648730598@qq.com` with `[SECURITY]` in the subject.
+
+**Do not** discuss unfixed vulnerabilities in issues, pull requests, discussions or any other
+public channel.
+
+### What to include
+
+1. Vulnerability type and impact (what can be read, what can be changed, what role is required)
+2. Reproduction steps (**sanitized** requests / statements / screenshots)
+3. Suggested fix (optional)
+4. How you would like to be credited (optional)
+
+### Response times
+
+| Stage | Target |
+|---|---|
+| Acknowledge receipt | Within 3 business days |
+| Initial assessment (is it a vulnerability, what is the impact) | Within 7 business days |
+| Fix and release | Depends on severity; progress is reported continuously |
+
+This is a personally maintained open-source project, so the above are **best-effort targets**,
+not contractual commitments. If you hear nothing within 10 business days, please follow up by
+email — the message may have landed in spam.
+
+### Disclosure principles
+
+- Details are published only after a fix ships; until then, give the maintainer time
+- If a vulnerability is already being exploited in the wild, an interim mitigation is prioritized
+  (which may be documentation-level configuration guidance)
+- Credit is given in the release notes and the advisory (unless you ask to stay anonymous)
+
+## Supported Versions
+
+| Version | Security updates |
+|---|---|
+| Latest release (currently [`v0.6.0`](https://github.com/WangChengJin666/DataWarden/releases/tag/v0.6.0)) | ✅ Supported |
+| Latest commit on `main` | ⚠️ Best effort, no backports guaranteed |
+| Older tags / old forks | ❌ Not supported; please upgrade |
+
+This project has not reached 1.0. During the 0.x series, APIs and configuration are not
+guaranteed to be backward compatible. **Read the release notes for the version you are upgrading
+to, especially for releases that include database migrations.**
+
+All releases: <https://github.com/WangChengJin666/DataWarden/releases>
+
+## Security-Sensitive Areas
+
+DataWarden connects to production databases. The following areas receive extra security review;
+be especially careful when changing them.
+
+### 1. Datasource credentials and connection privileges
+
+The platform holds the **connection account and plaintext password** of every datasource and uses
+it to run queries and change tickets (see section 7).
+
+- Configure accounts per purpose: **read-only** accounts for query-only datasources;
+  **datasources that accept change tickets must have a writable account**, otherwise execution
+  after approval always fails
+- Grant the write account least privilege — only the databases and tables that will actually
+  change; never reuse the main application account
+- Once a datasource has a writable account, any developer holding a grant on that datasource can
+  submit tickets against it (approval is the only gate)
+- Tickets can only execute allowlisted statements (`internal/changesvc/sqlddl.go` and friends);
+  any change that widens the allowlist needs security review
+
+### 2. Pre-change snapshots of tickets
+
+At submission, the original values of the rows that will be modified are stored in the platform
+metadata database (`change_ticket_item.snapshot`). This is a copy of production data, not a full
+mirror.
+
+- The snapshot is meaningful only while the ticket is retained; retention cleanup is required
+  (currently it becomes moot naturally after the DBA rolls back)
+- The platform database must have the same security level and backup policy as the business
+  databases — the snapshot contains business data
+- The snapshot is `json:"-"` and never serialized to the frontend
+  (`model.ChangeTicketItem.Snapshot`). Do not put it in a response "to make troubleshooting
+  easier"; previews must be masked first
+- **An incomplete snapshot always fails closed**: if the capture is incomplete the submission is
+  rejected rather than generating statements that only look rollbackable
+
+### 2.1 Environment labels are not a security boundary
+
+Environment labels (`datasource_env`) are **display and colour only**:
+
+- The `sort` column only orders dropdowns and lists; it validates nothing
+- Labels do not restrict promotion: the only hard constraint is that datasource types match. The
+  platform does not check "is this a lower environment"
+- Do not build access control, approval routing or alerting on top of label names — a DBA can
+  rename or relabel a datasource at any time, and a datasource may have no label at all
+
+### 3. Redis command constraints
+
+**The `KEYS` command is forbidden.** It is O(N) and blocks Redis's single-threaded main loop; one
+call in production can take an entire instance down.
+
+- Only `SCAN` cursor iteration is allowed
+- A fuzzy pattern's literal prefix must be at least 2 characters long
+- The number of results must be capped
+- This constraint is enforced by the AST-scanning guard in `internal/redisq/safety_test.go`
+
+### 4. SQL read-only validation
+
+The query entry point only allows read-only statements (`SELECT` / `SHOW` / `DESC` / `EXPLAIN`).
+
+- Validation is an allowlist, not a denylist
+- Writable CTEs such as `WITH ... UPDATE/DELETE` must be rejected
+- Changes never go through the query channel; they must go through ticket approval
+
+### 4.1 Boundaries of frontend live validation (`POST /sql/validate`)
+
+The query page and the ticket page call this endpoint on every edit, but it **is not an
+authorization gate** and cannot replace validation at the execution entry points:
+
+- The database probe runs only when the caller holds a `read` grant on `ds:<id>:<database>:*`;
+  otherwise it degrades to the offline check (`probed=false` + `probed_reason`). Reason: database
+  error messages distinguish "table does not exist" from "syntax error", so allowing it freely
+  would turn the endpoint into a table/database-name oracle — and that path writes no business audit
+- The probe **does not execute** the statement (PostgreSQL uses `PREPARE` + `DEALLOCATE`, MySQL
+  uses `EXPLAIN`), so there is no path where "just validating" modifies data
+- `adapter.ProbeSyntax` **performs no authorization check**; that happens in the handler layer
+  (the same rule as "authorization does not go into adapters")
+- Probes have a 3s timeout and a 6s budget per batch, with one connection pool built per batch.
+  Limits are 100 statements per request / 100,000 characters per statement, so the endpoint cannot
+  become an amplification surface
+- The endpoint **writes no business audit** (it fires every few keystrokes); failures are logged
+  server-side only
+
+### 5. Where authorization is decided
+
+Authorization must be decided in the `querysvc` layer. The `adapter` and `redisq` packages do not
+know about permissions and should not import `authz`.
+
+For cross-table queries, each table is checked individually; if any table is unauthorized the
+whole query is rejected, and the error does not reveal which table (to avoid probing for existence).
+
+Additional invariants:
+
+- Role checks go through `model.Role.IsPrivileged()`; do not write
+  `role == "dba" || role == "superadmin"` anywhere else
+- Casbin policies live in memory. `SyncGrants` wipes the whole `p` section, so
+  **`reAddBuiltinPolicies` must be called after every `syncAuthz`** — otherwise DBAs and
+  superadmins lose access entirely
+- Built-in policy objects must be the four-segment form `ds:*:*:*`. Writing `ds:*` silently breaks
+  when the object segment count changes
+
+### 6. Integrity boundary of the audit log
+
+**There is no tamper-proofing trigger on `audit_log`** (removed in `v0.2.0`, see migration `0022`).
+
+Early versions had a `BEFORE UPDATE OR DELETE` trigger that raised an exception. It was removed
+because:
+
+- It **does not stop anyone who actually has privileges**. `TRUNCATE` ignores row-level triggers,
+  so any account holding `DELETE` can empty the whole table with one `TRUNCATE`
+- It forced anyone cleaning up test data, correcting a bad record, or deleting expired data for
+  compliance to `DISABLE TRIGGER` first and re-enable afterwards — once that hole is opened the
+  protection is already gone, and the only change is going from "delete" to "disable, then delete",
+  which is easy to forget to undo
+- It gave a false sense of "the audit log cannot be lost"
+
+**The integrity boundary is now database account privileges, and this is the one thing deployment
+must do:**
+
+```sql
+-- The application account only needs INSERT and SELECT
+REVOKE DELETE, TRUNCATE ON audit_log FROM your_app_user;
+```
+
+At the platform level there are two more constraints: writes go only through
+`internal/audit.Logger` (INSERT only), and no endpoint deletes audit records
+(`store.AuditStore` declares read methods only).
+
+If you need a strong "audit records are immutable" guarantee (for a compliance audit, say),
+implement it on the database side with a dedicated account and backup policy rather than relying on
+a table trigger.
+
+### 7. Datasource passwords are stored in plaintext
+
+`datasource.password` holds the connection password **in plaintext**. Not encrypting it is a
+deliberate trade-off; the rationale is in the README and design document section 5.1.
+
+This means **the metadata database's security level must match the business databases**. Specifically:
+
+- Give `SELECT` on the `datasource` table only to the platform's service account, never to a shared
+  operations account
+- Database backups, `pg_dump` output and copies of the data in development environments must all be
+  treated as containing production passwords
+- Do not copy the platform database into a test environment for troubleshooting — that is carrying
+  a copy of the production passwords away
+- Configure **read-only accounts** for query-only datasources: even if a password leaks, the attack
+  surface stays limited to reads. But **datasources that accept change tickets must have a writable
+  account**, otherwise tickets fail at execution after approval
+- If the platform database and business databases share a password, one leak compromises both —
+  never reuse them
+
+The audit log can prove "who used which datasource and when", but it **cannot prove the password was
+never read**. If that risk is not acceptable, add another layer beyond `datasource.password`
+(column-level encryption or a dedicated key vault).
+
+**Exposure boundaries in the API and UI:**
+
+- Every datasource endpoint (including `GET /datasources` and `GET /datasources/:id`) is DBA /
+  superadmin only; developers go through "Request access" and never get the datasource list or
+  connection details
+- The list endpoint returns only `has_password`, never the password
+- **The detail endpoint `GET /datasources/:id` returns the plaintext password**, so it can be echoed
+  straight into the edit form. This is an explicit usability trade-off: anyone who can call it can
+  already change that password, so echoing it does not widen the permission boundary — but it means
+  **anyone holding a DBA token can read out every datasource password** (one request each)
+- A DBA token must therefore be protected like a database credential itself: no shared accounts, do
+  not leave it on a shared terminal, rotate immediately after a leak
+- If your environment does not accept plaintext round-tripping, replace `WithPlainPassword()` in
+  `DatasourceHandler.Get` with the masked implementation; the frontend edit form degrades to
+  "leave empty = do not change"
+- The plaintext echo does not change the underlying risk assessment: whoever can read the
+  `datasource` table can still see all passwords in full
+
+## DingTalk QR Login (implemented)
+
+The following are the **actual behaviours of the current code**; changes need security review:
+
+- **The binding key is `unionId`, not the phone number.** Phone numbers get recycled by carriers:
+  when a departed colleague's number changes hands, the new owner would scan in and inherit the old
+  account and all its grants. `unionId` is stable and never reused within a tenant, so it is the
+  identity; the phone number only seeds the initial `username` and is **not updated when DingTalk
+  changes** (renaming would make audit and ticket history inconsistent, and could collide with
+  another account)
+- **QR-provisioned accounts are always `developer`** and inherit no grants. The new account has no
+  password and must set one after logging in via QR. The set-password endpoint requires an
+  authenticated session, so "knowing someone's phone number" cannot take over an account
+- **The API never echoes credentials**: only `has_app_key` / `has_app_secret`. Changes are written
+  to the `dingtalk.config` audit entry, recording only "present / absent / changed", never values.
+  Configuration is superadmin-only — these credentials can exchange for organizational member
+  identity and are more sensitive than a group webhook, so DBAs do not get them either
+- **Disabling on departure cuts both ways**: the nightly directory sync (default 02:00,
+  disableable) sets accounts that **are bound to DingTalk but no longer in the active roster** to
+  `disabled`. Accounts that never bound DingTalk are never touched. **The disable takes effect
+  immediately** (the database is checked on every request), but it **does not revoke that account's
+  data grants** — if the person comes back and is re-enabled, the grants are still there. For
+  someone who truly left, revoke grants separately after the sync disables the account
+- **The sync has two fail-safes**: when the new roster is **less than half** the last successful
+  sync, it is treated as a truncated response — **no account is disabled** and an error is
+  reported. When the baseline criterion is broken (`last_sync_at` set but `last_sync_count` zero)
+  sync keeps failing until a superadmin clicks "Reset baseline". **Both fail-safes are visible only
+  in the UI and the audit log and push no group message** (the bot only carries grant requests and
+  ticket submissions), so "sync failure goes unnoticed" is a real risk — include
+  `dingtalk.sync` / `dingtalk.sync_failed` in your alerting
+- **`state` is single-use**: the QR flow's `state` is stored in the database (not in memory, so it
+  does not fail randomly with multiple replicas) and consumed with `DELETE … RETURNING`. The public
+  endpoint `/auth/dingtalk/config` writes one row per successful call, so it and
+  `/auth/dingtalk/login` **have independent per-IP rate limiters** — sharing one bucket would let
+  someone flooding `config` starve legitimate code exchanges. Rate limiting is per source IP, and
+  without `TRUSTED_PROXIES` it degrades to one bucket for the whole organization (see the
+  deployment checklist)
+
+**Credential storage**: `app_key` / `app_secret` are stored **in plaintext in the
+`dingtalk_login_settings` table** (single row, `id` always 1), maintained by a superadmin on the
+"System → DingTalk login" page and effective immediately on save. The trade-off is identical to
+`notify_settings` and `datasource.password`: the platform must have the original value to exchange
+for a `userAccessToken`, and application-level encryption does not stop host-level access while
+adding a key that can be lost. Therefore:
+
+- **Restrict `SELECT` on `dingtalk_login_settings` to the same level as `notify_settings`**
+- **Encrypt backups and pg_dump output**
+- DingTalk login configuration **does not use environment variables**: the `DINGTALK_*` group is
+  for the group bot; do not mix them
+
+## Messaging Notifications (implemented)
+
+Delivered. The following boundaries are the **current behaviour** of the code:
+
+- Message bodies contain only ticket number / datasource name / target database / item count /
+  status / link. **No SQL text, no change description or rejection reason, no requester name, no
+  connection information**
+- A send failure only logs and audits; **it must never roll back or slow down an approval or
+  execution**. Panics in the notification and audit paths are isolated (`httpapi.Safe`, `recover`
+  in `audit_helper`), so an approval that already took effect is never reported as a 500
+- Notifications are reminders, not authorization: nobody can bypass login through a group link
+
+**Credential storage (important, differs from early versions)**: the webhook and signing secret are
+**stored in plaintext in the metadata database's `notify_settings` table**, maintained by a
+superadmin on the "System → Notifications" page and effective immediately. The reason is
+operational: changing a channel must not require a restart, while the env-var approach required
+touching the machine.
+
+This is the same trade-off as `datasource.password`. Protection responsibilities therefore increase:
+
+- **`SELECT` on `notify_settings` must be restricted separately** (more strictly than `datasource`:
+  it decides where the platform sends messages, and a tampered value could silently redirect
+  pending-action messages to an external group)
+- **Backups and pg_dump output must be encrypted** — the credentials sit in the table in plaintext
+- The API never echoes credentials: only `has_webhook` / `has_secret`, and changes appear only in
+  the audit log as "present / absent", never values
+- Configuration is superadmin-only (router and handler both check). Not DBAs: whoever can change the
+  webhook decides who receives pending-action messages, which conflicts with "approvals must be
+  seen"
+- `DINGTALK_WEBHOOK` / `DINGTALK_SECRET` / `NOTIFY_BASE_URL` are now **only used for the initial
+  import** (when the database configuration is empty, it is imported once). Production deployments
+  may remove them from the environment after the first start. The same reasoning applies to these
+  plaintext credentials: **restrict `SELECT` on `notify_settings` separately**, **encrypt backups and
+  `pg_dump` output**, and never echo values through the API (only `has_*` flags).
+
+## MCP Server and Personal Access Tokens (implemented)
+
+The following boundaries are the **current behaviour** of the code:
+
+- **Authorization follows the person**: the MCP credential is a personal access token and
+  represents only its holder. There is no platform-level token and no "MCP-only" bypass
+- **The write capability stops at submitting a ticket**: no approve / execute / rollback tool is
+  exposed. Being able to submit is not being able to change the database
+- **Read constraints are unchanged**: allowlist, row limit, timeout, masking, audit
+- **Tokens are checked against the database on every call** — owner deletion, superadmin disable,
+  disabled account, deleted account. Unlike JWTs (12 hours), revocation is immediate
+- **Masking matches column names only.** Column-name-based masking cannot recognize a sensitive
+  value sitting in a generically named column
+- These limits also apply to web queries, but MCP hands results to a **third-party model service**,
+  adding a recipient of the data — the risk is different in kind
+
+For sensitive data, the correct boundary is the **target database account privileges** and
+column-level authorization, not platform masking alone. If a model client would send content to an
+external service against organizational policy, disable MCP for those datasources entirely
+(`MCP_ENABLED=false`, or narrow grants so no sensitive database is included).
+
+## Pre-Deployment Checklist
+
+- [ ] `JWT_SECRET` replaced with a sufficiently long random string (`openssl rand -base64 48`)
+- [ ] **Behind nginx / an LB, `TRUSTED_PROXIES` is configured** with the address of the **hop
+      directly in front of the backend** (not `0.0.0.0/0`, and do not lazily use a whole subnet).
+      The failure mode is silent: per-IP rate limiting on public endpoints degrades to "one bucket
+      of 10 requests/minute for the whole organization", and the source IP in the audit log
+      degrades to the proxy's IP; the startup log shows `WARNING: TRUSTED_PROXIES 未配置`.
+      **Subnet-based trust (e.g. `172.28.0.0/24`) also trusts the bridge gateway** — connections
+      arriving on the backend's direct port appear as the gateway address inside the container, so
+      anyone can forge a source IP with `X-Forwarded-For`, defeating both rate limiting and
+      auditing. The official compose default is therefore `172.28.0.10/32` (the nginx container's
+      fixed IP), and the backend's direct port binds only to `127.0.0.1`. Upgrading an old
+      environment requires `docker compose down` to recreate the network (Docker does not allow
+      appending `ipam` to an existing network).
+      **Note that binding the backend's direct port to `127.0.0.1` is a breaking change**: from
+      this version on, port 8080 is unreachable from outside the host, so remote debugging and
+      external monitoring that relied on "connecting to 8080" stop working. Switch to nginx (443)
+      or probe locally on the host before upgrading
+- [ ] All connection strings use TLS (`sslmode=require`, not `disable`)
+- [ ] The platform metadata database is a separate instance, not co-located with business databases
+- [ ] **`SELECT` on `datasource` / `notify_settings` / `dingtalk_login_settings` is restricted, and
+      backups are encrypted** (datasource passwords and both DingTalk credential sets are stored in
+      plaintext)
+- [ ] **The application account has lost `DELETE` and `TRUNCATE` on `audit_log`** (the table no
+      longer has tamper-proofing triggers; privileges are the only boundary, see section 6)
+- [ ] Datasource accounts are least-privilege: read-only accounts for queries, minimal write
+      permission for tickets
+- [ ] `CHANGE_SNAPSHOT_MAX_ROWS` and `CHANGE_EXEC_TIMEOUT_SEC` tuned to the actual workload
+- [ ] **Before enabling DingTalk QR login, `TRUSTED_PROXIES` is confirmed correct**: the two public
+      endpoints are rate-limited per source IP, and a wrong or missing value degrades both rate
+      limiting and the audit source IP
+- [ ] **When enabling the nightly directory sync, it is understood that "disabling an account ≠
+      revoking grants"**: for people who left, revoke grants separately
+- [ ] **Before enabling MCP, the "masking matches column names only" limitation is accepted**, and
+      sensitive tables have been narrowed at the target account privilege level
+- [ ] You can answer "who can execute write statements against production" (answer: whoever holds
+      a grant on that datasource, plus DBA approval)

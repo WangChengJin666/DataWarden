@@ -1,113 +1,116 @@
-name: Bug 报告
-description: 报告一个可复现的缺陷
+name: Bug report
+description: Report a reproducible defect
 title: "fix: "
 labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        ## 提交前请先确认
+        ## Before you submit
 
-        1. **不要在这里贴真实的生产连接信息。** 主机名、账号、密码、内网 IP 一律用
-           `<host>` `<user>` 之类占位符替代。凭据一旦进入公开 Issue，必须视为已泄露。
-        2. 如果是**安全漏洞**（能绕过鉴权、能读到别人数据、能注入 SQL 等），
-           **不要开 Issue**，请走 [SECURITY.md](../../blob/main/SECURITY.md) 里的私密报告渠道。
-        3. 请先搜索已有 Issue，避免重复。
+        1. **Never paste real production connection details here.** Replace host names, accounts,
+           passwords and internal IPs with placeholders such as `<host>` and `<user>`. Once a
+           credential appears in a public issue, treat it as leaked.
+        2. If this is a **security vulnerability** (authorization bypass, reading other people's
+           data, SQL injection, …), **do not open an issue** — use the private channel described in
+           [SECURITY.md](../../blob/main/SECURITY.md).
+        3. Search existing issues first to avoid duplicates.
 
   - type: dropdown
     id: area
     attributes:
-      label: 影响模块
-      description: 缺陷落在哪一块？不确定就选「不确定」。
+      label: Affected area
+      description: Which part is broken? Pick "Not sure" if you cannot tell.
       options:
-        - 只读查询（SQL / 结果展示 / 导出）
-        - Redis 查询通道
-        - MongoDB 查询通道
-        - 授权申请与审批
-        - 数据更新工单（提交 / 审批 / 执行 / 回滚）
-        - 数据源管理
-        - 账号与组管理
-        - 消息通知（钉钉）
-        - 前端界面与交互
-        - 部署与配置
-        - 不确定
+        - Read-only query (SQL / result rendering / export)
+        - Redis query channel
+        - MongoDB query channel
+        - Grant requests and approval
+        - Change tickets (submit / approve / execute / rollback)
+        - Datasource management
+        - Account and group management
+        - Notifications (DingTalk)
+        - Frontend UI and interaction
+        - Deployment and configuration
+        - Not sure
     validations:
       required: true
 
   - type: dropdown
     id: datasource
     attributes:
-      label: 涉及的数据源类型
-      description: 该缺陷在哪些数据源上复现？可多选场景写在下文。
+      label: Datasource type
+      description: On which datasource type does this reproduce? Describe multi-type scenarios below.
       options:
         - MySQL
         - PostgreSQL
         - Redis
         - MongoDB
-        - 与数据源无关（前端 / 账号 / 配置等）
+        - Not datasource-specific (frontend / accounts / configuration)
     validations:
       required: true
 
   - type: textarea
     id: what-happened
     attributes:
-      label: 实际发生了什么
-      description: 包括报错原文、界面提示、日志片段（注意脱敏）。
+      label: What actually happened
+      description: Include the exact error message, UI text, or log excerpt (sanitized).
       placeholder: |
-        例如：提交工单时提示「回滚语句生成失败」，但语句是一条普通的 UPDATE。
+        Example: submitting a ticket reports "failed to generate rollback statements",
+        but the statement is a plain UPDATE.
     validations:
       required: true
 
   - type: textarea
     id: expected
     attributes:
-      label: 你期望的结果
-      placeholder: 例如：应当正常提交，并由平台按快照生成回滚语句。
+      label: What you expected
+      placeholder: "Example: it should submit normally, and the platform should generate rollback statements from the snapshot."
     validations:
       required: true
 
   - type: textarea
     id: reproduce
     attributes:
-      label: 复现步骤
-      description: 从零开始，越具体越好。如果是 SQL 相关问题，请贴出**脱敏后**的完整语句。
+      label: Steps to reproduce
+      description: From a clean start, as specific as possible. For SQL issues, paste the complete **sanitized** statement.
       placeholder: |
-        1. 用开发者账号登录
-        2. 进入「数据查询」，选择数据源 <ds-name>，库 <db>
-        3. 执行：
+        1. Log in as a developer account
+        2. Open "Query", select datasource <ds-name>, database <db>
+        3. Execute:
            ```sql
            UPDATE orders SET status = 'x' WHERE id = 1;
            ```
-        4. 页面出现 …
+        4. The page shows …
     validations:
       required: true
 
   - type: input
     id: version
     attributes:
-      label: 使用的版本或提交
-      description: tag 名（如 v0.1.0）或 commit SHA。用 `git rev-parse --short HEAD` 取。
-      placeholder: v0.1.0 / a1b2c3d
+      label: Version or commit
+      description: A tag (e.g. v0.6.0) or a commit SHA. Get it with `git rev-parse --short HEAD`.
+      placeholder: v0.6.0 / a1b2c3d
     validations:
       required: true
 
   - type: dropdown
     id: deploy
     attributes:
-      label: 部署方式
+      label: Deployment method
       options:
-        - 源码运行（go run ./cmd/server）
-        - 本地编译产物
-        - Docker / 容器
-        - 其他
+        - From source (go run ./cmd/server)
+        - Locally built binary
+        - Docker / container
+        - Other
     validations:
       required: true
 
   - type: input
     id: env
     attributes:
-      label: 运行环境
-      description: 操作系统、Go 版本、Node 版本、数据库版本。
+      label: Environment
+      description: OS, Go version, Node version, database versions.
       placeholder: Ubuntu 22.04 / Go 1.27 / Node 22 / PostgreSQL 16
     validations:
       required: false
@@ -115,9 +118,10 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: 相关日志（已脱敏）
+      label: Relevant logs (sanitized)
       description: |
-        请贴出服务端日志或浏览器控制台报错。**贴之前再检查一遍有没有密码、内网地址。**
+        Paste server logs or browser console errors. **Check again for passwords and internal
+        addresses before pasting.**
       render: shell
     validations:
       required: false
@@ -125,9 +129,9 @@ body:
   - type: checkboxes
     id: confirm
     attributes:
-      label: 确认
+      label: Confirmation
       options:
-        - label: 我已确认上述内容不含真实凭据、内网地址或生产数据
+        - label: I confirm this report contains no real credentials, internal addresses or production data
           required: true
-        - label: 我已搜索过现有 Issue，没有找到相同问题
+        - label: I have searched existing issues and found no duplicate
           required: true
