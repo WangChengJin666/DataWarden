@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -206,7 +207,8 @@ func validUsername(name string) string {
 		return "用户名不能为空"
 	}
 	if len([]rune(name)) > maxUsernameLen {
-		return "用户名不能超过 64 个字符"
+		// 文案里的数字由常量拼出来：改 maxUsernameLen 时提示不会跟着说谎。
+		return "用户名不能超过 " + strconv.Itoa(maxUsernameLen) + " 个字符"
 	}
 	for _, r := range name {
 		switch {
@@ -243,7 +245,9 @@ type updateUserReq struct {
 // 没必要拿登录名那套规则去卡。
 func validDisplayName(name string) string {
 	if len([]rune(name)) > model.MaxDisplayNameLen {
-		return "姓名不能超过 64 个字符"
+		// 同上：数字跟常量走。**按 rune 计数**（不是字节、也不是前端 antd 的
+		// UTF-16 码元），所以 64 个 emoji 合法；前端不再重复卡长度，见 UsersPage。
+		return "姓名不能超过 " + strconv.Itoa(model.MaxDisplayNameLen) + " 个字符"
 	}
 	return ""
 }
@@ -377,9 +381,10 @@ func (h *UserHandler) Create(c *gin.Context) {
 	// 审计里绝不写密码：审计日志是长期留存、只读的，
 	// 一条明文初始密码留在那里等于把账号永久交出去。
 	auditAccountEvent(c, uid, actor, "user.create", "user:"+itoaInt64(id), map[string]any{
-		"username": username,
-		"role":     string(role),
-		"status":   string(status),
+		"username":     username,
+		"display_name": displayName,
+		"role":         string(role),
+		"status":       string(status),
 	})
 	h.refresh(c.Request.Context())
 
@@ -431,9 +436,16 @@ func (h *UserHandler) Update(c *gin.Context) {
 		writeStoreError(c, err)
 		return
 	}
-	auditAccountEvent(c, uid, actor, "user.update", "user:"+itoaInt64(id), map[string]any{
-		"role": string(role),
-	})
+	// 姓名必须进审计：它是超管能改、且改完「列表 / 侧边栏 / 审计页」都跟着变的字段，
+	// 不留痕就没人能回答「这个账号的名字是谁改的」。
+	//
+	// 清空单独记一个布尔：detail 里的空串在详情面板会被「空值跳过」整条丢掉，
+	// 只记 display_name 的话「把姓名删掉」在页面上仍然零痕迹。
+	detail := map[string]any{"role": string(role), "display_name": displayName}
+	if displayName == "" {
+		detail["display_name_cleared"] = true
+	}
+	auditAccountEvent(c, uid, actor, "user.update", "user:"+itoaInt64(id), detail)
 	// 角色变了，Casbin 的 g 段必须重建，否则新角色要到 60 秒后才生效。
 	h.refresh(c.Request.Context())
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})

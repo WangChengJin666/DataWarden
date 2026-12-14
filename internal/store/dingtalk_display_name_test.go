@@ -130,3 +130,85 @@ func TestDingTalkResolveLogin_BindsAndBackfillsName(t *testing.T) {
 		t.Fatalf("display_name = %q, want 周八", got.DisplayName)
 	}
 }
+
+// 截断点落在空白上时，库里不能留下看不见的尾随空格。
+//
+// 为什么这条不是「显示难看」的小事：审计页按姓名精确匹配（`u.display_name = $n`），
+// 照着屏幕上的名字搜会搜不到——屏幕上看着一样，库里多了个空格。
+//
+// 构造：63 个「名」+ 一个空格 + 10 个「字」。先 trim（首尾无空白，不变），
+// 再截到 64 个 rune 正好落在那个空格上 → 截断结果以空格结尾，
+// 必须在返回前再 trim 一次。
+//
+// 变异哨兵：把 trimDisplayName 里截断后的那次 strings.TrimSpace 去掉 → 本用例红。
+func TestDingTalkResolveLogin_TruncatedNameHasNoTrailingSpace(t *testing.T) {
+	s, us := newDingTalkFixture(t)
+	ctx := context.Background()
+	uniq := strconv.FormatInt(time.Now().UnixNano(), 36)
+	mobile := "134" + uniq[len(uniq)-8:]
+
+	name := strings.Repeat("名", model.MaxDisplayNameLen-1) + " " + strings.Repeat("字", 10)
+	res, err := s.ResolveLogin(ctx, model.DingTalkIdentity{
+		UnionID: "union-trail-" + uniq, Mobile: mobile, Name: name,
+	})
+	if err != nil {
+		t.Fatalf("ResolveLogin: %v", err)
+	}
+	got, err := us.Get(ctx, res.UserID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.DisplayName != strings.TrimSpace(got.DisplayName) {
+		t.Fatalf("display_name = %q：截断后留下了首尾空白（审计页按姓名精确匹配会搜不到）", got.DisplayName)
+	}
+	// 顺带钉住长度确实截到了上限，而不是被 trim 成短一截后没人发现。
+	if n := len([]rune(got.DisplayName)); n != model.MaxDisplayNameLen-1 {
+		t.Fatalf("display_name 长度 = %d, want %d（去掉尾空格后）", n, model.MaxDisplayNameLen-1)
+	}
+}
+
+// 库里存着「只含非 ASCII 空白」的姓名时，钉钉昵称仍然要能补写进去。
+//
+// 判「姓名是否为空」Go 侧是 strings.TrimSpace（认 25 个空白字符，含 U+3000），
+// SQL 侧若用默认的 `btrim(x)`（只裁 ASCII 空格）就会分叉：Go 认为空、SQL 认为不空，
+// 于是永远补不上——账号一直显示一个看不见的姓名，扫码多少次都一样。
+//
+// 这条直接把 U+3000 写进库（绕开所有 trim），再扫码，验证补写生效。
+//
+// 变异哨兵：把 backfillDisplayName 的 WHERE 改回默认 `btrim(display_name) = ''`
+// → 本用例红。
+func TestDingTalkResolveLogin_BackfillsOverNonASCIIBlankName(t *testing.T) {
+	pool := setupPool(t)
+	s := NewDingTalkLoginStore(pool)
+	us := NewUserStore(pool)
+	ctx := context.Background()
+	uniq := strconv.FormatInt(time.Now().UnixNano(), 36)
+	mobile := "133" + uniq[len(uniq)-8:]
+	id := model.DingTalkIdentity{UnionID: "union-nbsp-" + uniq, Mobile: mobile}
+
+	// 第一次：钉钉没给昵称，建出来的账号姓名为空。
+	first, err := s.ResolveLogin(ctx, id)
+	if err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	// 直接写一个「只含全角空格」的姓名：没有任何 Go 侧路径能造出这个值，
+	// 只能绕过 store 用 SQL 写（模拟历史数据 / 手工改库）。
+	if _, err := pool.Exec(ctx,
+		`UPDATE app_user SET display_name = $1 WHERE id = $2`, "\u3000", first.UserID,
+	); err != nil {
+		t.Fatalf("seed blank name: %v", err)
+	}
+
+	// 第二次：钉钉给了昵称 → 必须补写（Go 认为 U+3000 是空白，即「姓名为空」）。
+	id.Name = "郑九"
+	if _, err := s.ResolveLogin(ctx, id); err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	got, err := us.Get(ctx, first.UserID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.DisplayName != "郑九" {
+		t.Fatalf("display_name = %q, want 郑九：库里存着 U+3000 时补写没生效（SQL 与 Go 的空白集不同口径）", got.DisplayName)
+	}
+}

@@ -29,7 +29,8 @@ func setupPool(t *testing.T) *pgxpool.Pool {
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	// 清理业务表，保证可重复执行。audit_log 有触发器，不清理。
+	// 清理业务表，保证可重复执行。audit_log 不清理——不是「不能」（0022 已移除
+	// 防篡改触发器），而是它是跨用例、跨运行共享的审计流水，清掉会抹掉真实行。
 	//
 	// 顺序必须按外键依赖来：grant_request 与 grant_record 都引用 app_user，
 	// datasource 又被 grant_record / grant_request 引用。

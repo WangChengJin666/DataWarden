@@ -18,7 +18,8 @@ import (
 //
 // 用替身而不是连库：这条接口的价值全在「参数怎么被解析、权限怎么被拦」，
 // 与 SQL 无关（SQL 由 store 层的用例覆盖）。连库跑反而会让用例
-// 依赖 audit_log 的存量数据——那张表有触发器、测试不能清理。
+// 依赖 audit_log 的存量数据——那张表是跨用例共享的审计流水，测试不清理它
+// （不是「不能」：迁移 0022 已移除防篡改触发器）。
 type fakeAuditStore struct {
 	items   []model.AuditLog
 	total   int

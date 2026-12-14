@@ -588,7 +588,9 @@ export interface MeProfile {
   username: string
   /** 展示用姓名，空串表示没有。 */
   display_name: string
-  role: Role
+  // 刻意没有 role：鉴权在后端每一处判定里，菜单按登录时写进本地会话的角色渲染。
+  // 在这里再给一个「库里当前角色」会造出第二个口径，而它与 token 里的角色
+  // 可能不同（超管刚把人降级），看不出哪个才是菜单该用的。
 }
 
 export interface UserFilter {

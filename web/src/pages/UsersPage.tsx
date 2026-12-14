@@ -478,7 +478,11 @@ export default function UsersPage() {
           <Form.Item
             name="display_name"
             label="姓名"
-            rules={[{ max: 64, message: '不能超过 64 个字符' }]}
+            // **这里不要加 `max: 64`**：antd 的 max 按 JS 字符串长度（UTF-16 码元）
+            // 计数，一个 emoji 占 2 个码元，而后端 `validDisplayName` 按 rune 计数
+            // （`model.MaxDisplayNameLen = 64`）。前端拦着就会把「64 个 emoji」
+            // 这类合法输入误判为超长，而真正超长的情况由后端返回 400 + 中文文案，
+            // `submit` 的 catch 会走 `reportError` 弹出来。口径只留在后端一处。
           >
             {/* 展示用，不参与登录与鉴权；留空时列表回落显示用户名 */}
             <Input placeholder="选填，例如：张三" />

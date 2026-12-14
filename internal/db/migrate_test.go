@@ -1292,6 +1292,12 @@ func TestMigrate_UserDisplayNameColumn(t *testing.T) {
 		}
 	}
 
+	// 下面这段连库探针不是装饰，与上面的文件断言各守一半：
+	//   - 文件断言守「脚本写成幂等形态」；
+	//   - 库内探针守「这条 DDL 真能跑通、列真的建出来了」。
+	// 只做文件断言的话，把 `ADD COLUMN IF NOT EXISTS` 写成一个语法跑不通的
+	// 语句（或把表名写错），文件断言照样绿，而 Migrate 会直接报错——
+	// 那是启动期失败，比这里红更早，但探针让「列到底在不在」有直接证据。
 	pool := testPool(t)
 	ctx := context.Background()
 	if err := Migrate(ctx, pool); err != nil {
@@ -1306,5 +1312,62 @@ func TestMigrate_UserDisplayNameColumn(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("app_user.display_name 不存在：迁移跑完仍缺这一列")
+	}
+}
+
+// app_user.display_name 的**库内**列注释必须以 0039 为最终写入者，且说对昵称来源。
+//
+// 两条断言分工不同：
+//   - 文件断言：0039 里必须写「官方键是 nick」。改错来源（写回 nickName）→ 红。
+//   - 库内断言：跑完 Migrate 后 pg_description 里那条注释必须含「官方键」。
+//     这条钉的是**顺序**：迁移按文件名升序重跑，0039 排在 0038 之后才覆盖成功。
+//     只做文件断言的话，把 0039 改名成 0037_…（排到 0038 前面）测试照样绿，
+//     而库里最终生效的仍是 0038 那条说错来源的注释。
+//
+// 变异哨兵：
+//   - 把 0039 的 COMMENT 里的「官方键」改掉 → 文件断言与库内断言都红；
+//   - 把 0039 文件名改成排序在 0038 之前的名字 → 只有库内断言红。
+func TestMigrate_DisplayNameCommentFinalWriterIs0039(t *testing.T) {
+	// 按 glob 定位而不是写死 "0039_…"：写死的话，「把文件改名到 0038 之前」
+	// 这个变异会先让 os.ReadFile 失败，文件断言先红，库内那条顺序断言
+	// 就永远没机会单独变红——而它才是这条用例真正想守的东西。
+	files, err := filepath.Glob(filepath.Join("migrations", "*_user_display_name_errata.sql"))
+	if err != nil {
+		t.Fatalf("glob errata migration: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("勘误迁移应恰好 1 个，实际 %v", files)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("read %s: %v", files[0], err)
+	}
+	sql := string(raw)
+	for _, want := range []string{
+		"COMMENT ON COLUMN app_user.display_name IS",
+		"官方键",
+		"nickName 兜底",
+		"姓名为空时补写",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("勘误迁移缺少 %q：库内注释会把昵称来源说成 nickName，或漏掉补写语义", want)
+		}
+	}
+
+	pool := testPool(t)
+	ctx := context.Background()
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	var comment string
+	if err := pool.QueryRow(ctx,
+		`SELECT col_description('public.app_user'::regclass, a.attnum)
+		   FROM pg_attribute a
+		  WHERE a.attrelid = 'public.app_user'::regclass AND a.attname = 'display_name'`,
+	).Scan(&comment); err != nil {
+		t.Fatalf("probe column comment: %v", err)
+	}
+	if !strings.Contains(comment, "官方键") {
+		t.Fatalf("库内 display_name 注释 = %q：0039 没有成为最终写入者（排序在 0038 之前？）", comment)
 	}
 }

@@ -389,7 +389,11 @@ type AuditLog struct {
 	// ActorDisplayName 是操作人**当前**的姓名，由列表联表带出，仅供辨认。
 	//
 	// 与 ActorName 的区别是口径：ActorName 是写入那一刻的 username 快照，
-	// 永不随后续变化；这里取的是现在的姓名，账号改名或被删后会跟着变（删了就是空）。
+	// 永不随后续变化；这里取的是现在的姓名，账号改名后会跟着变。
+	//
+	// ⚠ 账号被**软删除**后并不会变空：SoftDelete 不清 display_name，
+	// 而列表的 LEFT JOIN 也不按 status 过滤，所以已删账号仍会带出删除前的姓名。
+	// 只有行真的不在了（物理删除、或 actor_id 指向一个从不存在的账号）才是空串。
 	// 审计的「谁做的」仍然只认 ActorName，姓名只是让人认得出号码式的登录名。
 	ActorDisplayName string `json:"actor_display_name"`
 	// ActorRole 是操作**当时**的角色，不随账号后续改角色而变。

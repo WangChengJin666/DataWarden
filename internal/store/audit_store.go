@@ -13,7 +13,11 @@ import (
 // AuditStore 读取 audit_log。
 //
 // 只读，没有 Insert / Update / Delete：写入走 internal/audit.Logger
-// （querysvc.Auditor 的实现），表上还有 BEFORE UPDATE OR DELETE 触发器。
+// （querysvc.Auditor 的实现）。
+//
+// **表上没有防篡改触发器**（迁移 0022 已移除，且明确要求不要再加回来）：
+// 真正的保护是数据库账号权限——业务账号不给 audit_log 的 UPDATE/DELETE/TRUNCATE。
+// 触发器挡不住 TRUNCATE，只会给运维添堵并制造虚假的安全感，理由见 0022 头注释。
 // 这里刻意不提供任何「清理历史审计」的能力——审计表的价值就在于
 // 谁都不能改它，包括平台自己的管理员。
 type AuditStore struct {
@@ -35,7 +39,11 @@ type AuditFilter struct {
 	// 而分类浏览本来就是前端下拉的职责。
 	Action string
 	// Actor 按操作人匹配，空则不限。数字走 actor_id 精确匹配，
-	// 其它按 actor_name 精确匹配——用名字模糊匹配会让 "li" 命中一堆人。
+	// 其它按 actor_name **或操作人当前姓名**精确匹配——用模糊匹配会让 "li" 命中一堆人。
+	//
+	// 为什么要认姓名：列表「操作人」列优先显示姓名（钉钉建出来的账号 actor_name
+	// 是手机号），用户照着屏幕上的字填进来却搜不到，等于筛选坏了。
+	// 姓名取联表的**当前**值，actor_name 是写入时的快照，任一命中即可。
 	Actor string
 	// Object 按审计对象匹配，两种写法都支持：
 	//   "datasource:"  前缀匹配——一次捞出所有数据源相关的动作（旧口径）
@@ -129,8 +137,13 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 			args = append(args, a)
 			where = append(where, fmt.Sprintf("a.actor_id = $%d::bigint", len(args)))
 		} else {
+			// 登录名快照与**当前姓名**任一命中即可。两者都走精确匹配：
+			// 模糊匹配会让 "li" 命中一堆人，而这一列是排查工具，宁可少命中也不能满屏噪音。
+			//
+			// u.display_name 来自 LEFT JOIN，账号不存在时是 NULL，
+			// `NULL = $n` 恒为 NULL（不命中），不需要额外 coalesce。
 			args = append(args, a)
-			where = append(where, fmt.Sprintf("a.actor_name = $%d", len(args)))
+			where = append(where, fmt.Sprintf("(a.actor_name = $%d OR u.display_name = $%d)", len(args), len(args)))
 		}
 	}
 	if o := strings.TrimSpace(f.Object); o != "" {
@@ -200,17 +213,24 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 	}
 
 	var total int
-	if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM audit_log a"+cond, args...).Scan(&total); err != nil {
+	// count 必须带**同一份** JOIN：Actor 过滤会用到 u.display_name，
+	// 少了 JOIN 这条 SQL 会直接报「列 u.display_name 不存在」而 500。
+	// LEFT JOIN 不会让行数翻倍（app_user.id 是主键，每个 actor_id 至多匹配一行）。
+	if err := s.pool.QueryRow(ctx,
+		"SELECT count(*) FROM audit_log a LEFT JOIN app_user u ON u.id = a.actor_id"+cond,
+		args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count audit log: %w", err)
 	}
 
 	// LIMIT / OFFSET 拼成位置参数而不是格式化整数：两者已在上面归一为
 	// 非负整数，但仍走绑定，保持「SQL 文本里不出现任何变量」这条纪律。
 	pageArgs := append(append([]any{}, args...), f.Limit, f.Offset)
-	// 联表只为带出操作人**当前**的姓名，纯粹是展示：
-	//   - LEFT JOIN：账号被删（甚至手工清掉）时记录仍要能查出来，
-	//     内连接会让「人已经不在了」的那批审计整页消失。
-	//   - 过滤条件与 count 都不碰这张表，所以分页总数与列表口径一致。
+	// 联表有两个用途，都只用 app_user 这一张表：
+	//   - 带出操作人**当前**的姓名，纯粹是展示；
+	//   - 让 Actor 过滤能按姓名命中（见上面那个分支）。
+	// LEFT JOIN 而不是内连接：账号被删（甚至手工清掉）时记录仍要能查出来，
+	// 内连接会让「人已经不在了」的那批审计整页消失。
+	// count 与列表用同一份 JOIN，所以分页总数与列表口径一致。
 	// actor_name 仍是写入时的快照，姓名只是让人认得出号码式的登录名。
 	q := "SELECT a.id, a.actor_id, a.actor_name, coalesce(u.display_name, ''), a.actor_role, a.action, a.object, " +
 		"a.object_type, coalesce(a.object_id, 0), a.subject, a.summary, a.detail, a.ip, a.user_agent, a.created_at " +

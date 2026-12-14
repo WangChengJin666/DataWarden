@@ -215,6 +215,10 @@ const detailLabels: Record<string, string> = {
   target_user: '被操作的用户',
   user_id: '目标用户 ID',
   username: '用户名',
+  // 账号管理动作带出的姓名。display_name 为空串时详情面板会整条跳过，
+  // 所以「清空」由后端单独写一个布尔（见 user_handler.go 的 user.update）。
+  display_name: '姓名',
+  display_name_cleared: '姓名已清空',
   role: '角色',
   status: '状态',
   name: '名称',
@@ -535,6 +539,10 @@ function friendlyBool(key: string, v: boolean): string {
       return v ? '可扫码登录' : '不可扫码登录'
     case 'cleared':
       return v ? '已清空凭据' : ''
+    // 姓名被清空：后端只在真的清空时写这个键（true），false 不出现。
+    // 仍按「只描述发生了什么」的写法，不返回「否」。
+    case 'display_name_cleared':
+      return v ? '姓名已清空' : ''
     case 'apply_enabled':
       return v ? '允许申请' : '不允许申请'
     case 'truncated':
@@ -627,7 +635,7 @@ const detailOrder = [
   'ticket_id', 'target_ticket_id', 'source_ticket_id', 'request_id', 'grant_id', 'item_id', 'seq',
   'database', 'authz_database', 'collection', 'tables', 'op', 'scope',
   'from_env', 'to_env',
-  'target_user', 'user_id', 'username', 'name', 'type', 'host', 'role', 'status',
+  'target_user', 'user_id', 'username', 'display_name', 'display_name_cleared', 'name', 'type', 'host', 'role', 'status',
   'days', 'can_export', 'password_reset', 'apply_enabled', 'max_apply_days',
   'enabled', 'before_enabled', 'active', 'base_url', 'has_webhook', 'has_secret',
   'webhook_changed', 'secret_changed', 'cleared',
@@ -976,8 +984,17 @@ export default function AuditLogPage() {
           // 角色显示的是**操作当时**的身份（入库快照），
           // 不查当前账号——否则提权/降权后历史记录会跟着改口。
           const roleText = r.actor_role ? roleLabels[r.actor_role] ?? r.actor_role : ''
+          // 登录名必须留在 tooltip 里：这一列显示姓名时它是唯一能对上
+          // 「库里 actor_name / 日志 / 账号」的值，藏起来就没法核对追责了。
+          const tip = [
+            `登录名 ${v}`,
+            `用户 ID ${r.actor_id}`,
+            roleText ? `当时角色：${roleText}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
           return (
-            <Tooltip title={`用户 ID ${r.actor_id}${roleText ? ` · 当时角色：${roleText}` : ''}`}>
+            <Tooltip title={tip}>
               <Space size={4}>
                 <Text>{displayName || v}</Text>
                 {roleText && (
@@ -1132,8 +1149,10 @@ export default function AuditLogPage() {
           options={sourceOptions.map((o) => ({ value: o.value, label: o.label }))}
         />
         <Input
-          placeholder="操作人（用户名或 ID）"
-          style={{ width: 170 }}
+          // 文案要与后端实际匹配的三处一致：actor_id（纯数字）、actor_name（登录名）、
+          // 操作人当前姓名。列上显示的是姓名，搜姓名搜不到等于筛选坏了。
+          placeholder="操作人（登录名 / 姓名 / ID）"
+          style={{ width: 190 }}
           value={draft.actor}
           onChange={(e) => setDraft((d) => ({ ...d, actor: e.target.value }))}
           onPressEnter={search}

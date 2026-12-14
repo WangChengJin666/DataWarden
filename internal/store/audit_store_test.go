@@ -6,12 +6,16 @@ import (
 	"time"
 )
 
-// auditFix 一次性插入若干审计记录，返回期间插入的行 id。
+// TestAuditStore_ListFiltersAndPaging 先插入若干审计记录，再按条件过滤分页。
 //
-// audit_log 有 BEFORE UPDATE OR DELETE 触发器，**无法清理**：
+// **audit_log 不清理——但不是「不能」**：迁移 0022 已经把防篡改触发器
+// （audit_log_no_update / audit_log_immutable）移除，且明确要求不要再加回来。
+// setupPool 仍然跳过这张表，理由是它是跨用例、跨运行共享的审计流水，
+// 清掉会抹掉真实使用留下的行；平台本身也不提供任何删除审计的接口。
+//
 // 所以每个用例必须用足够独特的动作名 / 操作人做过滤，
 // 不能断言「总条数等于几」——库里还有其他用例与真实使用留下的行。
-// 这也是这条表唯一的写法，别为了「用例好写」去绕过触发器。
+// 这也是这张表唯一的写法，别为了「用例好写」去清它。
 func TestAuditStore_ListFiltersAndPaging(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()

@@ -17,10 +17,14 @@ type stubProfile struct {
 	view *model.UserView
 	// called 记录 Get 是否被调过：未鉴权时必须**一次都不查库**。
 	called bool
+	// gotID 记录收到的 id：handler 必须用 token 里的 uid 查库，
+	// 换成别的（比如写死一个 id）会让「查的是谁」这件事没人守。
+	gotID int64
 }
 
-func (s *stubProfile) Get(context.Context, int64) (*model.UserView, error) {
+func (s *stubProfile) Get(_ context.Context, id int64) (*model.UserView, error) {
 	s.called = true
+	s.gotID = id
 	return s.view, nil
 }
 
@@ -39,9 +43,10 @@ func buildMeRouter(t *testing.T, role string, p ProfileLookup) *gin.Engine {
 //
 // 变异哨兵：把 handler 里的 "display_name" 去掉 → 本用例红。
 func TestMe_ReturnsDisplayName(t *testing.T) {
-	r := buildMeRouter(t, "developer", &stubProfile{view: &model.UserView{
+	stub := &stubProfile{view: &model.UserView{
 		ID: 1, Username: "13800000001", DisplayName: "张三", Role: model.RoleDeveloper,
-	}})
+	}}
+	r := buildMeRouter(t, "developer", stub)
 	tok := loginAndGetToken(t, r, "alice", "correct")
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
@@ -52,33 +57,47 @@ func TestMe_ReturnsDisplayName(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
 	}
-	var resp struct {
-		Username    string `json:"username"`
-		DisplayName string `json:"display_name"`
-		Role        string `json:"role"`
-	}
+	// 解到 map 而不是结构体：结构体与 json tag 共享同一份定义，
+	// tag 改坏了两边一起变，断言就废了。
+	var resp map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if resp.DisplayName != "张三" {
-		t.Errorf("display_name = %q, want 张三", resp.DisplayName)
+	if resp["display_name"] != "张三" {
+		t.Errorf("display_name = %v, want 张三", resp["display_name"])
 	}
-	if resp.Username != "13800000001" || resp.Role != "developer" {
-		t.Errorf("unexpected payload: %+v", resp)
+	if resp["username"] != "13800000001" {
+		t.Errorf("username = %v, want 13800000001", resp["username"])
+	}
+	// 角色刻意不返回：菜单按登录时写进本地会话的角色渲染，鉴权在后端每一处判定里。
+	// 再给一个「库里当前角色」会造出第二个口径，而它与 token 里的角色可能不同。
+	if _, ok := resp["role"]; ok {
+		t.Errorf("/me 不该返回 role：%s", w.Body.String())
+	}
+	// 必须用 token 里的 uid 查库（memUsers 固定返回 id=1），不能是别的值。
+	if stub.gotID != 1 {
+		t.Errorf("handler 用来查库的 id = %d, want 1（token 里的 uid）", stub.gotID)
 	}
 }
 
 // /me 对所有角色开放：开发者也要能进（不能挂角色中间件）。
+//
+// 三个角色逐个过一遍：只测一个角色时，将来有人给它挂上「仅超管 / 仅开发者」
+// 之类的中间件，另外两个角色的失败不会有人发现。
 func TestMe_AllowsAnyRole(t *testing.T) {
-	r := buildMeRouter(t, "developer", &stubProfile{view: &model.UserView{ID: 1, Username: "alice"}})
-	tok := loginAndGetToken(t, r, "alice", "correct")
+	for _, role := range []string{"developer", "dba", "superadmin"} {
+		t.Run(role, func(t *testing.T) {
+			r := buildMeRouter(t, role, &stubProfile{view: &model.UserView{ID: 1, Username: "alice"}})
+			tok := loginAndGetToken(t, r, "alice", "correct")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-	req.Header.Set("Authorization", "Bearer "+tok)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+			}
+		})
 	}
 }
 

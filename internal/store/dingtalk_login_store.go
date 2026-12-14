@@ -414,10 +414,16 @@ var errBindRaced = errors.New("dingtalk bind raced")
 // 截断而不是拒绝：昵称长度由钉钉决定，为了一个展示字段把人的登录拒掉
 // 是本末倒置。账号管理接口走的是另一条路（超长直接 400），两条口径不同
 // 但都收在 model.MaxDisplayNameLen 这一个常量上。
+//
+// **截断之后必须再 trim 一次**：先 trim 再截断，截断点可能正好落在一个
+// 「原本在中间」的空白上，把它变成尾随空白——`"名"×63 + " " + "字"×10`
+// 截到 64 个 rune 就是 `"名"×63 + " "`，写进库里的姓名带一个看不见的尾空格。
+// 后果不是显示难看而已：审计页按姓名精确匹配（`u.display_name = $n`），
+// 照着屏幕上的名字搜会搜不到。
 func trimDisplayName(name string) string {
 	name = strings.TrimSpace(name)
 	if r := []rune(name); len(r) > model.MaxDisplayNameLen {
-		return string(r[:model.MaxDisplayNameLen])
+		return strings.TrimSpace(string(r[:model.MaxDisplayNameLen]))
 	}
 	return name
 }
@@ -556,12 +562,27 @@ func (s *DingTalkLoginStore) resolveOnce(ctx context.Context, unionID, mobile, n
 // 每次扫码都覆盖等于让管理员改的名字活不过一次登录。
 // 条件放在 SQL 的 WHERE 里而不是先读后写：分支 1 没有锁行，
 // 先读后写会与管理员的编辑互相覆盖。
+//
+// **空白集必须与 Go 侧同口径**（用 dingtalkBlankChars 而不是默认的 `btrim(x)`）：
+// 判「姓名是否为空」在 Go 里是 `strings.TrimSpace`，它认 25 个空白字符；
+// 默认 `btrim(x)` 只裁 ASCII 空格。分叉时：库里存着 `\u3000`（全角空格）
+// 这类「只含非 ASCII 空白」的姓名，Go 认为它是空的、SQL 认为它不是，
+// 于是永远补不上昵称——账号一直显示一个看不见的姓名，扫码多少次都一样。
+// 这与 dingtalk_unionid 那六处同口径是同一个坑（见 dingtalkBlankChars 的注释）。
+//
+// **失败就阻断登录，不要改成「记日志后继续」**：两个调用点都在事务里，
+// 而这条 UPDATE 一旦报错，事务就进了 aborted 状态——PostgreSQL 会接受随后的
+// COMMIT 但把它当 ROLLBACK 处理，pgx 的 `Commit()` 返回 `ErrTxCommitRollback`
+// （v5 `tx.go`：「commit unexpectedly resulted in rollback」）。
+// 也就是说「忽略错误继续登录」做不到：账号这次能登进去，绑定的 unionId /
+// 新建的账号却都没落库，下次扫码分支全变，问题从一次报错变成静默的
+// 「绑定丢了」或「每次扫码都新建账号」。报错阻断反而是更诚实的口径。
 func backfillDisplayName(ctx context.Context, tx pgx.Tx, uid int64, name string) error {
 	if name == "" {
 		return nil
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE app_user SET display_name = $1 WHERE id = $2 AND btrim(display_name) = ''`,
+		`UPDATE app_user SET display_name = $1 WHERE id = $2 AND btrim(display_name, `+dingtalkBlankChars+`) = ''`,
 		name, uid); err != nil {
 		return fmt.Errorf("backfill display name: %w", err)
 	}
