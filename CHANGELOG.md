@@ -34,12 +34,31 @@
 
 - **侧边栏**新增「系统管理 → 钉钉登录」（`/settings/dingtalk`，仅超管可见），
   与「消息通知」并列。
-- **数据库**：新增迁移 `0029_dingtalk_login.sql`（`app_user` 加 unionId 绑定列与部分唯一索引、
-  `dingtalk_login_settings` 单行配置表、`dingtalk_oauth_state` 一次性 state 表）。
+- **数据库**：本次共 11 个迁移（`0029`–`0039`）。`0029` 建表建列（`app_user` 加 unionId
+  绑定列与部分唯一索引、`dingtalk_login_settings` 单行配置表、`dingtalk_oauth_state`
+  一次性 state 表），`0038` 加 `app_user.display_name`，`0030`–`0037` 与 `0039` 是勘误链。
   **启动时自动执行**，无需手工跑。
 - **`GET /me` 不再返回 `role`**：菜单按登录时写进本地会话的角色渲染，鉴权在后端每一处判定里。
   再给一个「库里当前角色」会造出第二个口径，而它与 token 里的角色可能不同。
   前端不读这个字段；外部脚本若在用，需要自行取登录响应里的角色。
+
+### 安全
+
+- **钉钉应用凭据明文存放在元数据库**（`dingtalk_login_settings` 表，单行，id 恒为 1），
+  与 `notify_settings`、`datasource.password` 同一口径：平台必须拿到原值去换
+  `userAccessToken`，应用层加密挡不住拿到整机权限的人，只会多一个可能丢失的密钥。
+  **该表的 SELECT 权限要按 `notify_settings` 同级收紧，备份与 `pg_dump` 产物必须加密。**
+  接口永不回显凭据（只回 `has_app_key` / `has_app_secret`），读写仅 superadmin。
+- **身份绑定键是 `unionId` 而非手机号**：手机号会被运营商二次放号，按号码认人会让
+  号码的新主人继承旧账号与全套授权。手机号只用来生成初始 `username`，之后不再跟随钉钉变化。
+- **扫码建号只给 `developer` 且不继承任何授权**；新账号没有密码（库里是哨兵哈希），
+  设密码的接口要求已登录，所以「知道手机号」不能用来接管账号。
+- **两个公开接口各有独立的按 IP 限流器**（`/auth/dingtalk/config` 与
+  `/auth/dingtalk/login`）。共用一只桶的话，刷 `config` 就能把正常用户的扫码换码饿死。
+  限流按来源 IP，**没配 `TRUSTED_PROXIES` 时退化成全组织一个桶**，见部署检查清单。
+- **离职同步停用账号不等于回收授权**：停用即时生效，但该账号的 `grant_record` 原样保留，
+  人回来重新启用后授权仍在。真离职处置要另做一次授权回收。
+- 详见 `SECURITY.md` 新增的「钉钉扫码登录」小节。
 
 ### 修复
 
@@ -389,7 +408,8 @@ MCP 不是新的执行路径，只是 querysvc 与建单编排的另一个调用
 
 ---
 
-[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.6.0...HEAD
+[v0.6.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.5.0...v0.6.0
 [v0.5.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.3.0...v0.4.0
 [v0.3.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.2.0...v0.3.0
