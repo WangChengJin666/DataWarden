@@ -123,7 +123,7 @@ func orDefault(v, def string) string {
 
 // AuthorizeURL 拼出扫码授权地址，前端拿它渲染二维码。
 //
-// scope 只要 openid：unionId / 手机号由 users/me 带 unionId=true 返回。
+// scope 只要 openid：unionId / 手机号由 users/me 返回。
 //
 // **配了 CorpID 时 scope 追加 corpid 并带上 corpId 参数**（钉钉文档：
 // 「corpId 用于指定用户需要选择的组织，scope 包含 corpid 时该参数存在意义」）。
@@ -213,8 +213,15 @@ type userMeResp struct {
 // **任何一跳失败都整体失败**，不返回半截身份——半截身份会被当成
 // 「这个人没有 unionId」或「没有手机号」，进而走成拒绝或建号错误。
 //
-// unionId 默认不返回，必须显式带 unionId=true（钉钉的坑），
-// 所以这里固定追加该参数。
+// 第二跳的地址是 `GET /v1.0/contact/users/{unionId}`，**路径参数传 `me`**：
+// 钉钉文档写明「如需获取当前授权人的信息，unionId 参数可以传 me」。
+// 扫码那一刻我们还不知道这个人的 unionId——它正是这个接口要返回的东西，
+// 所以只能用 `me` 表示「就查当前 token 对应的授权人」。
+//
+// **不传 `?unionId=true`**：那是旧版接口的用法（当时 unionId 是布尔 query）。
+// 新版文档里该接口只有 path 参数，unionId 直接随响应返回，没有这个 query。
+// 留着它是我们代码里唯一还偏离官方文档的地方；去掉之后若钉钉真的不返回 unionId，
+// 会明确报「未返回 unionId」，不会静默错绑——失败模式是安全的。
 //
 // **两跳的失败各自带标签**（「换取用户访问凭证失败」/「获取扫码用户信息失败」）。
 // 不加标签时，两跳的报错在日志里长得一模一样（都是 `钉钉拒绝了本次请求：code message`），
@@ -252,7 +259,7 @@ func (c *Client) ExchangeCode(ctx context.Context, code string) (*model.DingTalk
 	}
 
 	// 头名是自定义的 x-acs-dingtalk-access-token，不是 Authorization: Bearer。
-	meURL := c.apiBase() + "/v1.0/contact/users/me?unionId=true"
+	meURL := c.apiBase() + "/v1.0/contact/users/me"
 	var me userMeResp
 	if err := c.doJSON(ctx, http.MethodGet, meURL,
 		http.Header{"x-acs-dingtalk-access-token": []string{tok.AccessToken}}, nil, &me); err != nil {

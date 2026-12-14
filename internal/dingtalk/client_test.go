@@ -23,10 +23,9 @@ func newClient(t *testing.T, apiBase, oapiBase string) *Client {
 	}
 }
 
-// TestExchangeCode_Success 守住两跳都能跑通，并且真的带上了 unionId=true。
+// TestExchangeCode_Success 守住两跳都能跑通，并且 users/me 的令牌头是对的。
 //
-// 变异哨兵：去掉 unionId=true 请求参数、或把头名写成 Authorization，
-// 这个用例会因为 unionId 缺失而红。
+// 变异哨兵：把头名写成 Authorization，这条会因为拿不到 unionId 而红。
 func TestExchangeCode_Success(t *testing.T) {
 	var gotUnionIDParam, gotTokenHeader string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,8 +52,12 @@ func TestExchangeCode_Success(t *testing.T) {
 	if id.UnionID != "union-1" || id.Mobile != "13800000000" || id.Name != "张三" {
 		t.Fatalf("identity = %+v", id)
 	}
-	if gotUnionIDParam != "true" {
-		t.Error("users/me 必须带 unionId=true，否则钉钉默认不返回 unionId")
+	// **不得再带 ?unionId=true**：那是旧版接口的用法，新版文档里该接口只有
+	// path 参数（传 me），unionId 直接随响应返回。带着它就偏离了官方文档。
+	//
+	// 变异哨兵：把 meURL 改回带 `?unionId=true`，这条会红。
+	if gotUnionIDParam != "" {
+		t.Errorf("users/me 不应再带 unionId 查询参数（旧版遗留，官方文档已无），实际 %q", gotUnionIDParam)
 	}
 	if gotTokenHeader != "user-token" {
 		t.Errorf("users/me 的令牌头 = %q", gotTokenHeader)

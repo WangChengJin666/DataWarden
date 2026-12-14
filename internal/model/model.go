@@ -662,9 +662,10 @@ var (
 	ErrDingTalkMobileRequired = errors.New("dingtalk mobile required")
 	// ErrDingTalkUnionIDRequired 表示钉钉没有返回 unionId。
 	//
-	// 与手机号缺失**分开**：两者的修法完全不同——手机号缺失是应用没开通
-	// 「通讯录个人信息读权限」，unionId 缺失是接口本身没带 unionId=true 或
-	// 企业不返回该字段。共用一个哨兵会让管理员照着错误的提示去钉钉后台排查。
+	// 与手机号缺失**分开**：两者的修法完全不同——手机号要单独申请**字段权限**
+	// 「个人手机号信息」（Contact.User.mobile），unionId 则随接口权限
+	// 「通讯录个人信息读权限」一起返回，它缺失意味着钉钉没给出身份或企业不返回该字段。
+	// 共用一个哨兵会让管理员照着错误的提示去钉钉后台排查。
 	ErrDingTalkUnionIDRequired = errors.New("dingtalk union id required")
 	// ErrDingTalkMobileBoundToOther 表示该手机号对应的账号已绑定另一个钉钉身份。
 	ErrDingTalkMobileBoundToOther = errors.New("dingtalk mobile bound to another union id")
