@@ -470,20 +470,42 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, header http.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var e apiErrResp
 		_ = json.Unmarshal(raw, &e)
+		// 带上**方法 + 路径 + 状态码**：同一个 handler 里可能调三四个钉钉接口
+		// （换 token / users/me / gettoken / user/list），只打钉钉的 code 与 message 时，
+		// 日志里分不清是哪一次调用失败的——而「凭据错」「权限没开」「人不在通讯录」
+		// 的修法完全不同。
+		//
+		// 路径用 safePath 取，**绝不带 query**：oapi 的 access_token 与 gettoken 的
+		// appsecret 都在 query 里，整段 URL 进日志等于把凭据写进日志。
 		if e.Code == "" && e.Message == "" {
-			return fmt.Errorf("%w：HTTP %d", ErrRejected, resp.StatusCode)
+			return fmt.Errorf("%w：%s %s：HTTP %d", ErrRejected, method, safePath(rawURL), resp.StatusCode)
 		}
-		return fmt.Errorf("%w：%s %s%s", ErrRejected, truncate(e.Code, 100), truncate(e.Message, 200), e.requiredScopes())
+		return fmt.Errorf("%w：%s %s（HTTP %d）：%s %s%s", ErrRejected, method, safePath(rawURL),
+			resp.StatusCode, truncate(e.Code, 100), truncate(e.Message, 200), e.requiredScopes())
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		// **不回显响应体**：gettoken 的响应体里是企业 access_token，
 		// userAccessToken 的响应体里是用户 access token。被网关截断或回半截 JSON 时，
 		// 把 body 塞进错误文本等于把凭据写进日志（文件头注释承诺过不发生）。
-		// 状态码与 Content-Type 已经足够定位「谁在中间拦了一道」。
-		return fmt.Errorf("%w：HTTP %d 的响应不是合法 JSON（Content-Type=%s）",
-			ErrBadResponse, resp.StatusCode, truncate(resp.Header.Get("Content-Type"), 60))
+		// 状态码、路径与 Content-Type 已经足够定位「谁在中间拦了一道」。
+		return fmt.Errorf("%w：%s %s：HTTP %d 的响应不是合法 JSON（Content-Type=%s）",
+			ErrBadResponse, method, safePath(rawURL), resp.StatusCode,
+			truncate(resp.Header.Get("Content-Type"), 60))
 	}
 	return nil
+}
+
+// safePath 只取 URL 的路径部分，**绝不带 query**。
+//
+// oapi 的 access_token、gettoken 的 appsecret 都是 query 参数；
+// users/me 的用户 token 走自定义头，不在 URL 里，所以路径本身是安全的。
+// 解析失败时返回占位串而不是原始 URL——解析失败不代表原串里没有凭据。
+func safePath(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Path == "" {
+		return "(路径无法解析)"
+	}
+	return u.Path
 }
 
 // redactURLErr 只保留底层原因，去掉可能带凭据的 URL。

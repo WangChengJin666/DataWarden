@@ -524,6 +524,40 @@ func TestExchangeCode_StepLabeled(t *testing.T) {
 	}
 }
 
+// TestAPIError_IncludesMethodAndPath 守住错误文本里带**方法 + 路径 + 状态码**，
+// 且**不带 query**。
+//
+// 不带路径时，同一条日志里分不清是换 token、users/me、gettoken 还是 user/list 失败
+// ——而这几类的修法完全不同（凭据 / 权限 / 通讯录范围）。
+// 带 query 时，oapi 的 access_token 会被写进日志。
+//
+// 变异哨兵：把 safePath 换成 rawURL → 「泄露」那半条会红；
+// 去掉 method 与路径 → 「缺少路径」那半条会红。
+func TestAPIError_IncludesMethodAndPath(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"invalidParameter.user.notFound","message":"找不到该用户"}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{AppKey: "k", AppSecret: "SECRET-VALUE", HTTP: http.DefaultClient}
+	var out struct{}
+	err := c.doJSON(context.Background(), http.MethodPost,
+		srv.URL+"/topapi/v2/user/list?access_token=corp-token-LEAK", nil, nil, &out)
+	if !errors.Is(err, ErrRejected) {
+		t.Fatalf("want ErrRejected, got %v", err)
+	}
+	for _, want := range []string{"POST", "/topapi/v2/user/list", "HTTP 404"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误文本缺少 %q：%s", want, err.Error())
+		}
+	}
+	if strings.Contains(err.Error(), "corp-token-LEAK") {
+		t.Fatalf("错误文本泄露了 query 里的 access_token：%s", err.Error())
+	}
+}
+
 // TestAPIError_RequiredScopes 守住「缺失权限点」进错误文本。
 //
 // 钉钉在权限不足时的 message 只有一句「没有调用该接口的权限」，真正有用的是
