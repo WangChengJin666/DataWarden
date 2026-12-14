@@ -60,6 +60,13 @@ type Config struct {
 	DingTalkWebhook string
 	DingTalkSecret  string
 
+	// DingTalkCorpID 是扫码登录用的企业标识（形如 ding8a33…），不是凭据。
+	//
+	// 配了之后授权地址会带 scope=openid corpid 与 corpId=<本企业>：跨企业账号
+	// 在授权页就被限定住，且换 token 后会校验企业是否一致。
+	// 留空 = 保持旧行为（只带 openid、不校验企业），不影响密码登录。
+	DingTalkCorpID string
+
 	// NotifyBaseURL 是平台对外地址（如 https://datawarden.example.com），
 	// 用于拼通知里的跳转链接。空表示链接留空——宁可不带链接，
 	// 也不要发出一个 http://localhost:5173/... 这种只有本机点得开的地址。
@@ -103,6 +110,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		ChangeScheduleSec:     atLeastOrDefault(getenv("CHANGE_SCHEDULE_SEC"), 30, minChangeScheduleSec),
 		DingTalkWebhook:       strings.TrimSpace(getenv("DINGTALK_WEBHOOK")),
 		DingTalkSecret:        strings.TrimSpace(getenv("DINGTALK_SECRET")),
+		DingTalkCorpID:        strings.TrimSpace(getenv("DINGTALK_CORP_ID")),
 		NotifyBaseURL:         strings.TrimRight(strings.TrimSpace(getenv("NOTIFY_BASE_URL")), "/"),
 		MCPEnabled:            orDefaultBool(getenv("MCP_ENABLED"), true),
 		MCPMaxRows:            orDefaultInt(getenv("MCP_MAX_ROWS"), 200),

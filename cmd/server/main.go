@@ -184,7 +184,9 @@ func main() {
 	// 凭据立即生效，不必重启；未配置时扫码整体不可用，密码登录不受影响。
 	dingtalkStore := store.NewDingTalkLoginStore(pool)
 	newDingTalkClient := func(appKey, appSecret string) httpapi.DingTalkExchanger {
-		return &dingtalk.Client{AppKey: appKey, AppSecret: appSecret}
+		// CorpID 来自 DINGTALK_CORP_ID（可为空，见 Client.CorpID 的说明）。
+		// 登录链路每次现读配置，所以这里读一次 env 即可；离职同步用企业 token，不需要它。
+		return &dingtalk.Client{AppKey: appKey, AppSecret: appSecret, CorpID: cfg.DingTalkCorpID}
 	}
 	dingtalkAuthHandler := &httpapi.DingTalkAuthHandler{
 		Settings:  dingtalkStore,

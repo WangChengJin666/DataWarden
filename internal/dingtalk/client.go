@@ -62,6 +62,14 @@ type Client struct {
 	AppKey    string
 	AppSecret string
 
+	// CorpID 是企业标识（形如 ding8a33…）。**为空时行为与旧版完全一致**：
+	// scope 只带 openid、授权页不限定组织、换 token 后不校验企业。
+	//
+	// 非空时授权地址会变成 scope=openid corpid + corpId=<本企业>，
+	// 作用有两个：把授权页限定在本企业（跨企业账号扫码在授权页就被挡掉），
+	// 以及让 userAccessToken 的响应带上 corpId，供 ExchangeCode 做企业一致性校验。
+	CorpID string
+
 	// HTTP 为空时用默认超时客户端。
 	HTTP *http.Client
 
@@ -115,14 +123,23 @@ func orDefault(v, def string) string {
 
 // AuthorizeURL 拼出扫码授权地址，前端拿它渲染二维码。
 //
-// scope 只要 openid：unionId / 手机号由 users/me 带 unionId=true 返回，
-// 不需要 corpid（本平台不区分多组织）。
+// scope 只要 openid：unionId / 手机号由 users/me 带 unionId=true 返回。
+//
+// **配了 CorpID 时 scope 追加 corpid 并带上 corpId 参数**（钉钉文档：
+// 「corpId 用于指定用户需要选择的组织，scope 包含 corpid 时该参数存在意义」）。
+// 这样跨企业的账号在授权页就被限定住，不会走到 users/me 才以
+// invalidParameter.user.notFound 收场——那个错误文本完全看不出真正原因。
 func (c *Client) AuthorizeURL(redirectURI, state string) string {
 	q := url.Values{}
 	q.Set("response_type", "code")
 	q.Set("client_id", c.AppKey)
 	q.Set("redirect_uri", redirectURI)
-	q.Set("scope", "openid")
+	scope := "openid"
+	if c.CorpID != "" {
+		scope = "openid corpid"
+		q.Set("corpId", c.CorpID)
+	}
+	q.Set("scope", scope)
 	q.Set("state", state)
 	q.Set("prompt", "consent")
 	return c.oauthBase() + "/oauth2/auth?" + q.Encode()
@@ -132,6 +149,9 @@ func (c *Client) AuthorizeURL(redirectURI, state string) string {
 type tokenResp struct {
 	AccessToken string `json:"accessToken"`
 	ExpireIn    int    `json:"expireIn"`
+	// CorpID 只在授权 scope 含 corpid 时返回（钉钉文档明确写了这一点）。
+	// 它是企业标识，不是凭据，进日志安全。
+	CorpID string `json:"corpId"`
 }
 
 // apiErrResp 是 v1.0 接口的错误体：非 2xx + {"code","message"}。
@@ -218,6 +238,17 @@ func (c *Client) ExchangeCode(ctx context.Context, code string) (*model.DingTalk
 	}
 	if tok.AccessToken == "" {
 		return nil, fmt.Errorf("换取用户访问凭证失败：%w：未返回访问凭证", ErrBadResponse)
+	}
+	// 企业一致性：配了 CorpID 而钉钉返回了另一个企业，说明扫码账号不属于本企业。
+	//
+	// 不在这里拦下的话，下一跳 users/me 会以 invalidParameter.user.notFound 收场，
+	// 而那句「找不到该用户」完全看不出真正原因（实测踩过）。
+	//
+	// 钉钉没返回 corpId 时**不判**（scope 没带 corpid、或旧版行为）：
+	// 宁可放行让下一跳去撞，也不要把「钉钉没给字段」误判成「人不对」。
+	if c.CorpID != "" && tok.CorpID != "" && tok.CorpID != c.CorpID {
+		return nil, fmt.Errorf("换取用户访问凭证失败：%w：扫码账号不属于本企业（钉钉返回 corpId=%s，平台配置 corpId=%s）",
+			ErrRejected, truncate(tok.CorpID, 100), truncate(c.CorpID, 100))
 	}
 
 	// 头名是自定义的 x-acs-dingtalk-access-token，不是 Authorization: Bearer。
