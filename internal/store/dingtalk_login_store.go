@@ -325,7 +325,10 @@ func (s *DingTalkLoginStore) ResolveLogin(ctx context.Context, id model.DingTalk
 		//   - 撞 unionId 唯一索引：同一身份被并发插入，重试即可命中分支 1。
 		//   - 撞 username 唯一索引：另一个 unionId 抢先用这个手机号建了号。
 		//     按绑定规则这就是「该手机号已绑定另一个钉钉身份」，要翻译成业务哨兵，
-		//     否则 handler 会把 23505 的约束名与 DETAIL（含用户名、unionId）当 500 吐出去。
+		//     否则用户看到的是一句 500「登录服务暂时不可用」，而不是「请联系管理员」。
+		//     （顺带说明：pgx 的 PgError.Error() 只输出 Severity + Message + SQLSTATE，
+		//     **不含 DETAIL**，所以 `%v` 不会把手机号打进日志——见
+		//     TestPgErrorFormat_OmitsDetailAndWhere。不外传裸错误是口径问题，不是防泄漏。）
 		if uniqueViolationOn(err, dingtalkUnionIDIndex) {
 			continue
 		}
@@ -333,8 +336,8 @@ func (s *DingTalkLoginStore) ResolveLogin(ctx context.Context, id model.DingTalk
 			return nil, model.ErrDingTalkMobileBoundToOther
 		}
 		// 认不出撞的是哪个索引（将来加了新的唯一约束就会走到这里）：
-		// 绝不能把裸 pgx 错误抛给上层——23505 的 DETAIL 里带着用户名与 unionId，
-		// handler 会把它当 500 原文吐给前端。统一成一句不带内部细节的话。
+		// 不把裸 pgx 错误抛给上层——它会带着约束名与表名进日志/响应，
+		// 排查时反而看不出「这是并发冲突」。统一成一句固定文案。
 		log.Printf("dingtalk resolve login: unknown unique violation: %v", err)
 		return nil, errResolveConflict
 	}
@@ -347,9 +350,9 @@ func (s *DingTalkLoginStore) ResolveLogin(ctx context.Context, id model.DingTalk
 
 // errResolveConflict 是「并发冲突 / 认不出撞了哪个唯一约束」时对外的统一错误。
 //
-// **刻意不 wrap 原始 pgx 错误**：23505 的 DETAIL 会带上表名、用户名与 unionId，
-// 而 handler 的 default 分支只回一句固定文案——但日志里必须留原文，所以
-// 调用点在返回之前先 log.Printf 一次。
+// **刻意不 wrap 原始 pgx 错误**：handler 的 default 分支只回一句固定文案，
+// 带上去也没有任何信息增量；日志里必须留原文，所以调用点在返回之前先
+// log.Printf 一次。
 var errResolveConflict = errors.New("resolve dingtalk login: 登录状态冲突，请重试")
 
 // 唯一约束名。用来区分「撞的是哪个索引」，见 ResolveLogin 的分流。

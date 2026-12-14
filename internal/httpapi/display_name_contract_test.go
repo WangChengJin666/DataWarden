@@ -237,13 +237,15 @@ func TestValidDisplayName_BoundaryIsRuneCounted(t *testing.T) {
 // model.MaxDisplayNameLen 目前同为 64，「两个调用点传错了常量」这种变异
 // 在当前取值下不可观测——本用例不声称能抓住它。
 func TestLengthLimitMessagesUseConstants(t *testing.T) {
+	// 匹配整段「超过 N 个字符」而不是只找数字：只找数字的话，文案写成
+	// 「不能超过 164 个字符」这种明显说错的值也会绿。
 	nameMsg := validDisplayName(strings.Repeat("名", model.MaxDisplayNameLen+1))
-	if !strings.Contains(nameMsg, strconv.Itoa(model.MaxDisplayNameLen)) {
-		t.Errorf("姓名超长文案 = %q，未提到 %d", nameMsg, model.MaxDisplayNameLen)
+	if want := "超过 " + strconv.Itoa(model.MaxDisplayNameLen) + " 个字符"; !strings.Contains(nameMsg, want) {
+		t.Errorf("姓名超长文案 = %q，未包含 %q", nameMsg, want)
 	}
 	userMsg := validUsername(strings.Repeat("a", maxUsernameLen+1))
-	if !strings.Contains(userMsg, strconv.Itoa(maxUsernameLen)) {
-		t.Errorf("用户名超长文案 = %q，未提到 %d", userMsg, maxUsernameLen)
+	if want := "超过 " + strconv.Itoa(maxUsernameLen) + " 个字符"; !strings.Contains(userMsg, want) {
+		t.Errorf("用户名超长文案 = %q，未包含 %q", userMsg, want)
 	}
 }
 
@@ -252,19 +254,25 @@ func TestLengthLimitMessagesUseConstants(t *testing.T) {
 // 与上面的纯函数用例互补：那条只证明 validDisplayName 的返回值，
 // 这条证明 handler 真的把「放行」贯彻到了 store 调用。
 //
-// 变异哨兵：在 handler 里把长度判断挪到 trim 之前、或把通过的值再截一次 →
-// 本用例红（store 收到的姓名与请求不一致）。
+// 夹具**必须带首尾空白**：不带的话，「把长度判断挪到 trim 之前」这个变异
+// 不可观测——trim 前后 rune 数都是 64，挪了顺序照样绿。带上之后请求是
+// 64 + 2 + 2 = 68 个 rune，只有「先 trim 再判长度」才会放行。
+//
+// 变异哨兵：在 handler 里把长度判断挪到 trim 之前 → 请求被判超长 → 400，本用例红。
+// （「把通过的值再截一次」这条变异**本用例抓不到**：截到上限仍等于 want。）
 func TestCreateUser_AcceptsExactlyMaxDisplayName(t *testing.T) {
 	us := &fakeUserStore{}
 	r := buildAccountRouter(t, "superadmin", us, nil)
 	want := strings.Repeat("名", model.MaxDisplayNameLen)
 	w := callAsSuperAdmin(t, r, http.MethodPost, "/api/v1/users", map[string]any{
-		"username": "edge", "display_name": want, "role": "developer",
+		"username": "edge", "display_name": "  " + want + "  ", "role": "developer",
 	})
 	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+		t.Fatalf("status = %d, want 200（trim 后恰好 %d 个 rune 应放行）, body=%s",
+			w.Code, model.MaxDisplayNameLen, w.Body.String())
 	}
 	if us.lastDisplayName != want {
-		t.Fatalf("store 收到的姓名长度 = %d, want %d", len([]rune(us.lastDisplayName)), model.MaxDisplayNameLen)
+		t.Fatalf("store 收到的姓名 = %q（%d 个 rune）, want %d 个「名」",
+			us.lastDisplayName, len([]rune(us.lastDisplayName)), model.MaxDisplayNameLen)
 	}
 }

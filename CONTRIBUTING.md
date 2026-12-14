@@ -162,7 +162,9 @@ docs: clarify row snapshot encryption strategy
 - 任何涉及 SQL 拼接的代码 → 必须用参数化查询
 - 任何新增的 Redis 命令调用 → 禁止 `KEYS`、`FLUSHALL`、`FLUSHDB`
 - 任何涉及权限判定的代码 → 权限判断必须在 `querysvc` 层，不能在 adapter 层
-- 任何写入审计日志的代码 → 审计表有数据库触发器保护，不可 UPDATE / DELETE
+- 任何写入审计日志的代码 → 审计表**没有**数据库触发器保护（迁移 `0022` 起移除，
+  且不要再加回来）；完整性靠数据库账号权限（业务账号不给 `audit_log` 的
+  UPDATE / DELETE / TRUNCATE）与「平台不提供任何删除审计的接口」
 
 ## 报告问题
 

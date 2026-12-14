@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -1335,23 +1336,24 @@ func TestMigrate_DisplayNameCommentFinalWriterIs0039(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob errata migration: %v", err)
 	}
-	if len(files) != 1 {
-		t.Fatalf("勘误迁移应恰好 1 个，实际 %v", files)
+	if len(files) == 0 {
+		t.Fatal("找不到 *_user_display_name_errata.sql")
 	}
+	// 取排序最大的那个：将来再开 0040 勘误时不必改这条用例，
+	// 而「最终写入者」本来就该是编号最大的那个。
+	sort.Strings(files)
+	files = files[len(files)-1:]
 	raw, err := os.ReadFile(files[0])
 	if err != nil {
 		t.Fatalf("read %s: %v", files[0], err)
 	}
 	sql := string(raw)
-	for _, want := range []string{
-		"COMMENT ON COLUMN app_user.display_name IS",
-		"官方键",
-		"nickName 兜底",
-		"姓名为空时补写",
-	} {
-		if !strings.Contains(sql, want) {
-			t.Fatalf("勘误迁移缺少 %q：库内注释会把昵称来源说成 nickName，或漏掉补写语义", want)
-		}
+	// 文件断言只守**语句形态**（是不是一条 COMMENT ON COLUMN）。
+	// 语义短语一律放到下面的库内断言里去查：扫整份文件的话，把短语从
+	// COMMENT 正文挪进 `--` 头注释照样绿，而头注释不会进 pg_description，
+	// 库里那条注释的语义就悄悄丢了。
+	if !strings.Contains(sql, "COMMENT ON COLUMN app_user.display_name IS") {
+		t.Fatal("勘误迁移里没有 COMMENT ON COLUMN app_user.display_name IS")
 	}
 
 	pool := testPool(t)
@@ -1367,7 +1369,11 @@ func TestMigrate_DisplayNameCommentFinalWriterIs0039(t *testing.T) {
 	).Scan(&comment); err != nil {
 		t.Fatalf("probe column comment: %v", err)
 	}
-	if !strings.Contains(comment, "官方键") {
-		t.Fatalf("库内 display_name 注释 = %q：0039 没有成为最终写入者（排序在 0038 之前？）", comment)
+	// 三条语义都必须真的进了库：把勘误迁移改名到 0038 之前，0038 的正文
+	// （把来源写成 nickName、且没有补写语义）会后写覆盖，这里全部变红。
+	for _, want := range []string{"官方键", "nickName 兜底", "姓名为空时补写"} {
+		if !strings.Contains(comment, want) {
+			t.Fatalf("库内 display_name 注释缺少 %q（实际 = %q）：0039 没有成为最终写入者（排序在 0038 之前？），或这条语义没写进 COMMENT 正文", want, comment)
+		}
 	}
 }
