@@ -1468,6 +1468,17 @@ export default function QueryPage() {
                 onChange={setDatabase}
                 onSelect={onDatabaseChange}
                 options={dbOptions.map((d) => ({ value: d, label: d }))}
+                /* 必须显式给 filterOption：AutoComplete 底层是 combobox 模式的
+                   rc-select，而 rc-select 在 combobox 下未指定 filterOption 时
+                   默认**不做任何过滤**（mergedFilterOption === false），候选永远
+                   全量渲染。表现就是「下拉能开、字也能打进去，但列表纹丝不动」，
+                   库一多就等于没法搜索。提交工单页的目标库也栽过同一个坑并显式
+                   写了过滤，这里与之同口径：按库名包含匹配、不区分大小写。 */
+                filterOption={(input, opt) => {
+                  const q = input.trim()
+                  if (q === '') return true
+                  return String(opt?.value ?? '').toLowerCase().includes(q.toLowerCase())
+                }}
                 notFoundContent={
                   dbLoading ? <Spin size="small" /> : '无法列出库，可直接输入'
                 }
