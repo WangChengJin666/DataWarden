@@ -103,8 +103,10 @@ func main() {
 	reAddBuiltinPolicies(enforcer)
 
 	querySvc := &querysvc.Service{
-		Enforcer:        enforcer,
-		Auditor:         auditLogger,
+		Enforcer: enforcer,
+		Auditor:  auditLogger,
+		// DefaultRules 当前为空：查询结果不脱敏、原文返回。恢复字段级脱敏时
+		// 只需在 DefaultRules 补规则，这里的装配不用改。
 		Rules:           querysvc.DefaultRules(),
 		Timeout:         time.Duration(cfg.QueryTimeoutSec) * time.Second,
 		DefaultRowLimit: cfg.QueryRowLimit,

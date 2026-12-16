@@ -94,7 +94,7 @@ type SQLRequest struct {
 	Source string
 }
 
-// Service 编排查询流程：鉴权 → 只读校验 → 限行 → 执行 → 脱敏 → 审计。
+// Service 编排查询流程：鉴权 → 只读校验 → 限行 → 执行 → 结果处理（Rules，当前为空即不脱敏）→ 审计。
 type Service struct {
 	Enforcer Enforcer
 	Auditor  Auditor
@@ -197,7 +197,9 @@ func (s *Service) ExecuteSQL(ctx context.Context, req SQLRequest, ad adapter.Ada
 		return nil, fmt.Errorf("execute query: %w", err)
 	}
 
-	// 4. 脱敏
+	// 4. 结果脱敏。Rules 由 DefaultRules 决定：当前为空，等同于不脱敏、
+	//    返回原文；MaskResult 在空规则下是 no-op。将来恢复字段级脱敏时
+	//    只需在 DefaultRules 补规则，这里不用改。
 	s.Rules.MaskResult(res)
 
 	// 5. 审计成功

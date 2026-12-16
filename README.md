@@ -28,7 +28,7 @@ Supported data sources: MySQL, PostgreSQL, Redis, MongoDB.
 
 | Feature | Description |
 |---|---|
-| Read-only queries on four data source types | SQL (MySQL / PostgreSQL), MongoDB, Redis. Statement allowlist, enforced row limits, timeouts, result masking |
+| Read-only queries on four data source types | SQL (MySQL / PostgreSQL), MongoDB, Redis. Statement allowlist, enforced row limits, timeouts, result handling (currently unmasked) |
 | Change tickets | Submit → DBA approval → automatic execution. Rollback statements are generated from the pre-execution snapshot; a failure triggers automatic reverse-order rollback |
 | Scheduled execution | Optionally set a planned time at submission (platform-local time, max 30 days ahead); after approval the background worker executes it on time, with a 24-hour catch-up window |
 | Cross-datasource promotion | A successfully executed ticket can be promoted to **any other datasource of the same type** (e.g. staging → production), producing a new ticket that still needs approval |
@@ -260,7 +260,7 @@ nobody reviewed.
 
 On export the backend **re-executes** the query instead of accepting a table from the client:
 the client-side copy is the current page and can be tampered with, whereas re-execution makes
-the exported content reproducible and auditable, and masking rules apply identically.
+the exported content reproducible and auditable; export and query share the same querysvc rules (currently unmasked).
 Row limits default to 5000 and cap at 20000; when truncated, the response carries
 `X-Export-Truncated: 1`.
 
@@ -483,7 +483,7 @@ Boundaries:
 
 - **Authorization follows the person** and goes through exactly the same code path as the web UI.
   There is no "MCP-only" bypass and no platform-level token
-- **Every read-channel constraint still applies**: allowlist, row limits, timeouts, masking, audit
+- **Every read-channel constraint still applies**: allowlist, row limits, timeouts, audit (result masking is governed by `querysvc.DefaultRules`, currently empty = unmasked)
 - **The write capability stops at "submit a ticket"**: no approve / execute / rollback
 - **Tokens take effect immediately**: deletion by the owner, disabling or deletion by a
   superadmin, disabled accounts and deleted accounts are all checked against the database on

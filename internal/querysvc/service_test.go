@@ -294,8 +294,9 @@ func TestExecuteSQL_SuccessPathMasksAndAudits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got := res.Rows[0][1]; got != "138****5678" {
-		t.Errorf("phone should be masked, got %v", got)
+	// 变异哨兵：DefaultRules 恢复脱敏规则后，phone 会被改成 138****5678，这里会红。
+	if got := res.Rows[0][1]; got != "13812345678" {
+		t.Errorf("phone should be returned as-is (no masking), got %v", got)
 	}
 	if stub.gotLim != 50 {
 		t.Errorf("adapter limit = %d, want 50", stub.gotLim)

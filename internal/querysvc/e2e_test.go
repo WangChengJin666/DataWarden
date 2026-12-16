@@ -20,7 +20,7 @@ type realEnforcer struct {
 
 func (r *realEnforcer) Enforce(subject, object, action string) bool { return r.allow[object] }
 
-// 端到端验证：真实 PG + 真实鉴权 + 真实脱敏 + 真实审计
+// 端到端验证：真实 PG + 真实鉴权 + 真实执行（结果不脱敏）+ 真实审计
 func TestExecuteSQL_EndToEndWithRealPostgres(t *testing.T) {
 	testutil.SkipIfShort(t)
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -91,8 +91,9 @@ func TestExecuteSQL_EndToEndWithRealPostgres(t *testing.T) {
 	if res.RowCount != 2 {
 		t.Fatalf("expected 2 rows, got %d", res.RowCount)
 	}
-	if got := res.Rows[0][1]; got != "138****5678" {
-		t.Errorf("phone should be masked, got %v", got)
+	// 变异哨兵：DefaultRules 恢复脱敏规则后，phone 会被改成 138****5678，这里会红。
+	if got := res.Rows[0][1]; got != "13812345678" {
+		t.Errorf("phone should be returned as-is (no masking), got %v", got)
 	}
 	if len(auditor.events) != 1 || auditor.events[0].Action != "query.execute" {
 		t.Errorf("audit not recorded properly: %+v", auditor.events)

@@ -63,7 +63,7 @@ internal/
   auth/                   # JWT 签发
   authz/                  # Casbin 封装、内置策略、授权 scope 解析
   adapter/                # 业务库连接层：mysql / postgres / mongo / probe，不含权限判定
-  querysvc/               # 查询编排：鉴权 → 只读校验 → 限行 → 执行 → 脱敏 → 审计
+  querysvc/               # 查询编排：鉴权 → 只读校验 → 限行 → 执行 → 结果处理（Rules，默认不脱敏）→ 审计
   changesvc/              # 工单语句校验（一条语句、禁止 DROP TABLE 等）与变更语句的执行编排
   notify/                 # 消息通知：Event / Notifier / Multi / Async + 钉钉实现；业务代码只依赖接口
   mcp/                    # MCP 工具注册（8 个工具），只做参数搬运与错误翻译，权限判定全在 querysvc / createTicket
@@ -586,7 +586,7 @@ docs/superpowers/         # plans / specs，内部设计资料
 
 - **鉴权必须沿用人本人**：MCP 调用的令牌就是用户自己的令牌，**绝对不要**造一个平台级万能令牌；
   工具内部复用 `querysvc` 的鉴权路径，不新写一套判定。
-- **只读通道一条约束都不能少**：白名单语句、限行、超时、脱敏、审计。MCP 是协议层封装，
+- **只读通道一条约束都不能少**：白名单语句、限行、超时、审计（结果脱敏由 `querysvc.DefaultRules` 决定，当前为空即不脱敏）。MCP 是协议层封装，
   **不是新的执行路径**，不要为了「方便模型使用」放宽任何一条。
 - **写能力只到「提工单」**：MCP 不提供审批 / 执行 / 回滚。提了就自动执行等于拆掉审批闸门。
 - **审计标注来源**：`source=mcp`，与网页来源区分，否则事后分不清是人点的还是 AI 调用的。

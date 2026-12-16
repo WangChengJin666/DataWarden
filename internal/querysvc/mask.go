@@ -20,30 +20,22 @@ type MaskRule struct {
 // Rules 是一组有序的脱敏规则。先匹配先生效。
 type Rules []MaskRule
 
-// DefaultRules 提供开箱即用的常见规则。
-// 后续可改为从 sensitive_rule 表加载。
+// DefaultRules 返回结果脱敏规则。
+//
+// **当前返回空规则集**：按需求「查询结果不再自动脱敏，所有字段原文显示」，
+// SQL / MongoDB 的网页查询、导出 Excel 与 MCP 共用同一套 Rules，一并切到
+// 「不脱敏」。脱敏机制本身保留（Rules / Mask / MaskResult 仍在），
+// 将来要恢复字段级脱敏时只需在这里补规则，调用点不用动；
+// 恢复时须同步更新 `web/src/pages/QueryPage.tsx` 的查询规则提示与
+// `internal/mcp/server.go` 的 query_sql 描述（它们此前承诺了自动脱敏）。
+//
+// 原来的规则（phone/mobile/tel、id_card/identity/cert_no、email/mail、
+// bank/card_no/account_no，按列名关键字匹配）已随本次需求清空。
 func DefaultRules() Rules {
-	return Rules{
-		{
-			ColumnKeywords: []string{"phone", "mobile", "tel"},
-			Apply:          maskKeep(3, 4),
-		},
-		{
-			ColumnKeywords: []string{"id_card", "idcard", "identity", "cert_no"},
-			Apply:          maskKeep(6, 4),
-		},
-		{
-			ColumnKeywords: []string{"email", "mail"},
-			Apply:          maskEmail,
-		},
-		{
-			ColumnKeywords: []string{"bank", "card_no", "account_no"},
-			Apply:          maskKeep(4, 4),
-		},
-	}
+	return nil
 }
 
-// Mask 对单个值按列名套用规则。未命中任何规则时原值返回。
+// Mask 对单个值按列名套用规则。未命中任何规则、或规则集为空时原值返回。
 func (r Rules) Mask(column, value string) string {
 	if value == "" {
 		return value
@@ -60,8 +52,9 @@ func (r Rules) Mask(column, value string) string {
 }
 
 // MaskResult 就地脱敏整个结果集。对行比列短的情况安全跳过。
+// 规则集为空时什么都不做（DefaultRules 当前为空，结果全部原文返回）。
 func (r Rules) MaskResult(res *QueryResult) {
-	if res == nil {
+	if res == nil || len(r) == 0 {
 		return
 	}
 	for rowIdx, row := range res.Rows {
@@ -91,6 +84,9 @@ func maskKeep(head, tail int) func(string) string {
 }
 
 // maskEmail 保留本地部分前 2 位与完整域名。
+//
+// 当前未被 DefaultRules 引用（规则集已清空），保留供将来恢复字段级脱敏时用；
+// 在此之前它不产生任何脱敏效果。
 func maskEmail(v string) string {
 	at := strings.IndexByte(v, '@')
 	if at <= 0 {

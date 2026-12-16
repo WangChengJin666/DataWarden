@@ -77,8 +77,8 @@ type ExportDenier interface {
 // 那样导出的是前端手里的那一份（可能被用户改过、可能只有当前分页），
 // 而审计里能证明的只是「他提交了一份数据」。现在这条链路是后端
 // 用同一份凭证重新执行同一条语句，导出的行数与内容都可复现，
-// 审计才算说得清——这也和「查询走 querysvc 统一脱敏」保持一致：
-// 导出的内容同样经过脱敏规则，不是把原始数据泄露出去。
+// 审计才算说得清——查询与导出走同一套 querysvc 规则（含脱敏，当前
+// DefaultRules 为空即不脱敏），所以导出内容与页面上看到的一致。
 //
 // 与 /query/* 的区别只有两点：多一道导出权限闸门，以及输出格式变成 xlsx。
 type ExportHandler struct {
@@ -109,9 +109,8 @@ const (
 // exportRequest 是导出请求体。
 //
 // 与 sqlQueryRequest / mongoQueryRequest 刻意分开而不是复用：
-// 导出没有 "tables"（那是查询审计用的自述字段），也不需要脱敏开关
-// （脱敏是硬规则）。复用一个带可选字段的大结构会让「导出能不能关掉
-// 脱敏」变成一个问题，而答案永远是"不能"。
+// 导出没有 "tables"（那是查询审计用的自述字段），也没有脱敏开关
+// （导出与查询共用 querysvc 的同一套默认规则，调用方不能单独关掉或打开）。
 type exportRequest struct {
 	DatasourceID int64 `json:"datasource_id" binding:"required"`
 	// Type 决定按哪种查询执行：sql / mongo / redis。
@@ -247,7 +246,7 @@ func (h *ExportHandler) Export(c *gin.Context) {
 	rowLimit := clampExportRows(req.RowLimit)
 
 	// 2. 按类型执行。执行的仍然是 querysvc：鉴权、只读校验、限行、
-	//    脱敏、审计全部复用，导出不会绕开任何一条。
+	//    结果处理（当前不脱敏）、审计全部复用，导出不会绕开任何一条。
 	var (
 		res    *adapter.QueryResult
 		action string

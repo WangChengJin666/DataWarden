@@ -33,7 +33,7 @@ type MongoRequest struct {
 }
 
 // ExecuteMongo 执行受控 MongoDB 查询。
-// 流程与 ExecuteSQL 对齐：鉴权 → 操作白名单 → 执行 → 脱敏 → 审计。
+// 流程与 ExecuteSQL 对齐：鉴权 → 操作白名单 → 执行 → 结果处理（Rules，当前为空即不脱敏）→ 审计。
 func (s *Service) ExecuteMongo(ctx context.Context, req MongoRequest, ad adapter.Adapter) (*QueryResult, error) {
 	if s.Rules == nil {
 		s.Rules = DefaultRules()
@@ -107,7 +107,8 @@ func (s *Service) ExecuteMongo(ctx context.Context, req MongoRequest, ad adapter
 		return nil, fmt.Errorf("execute mongo query: %w", err)
 	}
 
-	// 4. 脱敏：Mongo 的文档字段名同样按关键字匹配
+	// 4. 结果脱敏：与 SQL 共用 Rules（DefaultRules 当前为空，结果原文返回）。
+	//    将来若恢复字段级脱敏，Mongo 的文档字段名同样按关键字匹配。
 	s.Rules.MaskResult(res)
 
 	// 5. 审计

@@ -63,7 +63,7 @@ func New(deps Deps, maxRows int) *Server {
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
 		Name: "query_sql",
 		Description: "在 MySQL / PostgreSQL 上执行**单条只读**语句（SELECT / SHOW / EXPLAIN 等）。" +
-			"写语句会被拒绝。结果按列名关键字做脱敏，手机号、身份证、邮箱、银行卡不会原样返回。" +
+			"写语句会被拒绝。查询结果不做脱敏，字段按原文返回（明文可见）。" +
 			"返回行数有上限，请用 WHERE / LIMIT 收窄。",
 	}, s.querySQL)
 
