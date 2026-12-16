@@ -272,7 +272,7 @@ func TestExecuteSQL_FallsBackToPlainQuery(t *testing.T) {
 	}
 }
 
-func TestExecuteSQL_SuccessPathMasksAndAudits(t *testing.T) {
+func TestExecuteSQL_SuccessPathKeepsOriginalsAndAudits(t *testing.T) {
 	enforcer := &recordingEnforcer{allowed: true}
 	auditor := &recordingAuditor{}
 	svc := &Service{Enforcer: enforcer, Auditor: auditor, Rules: DefaultRules()}

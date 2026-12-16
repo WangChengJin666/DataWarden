@@ -70,6 +70,7 @@ func New(deps Deps, maxRows int) *Server {
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
 		Name: "query_mongo",
 		Description: "在 MongoDB 的某个集合上执行只读查询。filter 是 JSON 对象形式的过滤条件。" +
+			"查询结果不做脱敏，字段按原文返回（明文可见）。" +
 			"返回文档数有上限。",
 	}, s.queryMongo)
 

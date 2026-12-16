@@ -52,7 +52,7 @@ Closes #
 
 <!-- 逐条回答；不涉及就写「不涉及」并说明理由。 -->
 
-- [ ] 本次改动**没有**放宽任何闸门（白名单语句、审批、限行、超时、脱敏、审计）
+- [ ] 本次改动**没有**放宽任何闸门（白名单语句、审批、限行、超时、审计）
 - [ ] 若涉及鉴权：`syncAuthz` 之后补了 `reAddBuiltinPolicies`，权限判定在 `querysvc` / handler 而非 `adapter`
 - [ ] 若涉及 SQL 拼接：全部参数化
 - [ ] 若涉及 Redis：没有引入 `KEYS` / `FLUSHALL` / `FLUSHDB`

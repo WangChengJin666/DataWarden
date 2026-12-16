@@ -45,6 +45,7 @@ import {
   listTables,
   saveBlob,
 } from '@/api/client'
+import { matchNameOption, matchRedisDbOption } from './queryFilters'
 import type {
   DatasourceBrief,
   QueryResult,
@@ -739,22 +740,29 @@ export default function QueryPage() {
     }
   }
 
+  // 表清单请求序号，用于丢弃过期响应：快速切库时旧库的响应可能后到，
+  // 把新库的集合列表/表清单覆盖掉（与 loadDatabases 的 dbReqSeq 同一手法）。
+  const tableReqSeq = useRef(0)
   const loadTables = useCallback(
     async (id: number, db: string) => {
+      const seq = ++tableReqSeq.current
       if (!id || !db || isRedis) {
         setTableOptions([])
         return
       }
       setTableLoading(true)
       try {
-        setTableOptions(await listTables(id, db))
+        const list = await listTables(id, db)
+        if (seq !== tableReqSeq.current) return
+        setTableOptions(list)
         setTableError('')
       } catch (e) {
+        if (seq !== tableReqSeq.current) return
         setTableOptions([])
         // 与库列表同理：走到这里说明是故障而不是「这个库没表」
         setTableError((e as Error).message)
       } finally {
-        setTableLoading(false)
+        if (seq === tableReqSeq.current) setTableLoading(false)
       }
     },
     [isRedis],
@@ -1472,15 +1480,23 @@ export default function QueryPage() {
                    rc-select，而 rc-select 在 combobox 下未指定 filterOption 时
                    默认**不做任何过滤**（mergedFilterOption === false），候选永远
                    全量渲染。表现就是「下拉能开、字也能打进去，但列表纹丝不动」，
-                   库一多就等于没法搜索。提交工单页的目标库也栽过同一个坑并显式
-                   写了过滤，这里与之同口径：按库名包含匹配、不区分大小写。 */
-                filterOption={(input, opt) => {
-                  const q = input.trim()
-                  if (q === '') return true
-                  return String(opt?.value ?? '').toLowerCase().includes(q.toLowerCase())
-                }}
+                   库一多就等于没法搜索。谓词与提交工单页同口径，抽在
+                   queryFilters.ts 里有单测钉着。 */
+                filterOption={(input, opt) => matchNameOption(input, opt?.value)}
                 notFoundContent={
-                  dbLoading ? <Spin size="small" /> : '无法列出库，可直接输入'
+                  dbLoading ? (
+                    <Spin size="small" />
+                  ) : dbError ? (
+                    // 真故障：与下方 Alert、输入框红框同一口径，别把「接口挂了」
+                    // 说成「没有库」。
+                    '无法列出库，可直接输入'
+                  ) : dbOptions.length > 0 ? (
+                    // 候选是有的但都被关键词筛掉了：别说成「无法列出库」。
+                    '没有匹配的库，可直接输入完整库名'
+                  ) : (
+                    // 后端 200 且空列表 = 确实没有可见的库（无授权等），不是故障。
+                    '没有可见的库，可直接输入'
+                  )
                 }
                 allowClear
               >
@@ -1643,7 +1659,22 @@ export default function QueryPage() {
                         value={mongoCollection}
                         onChange={setMongoCollection}
                         options={tableOptions.map((t) => ({ value: t, label: t }))}
-                        notFoundContent="先选择库再选择集合"
+                        // 与库名下拉同一约束：不显式给 filterOption 时 combobox
+                        // 默认不做过滤，集合一多就等于无法搜索。
+                        filterOption={(input, opt) => matchNameOption(input, opt?.value)}
+                        notFoundContent={
+                          !database ? (
+                            '先选择库再选择集合'
+                          ) : tableLoading ? (
+                            <Spin size="small" />
+                          ) : tableOptions.length > 0 ? (
+                            '没有匹配的集合，可直接输入完整集合名'
+                          ) : tableError ? (
+                            '无法列出集合，可直接输入完整集合名'
+                          ) : (
+                            '该库下没有集合，可直接输入'
+                          )
+                        }
                       />
                       <Input.TextArea
                         rows={5}
@@ -1700,13 +1731,9 @@ export default function QueryPage() {
                   setRedisDetail(null)
                 }}
                 options={redisDbOptions}
-                filterOption={(input, opt) => {
-                  const q = input.trim()
-                  // 输入框里是默认值 / 已选中的 db 时不算搜索词，否则默认 "0" 会把下拉
-                  // 过滤得只剩 0（候选是 "0".."63"，以 "0" 开头的只有它自己）。
-                  if (q === '' || q === redisDB.trim()) return true
-                  return String(opt?.value ?? '').startsWith(q)
-                }}
+                // 输入框里是默认值 / 已选中的 db 时不算搜索词，否则默认 "0" 会把下拉
+                // 过滤得只剩 0（候选是 "0".."63"，以 "0" 开头的只有它自己）。
+                filterOption={(input, opt) => matchRedisDbOption(input, opt?.value, redisDB)}
                 placeholder="db 号，例如 0"
                 style={{ width: 220 }}
               />

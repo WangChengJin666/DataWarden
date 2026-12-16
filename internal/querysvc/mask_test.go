@@ -8,6 +8,10 @@ import "testing"
 // （phone 会被打码成 138****5678、email 会被打码成 al***@example.com）。
 // 之所以直接测 DefaultRules 而不是只测 Service：Service 与 MongoDB 两条
 // 路径都只依赖 Rules，钉住 Rules 为空就同时钉住了两条路径的默认行为。
+// 注意：MongoDB 执行路径（ExecuteMongo）目前没有能在 service 层构造「成功返回」
+// 的适配器替身（adapter.QueryMongo 把 ad 硬断言成 *mongoAdapter），本用例只钉住
+// 「Rules 为空」这一事实，不能证明 mongo.go 里 MaskResult 调用点仍被走到；
+// 若将来删掉该调用，本用例不会变红。
 func TestDefaultRules_NoMasking(t *testing.T) {
 	r := DefaultRules()
 	if len(r) != 0 {

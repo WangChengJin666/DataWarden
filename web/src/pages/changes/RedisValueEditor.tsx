@@ -13,6 +13,7 @@ import {
   type RedisKeyState,
   type RedisType,
 } from './redisCommands'
+import { matchNameOption } from '../queryFilters'
 
 const { Text } = Typography
 
@@ -595,6 +596,9 @@ export default function RedisValueEditor({
             options={TYPE_OPTIONS}
             value={createType}
             onChange={(v) => setCreateType(((v as RedisType) || 'string') as RedisType)}
+            // combobox 模式下不显式给 filterOption 默认不做过滤（候选打不动），
+            // 与查询页库名下拉共用同一个谓词
+            filterOption={(input, opt) => matchNameOption(input, opt?.value)}
           />
         </Space>
       ) : null}

@@ -328,18 +328,28 @@ The following boundaries are the **current behaviour** of the code:
   represents only its holder. There is no platform-level token and no "MCP-only" bypass
 - **The write capability stops at submitting a ticket**: no approve / execute / rollback tool is
   exposed. Being able to submit is not being able to change the database
-- **Read constraints are unchanged**: allowlist, row limit, timeout, masking, audit
+- **Read constraints are unchanged**: allowlist, row limit, timeout, audit.
+  Result masking is governed by `querysvc.DefaultRules`, which is currently empty (unmasked,
+  values returned verbatim)
 - **Tokens are checked against the database on every call** — owner deletion, superadmin disable,
   disabled account, deleted account. Unlike JWTs (12 hours), revocation is immediate
-- **Masking matches column names only.** Column-name-based masking cannot recognize a sensitive
-  value sitting in a generically named column
-- These limits also apply to web queries, but MCP hands results to a **third-party model service**,
-  adding a recipient of the data — the risk is different in kind
 
-For sensitive data, the correct boundary is the **target database account privileges** and
-column-level authorization, not platform masking alone. If a model client would send content to an
-external service against organizational policy, disable MCP for those datasources entirely
-(`MCP_ENABLED=false`, or narrow grants so no sensitive database is included).
+**Result masking (must-know before deploying)**:
+
+By product requirement, the platform currently performs **no masking at all** on query results
+(`querysvc.DefaultRules` returns an empty rule set; web SQL / MongoDB queries, export and
+MCP all share it; Redis never masked to begin with). Phone numbers, ID cards, emails, bank cards and every other field are returned
+**verbatim** to anyone holding query permission. The old column-name masking mechanism is still
+in the code (`Rules` / `MaskResult` / `maskEmail`) but is disabled by default — there is no
+masking backstop on the default path. Even if `DefaultRules` is repopulated, rules match only by
+column name (`SELECT phone AS p`, `CONCAT(...)` would still slip through).
+These limits also apply to web queries, but MCP hands results to a **third-party model service**,
+adding a recipient of the data — the risk is different in kind.
+
+For sensitive data, the correct boundary is the **target database account privileges** and the
+grant scope, not platform masking. If a model client would send content to an external service
+against organizational policy, disable MCP for those datasources entirely (`MCP_ENABLED=false`,
+or narrow grants so no sensitive database is included).
 
 ## Pre-Deployment Checklist
 
@@ -375,7 +385,7 @@ external service against organizational policy, disable MCP for those datasource
       limiting and the audit source IP
 - [ ] **When enabling the nightly directory sync, it is understood that "disabling an account ≠
       revoking grants"**: for people who left, revoke grants separately
-- [ ] **Before enabling MCP, the "masking matches column names only" limitation is accepted**, and
-      sensitive tables have been narrowed at the target account privilege level
+- [ ] **It is confirmed that query results are currently not masked (returned verbatim)**, and
+      sensitive tables have been narrowed at the target account privilege and grant-scope level
 - [ ] You can answer "who can execute write statements against production" (answer: whoever holds
       a grant on that datasource, plus DBA approval)
