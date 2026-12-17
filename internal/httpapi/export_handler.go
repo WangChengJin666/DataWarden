@@ -237,6 +237,22 @@ func (h *ExportHandler) Export(c *gin.Context) {
 		}
 	}
 
+	// Mongo 命令行模式（command，如 db.users.find({})）必须与集合模式
+	// 归一到同一份 (collection, op, args)：命令行里没有 collection 字段，
+	// 直接拿 req.Collection 去执行必然被 querysvc.ErrNoCollection 拒绝
+	// ——查询页能查出结果、导出却报「请先选择集合」，正是漏了这一步。
+	// 归一走 querysvc.NormalizeMongoInput，与 /query/mongo、MCP 是同一条实现，
+	// 两边不会各自漂移（命令语法错误也在这里以 400 返回，先于执行）。
+	mongoCol, mongoOp, mongoArgs := req.Collection, req.Op, pickMongoArgs(req)
+	if kind == "mongo" {
+		col, op, args, nerr := querysvc.NormalizeMongoInput(req.Collection, req.Filter, req.Command)
+		if nerr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": nerr.Error()})
+			return
+		}
+		mongoCol, mongoOp, mongoArgs = col, op, args
+	}
+
 	ad, err := h.Factory(req.DatasourceID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -275,9 +291,9 @@ func (h *ExportHandler) Export(c *gin.Context) {
 			ActorName:    username,
 			DatasourceID: req.DatasourceID,
 			Database:     req.Database,
-			Collection:   req.Collection,
-			Op:           req.Op,
-			Args:         pickMongoArgs(req),
+			Collection:   mongoCol,
+			Op:           mongoOp,
+			Args:         mongoArgs,
 			RowLimit:     rowLimit,
 			IP:           c.ClientIP(),
 			UserAgent:    c.Request.UserAgent(),
@@ -570,11 +586,20 @@ func redisExportRows(res *redisq.QueryResponse) ([]string, [][]any) {
 // Mongo：集合名可能带 "db.coll" 前缀，真正的库在那一段里；拆不出来时
 // 退回请求里的 database。
 //
+// 命令行模式（command 非空）没有 collection 字段：若仍按空集合去拆，
+// SplitDBCollection 会报错、闸门直接给出「请先选择集合（collection 字段必填）」——
+// 用户明明填了 db.users.find(...) 却被告知缺集合。集合从**与执行同一条**
+// NormalizeMongoInput 解析出来，解析失败是参数错误（400），不是集合缺失。
+//
 // 返回 false 表示无法确定库名——调用方据此跳过"是否连查询权限都没有"
 // 的判断，而不是猜一个库名去鉴权（猜错的库名会得出错误结论）。
 func exportAuthzDatabase(req exportRequest, kind string) (string, bool) {
 	if kind == "mongo" {
-		db, _, err := querysvc.SplitDBCollection(req.Collection, req.Database)
+		col, _, _, err := querysvc.NormalizeMongoInput(req.Collection, req.Filter, req.Command)
+		if err != nil {
+			return "", false
+		}
+		db, _, err := querysvc.SplitDBCollection(col, req.Database)
 		if err != nil {
 			return "", false
 		}

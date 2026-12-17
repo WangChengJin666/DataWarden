@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/querysvc"
 )
 
 // TestCreateGrantRequest_PersistsCanExport 锁住「申请页勾了导出就落库」。
@@ -326,6 +327,86 @@ func TestExportQueryText(t *testing.T) {
 			t.Errorf("exportQueryText(%+v) = %q, want %q", c.req, got, c.want)
 		}
 	}
+}
+
+// Mongo 命令行模式（command，如 db.users.find({})）的导出必须与查询同一条
+// 解析链路：命令行里没有 collection 字段，导出闸门若直接按空集合拆分，
+// 会在查询明明有结果、点导出时报「请先选择集合（collection 字段必填）」。
+//
+// 三条用例分别钉住：
+//  1. 命令行 + 开发者（走闸门）：闸门放行、真的把命令里的集合与操作送进执行；
+//  2. 命令行 + 管理角色（免闸门）：不依赖闸门也把集合送进执行；
+//  3. 命令行非法（写操作）→ 400，且不连数据源（非法输入不该先触发连接）。
+//
+// 判据取自 mongo.failed 审计里的 args：只有命令的集合/参数真的经
+// NormalizeMongoInput 送进 ExecuteMongo，删掉那一步后这里才会变红。
+func TestExport_MongoCommandUsesParsedCollection(t *testing.T) {
+	// 非 mongo 适配器替身：QueryMongo 会报「adapter is not a mongo adapter」，
+	// 但请求已一路过闸门走到执行，审计 args 就是解析产物。
+	factory := func(int64) (adapter.Adapter, error) {
+		return struct{ adapter.Adapter }{}, nil
+	}
+	aud := &recordingAuditor{}
+	grants := &fakeExportGrants{allowed: map[string]bool{grantKey(1, "shop"): true}}
+	h := &ExportHandler{
+		Service:  newTestQueryService(aud),
+		Factory:  factory,
+		Grants:   grants,
+		Enforcer: fakeEnforcer{allow: true},
+	}
+	cmd := `db.users.find({"status":"active"}).limit(10)`
+
+	t.Run("开发者命令行导出穿过闸门并带集合", func(t *testing.T) {
+		w := doExport(t, h, string(model.RoleDeveloper), map[string]any{
+			"datasource_id": 1, "type": "mongo", "database": "shop", "command": cmd,
+		})
+		// 走到执行层（替身不是真 mongo 适配器）→ 500；关键是没被闸门拦成 400/403，
+		// 说明数据库名与集合名都从命令里解析出来了，闸门没报「请先选择集合」。
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500（过闸门后执行失败），body=%s", w.Code, w.Body.String())
+		}
+		assertMongoFailedArgs(t, aud.events, `{"status":"active"}`)
+	})
+
+	t.Run("管理角色命令行导出带集合", func(t *testing.T) {
+		w := doExport(t, h, string(model.RoleDBA), map[string]any{
+			"datasource_id": 1, "type": "mongo", "database": "shop", "command": cmd,
+		})
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500（过闸门后执行失败），body=%s", w.Code, w.Body.String())
+		}
+		assertMongoFailedArgs(t, aud.events, `{"status":"active"}`)
+	})
+
+	t.Run("写操作命令在导出前被拒（400），不连数据源", func(t *testing.T) {
+		before := len(aud.events)
+		w := doExport(t, h, string(model.RoleDeveloper), map[string]any{
+			"datasource_id": 1, "type": "mongo", "database": "shop",
+			"command": `db.users.insertOne({"a":1})`,
+		})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400，body=%s", w.Code, w.Body.String())
+		}
+		if len(aud.events) != before {
+			t.Errorf("非法命令不应产生执行审计，实际多了 %d 条", len(aud.events)-before)
+		}
+	})
+}
+
+// assertMongoFailedArgs 断言最近一次 mongo.failed 审计里的 args 含期望片段。
+func assertMongoFailedArgs(t *testing.T, events []querysvc.AuditEvent, want string) {
+	t.Helper()
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		if e.Action == "mongo.failed" {
+			args, _ := e.Detail["args"].(string)
+			if strings.Contains(args, want) {
+				return
+			}
+			t.Fatalf("mongo.failed 审计 args = %q，不含 %q（命令参数没被送入执行层）", args, want)
+		}
+	}
+	t.Fatal("没有 mongo.failed 审计事件：请求没走到执行层")
 }
 
 // Redis 导出见 export_redis_test.go。
