@@ -8,6 +8,68 @@
 
 ---
 
+## [Unreleased]
+
+---
+
+## [v0.8.0] - 2026-12-17
+
+**MCP `query_mongo` 与查询页支持 mongosh 原生命令与链式排序；大整数不再丢精度。**
+此前 MCP 只能传 `collection + filter`，网页端 `command` 里的 `.sort()` 会被截掉；
+MongoDB 命令行导出则一律报「请先选择集合」。本版本把命令行模式在 MCP / 查询 / 导出
+三条链路打通，并修掉 BIGINT 在浏览器里被 double 截断的问题。
+
+### 新增
+
+- **MCP `query_mongo` 支持 `command` 入参**（mongosh 原生命令）：如
+  `db.users.find({"_id": {"$lt": 999}}).sort({"_id": -1}).limit(10)`，
+  支持 `find` / `findOne` / `countDocuments` / `distinct` / `aggregate`；
+  与结构化 `collection + filter` 二选一，同时给出时以 `command` 为准。排序、限条数
+  都写进命令里，仅传 `filter` 仍无法指定排序。
+- **链式方法扩展**：`.sort(...)` / `.limit(...)` / `.skip(...)` / `.batchSize(...)` /
+  `.comment(...)` / `.hint(...)` / `.allowDiskUse(...)`；`.pretty()` / `.toArray()` /
+  `.noCursorTimeout()` 等壳式辅助方法识别后忽略；`.explain()` / `.collation()` /
+  `.maxTimeMS()` 会改变结果语义、平台未支持会明确报错。`distinct` 与 `aggregate`
+  也接受链式 `sort/limit/skip`（`aggregate` 追加为管道末尾的 `$sort`/`$skip`/`$limit` 阶段）。
+- **大整数结果保真**：BIGINT / unsigned bigint 超出 `2^53-1` 时前端按原文保留为字符串，
+  不再被 `JSON.parse` 的 double 静默失真（`9007199254740993` 不再变成 `9007199254740992`）；
+  安全整数范围内的数值仍还原为数字，小数与字符串里的数字不受影响。
+- **MCP 用户错误分级**：用户可改的解析错误以原样中文文案回给模型
+  （`UserInputError` 桥接为 `toolInputError`），不再被通用脱敏分支截断。
+
+### 变更
+
+- **MongoDB 命令行模式导出**：`/query/export` 在导出闸门之前先用
+  `querysvc.NormalizeMongoInput` 把命令解析成 `(collection, op, args)`，与
+  `/query/mongo`、MCP 走同一实现；导出鉴权按解析出的集合拆分库名；非法命令（写操作、
+  无法识别）在导出前以 400 返回。此前命令行模式导出一律 400「请先选择集合」。
+- `mongo.go` 中用户可改的解析报错统一包成 `UserInputError`；`comment` 只接受字符串
+  字面量，`hint` 只接受文档或字符串索引名，`batchSize` 超过 `math.MaxInt32` 直接报错。
+
+### 修复
+
+- **授权审批「全部」标签页漏掉其它状态**：`ListPending` 现区分「未传 `status`」
+  （默认只看待审批，供 curl / 旧客户端）与「显式 `status=` 空串」（前端「全部」标签，
+  透传不过滤）；此前空串被当成待审批处理。
+- **MongoDB 命令行模式导出报「请先选择集合」**（见「变更」）。
+- **大整数查询结果在页面精度丢失**（见「新增」）。
+- **MCP `query_mongo` 的 `distinct` / `count*` 链式拒绝落到纯函数**：`distinct` 带链式
+  `sort/limit` 此前被静默放行，`count*` 的投影限制未判；现由 `parseMongoCountArgs` /
+  `parseMongoDistinctArgs` 明确拒绝，`distinct` 参数段按配对括号切取。
+- **`bson.A` 比较排序退化**：数组值退化成文本序、日期排序与 mongosh 不一致，现补全
+  类型档位（nil < 数字 < 字符串 < 数组 < 文档）与 `bson.A` / `bson.D` 逐位比较。
+
+### 升级注意
+
+- **没有新增数据库迁移**（`v0.7.0` 之后无迁移文件），启动时无需额外操作。
+- **没有新增环境变量**，现有 `.env.local` / 部署配置无需改动。
+- **无破坏性 API 变更**：`query_mongo` 的 `command` 与前端响应解析均为向后兼容的扩展；
+  旧的 `collection + filter` 调用不受影响。
+- MCP 客户端需重启（或重新拉取工具描述）才能看到新增的 `command` 参数说明；旧客户端
+  不传 `command` 仍按结构化方式工作。
+
+---
+
 ## [v0.7.0] - 2026-12-17
 
 **授权审批与授权管理两页的「人」显示姓名，登录名收进 tooltip。**
@@ -493,7 +555,8 @@ MCP 不是新的执行路径，只是 querysvc 与建单编排的另一个调用
 
 ---
 
-[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.8.0...HEAD
+[v0.8.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.7.0...v0.8.0
 [v0.7.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.6.1...v0.7.0
 [v0.6.1]: https://github.com/WangChengJin666/DataWarden/compare/v0.6.0...v0.6.1
 [v0.6.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.5.0...v0.6.0
