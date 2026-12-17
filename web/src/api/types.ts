@@ -180,7 +180,14 @@ export interface DatasourceBrief {
 export interface GrantRequest {
   id: number
   user_id: number
+  /** 申请人的登录名。用于对账号与追责，不要用它当展示名。 */
   username?: string
+  /**
+   * 申请人的**当前**姓名（联表带出）。只是展示名，不参与任何判定；
+   * 空串表示老账号没有姓名来源，界面回落显示 username。
+   * 追责口径仍是 username / user_id。
+   */
+  display_name?: string
   datasource_id: number
   datasource_name?: string
   /** 申请范围由后端固化："*" 即整个数据源 */

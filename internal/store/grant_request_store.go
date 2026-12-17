@@ -34,7 +34,7 @@ func (s *GrantRequestStore) Create(ctx context.Context, r *model.GrantRequest) (
 }
 
 const grantRequestSelect = `
-	SELECT gr.id, gr.user_id, u.username, gr.datasource_id, d.name,
+	SELECT gr.id, gr.user_id, u.username, u.display_name, gr.datasource_id, d.name,
 	       gr.scope, gr.days, gr.reason, gr.can_export, gr.status,
 	       gr.reviewer_id, gr.review_comment, gr.reviewed_at, gr.grant_id, gr.created_at
 	FROM grant_request gr
@@ -46,7 +46,7 @@ func scanGrantRequest(row interface {
 }) (*model.GrantRequest, error) {
 	var r model.GrantRequest
 	err := row.Scan(
-		&r.ID, &r.UserID, &r.Username, &r.DatasourceID, &r.DatasourceName,
+		&r.ID, &r.UserID, &r.Username, &r.DisplayName, &r.DatasourceID, &r.DatasourceName,
 		&r.Scope, &r.Days, &r.Reason, &r.CanExport, &r.Status,
 		&r.ReviewerID, &r.ReviewComment, &r.ReviewedAt, &r.GrantID, &r.CreatedAt,
 	)

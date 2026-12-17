@@ -337,3 +337,59 @@ func TestGrantStore_CanExportDatabaseIsPerDatabase(t *testing.T) {
 		t.Error("库名为空时不能放行")
 	}
 }
+
+// 审批列表要能带出申请人的当前姓名——钉钉建号的 username 是手机号，
+// 列表里只显示号码就认不出是谁。
+//
+// grantRequestSelect 有三条消费路径（Get / ListByStatus / ListByUser），
+// 三条共用同一份 select 与 scanGrantRequest：任一处的列顺序漏改都会让
+// 扫描错位——表现是「接口 200 但姓名字段串到别的列」或直接报错。
+// 这里同时钉住 Get 与 ListByStatus（审批页走的就是 ListByStatus）。
+//
+// 变异哨兵：把 SELECT 里的 u.display_name 去掉、或 scanGrantRequest
+// 漏掉 &r.DisplayName（字段错位）→ 本用例红。
+func TestGrantRequestStore_ListCarriesDisplayName(t *testing.T) {
+	pool, uid, dsID := newGrantFixture(t, "gr-dn", "pg-grant-dn")
+	ctx := context.Background()
+	us := NewUserStore(pool)
+	rr := NewGrantRequestStore(pool)
+
+	// newGrantFixture 建的用户没有姓名，这里补上（展示名只是辨认用）。
+	if err := us.UpdateProfile(ctx, uid, "", model.RoleDeveloper, nil, "王五"); err != nil {
+		t.Fatalf("set display name: %v", err)
+	}
+
+	reqID, err := rr.Create(ctx, &model.GrantRequest{
+		UserID: uid, DatasourceID: dsID, Scope: "*", Days: 1,
+		Reason: "查数据",
+	})
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+
+	got, err := rr.Get(ctx, reqID)
+	if err != nil {
+		t.Fatalf("get request: %v", err)
+	}
+	if got.Username != "gr-dn" || got.DisplayName != "王五" {
+		t.Errorf("Get: username=%q display_name=%q, want gr-dn / 王五", got.Username, got.DisplayName)
+	}
+
+	items, err := rr.ListByStatus(ctx, string(model.RequestPending), 100)
+	if err != nil {
+		t.Fatalf("list by status: %v", err)
+	}
+	var hit *model.GrantRequest
+	for i := range items {
+		if items[i].ID == reqID {
+			hit = &items[i]
+			break
+		}
+	}
+	if hit == nil {
+		t.Fatalf("待审批列表里找不到申请单 %d", reqID)
+	}
+	if hit.Username != "gr-dn" || hit.DisplayName != "王五" {
+		t.Errorf("ListByStatus: username=%q display_name=%q, want gr-dn / 王五", hit.Username, hit.DisplayName)
+	}
+}

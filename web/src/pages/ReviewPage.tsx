@@ -10,6 +10,7 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
@@ -132,7 +133,20 @@ export default function ReviewPage() {
 
   const columns: ColumnsType<GrantRequest> = [
     { title: 'ID', dataIndex: 'id', width: 70 },
-    { title: '申请人', dataIndex: 'username', width: 90 },
+    {
+      title: '申请人',
+      dataIndex: 'username',
+      width: 120,
+      // 姓名是让人认得出号码式登录名的展示名（钉钉建号的 username 是手机号），
+      // 老账号没有姓名来源时回落显示登录名。
+      // 登录名必须留在 tooltip 里：真正对账号、追责、查库的仍是它，
+      // 藏起来就没法核对了。口径与审计日志的「操作人」列一致。
+      render: (v: string, r) => (
+        <Tooltip title={`登录名 ${v}`}>
+          <span>{r.display_name || v}</span>
+        </Tooltip>
+      ),
+    },
     { title: '数据源', dataIndex: 'datasource_name', width: 120 },
     {
       title: '授权范围',
@@ -263,7 +277,7 @@ export default function ReviewPage() {
         {target ? (
           <Space direction="vertical" style={{ width: '100%' }}>
             <Text>
-              申请人 <Text strong>{target.req.username}</Text> 申请
+              申请人 <Text strong>{target.req.display_name || target.req.username}</Text> 申请
               <Text strong> {target.req.datasource_name} </Text>
               {isAllDatabasesScope(target.req.scope) ? (
                 <Text strong>整个数据源（所有库和表）</Text>

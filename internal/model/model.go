@@ -430,9 +430,16 @@ const (
 // Scope 不再由申请人填写：申请粒度就是数据源本身，
 // 落库固定为 authz.ScopeAllDatabases（整个数据源的库与表）。
 type GrantRequest struct {
-	ID             int64  `json:"id"`
-	UserID         int64  `json:"user_id"`
-	Username       string `json:"username,omitempty"` // 列表展示用，非表字段
+	ID     int64  `json:"id"`
+	UserID int64  `json:"user_id"`
+	// Username 是申请人的登录名，用于对账号与追责。
+	Username string `json:"username,omitempty"` // 列表展示用，非表字段
+	// DisplayName 是申请人的**当前**姓名，由列表联表带出，仅供辨认。
+	//
+	// 口径同 AuditLog.ActorDisplayName：登录名用于对账号/追责，
+	// 姓名只是让人认得出号码式的登录名。空串表示老账号没有姓名来源，
+	// 前端回落显示 Username；**不要**拿它参与任何判定。
+	DisplayName    string `json:"display_name,omitempty"` // 列表展示用，非表字段
 	DatasourceID   int64  `json:"datasource_id"`
 	DatasourceName string `json:"datasource_name,omitempty"`
 	Scope          string `json:"scope"`
