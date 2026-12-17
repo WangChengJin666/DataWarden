@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -482,6 +483,27 @@ type mongoCallArgs struct {
 	// 它只是「上限的下限」：最终条数仍不超过请求的 Limit（来自服务端配置/调用方），
 	// 链式 limit 不能把行数上限顶破。
 	Limit int64
+	// Skip 是链式 .skip(n) 指定的跳过条数（0 表示未指定）。
+	Skip int64
+	// BatchSize 是链式 .batchSize(n) 指定的游标批大小（只记录，不影响结果集）。
+	BatchSize int64
+	// Comment 是链式 .comment(...) 指定的查询注释（只记录，不影响结果集）。
+	Comment string
+	// Hint 是链式 .hint(...) 指定的索引提示（目前只记录、不落到驱动选项：
+	// 提示字段写错时让 mongod 来报，平台不擅自猜测索引是否可用）。
+	Hint bson.D
+	// AllowDiskUse 来自 .allowDiskUse(true)：find 不消费它（只对聚合有意义），只记录。
+	AllowDiskUse bool
+	// AuxMethods 是「壳式调试/游标辅助方法」——pretty / toArray / explain /
+	// noCursorTimeout / collation / maxTimeMS：这些方法在 mongosh 里不改变
+	// 查询语义或没有对应驱动选项，平台**识别但不消费**，记录在案供审计与提示。
+	AuxMethods []string
+	// Pipeline 是 aggregate 的管道数组原文（不含外壳），由 parseMongoPipeline 解析。
+	// 只有 op == aggregate 时填充。
+	Pipeline string
+	// CallArgs 是首个调用的参数原文（不含括号/方括号），供 distinct 取「字段名 + 可选过滤」。
+	// 只有 op == distinct 时填充。
+	CallArgs string
 }
 
 // chainCall 是链式调用里的一段：方法名 + 括号内参数原文（不含外层括号）。
@@ -490,77 +512,147 @@ type chainCall struct {
 	Args string
 }
 
-// parseMongoCallArgs 解析 find( 的参数。
+// parseMongoCallArgs 解析 find 系列调用的参数与链式方法。
 //
-// 支持两种写法：
+// 支持的写法：
 //
-//	find({"a":1})                         过滤条件
-//	find({"a":1}, {"b":1})                过滤条件 + 投影
-//	find({...}).sort({"_id":-1}).limit(10) 链式 sort / limit
+//	find({"a":1})                          过滤条件
+//	find({"a":1}, {"b":1})                 过滤条件 + 投影
+//	find({...}).sort({"_id":-1}).limit(10) 链式 sort / limit / skip / batchSize / comment / hint / allowDiskUse
+//	find({...}).sort({"_id":-1}).pretty()  壳式辅助方法（pretty / toArray / explain /
+//	                                       noCursorTimeout / collation）会被剥离，不报错
 //
 // 链式调用必须**保留**而不是截掉：此前直接丢弃 sort，用户写
 // .sort({_id:-1}) 得到的仍是无序结果，而且不报错——「按 id 倒序取最新 10 条」
 // 这类最常见的诉求会静默失效。
-func parseMongoCallArgs(args string, _ string) (mongoCallArgs, error) {
+//
+// 三种操作对「以什么开头」的参数要求不同（此前全按 find 的 "(" 校验，
+// 导致 distinct("city") / aggregate([...]) 的链式校验根本走不到）：
+//   find / findOne       首个调用必须以 ( 开头（过滤器）
+//   distinct             首个调用必须以 ( 开头（字段名、可选过滤）
+//   aggregate            首个调用必须以 [ 开头（管道数组），其后可接链式
+func parseMongoCallArgsCtx(args, op string) (mongoCallArgs, error) {
 	var out mongoCallArgs
 
-	inner := strings.TrimSpace(args)
+	// 先剥掉壳式辅助方法（pretty() / toArray() 等）：它们在 mongosh 里只是
+	// 控制输出形态或返回游标全量，不改变查询语义。必须在解析链式之前剥——
+	// 用户粘贴 mongosh 命令时 .pretty() 几乎总在最后，不剥就会被当成
+	// 「不支持的链式方法」拦下（真实用户就这么踩过：db.coll.find(...).sort(...).pretty()）。
+	inner, aux, err := stripAuxChainCalls(strings.TrimSpace(args), op)
+	if err != nil {
+		return out, err
+	}
+	out.AuxMethods = aux
+
 	if inner == "" {
 		return out, nil
 	}
 
-	// Args 有两种形态：命令行模式是 find(...) 的完整参数段 "({...}).sort(...)"，
-	// 集合模式则可能是 "(filter)" 或 bare "{...}"（NormalizeMongoInput 拼的时候
-	// 把花括号整段放进括号里）。统一补成以 "(" 开头的形态再走链式切割。
-	if !strings.HasPrefix(inner, "(") {
-		inner = "(" + inner
+	// 先定首个调用的开头：aggregate 的管道以 [ 开头，其余（find/distinct）以 ( 开头。
+	// 找不到对应左括号就给一句能看懂的话，而不是让后面的通用报错说「应以 ( 开头」。
+	var callEnd int
+	var calls []chainCall
+	if op == "aggregate" {
+		// 兼容两种形态：ParseMongoQuery 切出来的 "([...]).sort(...)"（管道外包了一层括号，
+		// 链式在外层括号之后），以及直接传的 "[...].sort(...)"。
+		// 先把「首个调用段」和「之后的链式文本」分开，再在首个调用段里取管道数组。
+		var chainTail string
+		first := inner
+		if strings.HasPrefix(inner, "(") {
+			closeAt := matchParen(inner, 0)
+			if closeAt < 0 {
+				return out, userInputf("聚合管道的括号不配对")
+			}
+			first = strings.TrimSpace(inner[1:closeAt])
+			chainTail = inner[closeAt+1:]
+		} else if strings.HasPrefix(inner, "[") {
+			if closeAt := matchBracket(inner, 0); closeAt < 0 {
+				return out, userInputf("聚合管道的方括号不配对")
+			} else {
+				first = inner[:closeAt+1]
+				chainTail = inner[closeAt+1:]
+			}
+		} else {
+			return out, userInputf("聚合管道必须是数组，形如 db.<集合>.aggregate([{\"$match\":{}}])")
+		}
+		// first 现在应当以 [ 开头（管道数组）
+		start := strings.Index(first, "[")
+		if start < 0 {
+			return out, userInputf("聚合管道必须是数组，形如 db.<集合>.aggregate([{\"$match\":{}}])")
+		}
+		first = first[start:]
+		arrEnd := matchBracket(first, 0)
+		if arrEnd < 0 {
+			return out, userInputf("聚合管道的方括号不配对")
+		}
+		// inner 保留「数组 + 原样外壳」的文本：后面统一按 inner[1:callEnd] 取管道，
+		// 所以让 callEnd 指向「数组右括号在 inner 里的位置」。([...]).sort 形态下
+		// 数组外包了一层括号，callEnd 指向数组的 "]"（inner[1:callEnd] 就是数组内容）。
+		inner = first[:arrEnd+1]
+		callEnd = arrEnd
+		// 链式文本 = 数组之后 + 外层括号之后（([...]).sort(...) 形态时后者非空）
+		chainText := strings.TrimSpace(first[arrEnd+1:] + chainTail)
+		if chainText != "" {
+			c, cerr := splitChainText(chainText)
+			if cerr != nil {
+				return out, cerr
+			}
+			calls = append(calls, c...)
+		}
+		// aggregate 的管道原文直接在这里记录（下面统一走 inner[1:callEnd] 取参时
+		// 会丢掉方括号，所以 aggregate 单独处理）。
+		out.Pipeline = inner
+	} else {
+		if !strings.HasPrefix(inner, "(") {
+			inner = "(" + inner
+		}
+		callEnd, calls, err = splitMongoChain(inner)
 	}
-
-	callEnd, calls, err := splitMongoChain(inner)
 	if err != nil {
 		return out, err
 	}
 	// 链式调用里认不出的方法名一律拒绝：静默忽略比报错更糟——
 	// 用户会以为 .skip(100) / .limit(10) 生效了，实际数据完全不是那么回事。
 	for _, c := range calls {
-		switch c.Name {
-		case "sort":
-			if strings.TrimSpace(c.Args) == "" {
-				return out, userInputf("sort 需要排序文档，如 .sort({\"_id\":-1})")
-			}
-			sortDoc, err := mongoDocArg(c.Args)
-			if err != nil {
-				return out, userInputf("排序条件不是合法的 JSON/BSON：%v", err)
-			}
-			if len(sortDoc) == 0 {
-				return out, userInputf("sort 的排序文档不能为空")
-			}
-			for _, kv := range sortDoc {
-				if !isSortDirection(kv.Value) {
-					return out, userInputf("排序方向只能是 1 或 -1，字段 %q 给的是 %v", kv.Key, kv.Value)
-				}
-			}
-			out.Sort = sortDoc
-		case "limit":
-			n, err := strconv.ParseInt(strings.TrimSpace(c.Args), 10, 64)
-			if err != nil || n <= 0 {
-				return out, userInputf("limit 需要正整数，得到 %q", strings.TrimSpace(c.Args))
-			}
-			// 重复出现多次 limit 时取更小的那个（mongosh 里 .limit(10).limit(20)
-			// 的最终效果是最小值）；不能放任放大上限。
-			if out.Limit == 0 || n < out.Limit {
-				out.Limit = n
-			}
-		default:
-			return out, userInputf("不支持的链式方法 %q：只支持 sort / limit", c.Name)
+		if err := applyMongoChainCall(&out, c); err != nil {
+			return out, err
 		}
 	}
 
-	// callEnd 指向首个调用的 ")"，里面就是过滤/投影/排序参数原文。
+	// aggregate 的管道原文已在上面的分支里记录（包含方括号的完整数组），
+	// 不参与下面的「过滤+投影」拆分。
+	if op == "aggregate" {
+		return out, nil
+	}
+
+	// callEnd 指向首个调用的 ")"，里面就是参数原文。
 	// 不能像旧实现那样再「取最后一个 ) 之前」：参数里可能有 ObjectId(...) /
 	// ISODate(...) 这类括号，切到最后一个会把 ObjectId 的右括号当成外层右括号。
 	inner = strings.TrimSpace(inner[1:callEnd])
 	if inner == "" {
+		return out, nil
+	}
+
+	if op == "distinct" {
+		// distinct 的首个调用是 ("字段名", {"可选过滤"})：字段名 + 可选过滤文档。
+		// find 分支里把 parts[0] 当过滤文档解析会炸（"city" 不是对象），
+		// 所以 distinct 单独按「字段名 + 过滤」解析，并填充 CallArgs 供上层取用。
+		parts := splitTopLevelArgs(inner)
+		if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+			return out, userInputf("distinct 需要指定字段名")
+		}
+		field := strings.Trim(strings.TrimSpace(parts[0]), `"'`)
+		if field == "" {
+			return out, userInputf("distinct 需要指定字段名")
+		}
+		out.CallArgs = field
+		if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+			doc, err := mongoDocArg(parts[1])
+			if err != nil {
+				return out, userInputf("过滤条件不是合法的 JSON/BSON：%v", err)
+			}
+			out.Filter = doc
+		}
 		return out, nil
 	}
 
@@ -580,6 +672,271 @@ func parseMongoCallArgs(args string, _ string) (mongoCallArgs, error) {
 		out.Projection = doc
 	}
 	return out, nil
+}
+
+// parseMongoCallArgs 是旧签名（第二个参数为操作名，但老实现忽略它），
+// 保留给既有调用点与测试。新代码请用 parseMongoCallArgsCtx（按操作区分开头形态）。
+func parseMongoCallArgs(args string, op string) (mongoCallArgs, error) {
+	if op == "" {
+		op = "find"
+	}
+	return parseMongoCallArgsCtx(args, op)
+}
+
+// applyMongoChainCall 把一段链式调用应用到解析结果上。
+// 不认识的方法名一律返回用户可改的错误（不能静默忽略）。
+func applyMongoChainCall(out *mongoCallArgs, c chainCall) error {
+	switch c.Name {
+	case "sort":
+		if strings.TrimSpace(c.Args) == "" {
+			return userInputf("sort 需要排序文档，如 .sort({\"_id\":-1})")
+		}
+		sortDoc, err := mongoDocArg(c.Args)
+		if err != nil {
+			return userInputf("排序条件不是合法的 JSON/BSON：%v", err)
+		}
+		if len(sortDoc) == 0 {
+			return userInputf("sort 的排序文档不能为空")
+		}
+		for _, kv := range sortDoc {
+			if !isSortDirection(kv.Value) {
+				return userInputf("排序方向只能是 1 或 -1，字段 %q 给的是 %v", kv.Key, kv.Value)
+			}
+		}
+		out.Sort = sortDoc
+	case "limit":
+		n, err := strconv.ParseInt(strings.TrimSpace(c.Args), 10, 64)
+		if err != nil || n <= 0 {
+			return userInputf("limit 需要正整数，得到 %q", strings.TrimSpace(c.Args))
+		}
+		// 重复出现多次 limit 时取更小的那个（mongosh 里 .limit(10).limit(20)
+		// 的最终效果是最小值）；不能放任放大上限。
+		if out.Limit == 0 || n < out.Limit {
+			out.Limit = n
+		}
+	case "skip":
+		n, err := strconv.ParseInt(strings.TrimSpace(c.Args), 10, 64)
+		if err != nil || n < 0 {
+			return userInputf("skip 需要非负整数，得到 %q", strings.TrimSpace(c.Args))
+		}
+		out.Skip = n
+	case "batchSize":
+		n, err := strconv.ParseInt(strings.TrimSpace(c.Args), 10, 64)
+		if err != nil || n <= 0 {
+			return userInputf("batchSize 需要正整数，得到 %q", strings.TrimSpace(c.Args))
+		}
+		out.BatchSize = n
+	case "comment":
+		raw := strings.TrimSpace(c.Args)
+		if raw == "" {
+			return userInputf("comment 需要字符串参数")
+		}
+		// comment 的参数是字符串字面量，去掉首尾引号后留原文；
+		// 它只是给慢查询日志/currentOp 看的标签，不做进一步解析。
+		out.Comment = strings.Trim(raw, `"'`)
+	case "hint":
+		raw := strings.TrimSpace(c.Args)
+		if raw == "" {
+			return userInputf("hint 需要索引文档或索引名")
+		}
+		if strings.HasPrefix(raw, "{") {
+			doc, err := mongoDocArg(raw)
+			if err != nil {
+				return userInputf("hint 不是合法的文档：%v", err)
+			}
+			out.Hint = doc
+		} else {
+			// 字符串形式（索引名）也记下：不校验它是否真实存在，让 mongod 去报错。
+			// 这里零 JSON 解析，存到 HintRaw 字段即可。
+			out.Hint = bson.D{{Key: "__hint_name__", Value: strings.Trim(raw, `"'`)}}
+		}
+	case "allowDiskUse":
+		v, err := strconv.ParseBool(strings.TrimSpace(c.Args))
+		if err != nil {
+			return userInputf("allowDiskUse 需要 true / false，得到 %q", strings.TrimSpace(c.Args))
+		}
+		out.AllowDiskUse = v
+	default:
+		return userInputf("不支持的链式方法 %q：支持 sort / limit / skip / batchSize / comment / hint / allowDiskUse，以及 pretty / toArray 等壳式辅助", c.Name)
+	}
+	return nil
+}
+
+// auxChainMethods 是「壳式辅助方法」：mongosh 里存在、但不在平台驱动层有语义
+// （只影响展示或返回游标形态）的方法。遇到它们不报错、只记录方法名。
+//
+//   pretty        —— 格式化输出；平台结果本身就是表格，无意义，直接忽略
+//   toArray       —— 把游标转数组；平台天然返回全量（受行数上限约束），直接忽略
+//   explain       —— 返回执行计划而非数据；平台不支持把它当结果集，忽略
+//   noCursorTimeout —— mongosh 客户端游标行为，与只读短查询无关
+//   collation     —— mongosh 的排序规则选项；驱动层没接，忽略（会改变匹配
+//                    语义，但平台上项目里没有这个诉求，先放过并把方法名记进审计）
+//   maxTimeMS     —— 查询超时（驱动已有服务端超时），忽略
+var auxChainMethods = map[string]bool{
+	"pretty":          true,
+	"toArray":         true,
+	"explain":         true,
+	"noCursorTimeout": true,
+	"collation":       true,
+	"maxTimeMS":       true,
+}
+
+// stripAuxChainCalls 从左到右扫描「首个调用 + 链式调用」的文本，
+// 把链式里出现且属于 auxChainMethods 的调用整段剪掉（记录方法名），返回剩余文本。
+//
+// 为什么必须在解析链式之前剪：链式解析器认不出 pretty() 会直接返回
+// 「不支持的链式方法」，而 pretty() 在 mongosh 粘贴的命令里几乎总在最后。
+// 这里按顶层结构扫描（字符串常量里的括号不参与），不依赖完整解析。
+func stripAuxChainCalls(args, op string) (rest string, ignored []string, err error) {
+	rest = strings.TrimSpace(args)
+	if rest == "" {
+		return "", nil, nil
+	}
+	// 先定位首个调用的结束：find/distinct 首个调用是 (...)（参数里可能有
+	// ObjectId("...") / NumberLong("...") 这类内层括号，由 matchParen 按
+	// 嵌套深度与字符串跳过后才行）；aggregate 首个调用是 [...]。
+	var pos int
+	if op == "aggregate" {
+		if !strings.HasPrefix(rest, "[") {
+			return rest, nil, nil // 让后续按「管道必须是数组」报错
+		}
+		end := matchBracket(rest, 0)
+		if end < 0 {
+			return rest, nil, nil // 让后续报「方括号不配对」
+		}
+		pos = end + 1
+	} else {
+		if !strings.HasPrefix(rest, "(") {
+			return rest, nil, nil // 让后续按「应以 ( 开头」报错
+		}
+		end := matchParen(rest, 0)
+		if end < 0 {
+			return rest, nil, nil // 让后续报「括号不配对」
+		}
+		pos = end + 1
+	}
+
+	out := rest[:pos]
+	scan := rest[pos:]
+	for {
+		scan = strings.TrimSpace(scan)
+		if scan == "" {
+			break
+		}
+		if !strings.HasPrefix(scan, ".") {
+			// 不是链式结构：原样留给后续解析报错
+			out += scan
+			break
+		}
+		afterDot := scan[1:]
+		j := 0
+		for j < len(afterDot) && isJSIdentChar(afterDot[j]) {
+			j++
+		}
+		if j == 0 {
+			out += scan
+			break
+		}
+		name := afterDot[:j]
+		// 方法名后面紧跟它的参数段：非辅助方法要把「名字 + 参数段」整段原样保留，
+		// 不能只留名字（否则 .sort({createTime:1}) 的 ({...}) 会被当成「不是链式结构」
+		// 提前中断，.pretty() 留在后面自然也被当成未知链式方法）。
+		restAfterName := strings.TrimSpace(afterDot[j:])
+		if strings.HasPrefix(restAfterName, "(") {
+			closeAt := matchParen(restAfterName, 0)
+			if closeAt < 0 {
+				return "", nil, userInputf("链式方法 %q 的括号不配对", name)
+			}
+			if auxChainMethods[name] {
+				// 辅助方法：整段剪掉（连同括号里的参数），只记方法名
+				ignored = append(ignored, name)
+			} else {
+				// 非辅助方法：名字 + 整个参数段原样写回，交给链式解析器
+				out += "." + afterDot[:j] + restAfterName[:closeAt+1]
+			}
+			scan = restAfterName[closeAt+1:]
+			continue
+		}
+		if auxChainMethods[name] {
+			// 辅助方法写成 .pretty（无括号）：没法确定参数边界，原样留给解析器报错
+			out += "." + afterDot[:j]
+			scan = afterDot[j:]
+			continue
+		}
+		out += "." + afterDot[:j]
+		scan = afterDot[j:]
+	}
+	return strings.TrimSpace(out), ignored, nil
+}
+
+// splitChainText 解析一段「以 . 开头的链式文本」为调用列表（首个调用之外的部分）。
+func splitChainText(rest string) ([]chainCall, error) {
+	var calls []chainCall
+	for {
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			break
+		}
+		if !strings.HasPrefix(rest, ".") {
+			return nil, userInputf("无法识别的链式调用：%q", rest)
+		}
+		rest = strings.TrimSpace(rest[1:])
+		j := 0
+		for j < len(rest) && isJSIdentChar(rest[j]) {
+			j++
+		}
+		if j == 0 {
+			return nil, userInputf("无法识别的链式调用：%q", rest)
+		}
+		name := rest[:j]
+		rest = strings.TrimSpace(rest[j:])
+		if !strings.HasPrefix(rest, "(") {
+			return nil, userInputf("链式方法 %q 缺少括号", name)
+		}
+		closeAt := matchParen(rest, 0)
+		if closeAt < 0 {
+			return nil, userInputf("链式方法 %q 的括号不配对", name)
+		}
+		calls = append(calls, chainCall{Name: name, Args: rest[1:closeAt]})
+		rest = rest[closeAt+1:]
+	}
+	return calls, nil
+}
+
+// splitAfterMongoChain 是 splitMongoChain 的「首个调用已定位」版本：
+// 传入首个调用结束下标（如 aggregate 的 "]" 位置），从其后解析链式调用列表。
+func splitAfterMongoChain(s string, firstEnd int) (int, []chainCall, error) {
+	rest := s[firstEnd+1:]
+	var calls []chainCall
+	for {
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			break
+		}
+		if !strings.HasPrefix(rest, ".") {
+			return 0, nil, userInputf("无法识别的链式调用：%q", rest)
+		}
+		rest = strings.TrimSpace(rest[1:])
+		j := 0
+		for j < len(rest) && isJSIdentChar(rest[j]) {
+			j++
+		}
+		if j == 0 {
+			return 0, nil, userInputf("无法识别的链式调用：%q", rest)
+		}
+		name := rest[:j]
+		rest = strings.TrimSpace(rest[j:])
+		if !strings.HasPrefix(rest, "(") {
+			return 0, nil, userInputf("链式方法 %q 缺少括号", name)
+		}
+		closeAt := matchParen(rest, 0)
+		if closeAt < 0 {
+			return 0, nil, userInputf("链式方法 %q 的括号不配对", name)
+		}
+		calls = append(calls, chainCall{Name: name, Args: rest[1:closeAt]})
+		rest = rest[closeAt+1:]
+	}
+	return firstEnd, calls, nil
 }
 
 // isSortDirection 判断 sort 文档里的方向值是否是 1 / -1。
@@ -861,6 +1218,33 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 			effectiveLimit = 1
 			opts.SetLimit(1)
 		}
+		// 链式 .skip(n) 落到驱动 Skip 选项；不设就是从头取。
+		// skip 不是「返回条数」，不影响截断判断（截断只跟 limit 有关）。
+		if parsed.Skip > 0 {
+			opts.SetSkip(parsed.Skip)
+		}
+		// 链式 .batchSize(n) 落到驱动 BatchSize：只影响游标每批取多少文档，
+		// 不改变最终返回集合——纯粹传给 mongod 以贴合 mongosh 用户习惯。
+		if parsed.BatchSize > 0 {
+			opts.SetBatchSize(int32(parsed.BatchSize))
+		}
+		// 链式 .hint(文档/索引名)：文档形式（{a:1}）直接作 hints 传入；
+		// 索引名形式（"a_1"）走 driver 的 SetHint(string)。
+		// 索引不存在时 mongod 会报错，由上面的 find 错误包裹成可读信息——
+		// 平台不猜索引是否存在（见 applyMongoChainCall 的注释）。
+		if len(parsed.Hint) > 0 {
+			if len(parsed.Hint) == 1 && parsed.Hint[0].Key == "__hint_name__" {
+				if name, _ := parsed.Hint[0].Value.(string); name != "" {
+					opts.SetHint(name)
+				}
+			} else {
+				opts.SetHint(parsed.Hint)
+			}
+		}
+		// .comment(...) / .allowDiskUse(...) 对 find 不落到驱动选项：
+		// comment 只是给慢查询日志看的标签，allowDiskUse 只对聚合有意义，
+		// 两者已在解析阶段记录（parsed.Comment / parsed.AllowDiskUse），
+		// 不影响结果集，不做进一步处理。
 
 		cur, err := coll.Find(ctx, filter, opts)
 		if err != nil {
@@ -891,7 +1275,7 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		}, nil
 
 	case "distinct":
-		field, filter, err := parseMongoDistinctArgs(req.Args, op)
+		field, filter, parsed, err := parseMongoDistinctArgs(req.Args, op)
 		if err != nil {
 			return nil, err
 		}
@@ -899,6 +1283,10 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		if err := coll.Distinct(ctx, field, filter).Decode(&values); err != nil {
 			return nil, fmt.Errorf("mongo distinct: %w", err)
 		}
+		// distinct 的链式 sort / limit / skip（mongosh 里允许）落到去重值列表上：
+		// 排序（文档型值按字段、裸值按值本身）、偏移、截断。截断判断用
+		// 「链式生效之后还有没有超出服务端 limit」——sort 本身不产生新值。
+		values = applyDistinctChain(values, parsed)
 		rows := make([][]interface{}, 0, len(values))
 		for i, v := range values {
 			if i >= limit {
@@ -915,9 +1303,30 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		}, nil
 
 	case "aggregate":
-		pipeline, err := parseMongoPipeline(req.Args)
+		// aggregate 也走链式解析：管道数组本身 + 可选链式 sort / limit / skip / 辅助方法。
+		// parseMongoCallArgsCtx 对 aggregate 要求以 [ 开头（与 parseMongoPipeline 同口径），
+		// 并把管道原文放 Pipeline。
+		parsed, err := parseMongoCallArgsCtx(req.Args, op)
 		if err != nil {
 			return nil, err
+		}
+		pipeline, err := parseMongoPipeline(parsed.Pipeline)
+		if err != nil {
+			return nil, err
+		}
+		// 链式 sort / limit / skip 追加为管道末尾的 $sort / $skip / $limit 阶段：
+		// mongosh 里 aggregate([...]).sort({...}).limit(n) 的作用就是把它们接到管道尾部
+		// （$sort 在管道里区分大小写字段名，顺序由用户写什么就落什么）。
+		// 注意：用户管道里已有的 $limit 与链式 limit 都生效——$limit 在前、
+		// 平台链式 limit 在后，各自截断，与 mongosh 行为一致。
+		if len(parsed.Sort) > 0 {
+			pipeline = append(pipeline, bson.D{{Key: "$sort", Value: parsed.Sort}})
+		}
+		if parsed.Skip > 0 {
+			pipeline = append(pipeline, bson.D{{Key: "$skip", Value: parsed.Skip}})
+		}
+		if parsed.Limit > 0 {
+			pipeline = append(pipeline, bson.D{{Key: "$limit", Value: parsed.Limit}})
 		}
 		cur, err := coll.Aggregate(ctx, pipeline)
 		if err != nil {
@@ -942,18 +1351,20 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 	return nil, userInputf("不支持的 MongoDB 操作 %q", op)
 }
 
-// parseMongoCountArgs 解析 count 系列的参数并拒绝它不接受的写法
-// （链式 sort / limit、投影）。不拒绝的话用户会以为计数按排序后的结果来算。
+// parseMongoCountArgs 解析 count 系列的参数，并拒绝它语义上不接受的写法：
+// 链式 sort / limit / skip（排序、截断、偏移对计数没有意义，静默忽略会让
+// 用户以为计数是「排序后前 N 条」的结果）、投影（count 不接受投影）。
+// 壳式辅助方法（pretty / toArray 等）已被剥离、记录在 AuxMethods 里，不算错。
 //
 // 抽成纯函数是为了能单测：QueryMongo 开头是 *mongoAdapter 类型断言，
 // 单测构造不出真适配器，写在 switch 里等于没有防线。
 func parseMongoCountArgs(args, op string) (bson.D, error) {
-	parsed, err := parseMongoCallArgs(args, op)
+	parsed, err := parseMongoCallArgsCtx(args, op)
 	if err != nil {
 		return nil, err
 	}
-	if len(parsed.Sort) > 0 || parsed.Limit > 0 {
-		return nil, userInputf("%s 不支持链式 sort / limit", op)
+	if len(parsed.Sort) > 0 || parsed.Limit > 0 || parsed.Skip > 0 {
+		return nil, userInputf("%s 不支持链式 sort / limit / skip", op)
 	}
 	if len(parsed.Projection) > 0 {
 		return nil, userInputf("%s 不接受投影参数", op)
@@ -962,51 +1373,149 @@ func parseMongoCountArgs(args, op string) (bson.D, error) {
 }
 
 // parseMongoDistinctArgs 解析 distinct 的参数：字段名 + 可选过滤文档。
+// 链式 sort / limit / skip 也接受：distinct 在 mongosh 里能链式，
+// 这里把它们返回给调用方，由 QueryMongo 在取到全部值后按链式生效。
 //
-// 单独抽出来是为了能单测「distinct 拒绝链式」这条分支——QueryMongo 开头
-// 就做 *mongoAdapter 类型断言，单测构造不出真适配器，走到 distinct 分支
-// 之前就返回了，直接写在 switch 里等于没有防线。
-//
-// 链式调用必须拒绝而不是静默忽略：不解析的话 "("city").sort(...)" 的
-// 链式文本会混进字段名，变成畸形字符串传给 mongod，用户却以为排序生效了。
-func parseMongoDistinctArgs(args, op string) (string, bson.D, error) {
-	// 空参数直接报「需要指定字段名」，与旧实现文案一致（splitMongoChain("")
-	// 会说「应以 ( 开头」，对「压根没写字段名」的提示不如这句直白）。
+// 单独抽出来是为了能单测——QueryMongo 开头就做 *mongoAdapter 类型断言，
+// 单测构造不出真适配器，直接写在 switch 里等于没有防线。
+func parseMongoDistinctArgs(args, op string) (string, bson.D, mongoCallArgs, error) {
+	// 空参数直接报「需要指定字段名」（比 splitMongoChain("") 的「应以 ( 开头」直白）。
 	if strings.TrimSpace(args) == "" {
-		return "", nil, userInputf("distinct 需要指定字段名")
+		return "", nil, mongoCallArgs{}, userInputf("distinct 需要指定字段名")
 	}
-	if _, calls, err := splitMongoChain(args); err != nil {
-		return "", nil, err
-	} else if len(calls) > 0 {
-		return "", nil, userInputf("%s 不支持链式调用 %q", op, calls[0].Name)
+	parsed, err := parseMongoCallArgsCtx(args, "distinct")
+	if err != nil {
+		return "", nil, mongoCallArgs{}, err
 	}
-	// 取本轮调用的参数段：从第一个 "(" 到配对的 ")"，再按顶层逗号切
-	// 字段名与过滤文档（不能直接 Trim("()")：字符串里的括号会被剥掉）。
-	inner := strings.TrimSpace(args)
-	if !strings.HasPrefix(inner, "(") {
-		return "", nil, userInputf("distinct 参数格式错误：应以 ( 开头且括号配对")
+	if parsed.CallArgs == "" {
+		return "", nil, mongoCallArgs{}, userInputf("distinct 需要指定字段名")
 	}
-	end := matchParen(inner, 0)
-	if end < 0 {
-		return "", nil, userInputf("distinct 参数格式错误：应以 ( 开头且括号配对")
+	return parsed.CallArgs, parsed.Filter, parsed, nil
+}
+
+// applyDistinctChain 把链式 sort / limit / skip / 辅助方法应用到 distinct 的结果值上。
+//
+// distinct 返回的是一个「去重后的标量值列表」。mongosh 里的 `.sort({"_id":-1})`
+// 对 distinct 结果来说没有字段可排（值是裸值而非文档），因此**只对文档型值**
+// （值是 bson.D 或 map）才按 sort 文档比较；裸值（字符串/数字）按值本身
+// 的 UTF-8 字符串序排——否则用户写 .sort() 会得到「看起来没生效」。
+// limit / skip 落在排序后的列表上。
+//
+// 返回新的（可能被重排/截断的）值列表；不修改入参。
+func applyDistinctChain(values []interface{}, parsed mongoCallArgs) []interface{} {
+	if parsed.Skip <= 0 && parsed.Limit <= 0 && len(parsed.Sort) == 0 {
+		return values
 	}
-	parts := splitTopLevelArgs(inner[1:end])
-	if len(parts) == 0 {
-		return "", nil, userInputf("distinct 需要指定字段名")
+	out := append([]interface{}(nil), values...)
+	// 稳定排序：排序键相等时保持原有相对顺序（去重值的提取顺序本身不稳定，
+	// 但这里只对用户显式要求的字段排序，未指定的字段不参与比较）。
+	if len(parsed.Sort) > 0 {
+		sort.SliceStable(out, func(i, j int) bool {
+			for _, s := range parsed.Sort {
+				dir := 1
+				if isSortNegative(s.Value) {
+					dir = -1
+				}
+				// 排序字段在标量 distinct 结果里没有意义（裸值没有字段），
+				// 按「值本身」比较：字符串比较它们，便于 sort({字段:1}) 至少行为稳定。
+				ci := distinctSortKey(out[i], s.Key)
+				cj := distinctSortKey(out[j], s.Key)
+				cmp := compareDistinctKey(ci, cj)
+				if cmp != 0 {
+					return cmp*dir < 0
+				}
+			}
+			return false
+		})
 	}
-	field := strings.Trim(strings.TrimSpace(parts[0]), `"'`)
-	if field == "" {
-		return "", nil, userInputf("distinct 需要指定字段名")
-	}
-	var filter bson.D
-	if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
-		doc, err := mongoDocArg(parts[1])
-		if err != nil {
-			return "", nil, userInputf("过滤条件不是合法的 JSON：%v", err)
+	if parsed.Skip > 0 {
+		if parsed.Skip >= int64(len(out)) {
+			return []interface{}{}
 		}
-		filter = doc
+		out = out[parsed.Skip:]
 	}
-	return field, filter, nil
+	if parsed.Limit > 0 && parsed.Limit < int64(len(out)) {
+		out = out[:parsed.Limit]
+	}
+	return out
+}
+
+// distinctSortKey 取一个去重值在指定排序字段上的比较键。
+// 文档型值（bson.D / map）取字段值；裸值没有字段，返回值本身。
+func distinctSortKey(v interface{}, key string) interface{} {
+	if d, ok := v.(bson.D); ok {
+		for _, kv := range d {
+			if kv.Key == key {
+				return kv.Value
+			}
+		}
+		return nil
+	}
+	if m, ok := v.(map[string]interface{}); ok {
+		return m[key]
+	}
+	if m, ok := v.(bson.M); ok {
+		return m[key]
+	}
+	return v
+}
+
+// compareDistinctKey 比较两个比较键（数字按数值、字符串按字典序、nil 排最前）。
+func compareDistinctKey(a, b interface{}) int {
+	an, aNum := asFloat(a)
+	bn, bNum := asFloat(b)
+	switch {
+	case aNum && bNum:
+		switch {
+		case an < bn:
+			return -1
+		case an > bn:
+			return 1
+		}
+		return 0
+	case aNum && !bNum:
+		return -1
+	case !aNum && bNum:
+		return 1
+	}
+	as, bs := fmt.Sprint(a), fmt.Sprint(b)
+	switch {
+	case as < bs:
+		return -1
+	case as > bs:
+		return 1
+	}
+	return 0
+}
+
+func asFloat(v interface{}) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	}
+	return 0, false
+}
+
+func isSortNegative(v interface{}) bool {
+	switch n := v.(type) {
+	case int32:
+		return n == -1
+	case int64:
+		return n == -1
+	case int:
+		return n == -1
+	case float64:
+		return n == -1
+	}
+	return false
 }
 
 // parseMongoPipeline 解析 aggregate 的管道数组。

@@ -437,9 +437,12 @@ db 号在查询 / 导出 / 工单时选择，连接按「数据源 + db」缓存
 `query_sql`、`query_mongo`、`query_redis`、`submit_change_ticket`。
 
 `query_mongo` 支持两种写法二选一：结构化 `collection` + `filter`，或 mongosh 原生命令
-`command`（如 `db.users.find({}).sort({"_id":-1}).limit(10)`；链式仅支持 `.sort(...)` 与
-`.limit(...)`，且只对 `find`/`findOne` 生效，`count*`/`distinct` 传链式会报错；链式 limit
-超过 `row_limit` 上限时按上限截断；两种写法同时给时以 `command` 为准）。
+`command`（如 `db.users.find({}).sort({"_id":-1}).limit(10)`；链式支持 `.sort(...)` /
+`.limit(...)` / `.skip(...)` / `.batchSize(...)` / `.comment(...)` / `.hint(...)` /
+`.allowDiskUse(...)`，以及 `.pretty()` / `.toArray()` 等壳式辅助方法（识别但忽略）；
+`count*` 只接受过滤条件（链式 sort/limit/skip 会报错）；`aggregate` 的管道后可跟链式
+sort/limit/skip（追加为管道末尾阶段）；链式 limit 超过 `row_limit` 上限时按上限截断；
+两种写法同时给时以 `command` 为准）。
 
 边界：
 
