@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -315,6 +317,81 @@ func TestMCP_RateLimiterIsIndependentOfLogin(t *testing.T) {
 //   - command 被忽略 → 退化成结构化 collection + filter，一路走到 adapter，
 //     报的是英文的「adapter is not a mongo adapter」。
 // 断言具体中文文案，确保真的走了 command 解析那条路径。
+// 回归测试：MCP 传进来的是合法 .sort/.limit 命令时，command 原文必须经
+// NormalizeMongoInput → ExecuteMongo 进到审计 args 里（不是只看错误文案就够）。
+//
+// 判据用的是 mongo.failed 审计事件的 args 字段：stub 工厂返回的是非 mongo
+// 适配器，QueryMongo 在类型断言处失败，但 r.Args 已经原样带到了审计里——
+// 「args 含 .sort({"_id":-1}).limit(10)」这件事，只有 command 确实被透传
+// 到执行层才会成立（只传了非空字符串是不行的）。
+func TestMCP_QueryMongo_CommandReachesExecution(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{
+		{ID: 1, Name: "mongo-ds", Type: model.TypeMongoDB, Database: "a"},
+	}}
+	aud := &recordingAuditor{}
+	d := &MCPDeps{
+		Metadata: &MetadataHandler{Store: ds, Enforcer: allowAllEnforcer{}},
+		Query: &QueryHandler{
+			Service: newTestQueryService(aud),
+			Factory: stubReturningAdapter().factory,
+		},
+	}
+	ctx := context.Background()
+	id := appmcp.Identity{UserID: 42, Role: model.RoleDeveloper}
+
+	cmd := `db.users.find({"age":{"$gt":18}}).sort({"_id":-1}).limit(10)`
+	_, err := d.queryMongo(ctx, id, appmcp.MongoQuery{
+		DatasourceID: 1,
+		Database:     "a",
+		Command:      cmd,
+	})
+	if err == nil {
+		t.Fatal("非 mongo 适配器替身应当报错")
+	}
+	// 找 mongo.failed 那条审计（args 是 NormalizeMongoInput 的产物）。
+	var gotArgs string
+	for _, e := range aud.events {
+		if e.Action == "mongo.failed" {
+			if v, ok := e.Detail["args"].(string); ok {
+				gotArgs = v
+			}
+		}
+	}
+	if gotArgs == "" {
+		t.Fatalf("没有 mongo.failed 审计事件（events=%d），command 没走到执行层", len(aud.events))
+	}
+	if !strings.Contains(gotArgs, `sort({"_id":-1}).limit(10)`) {
+		t.Fatalf("执行的 args = %q，不含 .sort(...).limit(10)：command 未被原样透传", gotArgs)
+	}
+}
+
+// 回归测试：adapter 的解析错误（如 .skip(5) 不支持）必须由 mcpQueryError
+// 桥接成可行动的 toolInputError —— failureOf 才会原样回给模型，
+// 而不是落进「查询失败：…」的脱敏截断分支，让模型无从下手。
+//
+// 直接测 mcpQueryError 而不是走 QueryMongo 全链路：parseMongoCallArgs 在
+// QueryMongo 的 adapters 类型断言之后才跑，替身适配器到不了那一步。
+func TestMCPQueryError_AdapterUserInputErrorIsActionable(t *testing.T) {
+	// 模拟 adapter 包了一层 UserInputError、再被 querysvc 用 %w 包装后的形态
+	//（ExecuteMongo 里是 fmt.Errorf("execute mongo query: %w", err)）。
+	wrapped := fmt.Errorf("execute mongo query: %w",
+		&adapter.UserInputError{Err: errors.New("不支持的链式方法 \"skip\"：只支持 sort / limit")})
+
+	got := mcpQueryError(wrapped)
+	var uie appmcp.UserInputError
+	if !errors.As(got, &uie) || !uie.UserActionable() {
+		t.Fatalf("mcpQueryError => %T %q，want 可行动的 UserInputError", got, got.Error())
+	}
+	if !strings.Contains(got.Error(), "不支持的链式方法") {
+		t.Fatalf("转发后的消息丢了原文：%q", got.Error())
+	}
+	// 方向断言：若桥接掉了，err 会被原样返回、原包装的 UserInputError 还在
+	//（errors.As 依然为 true）——所以要钉住「返回的是 *toolInputError」。
+	if _, ok := got.(*toolInputError); !ok {
+		t.Fatalf("mcpQueryError => %T，want *toolInputError（桥接没生效）", got)
+	}
+}
+
 func TestMCP_QueryMongo_PassesCommand(t *testing.T) {
 	ds := &memDatasources{items: []model.Datasource{
 		{ID: 1, Name: "mongo-ds", Type: model.TypeMongoDB, Database: "a"},

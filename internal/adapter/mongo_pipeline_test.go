@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -221,5 +222,37 @@ func TestParseMongoPipeline_NotArray(t *testing.T) {
 	_, err := parseMongoPipeline(`({"$match":{}})`)
 	if err == nil || !strings.Contains(err.Error(), "聚合管道必须是数组") {
 		t.Fatalf("err = %v, want 提示管道必须是数组", err)
+	}
+}
+
+// 回归测试：聚合管道的「用户可改」错误必须包成 UserInputError。
+//
+// 变异哨兵：把 parseMongoPipeline 里的 userInputf（quoteBareKeys 分支、
+// 写阶段拒绝分支）改回 fmt.Errorf，这条会红。
+func TestParseMongoPipeline_UserErrorsAreWrapped(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		// 键位置出现非法字符 → quoteBareKeys 报错（用户可改）
+		{name: "非法字符", in: `([{"$match":{@:1}}])`, want: "聚合管道不是合法的 JSON/BSON"},
+		// $out 写阶段 → 用户可改（去掉即可）
+		{name: "写阶段 $out", in: `([{"$out":"x"}])`, want: "不允许的聚合阶段"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := parseMongoPipeline(c.in)
+			if err == nil {
+				t.Fatal("应报错")
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want 含 %q", err, c.want)
+			}
+			var uie *UserInputError
+			if !errors.As(err, &uie) {
+				t.Fatalf("err = %T，want 包成 *UserInputError（否则会走脱敏分支）", err)
+			}
+		})
 	}
 }

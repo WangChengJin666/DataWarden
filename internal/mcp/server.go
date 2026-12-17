@@ -72,10 +72,11 @@ func New(deps Deps, maxRows int) *Server {
 		Description: "在 MongoDB 的某个集合上执行只读查询。两种写法二选一：" +
 			"(1) 结构化：传 collection + filter（JSON 对象形式，省略等价于 {}）；" +
 			"(2) 原生命令 command：传 mongosh 写法，如 db.users.find({\"status\":\"active\"}).sort({\"_id\":-1}).limit(10)，" +
-			"支持 find / findOne / countDocuments / distinct / aggregate，链式只支持 .sort(...) 与 .limit(...)。" +
+			"支持 find / findOne / countDocuments / distinct / aggregate；链式只支持 .sort(...) 与 .limit(...)，" +
+			"且仅 find / findOne 接受，count*/distinct 传链式会报错。" +
 			"要按某字段排序取最新若干条时，请用 command 写 .sort({字段:-1}).limit(n)，仅传 filter 无法指定排序。" +
 			"查询结果不做脱敏，字段按原文返回（明文可见）。" +
-			"返回文档数有上限，链式 limit 不能超过 row_limit 上限。",
+			"返回文档数有上限，链式 limit 超过 row_limit 时按上限截断。",
 	}, s.queryMongo)
 
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{

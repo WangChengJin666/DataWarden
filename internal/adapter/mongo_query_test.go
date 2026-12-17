@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -196,6 +197,15 @@ func TestParseMongoCallArgs_ChainErrors(t *testing.T) {
 			t.Errorf("parseMongoCallArgs(%q) should fail", in)
 		}
 	}
+	// 错误必须可被上层识别为「用户能改」：httpapi 会 errors.As 到 UserInputError
+	// 后原样回给模型；不包的话会落进脱敏截断的通用分支，模型无从下手。
+	for _, in := range cases {
+		_, err := parseMongoCallArgs(in, "find")
+		var uie *UserInputError
+		if !errors.As(err, &uie) {
+			t.Errorf("parseMongoCallArgs(%q) error = %T, want wrapped *UserInputError", in, err)
+		}
+	}
 }
 
 // 命令里的链式调用经过 ParseMongoQuery → parseMongoCallArgs 全链路仍能解析。
@@ -213,5 +223,81 @@ func TestMongoChain_EndToEnd(t *testing.T) {
 	}
 	if parsed.Limit != 10 {
 		t.Fatalf("limit = %d", parsed.Limit)
+	}
+}
+
+// 回归测试：distinct 分支必须拒绝链式调用、正确取字段名/过滤文档。
+//
+// 变异哨兵：把 parseMongoDistinctArgs 里的 splitMongoChain 拒绝分支删掉，
+// 这条会红（.sort(...) 不再被拒，被当字段名扔给 mongod）。
+func TestParseMongoDistinctArgs(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		field   string
+		hasFilter bool
+		wantErr string
+	}{
+		{name: "普通 distinct", in: `("city")`, field: "city"},
+		{name: "带过滤文档", in: `("city", {"status":"active"})`, field: "city", hasFilter: true},
+		{name: "带空格与过滤文档", in: `("city" , {"a":1})`, field: "city", hasFilter: true},
+		{name: "空参数", in: ``, wantErr: "distinct 需要指定字段名"},
+		{name: "链式 sort 拒绝", in: `("city").sort({"_id":-1})`, wantErr: "不支持链式调用"},
+		{name: "链式 limit 拒绝", in: `("city").limit(10)`, wantErr: "不支持链式调用"},
+		{name: "缺字段名", in: `()`, wantErr: "distinct 需要指定字段名"},
+		{name: "括号不配对", in: `("city"`, wantErr: "括号不配对"},
+		{name: "过滤条件非法", in: `("city", not-json)`, wantErr: "过滤条件不是合法的 JSON"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			field, filter, err := parseMongoDistinctArgs(c.in, "distinct")
+			if c.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("parseMongoDistinctArgs(%q) err = %v, want 含 %q", c.in, err, c.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseMongoDistinctArgs(%q): %v", c.in, err)
+			}
+			if field != c.field {
+				t.Errorf("field = %q, want %q", field, c.field)
+			}
+			if (len(filter) > 0) != c.hasFilter {
+				t.Errorf("filter len = %d, want hasFilter=%v", len(filter), c.hasFilter)
+			}
+		})
+	}
+}
+
+// 回归测试：count 系列拒绝链式 sort/limit 与投影（拒绝文案不误导）。
+//
+// 变异哨兵：删掉 parseMongoCountArgs 里任一拒绝分支，对应子用例会红。
+func TestParseMongoCountArgs(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		wantErr string
+	}{
+		{name: "普通 count", in: `({"a":1})`},
+		{name: "空参数", in: ``},
+		{name: "链式 sort 拒绝", in: `({}).sort({"_id":-1})`, wantErr: "不支持链式 sort / limit"},
+		{name: "链式 limit 拒绝", in: `({}).limit(10)`, wantErr: "不支持链式 sort / limit"},
+		{name: "投影拒绝", in: `({}, {"a":1})`, wantErr: "不接受投影参数"},
+		{name: "未知链式方法", in: `({}).skip(5)`, wantErr: "不支持的链式方法"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := parseMongoCountArgs(c.in, "countDocuments")
+			if c.wantErr == "" {
+				if err != nil {
+					t.Fatalf("parseMongoCountArgs(%q): %v", c.in, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("parseMongoCountArgs(%q) err = %v, want 含 %q", c.in, err, c.wantErr)
+			}
+		})
 	}
 }

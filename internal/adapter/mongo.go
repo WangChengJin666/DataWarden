@@ -452,6 +452,26 @@ type MongoQueryRequest struct {
 	Limit int
 }
 
+// UserInputError 标记「用户能自己改的报错」（命令写法不对、链式方法不支持、
+// 排序方向非法等）。它不携带任何内部拓扑信息，上层可以原样回给用户/模型。
+//
+// 放在 adapter 而不是 querysvc：错误在解析命令时就产生了，让上层靠文案匹配
+// 去猜「哪条属于用户输入、哪条属于内部故障」既脆弱又容易漏。
+// 用接口而非具体类型：internal/mcp 的 UserInputError 是另一套接口（含
+// UserActionable），httpapi 里做一次桥接即可。
+type UserInputError struct {
+	Err error
+}
+
+func (e *UserInputError) Error() string { return e.Err.Error() }
+
+func (e *UserInputError) Unwrap() error { return e.Err }
+
+// userInputf 构造一条「用户可改」的解析错误。
+func userInputf(format string, args ...any) error {
+	return &UserInputError{Err: fmt.Errorf(format, args...)}
+}
+
 // mongoCallArgs 是 find 系列调用的解析结果。
 type mongoCallArgs struct {
 	Filter     bson.D
@@ -506,25 +526,25 @@ func parseMongoCallArgs(args string, _ string) (mongoCallArgs, error) {
 		switch c.Name {
 		case "sort":
 			if strings.TrimSpace(c.Args) == "" {
-				return out, fmt.Errorf("sort 需要排序文档，如 .sort({\"_id\":-1})")
+				return out, userInputf("sort 需要排序文档，如 .sort({\"_id\":-1})")
 			}
 			sortDoc, err := mongoDocArg(c.Args)
 			if err != nil {
-				return out, fmt.Errorf("排序条件不是合法的 JSON/BSON：%w", err)
+				return out, userInputf("排序条件不是合法的 JSON/BSON：%v", err)
 			}
 			if len(sortDoc) == 0 {
-				return out, fmt.Errorf("sort 的排序文档不能为空")
+				return out, userInputf("sort 的排序文档不能为空")
 			}
 			for _, kv := range sortDoc {
 				if !isSortDirection(kv.Value) {
-					return out, fmt.Errorf("排序方向只能是 1 或 -1，字段 %q 给的是 %v", kv.Key, kv.Value)
+					return out, userInputf("排序方向只能是 1 或 -1，字段 %q 给的是 %v", kv.Key, kv.Value)
 				}
 			}
 			out.Sort = sortDoc
 		case "limit":
 			n, err := strconv.ParseInt(strings.TrimSpace(c.Args), 10, 64)
 			if err != nil || n <= 0 {
-				return out, fmt.Errorf("limit 需要正整数，得到 %q", strings.TrimSpace(c.Args))
+				return out, userInputf("limit 需要正整数，得到 %q", strings.TrimSpace(c.Args))
 			}
 			// 重复出现多次 limit 时取更小的那个（mongosh 里 .limit(10).limit(20)
 			// 的最终效果是最小值）；不能放任放大上限。
@@ -532,7 +552,7 @@ func parseMongoCallArgs(args string, _ string) (mongoCallArgs, error) {
 				out.Limit = n
 			}
 		default:
-			return out, fmt.Errorf("不支持的链式方法 %q：只支持 sort / limit", c.Name)
+			return out, userInputf("不支持的链式方法 %q：只支持 sort / limit", c.Name)
 		}
 	}
 
@@ -548,14 +568,14 @@ func parseMongoCallArgs(args string, _ string) (mongoCallArgs, error) {
 	if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
 		doc, err := mongoDocArg(parts[0])
 		if err != nil {
-			return out, fmt.Errorf("过滤条件不是合法的 JSON/BSON：%w", err)
+			return out, userInputf("过滤条件不是合法的 JSON/BSON：%v", err)
 		}
 		out.Filter = doc
 	}
 	if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
 		doc, err := mongoDocArg(parts[1])
 		if err != nil {
-			return out, fmt.Errorf("投影条件不是合法的 JSON/BSON：%w", err)
+			return out, userInputf("投影条件不是合法的 JSON/BSON：%v", err)
 		}
 		out.Projection = doc
 	}
@@ -587,11 +607,11 @@ func isSortDirection(v any) bool {
 // 也可能是集合模式拼出来的 "(filter)"。
 func splitMongoChain(s string) (callEnd int, calls []chainCall, err error) {
 	if !strings.HasPrefix(s, "(") {
-		return 0, nil, fmt.Errorf("参数格式错误：应以 ( 开头")
+		return 0, nil, userInputf("参数格式错误：应以 ( 开头")
 	}
 	end := matchParen(s, 0)
 	if end < 0 {
-		return 0, nil, fmt.Errorf("括号不配对")
+		return 0, nil, userInputf("括号不配对")
 	}
 	rest := s[end+1:]
 	for {
@@ -600,7 +620,7 @@ func splitMongoChain(s string) (callEnd int, calls []chainCall, err error) {
 			break
 		}
 		if !strings.HasPrefix(rest, ".") {
-			return 0, nil, fmt.Errorf("无法识别的链式调用：%q", rest)
+			return 0, nil, userInputf("无法识别的链式调用：%q", rest)
 		}
 		rest = strings.TrimSpace(rest[1:])
 		j := 0
@@ -608,16 +628,16 @@ func splitMongoChain(s string) (callEnd int, calls []chainCall, err error) {
 			j++
 		}
 		if j == 0 {
-			return 0, nil, fmt.Errorf("无法识别的链式调用：%q", rest)
+			return 0, nil, userInputf("无法识别的链式调用：%q", rest)
 		}
 		name := rest[:j]
 		rest = strings.TrimSpace(rest[j:])
 		if !strings.HasPrefix(rest, "(") {
-			return 0, nil, fmt.Errorf("链式方法 %q 缺少括号", name)
+			return 0, nil, userInputf("链式方法 %q 缺少括号", name)
 		}
 		closeAt := matchParen(rest, 0)
 		if closeAt < 0 {
-			return 0, nil, fmt.Errorf("链式方法 %q 的括号不配对", name)
+			return 0, nil, userInputf("链式方法 %q 的括号不配对", name)
 		}
 		calls = append(calls, chainCall{Name: name, Args: rest[1:closeAt]})
 		rest = rest[closeAt+1:]
@@ -785,7 +805,7 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		op = "find"
 	}
 	if !mongoReadOps[op] {
-		return nil, fmt.Errorf("不允许的 MongoDB 操作 %q", op)
+		return nil, userInputf("不允许的 MongoDB 操作 %q", op)
 	}
 
 	limit := req.Limit
@@ -803,10 +823,10 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		return nil, err
 	}
 	if dbName == "" {
-		return nil, fmt.Errorf("未指定数据库")
+		return nil, userInputf("未指定数据库")
 	}
 	if collName == "" {
-		return nil, fmt.Errorf("未指定集合名")
+		return nil, userInputf("未指定集合名")
 	}
 
 	coll := m.client.Database(dbName).Collection(collName)
@@ -855,14 +875,9 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		return mongoDocsToResult(docs, effectiveLimit, start), nil
 
 	case "countDocuments", "count", "estimatedDocumentCount":
-		parsed, err := parseMongoCallArgs(req.Args, op)
+		filter, err := parseMongoCountArgs(req.Args, op)
 		if err != nil {
 			return nil, err
-		}
-		filter := parsed.Filter
-		// count 不接受 sort / 投影：不报错的话，用户会以为计数按排序后的结果来算。
-		if len(parsed.Sort) > 0 || parsed.Limit > 0 {
-			return nil, fmt.Errorf("%s 不支持链式 sort / limit", op)
 		}
 		n, err := coll.CountDocuments(ctx, filter)
 		if err != nil {
@@ -876,19 +891,9 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		}, nil
 
 	case "distinct":
-		parts := splitTopLevelArgs(strings.Trim(strings.TrimSpace(req.Args), "()"))
-		if len(parts) == 0 {
-			return nil, fmt.Errorf("distinct 需要指定字段名")
-		}
-		field := strings.TrimSpace(parts[0])
-		field = strings.Trim(field, `"'`)
-		var filter bson.D
-		if len(parts) > 1 {
-			doc, err := mongoDocArg(parts[1])
-			if err != nil {
-				return nil, fmt.Errorf("过滤条件不是合法的 JSON：%w", err)
-			}
-			filter = doc
+		field, filter, err := parseMongoDistinctArgs(req.Args, op)
+		if err != nil {
+			return nil, err
 		}
 		var values []interface{}
 		if err := coll.Distinct(ctx, field, filter).Decode(&values); err != nil {
@@ -934,7 +939,74 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		return mongoDocsToResult(docs, limit, start), nil
 	}
 
-	return nil, fmt.Errorf("不支持的 MongoDB 操作 %q", op)
+	return nil, userInputf("不支持的 MongoDB 操作 %q", op)
+}
+
+// parseMongoCountArgs 解析 count 系列的参数并拒绝它不接受的写法
+// （链式 sort / limit、投影）。不拒绝的话用户会以为计数按排序后的结果来算。
+//
+// 抽成纯函数是为了能单测：QueryMongo 开头是 *mongoAdapter 类型断言，
+// 单测构造不出真适配器，写在 switch 里等于没有防线。
+func parseMongoCountArgs(args, op string) (bson.D, error) {
+	parsed, err := parseMongoCallArgs(args, op)
+	if err != nil {
+		return nil, err
+	}
+	if len(parsed.Sort) > 0 || parsed.Limit > 0 {
+		return nil, userInputf("%s 不支持链式 sort / limit", op)
+	}
+	if len(parsed.Projection) > 0 {
+		return nil, userInputf("%s 不接受投影参数", op)
+	}
+	return parsed.Filter, nil
+}
+
+// parseMongoDistinctArgs 解析 distinct 的参数：字段名 + 可选过滤文档。
+//
+// 单独抽出来是为了能单测「distinct 拒绝链式」这条分支——QueryMongo 开头
+// 就做 *mongoAdapter 类型断言，单测构造不出真适配器，走到 distinct 分支
+// 之前就返回了，直接写在 switch 里等于没有防线。
+//
+// 链式调用必须拒绝而不是静默忽略：不解析的话 "("city").sort(...)" 的
+// 链式文本会混进字段名，变成畸形字符串传给 mongod，用户却以为排序生效了。
+func parseMongoDistinctArgs(args, op string) (string, bson.D, error) {
+	// 空参数直接报「需要指定字段名」，与旧实现文案一致（splitMongoChain("")
+	// 会说「应以 ( 开头」，对「压根没写字段名」的提示不如这句直白）。
+	if strings.TrimSpace(args) == "" {
+		return "", nil, userInputf("distinct 需要指定字段名")
+	}
+	if _, calls, err := splitMongoChain(args); err != nil {
+		return "", nil, err
+	} else if len(calls) > 0 {
+		return "", nil, userInputf("%s 不支持链式调用 %q", op, calls[0].Name)
+	}
+	// 取本轮调用的参数段：从第一个 "(" 到配对的 ")"，再按顶层逗号切
+	// 字段名与过滤文档（不能直接 Trim("()")：字符串里的括号会被剥掉）。
+	inner := strings.TrimSpace(args)
+	if !strings.HasPrefix(inner, "(") {
+		return "", nil, userInputf("distinct 参数格式错误：应以 ( 开头且括号配对")
+	}
+	end := matchParen(inner, 0)
+	if end < 0 {
+		return "", nil, userInputf("distinct 参数格式错误：应以 ( 开头且括号配对")
+	}
+	parts := splitTopLevelArgs(inner[1:end])
+	if len(parts) == 0 {
+		return "", nil, userInputf("distinct 需要指定字段名")
+	}
+	field := strings.Trim(strings.TrimSpace(parts[0]), `"'`)
+	if field == "" {
+		return "", nil, userInputf("distinct 需要指定字段名")
+	}
+	var filter bson.D
+	if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+		doc, err := mongoDocArg(parts[1])
+		if err != nil {
+			return "", nil, userInputf("过滤条件不是合法的 JSON：%v", err)
+		}
+		filter = doc
+	}
+	return field, filter, nil
 }
 
 // parseMongoPipeline 解析 aggregate 的管道数组。
@@ -953,29 +1025,32 @@ func parseMongoPipeline(args string) (mongo.Pipeline, error) {
 	}
 	inner = strings.TrimSpace(inner)
 	if !strings.HasPrefix(inner, "[") {
-		return nil, fmt.Errorf("聚合管道必须是数组，形如 db.<集合>.aggregate([{\"$match\":{}}])")
+		return nil, userInputf("聚合管道必须是数组，形如 db.<集合>.aggregate([{\"$match\":{}}])")
 	}
 
 	// 先把 shell 字面量（NumberLong("...") 等）转成扩展 JSON，再解析。
 	// 转换失败要能定位到具体字面量，所以放在关键字扫描之前。
 	extJSON, err := shellExtJSON(inner)
 	if err != nil {
-		return nil, fmt.Errorf("聚合管道不是合法的 JSON/BSON：%w", err)
+		return nil, userInputf("聚合管道不是合法的 JSON/BSON：%v", err)
 	}
 	extJSON, err = quoteBareKeys(extJSON)
 	if err != nil {
-		return nil, fmt.Errorf("聚合管道不是合法的 JSON/BSON：%w", err)
+		// quoteBareKeys 的报错都是用户写法问题（非法字符、字符串未闭合）。
+		return nil, userInputf("聚合管道不是合法的 JSON/BSON：%v", err)
 	}
 
 	lower := strings.ToLower(extJSON)
 	for _, marker := range mongoWriteMarkers {
 		if strings.Contains(lower, strings.ToLower(marker)) {
-			return nil, fmt.Errorf("不允许的聚合阶段 %s：它会写入数据", marker)
+			return nil, userInputf("不允许的聚合阶段 %s：它会写入数据", marker)
 		}
 	}
 
 	var stages []bson.D
 	if err := bson.UnmarshalExtJSON([]byte(extJSON), false, &stages); err != nil {
+		// 这一层是驱动对「已经转换过的扩展 JSON」的解码报错：可能带有内部
+		// 解析细节，保持原样（交给上层脱敏），不包成 UserInputError。
 		return nil, fmt.Errorf("聚合管道不是合法 JSON：%w", err)
 	}
 

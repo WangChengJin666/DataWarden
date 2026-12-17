@@ -460,5 +460,16 @@ func mcpQueryError(err error) error {
 	case errors.Is(err, querysvc.ErrNotReadOnly):
 		return &toolInputError{"只允许只读语句。写操作请用 submit_change_ticket 提交工单。"}
 	}
+	// adapter 的解析错误（链式方法不支持、排序方向非法、括号不配对……）已经包了
+	// UserInputError：它们改命令就能解决，原样告诉模型。不桥接的话会落进
+	// failureOf 的通用分支，被脱敏截断成一句「查询失败：…」，模型无从下手。
+	var uie *adapter.UserInputError
+	if errors.As(err, &uie) {
+		// Err 为 nil 时 Error() 会 panic：兜一句固定文案，别让 500 冒出去。
+		if uie.Err == nil {
+			return &toolInputError{"命令解析失败，请检查 command 写法"}
+		}
+		return &toolInputError{uie.Error()}
+	}
 	return err
 }

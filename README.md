@@ -481,8 +481,9 @@ Eight tools are exposed: `list_datasources`, `list_databases`, `list_tables`, `d
 
 `query_mongo` accepts either the structured form (`collection` + `filter`) or a raw mongosh
 command via `command` (e.g. `db.users.find({}).sort({"_id":-1}).limit(10)`; only `.sort(...)`
-and `.limit(...)` chaining is supported, and the chained limit cannot exceed the `row_limit`
-cap).
+and `.limit(...)` chaining is supported, and only on `find`/`findOne` — `count*`/`distinct`
+reject chaining. A chained limit above the `row_limit` cap is truncated to the cap; when
+both forms are given, `command` wins).
 
 Boundaries:
 

@@ -54,9 +54,10 @@ type captured struct {
 	ds       int64
 	db       string
 	sql      string
-	rowLimit int
-	filter   string
-	mongoCmd string
+	rowLimit   int
+	filter     string
+	mongoCmd   string
+	mongoColl  string
 	key      string
 	stmts    []string
 	events   []CallEvent
@@ -90,6 +91,7 @@ func fakeDeps(c *captured) Deps {
 		QueryMongo: func(_ context.Context, _ Identity, in MongoQuery) (*QueryOutput, error) {
 			c.filter = in.Filter
 			c.mongoCmd = in.Command
+			c.mongoColl = in.Collection
 			return &QueryOutput{RowCount: 0}, nil
 		},
 		QueryRedis: func(_ context.Context, _ Identity, in RedisQuery) (*QueryOutput, error) {
@@ -171,6 +173,11 @@ func TestTools_PassThrough(t *testing.T) {
 	}
 	if cap.mongoCmd != `db.users.find({}).limit(1)` {
 		t.Errorf("command = %q, want the command form passed through", cap.mongoCmd)
+	}
+	// 注释承诺「两者都要原样交给下层」：结构化那两个字段也得照传，
+	// 取舍（command 优先）是 NormalizeMongoInput 的事，不在工具层。
+	if cap.mongoColl != "users" || cap.filter != `{"a":1}` {
+		t.Errorf("collection/filter = %q/%q, want users/`{\"a\":1}`（两者都要原样交给下层）", cap.mongoColl, cap.filter)
 	}
 
 	if _, _, err := s.queryRedis(ctx, nil, queryRedisIn{DatasourceID: 7, DB: 3, Key: "k"}); err != nil {

@@ -438,7 +438,8 @@ db 号在查询 / 导出 / 工单时选择，连接按「数据源 + db」缓存
 
 `query_mongo` 支持两种写法二选一：结构化 `collection` + `filter`，或 mongosh 原生命令
 `command`（如 `db.users.find({}).sort({"_id":-1}).limit(10)`；链式仅支持 `.sort(...)` 与
-`.limit(...)`，且链式 limit 不能超过 `row_limit` 上限）。
+`.limit(...)`，且只对 `find`/`findOne` 生效，`count*`/`distinct` 传链式会报错；链式 limit
+超过 `row_limit` 上限时按上限截断；两种写法同时给时以 `command` 为准）。
 
 边界：
 
