@@ -27,6 +27,13 @@ type captureRequests struct {
 	// 只有自审用例需要它（existing 必须非 nil，且申请人 == 当前登录人）；
 	// 其余用例都不读 Get，保持默认 0（返回 nil）即可。
 	selfUser int64
+
+	// listGotStatus 记录 ListByStatus 最后一次收到的 status，
+	// 用于把「全部」tab 的透传语义钉住：前端传的是 status=（空串），
+	// handler 必须把空串原样交给 store 当「全部」，而不是默认成 pending。
+	// 变异哨兵：若 ListPending 改回 `status == "" → pending`，
+	// 「全部」用例会拿到 pending 而红。
+	listGotStatus string
 }
 
 func (c *captureRequests) Create(ctx context.Context, r *model.GrantRequest) (int64, error) {
@@ -43,6 +50,7 @@ func (c *captureRequests) Get(ctx context.Context, id int64) (*model.GrantReques
 	return &model.GrantRequest{ID: id, UserID: c.selfUser, Status: model.RequestPending}, nil
 }
 func (c *captureRequests) ListByStatus(ctx context.Context, status string, limit int) ([]model.GrantRequest, error) {
+	c.listGotStatus = status
 	return nil, nil
 }
 func (c *captureRequests) ListByUser(ctx context.Context, userID int64, limit int) ([]model.GrantRequest, error) {
@@ -512,6 +520,69 @@ func TestCreateGrantRequest_PrivilegedRolesRejected(t *testing.T) {
 		if w.Code != http.StatusConflict {
 			t.Fatalf("status = %d, want 409（身份检查应早于数据源校验），body=%s",
 				w.Code, w.Body.String())
+		}
+	})
+}
+
+// TestListPending_AllTabPassesEmptyStatus 钉住「全部」tab 的语义。
+//
+// 前端「全部」选项 value 是空串，axios 拼出来是 `?status=`（参数存在、值为空）。
+// 后端 ListPending 曾经写成 `status := c.Query("status"); if status == "" { status = pending }`，
+// 把「显式传空」和「没传」混为一谈 → 点「全部」永远只拿到待审批，已通过/已驳回/已撤销全不见。
+//
+// 两种请求必须区分：
+//   - `?status=`（前端「全部」）→ 原样把空串交给 store，store 按「无 WHERE」查全量；
+//   - 不带 status 参数（curl / 旧客户端）→ 默认只看待审批。
+//
+// 变异哨兵：把 handler 改回 `if status == "" { status = pending }`，
+// 「全部」子用例的 listGotStatus 会变成 pending 而红。
+func TestListPending_AllTabPassesEmptyStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	call := func(query string) (string, int) {
+		t.Helper()
+		store := &captureRequests{}
+		h := &GrantRequestHandler{Requests: store}
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			c.Set(ctxUserID, int64(1))
+			c.Set(ctxUsername, "dba")
+			c.Set(ctxRole, string(model.RoleDBA))
+			c.Next()
+		})
+		r.GET("/grant/requests", h.ListPending)
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/grant/requests"+query, nil)
+		r.ServeHTTP(w, req)
+		return store.listGotStatus, w.Code
+	}
+
+	t.Run("全部：status= 空串必须透传", func(t *testing.T) {
+		got, code := call("?status=")
+		if code != http.StatusOK {
+			t.Fatalf("status code = %d, want 200", code)
+		}
+		if got != "" {
+			t.Fatalf("ListByStatus 收到 %q，want 空串（「全部」不能默认成 pending）", got)
+		}
+	})
+
+	t.Run("未传 status 默认只看待审批", func(t *testing.T) {
+		got, code := call("")
+		if code != http.StatusOK {
+			t.Fatalf("status code = %d, want 200", code)
+		}
+		if got != string(model.RequestPending) {
+			t.Fatalf("ListByStatus 收到 %q，want %q", got, model.RequestPending)
+		}
+	})
+
+	t.Run("具体状态原样透传", func(t *testing.T) {
+		got, code := call("?status=approved")
+		if code != http.StatusOK {
+			t.Fatalf("status code = %d, want 200", code)
+		}
+		if got != string(model.RequestApproved) {
+			t.Fatalf("ListByStatus 收到 %q，want %q", got, model.RequestApproved)
 		}
 	})
 }

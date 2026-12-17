@@ -222,7 +222,11 @@ func (h *GrantRequestHandler) ListPending(c *gin.Context) {
 	}
 
 	status := c.Query("status")
-	if status == "" {
+	// 必须区分「没传 status」和「显式传空 status=」：
+	// 前端「全部」tab 传的是 status=（空串），语义是不过滤；
+	// 而 Curl / 旧客户端不带该参数时应默认只看待审批。
+	// 若只看 status == ""，两者都会被当成「全部」，默认视图就漏掉已审批的待办提示。
+	if _, ok := c.GetQuery("status"); !ok {
 		status = string(model.RequestPending)
 	}
 	items, err := h.Requests.ListByStatus(c.Request.Context(), status, 100)
