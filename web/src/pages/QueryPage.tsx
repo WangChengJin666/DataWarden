@@ -1322,6 +1322,9 @@ export default function QueryPage() {
           title: col,
           dataIndex: ['row', ci],
           ellipsis: true,
+          // 单元格值：null / undefined 渲染灰色 NULL；其余一律 String(v)。
+          // 大整数（BIGINT / NUMERIC）已在响应解析阶段（client.ts parseJsonBigintSafe）
+          // 按原文保留为字符串，不会再被 JS number 截断，直接展示即可。
           render: (v: unknown) =>
             v === null || v === undefined ? (
               <Text type="secondary">NULL</Text>

@@ -87,9 +87,73 @@ export function isPrivilegedRole(role: string | null | undefined): boolean {
   return PRIVILEGED_ROLES.some((r) => r === role)
 }
 
+/**
+ * 大整数安全的 JSON 解析：把「解析后精度已经丢了的整数」按原文保留为字符串。
+ *
+ * 背景：数据库的 BIGINT / unsigned bigint / 整数型 NUMERIC 列在 Go 侧是 int64 / uint64，
+ * 序列化成 JSON 数字（如 9007199254740993）。浏览器 JSON.parse 把数字一律读成
+ * IEEE-754 double，超过 2^53-1 的值会静默失真（末位变成 0 或就近取整），
+ * 页面上看起来「查出来了」但值是错的——只能靠保留数字原文解决。
+ *
+ * 实现分两步（不依赖 JSON.parse 的 reviver 第 3 参数 context.source——实测当前
+ * 运行时里那块能力没有实现，拿不到原文）：
+ *   1. 扫描 JSON 文本，把**结构之外**的裸数字先包成带哨兵前缀的字符串
+ *      （字符串字面量里的数字、转义序列不动）；
+ *   2. JSON.parse 之后用 reviver 把哨兵字符串还原：安全整数（|n| <= 2^53-1）
+ *      还原成 number（行为不变），超出 double 精度的整数保留原文字符串。
+ *
+ * 步骤 1 为什么用「字符串字面量 / 裸数字」二选一的正则：JSON 语法里这两者是
+ * 互斥的顶层 token；先吃掉完整字符串（含转义）再吃裸数字，就不会误伤
+ * `"id":"123"` 这类本来就是文本的值。哨兵前缀用普通可见字符 `__DW_BIGINT__:`
+ * ——不能用 \u0000 之类的控制字符，包进 JSON 字符串后会变成裸控制字符导致解析失败。
+ */
+const BIGINT_SENTINEL = '__DW_BIGINT__:'
+
+/** 把文本里结构之外的裸数字包成哨兵字符串（见 parseJsonBigintSafe 的说明）。 */
+export function markJsonNumbers(text: string): string {
+  return text.replace(
+    /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+    (m) => (m[0] === '"' ? m : `"${BIGINT_SENTINEL}${m}"`),
+  )
+}
+
+export function parseJsonBigintSafe(text: string): unknown {
+  const marked = markJsonNumbers(text)
+  const reviver = (_key: string, value: unknown): unknown => {
+    if (typeof value !== 'string' || !value.startsWith(BIGINT_SENTINEL)) return value
+    const raw = value.slice(BIGINT_SENTINEL.length)
+    // 策略：**只有安全整数**（|n| <= 2^53-1）还原成 number，其余一律保留原文（字符串）。
+    //
+    // 为什么不用「Number(raw) 往返一致」：double 会对装不下的大整数做就近取整，
+    // 9007199254740993 → 9007199254740992 这种「还原成另一个数」必须判成失真；
+    // 而小数 / 指数即使碰巧能往返（0.1、1.5e300），保留原文对页面来说也只是
+    // 多一个字符串展示，不会错——展示层统一 String(v)，结果相同。宁保守，不误导。
+    const exact = Number(raw)
+    // 只有安全整数（|n| <= 2^53-1）还原成 number；9007199254740993 这类超出
+    // double 精确表示范围的整数（会就近取整成另一个数）保留原文字符串。
+    // 要求 String(exact) === raw，保证 -0（String 变成 '0'）、1e3（变成 '1000'）
+    // 这些文本形态不一致的也走原文分支，行为可预期。
+    const safeInteger = Number.isSafeInteger(exact) && String(exact) === raw
+    return safeInteger ? exact : raw
+  }
+  return JSON.parse(marked, reviver)
+}
+
 const http = axios.create({
   baseURL: '/api/v1',
   timeout: 60000,
+  // 覆盖 axios 默认的 JSON.parse：后端 BIGINT 等大整数不能在这里丢精度（见 parseJsonBigintSafe）
+  transformResponse: [
+    function transformResponse(data: unknown) {
+      if (typeof data !== 'string' || data === '') return data
+      try {
+        return parseJsonBigintSafe(data)
+      } catch {
+        // 非 JSON（网关 HTML 错误页等）：原样返回，交给后面的拦截器 / 调用方处理
+        return data
+      }
+    },
+  ],
 })
 
 /**

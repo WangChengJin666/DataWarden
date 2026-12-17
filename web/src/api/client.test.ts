@@ -16,6 +16,7 @@ import {
   dingTalkSyncRequestConfig,
   httpClient,
   isPrivilegedRole,
+  parseJsonBigintSafe,
   syncDingTalkNow,
   toBusinessError,
   withCode,
@@ -121,6 +122,99 @@ describe('dingTalkSyncRequestConfig', () => {
     expect(cfg.timeout).toBeGreaterThan(10 * 60 * 1000)
     // 关掉的话，页面读不到 body 里的「已停用 N 个」，只会显示「同步没有执行」。
     expect(cfg.exposeErrorBody).toBe(true)
+  })
+})
+
+/**
+ * parseJsonBigintSafe 的契约测试：数据查询页 BIGINT 精度丢失的修复点。
+ *
+ * 后端把 int64/uint64 列序列化成 JSON 数字（如 9007199254740993），浏览器
+ * JSON.parse 读成 double 会变成 9007199254740992——页面看着有值，其实已经错了。
+ * 这个函数把「double 装不下」的整数按原文保留为字符串。
+ *
+ * 变异哨兵：
+ *   - 去掉 client.ts 里的 transformResponse →「响应链路」那条会红（解析回普通 number 丢精度）；
+ *   - 把 reviver 里的安全整数判据换成 `exact === value` 之类只比数值的写法 →
+ *     「超过 2^53」那条会红（9007199254740993 会被就近取整成 9007199254740992 的 number 返回）。
+ */
+describe('parseJsonBigintSafe', () => {
+  it('超过 2^53 的整数保留原文为字符串', () => {
+    const parsed = parseJsonBigintSafe('{"id":9007199254740993}') as { id: unknown }
+    expect(parsed.id).toBe('9007199254740993')
+    // 修复前 JSON.parse 会得到 9007199254740992——断言它已不再出现
+    expect(typeof parsed.id).toBe('string')
+  })
+
+  it('安全整数、负数、0 仍返回 number（不改变原有行为）', () => {
+    const parsed = parseJsonBigintSafe('{"a":42,"b":-7,"c":0,"d":9007199254740991}') as Record<
+      string,
+      unknown
+    >
+    expect(parsed.a).toBe(42)
+    expect(parsed.b).toBe(-7)
+    expect(parsed.c).toBe(0)
+    expect(parsed.d).toBe(9007199254740991)
+    expect(typeof parsed.d).toBe('number')
+  })
+
+  it('小数 / 指数 / 对象内数字：安全整数保留 number，其余按原文保留字符串', () => {
+    const parsed = parseJsonBigintSafe(
+      '{"f":0.1,"e":1.5e300,"nested":{"big":9007199254740995},"arr":[9007199254740997]}',
+    ) as Record<string, unknown>
+    // 0.1 / 1.5e300 即便 double 能表示，展示层也只做 String(v)，保留原文无副作用
+    expect(parsed.f).toBe('0.1')
+    expect(parsed.e).toBe('1.5e300')
+    expect(parsed.nested).toEqual({ big: '9007199254740995' })
+    expect(parsed.arr).toEqual(['9007199254740997'])
+  })
+
+  it('嵌套整数与字符串里的数字不被误改写', () => {
+    const parsed = parseJsonBigintSafe('{"s":"9007199254740993","n":9007199254740993}') as {
+      s: unknown
+      n: unknown
+    }
+    expect(parsed.s).toBe('9007199254740993')
+    expect(parsed.n).toBe('9007199254740993')
+  })
+
+  it('字符串字面量内的数字 / 转义序列不被误伤', () => {
+    const parsed = parseJsonBigintSafe(
+      '{"a":"1","b":"q\\"9007199254740993","c":"\\u0031"}',
+    ) as Record<string, unknown>
+    expect(parsed.a).toBe('1')
+    expect(parsed.b).toBe('q"9007199254740993')
+    expect(parsed.c).toBe('1')
+  })
+
+  it('响应链路：HTTP 返回的 JSON 经 transformResponse 后大整数不丢精度（变异哨兵）', async () => {
+    const g = globalThis as unknown as { localStorage?: unknown }
+    const prevStorage = g.localStorage
+    g.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    const defaults = httpClient.defaults as { adapter?: unknown }
+    const prevAdapter = defaults.adapter
+    const body = '{"columns":["id"],"rows":[[9007199254740993]],"row_count":1}'
+    // transformResponse 是数组式配置：axios 会把 config 里传入的数组**整体覆盖**
+    // 默认转换链（见 axios mergeConfig），自定义 adapter 返回的字符串会直接交给
+    // 这里这一条，不存在「默认 JSON.parse 先跑一遍」的问题。
+    // transformResponse 是数组式配置：axios 会把 config 里传入的数组**整体覆盖**
+    // 默认转换链（见 axios mergeConfig），自定义 adapter 返回的字符串会直接交给
+    // 这里这一条，不存在「默认 JSON.parse 先跑一遍」的问题。
+    defaults.adapter = async (cfg: unknown) => ({
+      data: body,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      config: cfg as never,
+      request: {},
+    })
+    try {
+      const res = await httpClient.post('/query/sql', {})
+      expect(typeof (res.data as { rows: unknown[][] }).rows[0][0]).toBe('string')
+      expect((res.data as { rows: unknown[][] }).rows[0][0]).toBe('9007199254740993')
+    } finally {
+      defaults.adapter = prevAdapter
+      g.localStorage = prevStorage
+    }
   })
 })
 
