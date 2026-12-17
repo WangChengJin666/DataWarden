@@ -234,7 +234,10 @@ func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.
 	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
 		return nil, err
 	}
-	col, op, args, err := querysvc.NormalizeMongoInput(in.Collection, in.Filter, "")
+	// 第三个参数是原生命令（如 db.users.find({}).sort({"_id":-1}).limit(10)）。
+	// 此前这里硬传空串，MCP 侧永远只能用「集合+过滤条件」一种形态，
+	// 排序/链式调用等只存在于命令里的能力就全被关掉了。
+	col, op, args, err := querysvc.NormalizeMongoInput(in.Collection, in.Filter, in.Command)
 	if err != nil {
 		return nil, &toolInputError{err.Error()}
 	}

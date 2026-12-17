@@ -452,46 +452,177 @@ type MongoQueryRequest struct {
 	Limit int
 }
 
-// mongoFindArgs 解析 find( 的参数，支持两种写法：
-//
-//	find({"a":1})            过滤条件
-//	find({"a":1}, {"b":1})   过滤条件 + 投影
-func parseMongoCallArgs(args string, op string) (bson.D, bson.D, error) {
-	inner := strings.TrimSpace(args)
-	if strings.HasPrefix(inner, "(") {
-		inner = strings.TrimPrefix(inner, "(")
-	}
-	// 去掉末尾的 ) 与链式调用（.limit(10).sort({})）
-	if i := strings.LastIndex(inner, ")"); i >= 0 {
-		inner = inner[:i]
-	}
-	// 链式调用只取第一个参数组
-	if i := strings.Index(inner, ")."); i >= 0 {
-		inner = inner[:i]
-	}
-	inner = strings.TrimSpace(inner)
+// mongoCallArgs 是 find 系列调用的解析结果。
+type mongoCallArgs struct {
+	Filter     bson.D
+	Projection bson.D
+	// Sort 是链式 .sort({...}) 的排序文档；为空表示不排序。
+	Sort bson.D
+	// Limit 是链式 .limit(n) 指定的条数（0 表示未指定）。
+	// 它只是「上限的下限」：最终条数仍不超过请求的 Limit（来自服务端配置/调用方），
+	// 链式 limit 不能把行数上限顶破。
+	Limit int64
+}
 
+// chainCall 是链式调用里的一段：方法名 + 括号内参数原文（不含外层括号）。
+type chainCall struct {
+	Name string
+	Args string
+}
+
+// parseMongoCallArgs 解析 find( 的参数。
+//
+// 支持两种写法：
+//
+//	find({"a":1})                         过滤条件
+//	find({"a":1}, {"b":1})                过滤条件 + 投影
+//	find({...}).sort({"_id":-1}).limit(10) 链式 sort / limit
+//
+// 链式调用必须**保留**而不是截掉：此前直接丢弃 sort，用户写
+// .sort({_id:-1}) 得到的仍是无序结果，而且不报错——「按 id 倒序取最新 10 条」
+// 这类最常见的诉求会静默失效。
+func parseMongoCallArgs(args string, _ string) (mongoCallArgs, error) {
+	var out mongoCallArgs
+
+	inner := strings.TrimSpace(args)
 	if inner == "" {
-		return bson.D{}, bson.D{}, nil
+		return out, nil
+	}
+
+	// Args 有两种形态：命令行模式是 find(...) 的完整参数段 "({...}).sort(...)"，
+	// 集合模式则可能是 "(filter)" 或 bare "{...}"（NormalizeMongoInput 拼的时候
+	// 把花括号整段放进括号里）。统一补成以 "(" 开头的形态再走链式切割。
+	if !strings.HasPrefix(inner, "(") {
+		inner = "(" + inner
+	}
+
+	callEnd, calls, err := splitMongoChain(inner)
+	if err != nil {
+		return out, err
+	}
+	// 链式调用里认不出的方法名一律拒绝：静默忽略比报错更糟——
+	// 用户会以为 .skip(100) / .limit(10) 生效了，实际数据完全不是那么回事。
+	for _, c := range calls {
+		switch c.Name {
+		case "sort":
+			if strings.TrimSpace(c.Args) == "" {
+				return out, fmt.Errorf("sort 需要排序文档，如 .sort({\"_id\":-1})")
+			}
+			sortDoc, err := mongoDocArg(c.Args)
+			if err != nil {
+				return out, fmt.Errorf("排序条件不是合法的 JSON/BSON：%w", err)
+			}
+			if len(sortDoc) == 0 {
+				return out, fmt.Errorf("sort 的排序文档不能为空")
+			}
+			for _, kv := range sortDoc {
+				if !isSortDirection(kv.Value) {
+					return out, fmt.Errorf("排序方向只能是 1 或 -1，字段 %q 给的是 %v", kv.Key, kv.Value)
+				}
+			}
+			out.Sort = sortDoc
+		case "limit":
+			n, err := strconv.ParseInt(strings.TrimSpace(c.Args), 10, 64)
+			if err != nil || n <= 0 {
+				return out, fmt.Errorf("limit 需要正整数，得到 %q", strings.TrimSpace(c.Args))
+			}
+			// 重复出现多次 limit 时取更小的那个（mongosh 里 .limit(10).limit(20)
+			// 的最终效果是最小值）；不能放任放大上限。
+			if out.Limit == 0 || n < out.Limit {
+				out.Limit = n
+			}
+		default:
+			return out, fmt.Errorf("不支持的链式方法 %q：只支持 sort / limit", c.Name)
+		}
+	}
+
+	// callEnd 指向首个调用的 ")"，里面就是过滤/投影/排序参数原文。
+	// 不能像旧实现那样再「取最后一个 ) 之前」：参数里可能有 ObjectId(...) /
+	// ISODate(...) 这类括号，切到最后一个会把 ObjectId 的右括号当成外层右括号。
+	inner = strings.TrimSpace(inner[1:callEnd])
+	if inner == "" {
+		return out, nil
 	}
 
 	parts := splitTopLevelArgs(inner)
-	var filter, projection bson.D
 	if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
 		doc, err := mongoDocArg(parts[0])
 		if err != nil {
-			return nil, nil, fmt.Errorf("过滤条件不是合法的 JSON/BSON：%w", err)
+			return out, fmt.Errorf("过滤条件不是合法的 JSON/BSON：%w", err)
 		}
-		filter = doc
+		out.Filter = doc
 	}
 	if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
 		doc, err := mongoDocArg(parts[1])
 		if err != nil {
-			return nil, nil, fmt.Errorf("投影条件不是合法的 JSON/BSON：%w", err)
+			return out, fmt.Errorf("投影条件不是合法的 JSON/BSON：%w", err)
 		}
-		projection = doc
+		out.Projection = doc
 	}
-	return filter, projection, nil
+	return out, nil
+}
+
+// isSortDirection 判断 sort 文档里的方向值是否是 1 / -1。
+//
+// 库端会自行校验，这里提前挡一层是为了给模型/用户一句能看懂的中文提示，
+// 而不是让它拿着底层 BSON 解码错误去猜。
+func isSortDirection(v any) bool {
+	switch n := v.(type) {
+	case int32:
+		return n == 1 || n == -1
+	case int64:
+		return n == 1 || n == -1
+	case int:
+		return n == 1 || n == -1
+	case float64:
+		return n == 1 || n == -1
+	}
+	return false
+}
+
+// splitMongoChain 把 "({...}).sort({...}).limit(10)" 切成
+// 「首个调用结束处的下标」与链式调用列表。
+//
+// 传入的 s 是以 "(" 开头的参数段（ParseMongoQuery 切出来的形态），
+// 也可能是集合模式拼出来的 "(filter)"。
+func splitMongoChain(s string) (callEnd int, calls []chainCall, err error) {
+	if !strings.HasPrefix(s, "(") {
+		return 0, nil, fmt.Errorf("参数格式错误：应以 ( 开头")
+	}
+	end := matchParen(s, 0)
+	if end < 0 {
+		return 0, nil, fmt.Errorf("括号不配对")
+	}
+	rest := s[end+1:]
+	for {
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			break
+		}
+		if !strings.HasPrefix(rest, ".") {
+			return 0, nil, fmt.Errorf("无法识别的链式调用：%q", rest)
+		}
+		rest = strings.TrimSpace(rest[1:])
+		j := 0
+		for j < len(rest) && (isJSIdentChar(rest[j])) {
+			j++
+		}
+		if j == 0 {
+			return 0, nil, fmt.Errorf("无法识别的链式调用：%q", rest)
+		}
+		name := rest[:j]
+		rest = strings.TrimSpace(rest[j:])
+		if !strings.HasPrefix(rest, "(") {
+			return 0, nil, fmt.Errorf("链式方法 %q 缺少括号", name)
+		}
+		closeAt := matchParen(rest, 0)
+		if closeAt < 0 {
+			return 0, nil, fmt.Errorf("链式方法 %q 的括号不配对", name)
+		}
+		calls = append(calls, chainCall{Name: name, Args: rest[1:closeAt]})
+		rest = rest[closeAt+1:]
+	}
+	return end, calls, nil
 }
 
 // mongoDocArg 解析一个文档参数，先把 shell 字面量转成扩展 JSON。
@@ -686,15 +817,28 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 
 	switch op {
 	case "find", "findOne":
-		filter, projection, err := parseMongoCallArgs(req.Args, op)
+		parsed, err := parseMongoCallArgs(req.Args, op)
 		if err != nil {
 			return nil, err
 		}
+		filter, projection := parsed.Filter, parsed.Projection
 		opts := options.Find().SetLimit(fetchLimit)
 		if len(projection) > 0 {
 			opts.SetProjection(projection)
 		}
+		// 链式 .sort({...}) 落到驱动的 Sort 选项上；不设就是自然顺序。
+		if len(parsed.Sort) > 0 {
+			opts.SetSort(parsed.Sort)
+		}
+		// 链式 .limit(n) 只作为上限的下限：不能顶破服务端 limit；
+		// 并把最终生效的条数回写到 effectiveLimit，避免截断判断用错基准。
+		effectiveLimit := limit
+		if parsed.Limit > 0 && parsed.Limit < fetchLimit {
+			opts.SetLimit(parsed.Limit)
+			effectiveLimit = int(parsed.Limit)
+		}
 		if op == "findOne" {
+			effectiveLimit = 1
 			opts.SetLimit(1)
 		}
 
@@ -708,12 +852,17 @@ func QueryMongo(ctx context.Context, ad Adapter, req MongoQueryRequest) (*QueryR
 		if err := cur.All(ctx, &docs); err != nil {
 			return nil, fmt.Errorf("mongo decode: %w", err)
 		}
-		return mongoDocsToResult(docs, limit, start), nil
+		return mongoDocsToResult(docs, effectiveLimit, start), nil
 
 	case "countDocuments", "count", "estimatedDocumentCount":
-		filter, _, err := parseMongoCallArgs(req.Args, op)
+		parsed, err := parseMongoCallArgs(req.Args, op)
 		if err != nil {
 			return nil, err
+		}
+		filter := parsed.Filter
+		// count 不接受 sort / 投影：不报错的话，用户会以为计数按排序后的结果来算。
+		if len(parsed.Sort) > 0 || parsed.Limit > 0 {
+			return nil, fmt.Errorf("%s 不支持链式 sort / limit", op)
 		}
 		n, err := coll.CountDocuments(ctx, filter)
 		if err != nil {

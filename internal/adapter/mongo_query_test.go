@@ -134,11 +134,84 @@ func TestParseMongoQuery_GetCollectionFilterParses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	filter, _, err := parseMongoCallArgs(q.Args, q.Op)
+	parsed, err := parseMongoCallArgs(q.Args, q.Op)
 	if err != nil {
 		t.Fatalf("filter should parse: %v", err)
 	}
-	if len(filter) != 1 || filter[0].Key != "status" {
-		t.Fatalf("filter = %v, want status key", filter)
+	if len(parsed.Filter) != 1 || parsed.Filter[0].Key != "status" {
+		t.Fatalf("filter = %v, want status key", parsed.Filter)
+	}
+}
+
+// 回归测试：find 的链式 .sort({...}) / .limit(n) 必须被解析并保留。
+//
+// 曾经 parseMongoCallArgs 直接截掉链式调用（注释写着「去掉末尾的 ) 与链式调用」），
+// .sort({_id:-1}) 被静默丢弃——查询仍返回数据，但顺序完全不对，且不报错。
+func TestParseMongoCallArgs_ChainSortLimit(t *testing.T) {
+	parsed, err := parseMongoCallArgs(`({"status":"active"}).sort({"_id":-1}).limit(10)`, "find")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(parsed.Sort) != 1 || parsed.Sort[0].Key != "_id" {
+		t.Fatalf("sort = %v, want _id", parsed.Sort)
+	}
+	if v, ok := parsed.Sort[0].Value.(int32); !ok || v != -1 {
+		t.Fatalf("sort _id direction = %v (%T), want int32 -1", parsed.Sort[0].Value, parsed.Sort[0].Value)
+	}
+	if parsed.Limit != 10 {
+		t.Fatalf("limit = %d, want 10", parsed.Limit)
+	}
+}
+
+// 多字段排序与投影同时出现。
+func TestParseMongoCallArgs_ChainSortMultiField(t *testing.T) {
+	parsed, err := parseMongoCallArgs(`({"a":1},{"b":0}).sort({"a":1,"b":-1}).limit(5)`, "find")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(parsed.Projection) != 1 || parsed.Projection[0].Key != "b" {
+		t.Fatalf("projection = %v, want b", parsed.Projection)
+	}
+	if len(parsed.Sort) != 2 || parsed.Sort[0].Key != "a" || parsed.Sort[1].Key != "b" {
+		t.Fatalf("sort = %v, want a then b", parsed.Sort)
+	}
+	if parsed.Limit != 5 {
+		t.Fatalf("limit = %d, want 5", parsed.Limit)
+	}
+}
+
+// 不合法的链式调用要报错，不能静默忽略。
+func TestParseMongoCallArgs_ChainErrors(t *testing.T) {
+	cases := []string{
+		`({}).sort()`,
+		`({}).sort({})`,
+		`({}).sort({"a": 2})`,
+		`({}).sort("x")`,
+		`({}).limit(0)`,
+		`({}).limit("10")`,
+		`({}).skip(5)`,
+	}
+	for _, in := range cases {
+		if _, err := parseMongoCallArgs(in, "find"); err == nil {
+			t.Errorf("parseMongoCallArgs(%q) should fail", in)
+		}
+	}
+}
+
+// 命令里的链式调用经过 ParseMongoQuery → parseMongoCallArgs 全链路仍能解析。
+func TestMongoChain_EndToEnd(t *testing.T) {
+	q, err := ParseMongoQuery(`db.users.find({"a":1}).sort({"_id":-1}).limit(10)`)
+	if err != nil {
+		t.Fatalf("ParseMongoQuery: %v", err)
+	}
+	parsed, err := parseMongoCallArgs(q.Args, q.Op)
+	if err != nil {
+		t.Fatalf("parseMongoCallArgs: %v", err)
+	}
+	if len(parsed.Sort) != 1 || parsed.Sort[0].Key != "_id" {
+		t.Fatalf("sort = %v", parsed.Sort)
+	}
+	if parsed.Limit != 10 {
+		t.Fatalf("limit = %d", parsed.Limit)
 	}
 }

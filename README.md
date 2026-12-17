@@ -479,6 +479,11 @@ once).
 Eight tools are exposed: `list_datasources`, `list_databases`, `list_tables`, `describe_table`,
 `query_sql`, `query_mongo`, `query_redis`, `submit_change_ticket`.
 
+`query_mongo` accepts either the structured form (`collection` + `filter`) or a raw mongosh
+command via `command` (e.g. `db.users.find({}).sort({"_id":-1}).limit(10)`; only `.sort(...)`
+and `.limit(...)` chaining is supported, and the chained limit cannot exceed the `row_limit`
+cap).
+
 Boundaries:
 
 - **Authorization follows the person** and goes through exactly the same code path as the web UI.

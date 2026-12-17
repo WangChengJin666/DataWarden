@@ -206,10 +206,11 @@ func TestShellExtJSON_BadArgs(t *testing.T) {
 
 // find 的过滤条件同样要支持 shell 字面量。
 func TestParseMongoCallArgs_ShellLiteral(t *testing.T) {
-	filter, _, err := parseMongoCallArgs(`({"_id":ObjectId("507f1f77bcf86cd799439011")})`, "find")
+	parsed, err := parseMongoCallArgs(`({"_id":ObjectId("507f1f77bcf86cd799439011")})`, "find")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	filter := parsed.Filter
 	if len(filter) != 1 || filter[0].Key != "_id" {
 		t.Fatalf("filter = %v", filter)
 	}

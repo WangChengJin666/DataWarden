@@ -65,7 +65,10 @@ type MongoQuery struct {
 	Database     string
 	Collection   string
 	Filter       string
-	RowLimit     int
+	// Command 是 MongoDB 原生命令（如 db.users.find({}).sort({"_id":-1}).limit(10)）。
+	// 与 Collection/Filter 二选一，命令行优先——交给 querysvc.NormalizeMongoInput 归一。
+	Command  string
+	RowLimit int
 }
 
 type RedisQuery struct {

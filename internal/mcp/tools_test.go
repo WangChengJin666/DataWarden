@@ -56,6 +56,7 @@ type captured struct {
 	sql      string
 	rowLimit int
 	filter   string
+	mongoCmd string
 	key      string
 	stmts    []string
 	events   []CallEvent
@@ -88,6 +89,7 @@ func fakeDeps(c *captured) Deps {
 		},
 		QueryMongo: func(_ context.Context, _ Identity, in MongoQuery) (*QueryOutput, error) {
 			c.filter = in.Filter
+			c.mongoCmd = in.Command
 			return &QueryOutput{RowCount: 0}, nil
 		},
 		QueryRedis: func(_ context.Context, _ Identity, in RedisQuery) (*QueryOutput, error) {
@@ -143,6 +145,32 @@ func TestTools_PassThrough(t *testing.T) {
 	}
 	if cap.filter != `{"a":1}` {
 		t.Errorf("filter = %q", cap.filter)
+	}
+	// 原生命令参数必须原样透传给下层：MCP 侧曾经根本没有 command 入口，
+	// 导致排序（.sort）这类只写在命令里的能力在 AI 侧彻底不可用。
+	rows, _, err := s.queryMongo(ctx, nil, queryMongoIn{
+		DatasourceID: 7, Database: "shop",
+		Command: `db.users.find({}).sort({"_id":-1}).limit(10)`,
+	})
+	if err != nil {
+		t.Fatalf("queryMongo with command: %v", err)
+	}
+	if rows != nil {
+		t.Fatalf("queryMongo returned a call result for a successful query, want nil")
+	}
+	if cap.mongoCmd != `db.users.find({}).sort({"_id":-1}).limit(10)` {
+		t.Errorf("command = %q", cap.mongoCmd)
+	}
+	// 结构化筛选与命令行同时出现时，两者都要原样交给下层（由下层决定 command 优先）；
+	// 工具层不能替用户做取舍。
+	if _, _, err := s.queryMongo(ctx, nil, queryMongoIn{
+		DatasourceID: 7, Database: "shop", Collection: "users", Filter: `{"a":1}`,
+		Command: "db.users.find({}).limit(1)",
+	}); err != nil {
+		t.Fatalf("queryMongo with both: %v", err)
+	}
+	if cap.mongoCmd != `db.users.find({}).limit(1)` {
+		t.Errorf("command = %q, want the command form passed through", cap.mongoCmd)
 	}
 
 	if _, _, err := s.queryRedis(ctx, nil, queryRedisIn{DatasourceID: 7, DB: 3, Key: "k"}); err != nil {

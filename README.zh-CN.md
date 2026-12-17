@@ -436,6 +436,10 @@ db 号在查询 / 导出 / 工单时选择，连接按「数据源 + db」缓存
 暴露 8 个工具：`list_datasources`、`list_databases`、`list_tables`、`describe_table`、
 `query_sql`、`query_mongo`、`query_redis`、`submit_change_ticket`。
 
+`query_mongo` 支持两种写法二选一：结构化 `collection` + `filter`，或 mongosh 原生命令
+`command`（如 `db.users.find({}).sort({"_id":-1}).limit(10)`；链式仅支持 `.sort(...)` 与
+`.limit(...)`，且链式 limit 不能超过 `row_limit` 上限）。
+
 边界：
 
 - **鉴权沿用人本人**，走与网页完全同一条代码，没有「MCP 专用」放行分支，也没有平台级令牌

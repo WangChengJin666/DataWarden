@@ -197,9 +197,12 @@ type querySQLIn struct {
 type queryMongoIn struct {
 	DatasourceID int64  `json:"datasource_id"`
 	Database     string `json:"database"`
-	Collection   string `json:"collection"`
-	Filter       string `json:"filter,omitempty" jsonschema:"JSON 对象形式的过滤条件，省略等价于 {}"`
-	RowLimit     int    `json:"row_limit,omitempty"`
+	// Collection/Filter 是结构化输入；Command 是 mongosh 形态的原生命令，
+	// 两者二选一（都填时 command 优先）。排序、限条数都写进命令里。
+	Collection string `json:"collection,omitempty" jsonschema:"集合名；用 command 时可不填"`
+	Filter     string `json:"filter,omitempty" jsonschema:"JSON 对象形式的过滤条件，省略等价于 {}"`
+	Command    string `json:"command,omitempty" jsonschema:"mongosh 命令，如 db.users.find({}).sort({\"_id\":-1}).limit(10)；只支持只读操作（find/findOne/countDocuments/distinct/aggregate）"`
+	RowLimit   int    `json:"row_limit,omitempty"`
 }
 
 type queryRedisIn struct {
@@ -247,6 +250,7 @@ func (s *Server) queryMongo(ctx context.Context, _ *sdkmcp.CallToolRequest, in q
 			Database:     in.Database,
 			Collection:   in.Collection,
 			Filter:       in.Filter,
+			Command:      in.Command,
 			RowLimit:     s.clampRows(in.RowLimit),
 		})
 		return e

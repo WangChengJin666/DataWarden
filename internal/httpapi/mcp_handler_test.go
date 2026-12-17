@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/auth"
 	appmcp "github.com/opensourceprj/datawarden/internal/mcp"
 	"github.com/opensourceprj/datawarden/internal/model"
@@ -301,4 +302,58 @@ func TestMCP_RateLimiterIsIndependentOfLogin(t *testing.T) {
 				i+1, dingtalkPasswordPerIPLimit, w.Body.String())
 		}
 	}
+}
+
+// 回归测试：MCP 的 query_mongo 必须把 command 透传给 querysvc.NormalizeMongoInput。
+//
+// 曾经这里硬传空串（只认 Collection/Filter 结构化输入），导致 AI 侧无法写
+// .sort({"_id":-1}).limit(10) 这类原生命令，「按 id 倒序取最新 10 条」的诉求
+// 完全不可达。
+//
+// 判据：给一条无法识别的命令。
+//   - command 生效 → 先被 NormalizeMongoInput 拒绝，报「无法识别的 MongoDB 命令格式」；
+//   - command 被忽略 → 退化成结构化 collection + filter，一路走到 adapter，
+//     报的是英文的「adapter is not a mongo adapter」。
+// 断言具体中文文案，确保真的走了 command 解析那条路径。
+func TestMCP_QueryMongo_PassesCommand(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{
+		{ID: 1, Name: "mongo-ds", Type: model.TypeMongoDB, Database: "a"},
+	}}
+	d := &MCPDeps{
+		Metadata: &MetadataHandler{Store: ds, Enforcer: allowAllEnforcer{}},
+		Query: &QueryHandler{
+			Service: newTestQueryService(&recordingAuditor{}),
+			// 能构造成功的适配器替身：只有 command 被忽略、走正常路径时才会用到它，
+			// 此时 QueryMongo 会因类型断言失败报英文错误，便于区分。
+			Factory: stubReturningAdapter().factory,
+		},
+	}
+	ctx := context.Background()
+	id := appmcp.Identity{UserID: 42, Role: model.RoleDeveloper}
+
+	_, err := d.queryMongo(ctx, id, appmcp.MongoQuery{
+		DatasourceID: 1,
+		Database:     "a",
+		Collection:   "a",
+		Filter:       `{"x":1}`,
+		// 命令是无法识别的格式：只有 command 被送到 NormalizeMongoInput 才会报这条错；
+		// 若 command 被忽略，会退化成结构化 filter={"x":1} 并一路走到 adapter（英文错误）。
+		Command: `not a mongo command`,
+	})
+	if err == nil {
+		t.Fatal("无法识别的 MongoDB 命令应报参数错误")
+	}
+	if !strings.Contains(err.Error(), "无法识别的 MongoDB 命令格式") {
+		t.Fatalf("err = %q，want 含「无法识别的 MongoDB 命令格式」（command 被忽略了吗？）", err.Error())
+	}
+}
+
+// stubReturningAdapter 是返回一个非 mongo 适配器替身的工厂：
+// 走到 QueryMongo 的类型断言时必报「adapter is not a mongo adapter」。
+func stubReturningAdapter() *stubReturningAdapterT { return &stubReturningAdapterT{} }
+
+type stubReturningAdapterT struct{}
+
+func (*stubReturningAdapterT) factory(int64) (adapter.Adapter, error) {
+	return struct{ adapter.Adapter }{}, nil
 }
