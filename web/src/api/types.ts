@@ -118,7 +118,13 @@ export type GrantRequestStatus = 'pending' | 'approved' | 'rejected' | 'canceled
 export interface GrantView {
   id: number
   user_id: number
+  /** 用户登录名。用于对账号与追责，不要用它当展示名。 */
   username: string
+  /**
+   * 用户**当前**的姓名（联表带出）。只是展示名，不参与任何判定；
+   * 空串表示老账号没有姓名来源，界面回落显示 username。
+   */
+  display_name?: string
   datasource_id: number
   datasource_name: string
   /**

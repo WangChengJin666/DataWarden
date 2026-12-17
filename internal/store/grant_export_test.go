@@ -393,3 +393,45 @@ func TestGrantRequestStore_ListCarriesDisplayName(t *testing.T) {
 		t.Errorf("ListByStatus: username=%q display_name=%q, want gr-dn / 王五", hit.Username, hit.DisplayName)
 	}
 }
+
+// 授权管理页（ListActive）同样要带出用户的当前姓名——理由同
+// TestGrantRequestStore_ListCarriesDisplayName：钉钉建号的 username 是手机号。
+//
+// 变异哨兵：把 ListActive 的 SELECT 里去掉 u.display_name、或 rows.Scan
+// 漏掉 &g.DisplayName（字段错位）→ 本用例红。
+func TestGrantStore_ListActiveCarriesDisplayName(t *testing.T) {
+	pool, uid, dsID := newGrantFixture(t, "ga-dn", "pg-grant-active-dn")
+	ctx := context.Background()
+	us := NewUserStore(pool)
+	gs := NewGrantStore(pool)
+
+	// newGrantFixture 建的用户没有姓名，这里补上（展示名只是辨认用）。
+	if err := us.UpdateProfile(ctx, uid, "", model.RoleDeveloper, nil, "赵六"); err != nil {
+		t.Fatalf("set display name: %v", err)
+	}
+	gid, err := gs.Create(ctx, &model.Grant{
+		UserID: uid, DatasourceID: dsID, Scope: "*", Action: "read",
+		CanExport: false, ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("create grant: %v", err)
+	}
+
+	items, err := gs.ListActive(ctx, 200)
+	if err != nil {
+		t.Fatalf("list active: %v", err)
+	}
+	var hit *model.GrantView
+	for i := range items {
+		if items[i].ID == gid {
+			hit = &items[i]
+			break
+		}
+	}
+	if hit == nil {
+		t.Fatalf("生效授权列表里找不到授权 %d", gid)
+	}
+	if hit.Username != "ga-dn" || hit.DisplayName != "赵六" {
+		t.Errorf("ListActive: username=%q display_name=%q, want ga-dn / 赵六", hit.Username, hit.DisplayName)
+	}
+}

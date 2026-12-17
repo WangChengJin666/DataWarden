@@ -96,7 +96,7 @@ func (s *GrantStore) ListActive(ctx context.Context, limit int) ([]model.GrantVi
 		limit = 200
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT g.id, g.user_id, u.username, g.datasource_id, d.name,
+		`SELECT g.id, g.user_id, u.username, u.display_name, g.datasource_id, d.name,
 		        g.scope, g.action, g.can_export, g.expires_at, g.created_at
 		 FROM grant_record g
 		 JOIN app_user u   ON u.id = g.user_id
@@ -113,7 +113,7 @@ func (s *GrantStore) ListActive(ctx context.Context, limit int) ([]model.GrantVi
 	out := []model.GrantView{}
 	for rows.Next() {
 		var g model.GrantView
-		if err := rows.Scan(&g.ID, &g.UserID, &g.Username, &g.DatasourceID,
+		if err := rows.Scan(&g.ID, &g.UserID, &g.Username, &g.DisplayName, &g.DatasourceID,
 			&g.DatasourceName, &g.Scope, &g.Action, &g.CanExport, &g.ExpiresAt, &g.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan grant view: %w", err)
 		}

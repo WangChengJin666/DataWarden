@@ -8,6 +8,7 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd'
 import { ReloadOutlined, StopOutlined } from '@ant-design/icons'
@@ -95,7 +96,20 @@ export default function GrantsPage() {
 
   const columns: ColumnsType<GrantView> = [
     { title: 'ID', dataIndex: 'id', width: 70 },
-    { title: '用户', dataIndex: 'username', width: 110 },
+    {
+      title: '用户',
+      dataIndex: 'username',
+      width: 120,
+      // 姓名是让人认得出号码式登录名的展示名（钉钉建号的 username 是手机号），
+      // 老账号没有姓名来源时回落显示登录名。
+      // 登录名必须留在 tooltip 里：真正对账号、追责、查库的仍是它。
+      // 口径与授权审批页、审计日志「操作人」列一致。
+      render: (v: string, r) => (
+        <Tooltip title={`登录名 ${v}`}>
+          <span>{r.display_name || v}</span>
+        </Tooltip>
+      ),
+    },
     { title: '数据源', dataIndex: 'datasource_name', width: 140 },
     {
       title: '授权范围',

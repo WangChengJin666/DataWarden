@@ -303,9 +303,15 @@ type Grant struct {
 // 所以单独建一个视图结构，而不是给 Grant 加可选字段——
 // Grant 是落库模型，不该为了前端展示塞入联表结果。
 type GrantView struct {
-	ID             int64  `json:"id"`
-	UserID         int64  `json:"user_id"`
-	Username       string `json:"username"`
+	ID       int64  `json:"id"`
+	UserID   int64  `json:"user_id"`
+	Username string `json:"username"`
+	// DisplayName 是该用户**当前**的姓名，由列表联表带出，仅供辨认。
+	//
+	// 口径同 GrantRequest.DisplayName / AuditLog.ActorDisplayName：登录名
+	// 才是对账号与追责的依据；姓名只是让人认得出号码式的登录名。
+	// 空串表示老账号没有姓名来源，前端回落显示 Username。
+	DisplayName    string `json:"display_name,omitempty"`
 	DatasourceID   int64  `json:"datasource_id"`
 	DatasourceName string `json:"datasource_name"`
 	Scope          string `json:"scope"`
