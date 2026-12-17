@@ -8,6 +8,44 @@
 
 ---
 
+## [v0.7.0] - 2026-12-17
+
+**授权审批与授权管理两页的「人」显示姓名，登录名收进 tooltip。**
+钉钉扫码建出的账号 `username` 是手机号，两页的申请人/用户列只显示号码时认不出是谁。
+现在主列显示姓名（`display_name`，为空时回落显示登录名），鼠标悬停看登录名——
+口径与审计日志「操作人」列一致：**姓名只用于辨认，对账号与追责仍以登录名为准**。
+
+### 新增
+
+- **授权审批页（`/review`）「申请人」列显示姓名**：主列显示申请人当前姓名，
+  悬停 tooltip 显示「登录名 <username>」；审批弹窗里的「申请人」同步改为同一口径。
+- **授权管理页（`/grants`）「用户」列显示姓名**：同口径，姓名 + tooltip 登录名。
+- **接口新增 `display_name` 字段**：`GrantRequest` 与 `GrantView` 各增加可选字段
+  `display_name`（`omitempty`），由列表查询联表 `app_user` 带出**当前**姓名——
+  与审计页的 `actor_display_name` 一样，账号改名后会跟着变，不是申请时的快照。
+
+### 变更
+
+- `grant_request` 与 `grant_record` 的列表查询各补一列 `u.display_name`；
+  `GrantRequest.DisplayName` / `GrantView.DisplayName` 仅作展示，不参与任何判定
+  （登录、鉴权、自审拦截、审批动作仍以 `username` / `user_id` 为准）。
+- 「授权审批」列表的申请人列由 90 加宽到 120、「授权管理」用户列由 110 加宽到 120。
+
+### 修复
+
+- 两个页面的申请人/用户列此前只显示 `username`，钉钉建号（手机号）时无法辨认是谁。
+
+### 升级注意
+
+- **没有新增数据库迁移**（`v0.6.1` 之后无迁移文件），启动时无需额外操作。
+- **没有新增环境变量**，现有 `.env.local` / 部署配置无需改动。
+- **无破坏性 API 变更**：新增的 `display_name` 为可选字段，旧客户端忽略即可；
+  前端下拉与接口兼容，无需改动调用方。
+- 老账号没有姓名来源（`display_name` 为空串）时页面回落显示登录名，无需回填数据；
+  需要显示姓名可在「用户管理」页填写。
+
+---
+
 ## [v0.6.1] - 2026-12-16
 
 **查询结果不再自动脱敏（字段原文返回）；修掉库下拉搜不了的问题。**
@@ -455,7 +493,9 @@ MCP 不是新的执行路径，只是 querysvc 与建单编排的另一个调用
 
 ---
 
-[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.7.0...HEAD
+[v0.7.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.6.1...v0.7.0
+[v0.6.1]: https://github.com/WangChengJin666/DataWarden/compare/v0.6.0...v0.6.1
 [v0.6.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.5.0...v0.6.0
 [v0.5.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.3.0...v0.4.0
