@@ -74,8 +74,10 @@ func New(deps Deps, maxRows int) *Server {
 			"(2) 原生命令 command：传 mongosh 写法，如 db.users.find({\"status\":\"active\"}).sort({\"_id\":-1}).limit(10)，" +
 			"支持 find / findOne / countDocuments / distinct / aggregate；" +
 			"链式支持 .sort(...) / .limit(...) / .skip(...) / .batchSize(...) / .comment(...) / .hint(...) / .allowDiskUse(...)，" +
-			"以及 .pretty() / .toArray() 等壳式辅助方法（识别但忽略）。count* 只接受过滤条件（链式 sort/limit/skip 会报错），" +
-			"aggregate 的管道后可跟链式 sort/limit/skip（追加为管道末尾阶段）。" +
+			"以及 .pretty() / .toArray() / .noCursorTimeout() 等壳式辅助方法（识别但忽略）；" +
+			".explain() / .collation() / .maxTimeMS() 会改变结果语义，平台未支持、会报错。" +
+			"count* 只接受过滤条件（链式 sort/limit/skip 会报错）；" +
+			"distinct 也接受链式 sort/limit/skip；aggregate 的管道后可跟链式 sort/limit/skip（追加为管道末尾阶段）。" +
 			"要按某字段排序取最新若干条时，请用 command 写 .sort({字段:-1}).limit(n)，仅传 filter 无法指定排序。" +
 			"查询结果不做脱敏，字段按原文返回（明文可见）。" +
 			"返回文档数有上限，链式 limit 超过 row_limit 时按上限截断。",

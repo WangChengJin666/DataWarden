@@ -1,10 +1,11 @@
 package adapter
 
 import (
-	"go.mongodb.org/mongo-driver/v2/bson"
 	"errors"
 	"strings"
 	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestParseMongoQuery_ShellForm(t *testing.T) {
@@ -272,7 +273,9 @@ func TestParseMongoDistinctArgs(t *testing.T) {
 // 回归测试：mongosh 粘贴的真实命令里 .pretty() 几乎总在末尾。
 // 以前它被当成「不支持的链式方法」直接拒绝（用户反馈 db.xxx.find(...).sort(...).pretty()
 // 报错），现在壳式辅助方法被剥离记录，不再拦截。
-func TestParseMongoCommand_RealUserCommand(t *testing.T) {
+//
+// 变异哨兵：删掉 stripAuxChainCalls 的调用或让壳式方法不再被剥离，本用例会红。
+func TestParseMongo_RealUserCommandWithPretty(t *testing.T) {
 	q, err := ParseMongoQuery(`db.dynamicPreciseGovernance.find({taskId: NumberLong("2132719110602231808")},{taskId: 1, createTime: 1, updateTime: 1, status: 1, jsFlowStatus: 1, corpName: 1, projectId: 1}).sort({createTime: 1}).pretty()`)
 	if err != nil {
 		t.Fatalf("ParseMongoQuery: %v", err)
@@ -280,9 +283,9 @@ func TestParseMongoCommand_RealUserCommand(t *testing.T) {
 	if q.Collection != "dynamicPreciseGovernance" || q.Op != "find" {
 		t.Fatalf("collection=%q op=%q", q.Collection, q.Op)
 	}
-	parsed, err := parseMongoCallArgsCtx(q.Args, q.Op)
+	parsed, err := parseMongoCallArgs(q.Args, q.Op)
 	if err != nil {
-		t.Fatalf("parseMongoCallArgsCtx: %v", err)
+		t.Fatalf("parseMongoCallArgs: %v", err)
 	}
 	if len(parsed.Sort) != 1 || parsed.Sort[0].Key != "createTime" {
 		t.Fatalf("sort = %v, want createTime", parsed.Sort)
@@ -299,9 +302,9 @@ func TestParseMongoCommand_RealUserCommand(t *testing.T) {
 }
 
 // 链式方法集：sort / limit / skip / batchSize / comment / hint / allowDiskUse 解析到对应字段；
-// 未知方法仍报「不支持的链式方法」（不静默忽略）。
+// 未知方法仍报「不支持的链式方法」（不静默忽略）；壳式辅助方法在链式中间也能被剥离。
 func TestParseMongoCallArgs_MoreChainMethods(t *testing.T) {
-	parsed, err := parseMongoCallArgsCtx(`({"a":1}).sort({"a":-1}).skip(5).limit(10).batchSize(200).comment("slow-query")`, "find")
+	parsed, err := parseMongoCallArgsCtx(`({"a":1}).sort({"a":-1}).skip(5).limit(10).batchSize(200).comment("slow-query").hint({"a":1}).allowDiskUse(true)`, "find")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -311,8 +314,52 @@ func TestParseMongoCallArgs_MoreChainMethods(t *testing.T) {
 	if parsed.Comment != "slow-query" {
 		t.Fatalf("comment = %q, want slow-query", parsed.Comment)
 	}
-	if _, err := parseMongoCallArgsCtx(`({}).nosuchmethod(1)`, "find"); err == nil {
-		t.Fatal("未知链式方法应当报错，不能静默忽略")
+	if hintValue(parsed.Hint) == nil {
+		t.Fatal("hint({a:1}) 应解析出非空提示")
+	}
+	if !parsed.AllowDiskUse {
+		t.Fatal("allowDiskUse(true) 应解析为 true")
+	}
+	// 索引名字符串形式
+	parsed2, err := parseMongoCallArgsCtx(`({}).hint("a_1").comment("x")`, "find")
+	if err != nil {
+		t.Fatalf("parse hint name: %v", err)
+	}
+	if name, ok := hintValue(parsed2.Hint).(string); !ok || name != "a_1" {
+		t.Fatalf("hintValue = %v (%T), want string a_1", hintValue(parsed2.Hint), hintValue(parsed2.Hint))
+	}
+	// 链式中间出现壳式辅助方法：剥离后顺序仍保留
+	parsed3, err := parseMongoCallArgsCtx(`({"a":1}).sort({"a":-1}).pretty().limit(3)`, "find")
+	if err != nil {
+		t.Fatalf("parse with mid pretty: %v", err)
+	}
+	if parsed3.Limit != 3 || len(parsed3.Sort) != 1 {
+		t.Fatalf("limit=%d sort=%v, want 3 / a", parsed3.Limit, parsed3.Sort)
+	}
+	if len(parsed3.AuxMethods) != 1 || parsed3.AuxMethods[0] != "pretty" {
+		t.Fatalf("aux = %v, want [pretty]", parsed3.AuxMethods)
+	}
+	// 未知方法与语义类方法（explain/collation/maxTimeMS）一律拒绝，且文案要指明方法名
+	for _, in := range []struct{ src, name string }{
+		{`({}).nosuchmethod(1)`, "nosuchmethod"},
+		{`({}).explain()`, "explain"},
+		{`({}).collation({"locale":"zh"})`, "collation"},
+		{`({}).maxTimeMS(1000)`, "maxTimeMS"},
+	} {
+		_, err := parseMongoCallArgsCtx(in.src, "find")
+		if err == nil {
+			t.Errorf("%s 应当报错，不能静默忽略", in.src)
+			continue
+		}
+		if !strings.Contains(err.Error(), in.name) {
+			t.Errorf("%s 报错文案 = %q，未指明方法名 %q", in.src, err.Error(), in.name)
+		}
+	}
+	// 非法参数值
+	for _, in := range []string{`({}).batchSize(0)`, `({}).batchSize("x")`, `({}).allowDiskUse("maybe")`, `({}).comment(123)`, `({}).hint(123)`} {
+		if _, err := parseMongoCallArgsCtx(in, "find"); err == nil {
+			t.Errorf("%s 应当报错", in)
+		}
 	}
 }
 
@@ -333,6 +380,7 @@ func TestParseMongoCountArgs(t *testing.T) {
 		{name: "投影拒绝", in: `({}, {"a":1})`, wantErr: "不接受投影参数"},
 		{name: "未知链式方法", in: `({}).nosuchmethod(5)`, wantErr: "不支持的链式方法"},
 		{name: "壳式辅助方法不报错", in: `({"a":1}).pretty()`, wantErr: ""},
+		{name: "语义类方法拒绝", in: `({}).explain()`, wantErr: "不支持链式方法"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -350,10 +398,12 @@ func TestParseMongoCountArgs(t *testing.T) {
 	}
 }
 
-// aggregate 管道 + 链式：mongosh 里 db.coll.aggregate([...]).sort(...).limit(n)
+// aggregate 管道 + 链式：mongosh 里 db.coll.aggregate([...]).sort(...).skip(...).limit(n)
 // 必须被解析（以前 aggregate 分支根本不走链式解析，管道后跟链式会因残留文本被当管道解析失败）。
+//
+// 变异哨兵：去掉 aggregate 分支的 splitChainText 调用 → sort/limit/skip 都为空，本用例红。
 func TestParseMongoCallArgs_AggregateChain(t *testing.T) {
-	args := `([{"$match":{"a":1}}]).sort({"b":-1}).limit(5)`
+	args := `([{"$match":{"a":1}}]).sort({"b":-1}).skip(2).limit(5)`
 	parsed, err := parseMongoCallArgsCtx(args, "aggregate")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -361,18 +411,71 @@ func TestParseMongoCallArgs_AggregateChain(t *testing.T) {
 	if len(parsed.Sort) != 1 || parsed.Sort[0].Key != "b" {
 		t.Fatalf("sort = %v, want b", parsed.Sort)
 	}
+	if parsed.Skip != 2 {
+		t.Fatalf("skip = %d, want 2", parsed.Skip)
+	}
 	if parsed.Limit != 5 {
 		t.Fatalf("limit = %d, want 5", parsed.Limit)
 	}
 	if !strings.HasPrefix(parsed.Pipeline, "[") {
 		t.Fatalf("pipeline = %q, want [...] 原文", parsed.Pipeline)
 	}
+	// 直接 [...] 形态（不经 ParseMongoQuery 的 "(...)" 外壳）同样支持
+	parsed2, err := parseMongoCallArgsCtx(`[{"$match":{"a":1}}].sort({"b":1}).limit(3)`, "aggregate")
+	if err != nil {
+		t.Fatalf("parse direct [...]: %v", err)
+	}
+	if parsed2.Limit != 3 || len(parsed2.Sort) != 1 {
+		t.Fatalf("direct [...] parse: limit=%d sort=%v", parsed2.Limit, parsed2.Sort)
+	}
 }
 
-// aggregate 非数组管道给明确报错（不是通用「应以 ( 开头」）。
+// aggregate 非数组管道给明确报错（不是通用「应以 ( 开头」；
+// 对象形态 `{"pipeline":[...]}` 也不能被 Index 穿透成「静默截取管道」）。
+//
+// 断言文案本身：防止哪天又改回「参数格式错误：应以 ( 开头」这类误导性提示。
 func TestParseMongoCallArgs_AggregateRequiresArray(t *testing.T) {
-	if _, err := parseMongoCallArgsCtx(`({})`, "aggregate"); err == nil {
-		t.Fatal("aggregate 管道不是数组应当报错")
+	for _, in := range []string{`({})`, `({"pipeline":[{"$match":{}}]})`} {
+		_, err := parseMongoCallArgsCtx(in, "aggregate")
+		if err == nil {
+			t.Errorf("aggregate 管道不是数组应当报错: %q", in)
+			continue
+		}
+		if !strings.Contains(err.Error(), "聚合管道必须是数组") {
+			t.Errorf("aggregate 非数组报错文案 = %q, want 含「聚合管道必须是数组」", err.Error())
+		}
+	}
+}
+
+// buildAggregatePipeline 把链式 sort/skip/limit 追加为管道末尾的 $sort/$skip/$limit，
+// 顺序固定（$sort → $skip → $limit）。
+//
+// 变异哨兵：删掉 buildAggregatePipeline 里任一 append → 对应阶段缺失，本用例红。
+func TestBuildAggregatePipeline_AppendsChainStages(t *testing.T) {
+	parsed := mongoCallArgs{
+		Sort:  bson.D{{Key: "b", Value: int32(-1)}},
+		Skip:  2,
+		Limit: 5,
+	}
+	p, err := buildAggregatePipeline(`[{"$match":{"a":1}}]`, parsed)
+	if err != nil {
+		t.Fatalf("buildAggregatePipeline: %v", err)
+	}
+	if len(p) != 4 {
+		t.Fatalf("pipeline 阶段数 = %d, want 4（$match + $sort + $skip + $limit）", len(p))
+	}
+	for i, want := range []string{"$match", "$sort", "$skip", "$limit"} {
+		if len(p[i]) != 1 || p[i][0].Key != want {
+			t.Fatalf("第 %d 阶段 = %v, want %s", i, p[i], want)
+		}
+	}
+	// 无链式时不追加任何阶段
+	p2, err := buildAggregatePipeline(`[{"$match":{"a":1}}]`, mongoCallArgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p2) != 1 {
+		t.Fatalf("无链式时阶段数 = %d, want 1", len(p2))
 	}
 }
 
@@ -405,5 +508,53 @@ func TestApplyDistinctChain(t *testing.T) {
 	out = applyDistinctChain(docs, mongoCallArgs{Sort: bson.D{{Key: "age", Value: int32(-1)}}})
 	if got := out[0].(map[string]interface{})["name"]; got != "c" {
 		t.Fatalf("负序首位 = %v, want c", got)
+	}
+	// 多字段排序：主键升序、次键降序
+	multi := []interface{}{
+		map[string]interface{}{"k": 2, "v": "a"},
+		map[string]interface{}{"k": 1, "v": "x"},
+		map[string]interface{}{"k": 1, "v": "y"},
+	}
+	out = applyDistinctChain(multi, mongoCallArgs{
+		Sort: bson.D{{Key: "k", Value: int32(1)}, {Key: "v", Value: int32(-1)}},
+	})
+	if out[0].(map[string]interface{})["v"] != "y" || out[2].(map[string]interface{})["v"] != "a" {
+		t.Fatalf("多字段排序 = %v, want [y x a]", out)
+	}
+	// 文档型值 + skip + limit
+	out = applyDistinctChain(docs, mongoCallArgs{
+		Sort:  bson.D{{Key: "age", Value: int32(1)}},
+		Skip:  1,
+		Limit: 1,
+	})
+	if len(out) != 1 || out[0].(map[string]interface{})["name"] != "b" {
+		t.Fatalf("文档型 skip+limit = %v, want [b]", out)
+	}
+	// Skip >= len 返回空
+	out = applyDistinctChain([]interface{}{"a", "b"}, mongoCallArgs{Skip: 5})
+	if len(out) != 0 {
+		t.Fatalf("Skip >= len 应返回空, got %v", out)
+	}
+	// 数组型值（bson.A）按元素逐位比较：不是按 fmt.Sprint 的文本序。
+	// 注：Go 类型不同（int32/int64）的 fmt.Sprint 输出不同，刚好凑出期望顺序，
+	// 所以这里用同类型 + 前后矛盾的两组数据来钉住比较逻辑。
+	out = applyDistinctChain([]interface{}{bson.A{int32(10)}, bson.A{int32(2)}}, mongoCallArgs{
+		Sort: bson.D{{Key: "_id", Value: int32(1)}},
+	})
+	if a, ok := out[0].(bson.A); !ok || len(a) != 1 || a[0].(int32) != 2 {
+		t.Fatalf("bson.A 数值比较首位 = %v, want [2]（数值序 2 < 10，而非文本序）", out[0])
+	}
+	// 数组元素逐位 + 长度次序：{1,2} < {1,3}；{1} < {1,2}
+	out = applyDistinctChain([]interface{}{bson.A{int32(1), int32(3)}, bson.A{int32(1), int32(2)}, bson.A{int32(1)}}, mongoCallArgs{
+		Sort: bson.D{{Key: "_id", Value: int32(1)}},
+	})
+	if len(out) != 3 {
+		t.Fatalf("bson.A 排序长度 = %d", len(out))
+	}
+	w0, _ := out[0].(bson.A)
+	w1, _ := out[1].(bson.A)
+	w2, _ := out[2].(bson.A)
+	if len(w0) != 1 || w0[0].(int32) != 1 || len(w1) != 2 || w1[1].(int32) != 2 || len(w2) != 2 || w2[1].(int32) != 3 {
+		t.Fatalf("bson.A 排序 = %v，want [{1} {1,2} {1,3}]", out)
 	}
 }

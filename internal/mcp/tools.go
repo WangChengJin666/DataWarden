@@ -201,7 +201,7 @@ type queryMongoIn struct {
 	// 两者二选一（都填时 command 优先）。排序、限条数都写进命令里。
 	Collection string `json:"collection,omitempty" jsonschema:"集合名；用 command 时可不填"`
 	Filter     string `json:"filter,omitempty" jsonschema:"JSON 对象形式的过滤条件，省略等价于 {}"`
-	Command    string `json:"command,omitempty" jsonschema:"mongosh 只读命令，例如 db.users.find({}).sort({_id:-1}).limit(10)；只支持 find/findOne/countDocuments/distinct/aggregate，链式只支持 .sort(...) 与 .limit(...)，count*/distinct 不接受链式"`
+	Command    string `json:"command,omitempty" jsonschema:"mongosh 只读命令，例如 db.users.find({}).sort({_id:-1}).limit(10)；只支持 find/findOne/countDocuments/distinct/aggregate，链式支持 .sort/.limit/.skip/.batchSize/.comment/.hint/.allowDiskUse 与 .pretty()/.toArray()/.noCursorTimeout() 等壳式辅助（explain/collation/maxTimeMS 会被拒绝），count* 不接受链式 sort/limit/skip，distinct 与 aggregate 支持链式 sort/limit/skip"`
 	RowLimit   int    `json:"row_limit,omitempty"`
 }
 

@@ -482,9 +482,11 @@ Eight tools are exposed: `list_datasources`, `list_databases`, `list_tables`, `d
 `query_mongo` accepts either the structured form (`collection` + `filter`) or a raw mongosh
 command via `command` (e.g. `db.users.find({}).sort({"_id":-1}).limit(10)`; chaining supports
 `.sort(...)` / `.limit(...)` / `.skip(...)` / `.batchSize(...)` / `.comment(...)` /
-`.hint(...)` / `.allowDiskUse(...)`, plus cosmetic helpers like `.pretty()` / `.toArray()`
-(recognized and ignored); `count*` accepts only the filter (chained sort/limit/skip is
-rejected); `aggregate` accepts chained sort/limit/skip after its pipeline (appended as trailing
+`.hint(...)` / `.allowDiskUse(...)`, plus cosmetic helpers like `.pretty()` / `.toArray()` /
+`.noCursorTimeout()` (recognized and ignored; `.explain()` / `.collation()` / `.maxTimeMS()`
+change query semantics and are rejected); `count*` accepts only the filter (chained sort/limit/skip is
+rejected); `distinct` accepts chained sort/limit/skip too (applied to the distinct value list);
+`aggregate` accepts chained sort/limit/skip after its pipeline (appended as trailing
 stages). A chained limit above the `row_limit` cap is truncated to the cap; when
 both forms are given, `command` wins).
 

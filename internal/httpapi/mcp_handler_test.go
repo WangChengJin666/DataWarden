@@ -365,7 +365,7 @@ func TestMCP_QueryMongo_CommandReachesExecution(t *testing.T) {
 	}
 }
 
-// 回归测试：adapter 的解析错误（如 .skip(5) 不支持）必须由 mcpQueryError
+// 回归测试：adapter 的解析错误（如 explain 这类语义类链式方法不支持）必须由 mcpQueryError
 // 桥接成可行动的 toolInputError —— failureOf 才会原样回给模型，
 // 而不是落进「查询失败：…」的脱敏截断分支，让模型无从下手。
 //
@@ -375,14 +375,14 @@ func TestMCPQueryError_AdapterUserInputErrorIsActionable(t *testing.T) {
 	// 模拟 adapter 包了一层 UserInputError、再被 querysvc 用 %w 包装后的形态
 	//（ExecuteMongo 里是 fmt.Errorf("execute mongo query: %w", err)）。
 	wrapped := fmt.Errorf("execute mongo query: %w",
-		&adapter.UserInputError{Err: errors.New("不支持的链式方法 \"skip\"：只支持 sort / limit")})
+		&adapter.UserInputError{Err: errors.New("不支持链式方法 \"explain\"：它会改变查询结果语义，平台未支持")})
 
 	got := mcpQueryError(wrapped)
 	var uie appmcp.UserInputError
 	if !errors.As(got, &uie) || !uie.UserActionable() {
 		t.Fatalf("mcpQueryError => %T %q，want 可行动的 UserInputError", got, got.Error())
 	}
-	if !strings.Contains(got.Error(), "不支持的链式方法") {
+	if !strings.Contains(got.Error(), "不支持链式方法") {
 		t.Fatalf("转发后的消息丢了原文：%q", got.Error())
 	}
 	// 方向断言：若桥接掉了，err 会被原样返回、原包装的 UserInputError 还在
