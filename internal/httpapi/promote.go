@@ -173,10 +173,12 @@ func (h *ChangeTicketHandler) Promote(c *gin.Context) {
 	if res.Duplicate {
 		notifyDetail["duplicate_of_promotion"] = true
 	}
+	// 申请人是**新单的提交人**（流转操作人自己），与网页建单那条同口径；
+	// 提交事件没有审批人。
 	notifyEvent(c, "change", "change.submit",
 		changeTicketSubmitLines(res.ticketResult()),
 		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
-		notifyDetail)
+		notifyDetail, uid, 0)
 
 	out := gin.H{
 		"id":            res.TicketID,

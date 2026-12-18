@@ -391,3 +391,311 @@ func TestSafe_NilStaysNil(t *testing.T) {
 		t.Fatal("Safe(nil) 应返回 nil")
 	}
 }
+
+// stubNotifyUsers 是通知正文查姓名的替身。
+//
+// 刻意记录 calls：断言「查过」不够（请求可能压根没走通知路径），
+// 但这里真正要守的是**返回什么名字**，所以主要断言在值上。
+type stubNotifyUsers struct {
+	users map[int64]*model.UserView
+	err   error
+}
+
+func (s *stubNotifyUsers) Get(_ context.Context, id int64) (*model.UserView, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.users[id], nil
+}
+
+// installNotifyUsers 注入姓名查询器，测试结束还原成装之前的那一份
+// （与 installNotifier 同一口径：不依赖用例执行顺序）。
+//
+// 注意必须在 newChangeFixture **之后**调用：NewRouter 会无条件
+// SetNotifyUserLookup(d.NotifyUsers)，fixture 先建好再装才不会被冲掉。
+func installNotifyUsers(t *testing.T, l NotifyUserLookup) {
+	t.Helper()
+	prev := notifyUsers.Load()
+	SetNotifyUserLookup(l)
+	t.Cleanup(func() { notifyUsers.Store(prev) })
+}
+
+// hasLine 判断正文里是否有某一行（整行相等，而不是 Contains）。
+//
+// 用整行相等：断言「申请人：X」时，Contains 会被「申请人：XY」满足，
+// 而那正是「查错人」时最可能出现的形态。
+func hasLine(lines []string, want string) bool {
+	for _, l := range lines {
+		if l == want {
+			return true
+		}
+	}
+	return false
+}
+
+// 姓名解析：优先 display_name，姓名为空回落登录名，查不到 / 出错 / 没装配都为空串。
+//
+// 变异哨兵：
+//   - 把 notifyUserName 里的 display_name 分支去掉 → 「回落登录名」那条红；
+//   - 把 `err != nil || v == nil` 改成只判 err → 「查不到」那条 panic 或红；
+//   - 把 id <= 0 的早退去掉 → 替身收到 0 号查询，「不查」那条红。
+func TestNotifyUserName_PrefersDisplayName(t *testing.T) {
+	installNotifyUsers(t, &stubNotifyUsers{users: map[int64]*model.UserView{
+		1: {ID: 1, Username: "13800000001", DisplayName: "张三"},
+		2: {ID: 2, Username: "13800000002", DisplayName: "  "},
+	}})
+
+	if got := notifyUserName(1); got != "张三" {
+		t.Errorf("有姓名时应给姓名，实际 %q", got)
+	}
+	// 钉钉建号可能还没补姓名：必须回落登录名，而不是空串（否则整行不发）。
+	if got := notifyUserName(2); got != "13800000002" {
+		t.Errorf("姓名为空白时应回落登录名，实际 %q", got)
+	}
+	// 账号已删：整行不发，绝不能拿 id 拼一个假名字。
+	if got := notifyUserName(3); got != "" {
+		t.Errorf("查不到账号时应为空串，实际 %q", got)
+	}
+	if got := notifyUserName(0); got != "" {
+		t.Errorf("id 为 0 时应为空串（且不查库），实际 %q", got)
+	}
+	if got := applicantLine(1); got != "申请人：张三" {
+		t.Errorf("applicantLine = %q", got)
+	}
+	if got := reviewerLine(1); got != "审批人：张三" {
+		t.Errorf("reviewerLine = %q", got)
+	}
+	if got := applicantLine(3); got != "" {
+		t.Errorf("查不到时 applicantLine 应为空串（整行不发），实际 %q", got)
+	}
+}
+
+// 查询器报错（平台库瞬断）时人名行为空，消息照发——不能因此让审批变 500。
+func TestNotifyUserName_LookupErrorIsEmpty(t *testing.T) {
+	installNotifyUsers(t, &stubNotifyUsers{err: context.DeadlineExceeded})
+	if got := notifyUserName(1); got != "" {
+		t.Errorf("查询出错时应为空串，实际 %q", got)
+	}
+}
+
+// 没装配查询器时同样为空（测试与未接线的部署都不能因此 panic）。
+func TestNotifyUserName_NotInstalled(t *testing.T) {
+	prev := notifyUsers.Load()
+	SetNotifyUserLookup(nil)
+	t.Cleanup(func() { notifyUsers.Store(prev) })
+	if got := notifyUserName(1); got != "" {
+		t.Errorf("未装配时应为空串，实际 %q", got)
+	}
+}
+
+// 只有审批类事件带审批人。变异哨兵：把 isApprovalEvent 的任一 case 删掉 → 红。
+func TestIsApprovalEvent(t *testing.T) {
+	for _, typ := range []string{"change.approve", "change.approve_deferred", "change.reject"} {
+		if !isApprovalEvent(typ) {
+			t.Errorf("%s 应算审批操作", typ)
+		}
+	}
+	for _, typ := range []string{"change.submit", "change.executed", "change.failed",
+		"change.partial_failed", "change.rolled_back", "change.rollback_failed", "grant.submit"} {
+		if isApprovalEvent(typ) {
+			t.Errorf("%s 不该算审批操作（会多出一行「审批人」）", typ)
+		}
+	}
+}
+
+// 提交工单：正文带申请人，不带审批人。
+//
+// 变异哨兵：把 Create 里 notifyEvent 的 uid 传成 0 → 本用例红。
+func TestNotify_ChangeSubmitCarriesApplicant(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	capn := &captureNotifier{}
+	installNotifier(t, capn, "https://dw.example.com")
+	installNotifyUsers(t, &stubNotifyUsers{users: map[int64]*model.UserView{
+		1: {ID: 1, Username: "alice", DisplayName: "爱丽丝"},
+	}})
+	seed(f, t, "UPDATE a SET x = 1")
+
+	ev := capn.findEvent("change.submit")
+	if ev == nil {
+		t.Fatalf("没有发出 change.submit，收到 %v", capn.events())
+	}
+	if !hasLine(ev.Lines, "申请人：爱丽丝") {
+		t.Fatalf("提交消息应带申请人，实际 %v", ev.Lines)
+	}
+	for _, l := range ev.Lines {
+		if strings.HasPrefix(l, "审批人：") {
+			t.Fatalf("提交事件不该带审批人：%v", ev.Lines)
+		}
+	}
+}
+
+// 审批通过：审批消息带申请人 + 审批人；随后的执行结果只带申请人。
+//
+// 审批人必须是**操作人**（bob），申请人是**工单上的那个人**（alice）：
+// 两者取反不会有任何报错，只会让群里那句「谁批的、给谁批的」变成同一行。
+//
+// 变异哨兵：
+//   - notifyChange 里把 reviewerID 恒置 0 → 「审批人：鲍勃」断言红；
+//   - 把 applicantID 传成 actorIDOf(c) → 「申请人：爱丽丝」断言红（会变成鲍勃）。
+func TestNotify_ChangeApproveCarriesBothPeople(t *testing.T) {
+	f := newChangeFixture(t, "dba", false)
+	capn := &captureNotifier{}
+	installNotifier(t, capn, "https://dw.example.com")
+	installNotifyUsers(t, &stubNotifyUsers{users: map[int64]*model.UserView{
+		1: {ID: 1, Username: "alice", DisplayName: "爱丽丝"},
+		2: {ID: 2, Username: "bob", DisplayName: "鲍勃"},
+	}})
+	id := seed(f, t, "UPDATE a SET x = 1")
+	bob := bobToken(f, t)
+
+	code, resp := f.do(t, bob, http.MethodPost, "/api/v1/change-tickets/"+itoaInt64(id)+"/approve", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("approve = %d %v", code, resp)
+	}
+
+	appr := capn.findEvent("change.approve")
+	if appr == nil {
+		t.Fatalf("没有发出 change.approve，收到 %v", capn.events())
+	}
+	if !hasLine(appr.Lines, "申请人：爱丽丝") {
+		t.Errorf("审批消息应带申请人（工单提交人），实际 %v", appr.Lines)
+	}
+	if !hasLine(appr.Lines, "审批人：鲍勃") {
+		t.Errorf("审批消息应带审批人（当前操作人），实际 %v", appr.Lines)
+	}
+
+	done := capn.findEvent("change.executed")
+	if done == nil {
+		t.Fatalf("没有发出 change.executed，收到 %v", capn.events())
+	}
+	if !hasLine(done.Lines, "申请人：爱丽丝") {
+		t.Errorf("执行结果应带申请人，实际 %v", done.Lines)
+	}
+	for _, l := range done.Lines {
+		if strings.HasPrefix(l, "审批人：") {
+			t.Fatalf("执行结果不是审批操作，不该带审批人：%v", done.Lines)
+		}
+	}
+}
+
+// 授权申请提交：带申请人，不带审批人。
+func TestNotify_GrantSubmitCarriesApplicant(t *testing.T) {
+	capn := &captureNotifier{}
+	installNotifier(t, capn, "https://dw.example.com")
+	installNotifyUsers(t, &stubNotifyUsers{users: map[int64]*model.UserView{
+		7: {ID: 7, Username: "13800000007", DisplayName: "王五"},
+	}})
+
+	h := &GrantRequestHandler{
+		Requests: &captureRequests{},
+		Datasrc: &applyableStub{items: []model.Datasource{{
+			ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+			ApplyEnabled: true, MaxApplyDays: 7,
+		}}},
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"datasource_id": 1, "days": 3, "reason": "排查订单超时",
+	})
+	if w := doCreate(t, h, raw); w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201, body=%s", w.Code, w.Body.String())
+	}
+
+	ev := capn.findEvent("grant.submit")
+	if ev == nil {
+		t.Fatalf("没有发出 grant.submit，收到 %v", capn.events())
+	}
+	if !hasLine(ev.Lines, "申请人：王五") {
+		t.Fatalf("授权提交应带申请人，实际 %v", ev.Lines)
+	}
+	for _, l := range ev.Lines {
+		if strings.HasPrefix(l, "审批人：") {
+			t.Fatalf("提交事件不该带审批人：%v", ev.Lines)
+		}
+	}
+}
+
+// 授权驳回：申请人与审批人两行都要有，且是**两个不同的人**。
+//
+// 变异哨兵：把 Reject 里 notifyEvent 的 applicantID 传成 uid（当前审批人）
+// → 本用例会看到两行同名而红。
+func TestNotify_GrantRejectCarriesBothPeople(t *testing.T) {
+	capn := &captureNotifier{}
+	installNotifier(t, capn, "https://dw.example.com")
+	installNotifyUsers(t, &stubNotifyUsers{users: map[int64]*model.UserView{
+		7: {ID: 7, Username: "13800000007", DisplayName: "王五"},
+		9: {ID: 9, Username: "dba1", DisplayName: "李四"},
+	}})
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(9))
+		c.Set(ctxUsername, "dba1")
+		c.Set(ctxRole, string(model.RoleDBA))
+		c.Next()
+	})
+	h := &GrantRequestHandler{Requests: &captureRequests{selfUser: 7}}
+	r.POST("/grant/requests/:id/reject", h.Reject)
+
+	req := httptest.NewRequest(http.MethodPost, "/grant/requests/1/reject",
+		strings.NewReader(`{"comment":"申请理由太模糊"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("reject = %d %s", w.Code, w.Body.String())
+	}
+
+	ev := capn.findEvent("grant.reject")
+	if ev == nil {
+		t.Fatalf("没有发出 grant.reject，收到 %v", capn.events())
+	}
+	if !hasLine(ev.Lines, "申请人：王五") {
+		t.Errorf("驳回应带申请人（申请单上的人），实际 %v", ev.Lines)
+	}
+	if !hasLine(ev.Lines, "审批人：李四") {
+		t.Errorf("驳回应带审批人（当前操作人），实际 %v", ev.Lines)
+	}
+}
+
+// 授权审批通过：同样两行，且是两个不同的人。
+//
+// 与驳回那条互为对照：两条路径各拼各的正文，只测一条时
+// 「另一条把申请人写成了审批人」不会有任何用例变红。
+func TestNotify_GrantApproveCarriesBothPeople(t *testing.T) {
+	capn := &captureNotifier{}
+	installNotifier(t, capn, "https://dw.example.com")
+	installNotifyUsers(t, &stubNotifyUsers{users: map[int64]*model.UserView{
+		7: {ID: 7, Username: "13800000007", DisplayName: "王五"},
+		9: {ID: 9, Username: "dba1", DisplayName: "李四"},
+	}})
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(9))
+		c.Set(ctxUsername, "dba1")
+		c.Set(ctxRole, string(model.RoleDBA))
+		c.Next()
+	})
+	h := &GrantRequestHandler{Requests: &captureRequests{selfUser: 7}}
+	r.POST("/grant/requests/:id/approve", h.Approve)
+
+	req := httptest.NewRequest(http.MethodPost, "/grant/requests/1/approve",
+		strings.NewReader(`{"comment":"同意"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s", w.Code, w.Body.String())
+	}
+
+	ev := capn.findEvent("grant.approve")
+	if ev == nil {
+		t.Fatalf("没有发出 grant.approve，收到 %v", capn.events())
+	}
+	if !hasLine(ev.Lines, "申请人：王五") {
+		t.Errorf("审批通过应带申请人（申请单上的人），实际 %v", ev.Lines)
+	}
+	if !hasLine(ev.Lines, "审批人：李四") {
+		t.Errorf("审批通过应带审批人（当前操作人），实际 %v", ev.Lines)
+	}
+}

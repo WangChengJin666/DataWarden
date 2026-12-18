@@ -161,8 +161,9 @@ func (d *dingTalk) signedURL(now time.Time) (string, error) {
 // buildDingTalkMsg 把事件拼成 markdown。
 //
 // 正文只放事件自带的 Lines：这个函数不接触工单对象，也就不可能
-// 顺手把 SQL 或人名塞进消息——把「收敛内容」做成结构上的不可能，
-// 比写在注释里靠人自觉可靠。
+// 顺手把 SQL 或数据源连接信息塞进消息——把「收敛内容」做成结构上的不可能，
+// 比写在注释里靠人自觉可靠。申请人 / 审批人由调用方在 Lines 里给（它们是
+// 单据的固有属性，不是这里能猜到的）。
 func buildDingTalkMsg(e Event) dingTalkMsg {
 	var m dingTalkMsg
 	m.MsgType = "markdown"

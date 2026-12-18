@@ -313,6 +313,8 @@ func main() {
 		Auditor:       auditLogger,
 		Notifier:      notifier,
 		NotifyBaseURL: cfg.NotifyBaseURL,
+		// 通知正文里的申请人 / 审批人姓名。复用账号 store（只读 Get）。
+		NotifyUsers: userStore,
 		NotifyConfig:  &httpapi.NotifyConfigHandler{Store: notifyStore, Hub: notifier},
 		// 审计日志的读取入口（仅超管）。与写入无关：写入一直走 Auditor，
 		// 这个 handler 只负责把已经落库的记录翻出来。

@@ -612,9 +612,13 @@ func (h *ChangeTicketHandler) notifyScheduledRun(t *model.ChangeTicket, total in
 	lines = append(lines, "触发方式：定时任务")
 	// trigger 同时进审计 detail：事后按 action=notify.send 查到这条时可以
 	// 直接区分它与「有人手动执行后」的那条结果通知。
+	//
+	// 申请人照给（t.UserID）；审批人**不给**：这条是平台按计划自己跑的，
+	// 写上审批人会让人以为有人刚刚点过（见 isApprovalEvent 的注释）。
 	notifyEventAs(nil, scheduledActorID, scheduledActorName, "change", typ, lines,
 		"/changes/review", map[string]string{"ticket": itoaInt64(t.ID)},
-		map[string]any{"ticket_id": t.ID, "datasource_id": t.DatasourceID, "trigger": "scheduled"})
+		map[string]any{"ticket_id": t.ID, "datasource_id": t.DatasourceID, "trigger": "scheduled"},
+		t.UserID, 0)
 }
 
 // itemRow / itemErr / itemResultRow 把子单与结果拼成响应里的一行。

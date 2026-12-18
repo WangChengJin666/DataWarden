@@ -51,6 +51,11 @@ type Deps struct {
 	Notifier notify.Notifier
 	// NotifyBaseURL 是平台对外地址，用于拼通知里的跳转链接，空则不带链接。
 	NotifyBaseURL string
+	// NotifyUsers 给通知正文补「申请人 / 审批人」的姓名（display_name，
+	// 空则回落登录名）。可为 nil：没装时通知不带人名行。
+	// 单独一个字段而不是复用 d.User.Store：通知是横切关注点，
+	// 它不该因为「账号管理 handler 没装配」就悄悄少两行。
+	NotifyUsers NotifyUserLookup
 	// NotifyConfig 是通知配置的读写与热替换（仅 superadmin 可访问）。
 	NotifyConfig *NotifyConfigHandler
 	// DingTalkAuth 是钉钉扫码登录（公开的 config / login 与需鉴权的首次设密码）。
@@ -89,6 +94,12 @@ func NewRouter(d Deps) *gin.Engine {
 	// 都只能变成日志，绝不能变成 500（审批已经生效，500 会诱发重复操作）。
 	// nil 仍然表示不通知，Safe 会原样透传 nil。
 	SetNotifier(Safe(d.Notifier), d.NotifyBaseURL)
+	// 通知正文里的「申请人 / 审批人」要现查姓名：账号姓名会被超管改、
+	// 钉钉建号时也可能是空串，写死在消息里会一直是旧值。
+	// 没装配（测试里常见）时清空成 nil → 通知不带人名行，绝不因此报错。
+	// 必须**无条件**赋值而不是「非 nil 才设」：包级状态会跨 NewRouter 残留，
+	// 只在非 nil 时设会让上一个装配的查询器漏进下一个（测试之间互相污染）。
+	SetNotifyUserLookup(d.NotifyUsers)
 
 	r := gin.New()
 	r.Use(gin.Recovery())

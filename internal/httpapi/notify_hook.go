@@ -14,6 +14,87 @@ import (
 	"github.com/opensourceprj/datawarden/internal/notify"
 )
 
+// NotifyUserLookup 是通知正文里「把用户 id 换成名字」所需的最小存储能力。
+//
+// 只声明一个方法而不是复用 UserStore：通知是横切关注点，它只需要「这个人叫什么」，
+// 声明整个账号管理接口会让测试替身不得不实现一堆用不到的方法，
+// 也让「通知到底读了什么」在签名上看不出来。
+//
+// 由 store.UserStore 实现（Get 返回 model.UserView，含 Username 与 DisplayName）。
+type NotifyUserLookup interface {
+	Get(ctx context.Context, id int64) (*model.UserView, error)
+}
+
+var notifyUsers atomic.Pointer[NotifyUserLookup]
+
+// SetNotifyUserLookup 由 NewRouter 装配。没装配时通知正文不带人名行——
+// 宁可不带，也不要在审批路径上因为「查不到名字」把请求拖住或变成 500。
+func SetNotifyUserLookup(l NotifyUserLookup) {
+	if l == nil {
+		notifyUsers.Store(nil)
+		return
+	}
+	notifyUsers.Store(&l)
+}
+
+// notifyUserName 把用户 id 换成给人看的名字：优先姓名（display_name），
+// 姓名为空时回落登录名（钉钉建出来的账号姓名可能还没补上）。
+//
+// 三条硬规矩：
+//  1. **短超时**（复用 notifyLookupTimeout）：通知发生在审批 / 执行落库之后，
+//     平台库一慢不能把已经生效的审批拖住。
+//  2. **失败即空**：查不到（账号已删 / 库瞬断 / 没装配）都返回空串，
+//     由 notify 侧过滤掉空行，消息仍然可读（还有单号与目标库）。
+//  3. **只读展示名**：姓名不参与任何判定，这里也不会拿它做别的事。
+func notifyUserName(id int64) string {
+	if id <= 0 {
+		return ""
+	}
+	p := notifyUsers.Load()
+	if p == nil || *p == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), notifyLookupTimeout)
+	defer cancel()
+	v, err := (*p).Get(ctx, id)
+	if err != nil || v == nil {
+		return ""
+	}
+	if n := strings.TrimSpace(v.DisplayName); n != "" {
+		return n
+	}
+	return strings.TrimSpace(v.Username)
+}
+
+// applicantLine 是消息正文里的「申请人」行。查不到名字时返回空串（整行不发）。
+func applicantLine(userID int64) string {
+	if n := notifyUserName(userID); n != "" {
+		return "申请人：" + n
+	}
+	return ""
+}
+
+// reviewerLine 是消息正文里的「审批人」行，只在审批类事件上出现。
+func reviewerLine(userID int64) string {
+	if n := notifyUserName(userID); n != "" {
+		return "审批人：" + n
+	}
+	return ""
+}
+
+// isApprovalEvent 判断一个工单事件是不是「审批操作」。
+//
+// 只有审批动作才带审批人：执行结果（executed / failed / rolled_back…）是平台
+// 或 DBA 触发的后续动作，那一行「审批人」对读消息的人没有增量信息，
+// 而定时执行那条更是平台自己跑的——写上审批人反而会让人以为有人刚点过。
+func isApprovalEvent(typ string) bool {
+	switch typ {
+	case "change.approve", "change.approve_deferred", "change.reject":
+		return true
+	}
+	return false
+}
+
 // notifyDep 是通知依赖的一个不可变快照。
 //
 // 早先用普通 struct 装 notifier + baseURL，注释写「运行期只读」——
@@ -85,18 +166,24 @@ func (s safeNotifier) Notify(ctx context.Context, e notify.Event) (err error) {
 //
 // 三条硬规矩（改这里之前先读 AGENTS.md「阶段三」）：
 //
-//  1. **正文只放单据号、事件名、状态与链接**。SQL 正文、人名、数据源 host 与
-//     账号一律不进消息体：群消息会被转发、截图、长期留存，平台管不到。
+//  1. **正文只放单据号、事件名、状态、链接与人名**。SQL 正文、变更说明、申请理由、
+//     数据源 host 与账号一律不进消息体：群消息会被转发、截图、长期留存，平台管不到。
 //     这里的 lines 由各调用点自己拼，所以每处都要按这条来写。
+//     申请人 / 审批人**是**要带的（见 applicantLine / reviewerLine 的注释）：
+//     群里只看得到单号时，没人知道该找谁；姓名只是展示名，不参与任何判定。
 //  2. **不阻断业务**。notifier 在装配时已包成 Async（投递即返回），这里
 //     再兜一层：投递本身出错（队列满）只写日志与审计，绝不影响响应。
 //  3. **投递与否都留审计**。审计是事实，「这条通知发出去了没有」事后要能答。
 //     正文只记事件名、单据号、结果，不记消息体。
 //
+// applicantID / reviewerID 是**必填参数**而不是可选：编译期逼每个调用点想清楚
+// 「这条消息里该出现谁」。reviewerID 传 0 表示这条不是审批动作（提交 / 执行结果）。
+//
 // 用独立 ctx：调用点大多在审批 / 执行落库之后，请求 ctx 可能已经取消，
 // 而「审批成功但没通知到」正是最需要留痕的情况。
-func notifyEvent(c *gin.Context, source, typ string, lines []string, path string, query map[string]string, detail map[string]any) {
-	notifyEventAs(c, actorIDOf(c), actorNameOf(c), source, typ, lines, path, query, detail)
+func notifyEvent(c *gin.Context, source, typ string, lines []string, path string, query map[string]string,
+	detail map[string]any, applicantID, reviewerID int64) {
+	notifyEventAs(c, actorIDOf(c), actorNameOf(c), source, typ, lines, path, query, detail, applicantID, reviewerID)
 }
 
 // notifyEventAs 是 notifyEvent 的「自己给操作人」版本。
@@ -110,7 +197,8 @@ func notifyEvent(c *gin.Context, source, typ string, lines []string, path string
 // 这个「允许 nil」在 auditEventCtx 里必须真的判空，否则 panic 会被它的
 // recover 吞成一行日志，表现为审计静默丢失。
 func notifyEventAs(c *gin.Context, actorID int64, actorName string,
-	source, typ string, lines []string, path string, query map[string]string, detail map[string]any) {
+	source, typ string, lines []string, path string, query map[string]string,
+	detail map[string]any, applicantID, reviewerID int64) {
 	dep := notifyDeps.Load()
 	n := dep.notifier
 	if n == nil {
@@ -123,11 +211,21 @@ func notifyEventAs(c *gin.Context, actorID int64, actorName string,
 			log.Printf("notify %s: recovered panic (ignored): %v", typ, r)
 		}
 	}()
+	// 人名行在这里统一拼，而不是让每个调用点自己 append：
+	// 「申请人 / 审批人」是所有事件共有的字段，散在 7 个调用点里必然有人漏，
+	// 而漏掉不会有任何测试变红（消息照发，只是少一行）。
+	//
+	// 复制一份再 append：调用点传进来的切片可能是它自己 append 出来的，
+	// 直接 append 会顺手改到别处（notifyChange 的注释里已经踩过这个坑）。
+	body := make([]string, 0, len(lines)+2)
+	body = append(body, lines...)
+	body = append(body, applicantLine(applicantID), reviewerLine(reviewerID))
+
 	ev := notify.Event{
 		Source: source,
 		Type:   typ,
 		Title:  notifyTitle(typ),
-		Lines:  lines,
+		Lines:  body,
 		URL:    notify.Link(dep.baseURL, path, query),
 	}
 
@@ -266,8 +364,8 @@ func changeNotifyLines(ticketID int64, dsName, database string, statements int, 
 
 // grantNotifyLines 拼授权申请类消息的正文。
 //
-// 不含申请人姓名与申请理由：理由是申请人自己写的自由文本，可能带上业务背景、
-// 甚至账号密码；群成员未必都该看到。
+// 不含申请理由：理由是申请人自己写的自由文本，可能带上业务背景、
+// 甚至账号密码；群成员未必都该看到。申请人姓名由 notifyEvent 统一补。
 func grantNotifyLines(requestID int64, dsName string, days int, canExport bool) []string {
 	lines := []string{
 		"申请单：#" + strconv.FormatInt(requestID, 10),
@@ -300,11 +398,12 @@ func deliverChangeSubmitted(actorID int64, actorName string, res *BuildTicketRes
 	// 与 detail 并列的 map 只会让 10 个参数的函数更容易错位。
 	detail := changeTicketSubmitDetail(res)
 	detail["source"] = "mcp"
+	// 申请人就是提单人自己；这条是提交事件，没有审批人。
 	notifyEventAs(nil, actorID, actorName,
 		"change", "change.submit",
 		changeTicketSubmitLines(res),
 		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
-		detail)
+		detail, actorID, 0)
 }
 
 // changeTicketSubmitLines 是「新工单待审批」消息的正文。

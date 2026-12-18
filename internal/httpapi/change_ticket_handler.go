@@ -284,10 +284,12 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	// 直接走 notifyEvent 而不是 deliverChangeSubmitted：只有这里拿得到
 	// 真实的 gin 上下文（审计要记 IP 与 User-Agent）。正文与链接在
 	// deliverChangeSubmitted 里也是同一份，两条入口不会各说一套。
+	//
+	// 申请人是提单人自己；提交事件没有审批人（传 0）。
 	notifyEvent(c, "change", "change.submit",
 		changeTicketSubmitLines(res),
 		"/changes/review", map[string]string{"ticket": itoaInt64(res.TicketID)},
-		changeTicketSubmitDetail(res))
+		changeTicketSubmitDetail(res), uid, 0)
 
 	c.JSON(http.StatusCreated, gin.H{"id": res.TicketID})
 }
@@ -567,6 +569,11 @@ const notifyLookupTimeout = 500 * time.Millisecond
 // 数据源名在 Create 之外的地方不一定已经填好（列表 / 详情来自 JOIN，审批时
 // 拿到的是 Get 的父单），所以这里按 Datasrc 再查一次；查不到就发空值——
 // notify 侧会过滤掉空行，消息仍然可读（还有单号）。
+//
+// 人名也在这里统一给：申请人是工单的 UserID（不是当前操作人——审批 / 执行
+// 结果消息里的操作人往往不是提单的人），审批人只在审批类事件上给当前操作人。
+// 判据是 isApprovalEvent：执行结果（executed / failed / rolled_back…）与定时
+// 执行都不带审批人，否则群里会以为「有人刚刚点过」。
 func (h *ChangeTicketHandler) notifyChange(c *gin.Context, typ string, t *model.ChangeTicket, lines []string) {
 	// t 为 nil 说明调用点的工单对象没取到：什么都不发比 panic 好。
 	// 这条分支曾经真的能走到——通知在审批路径上补发，写错一处就会让整个
@@ -585,12 +592,17 @@ func (h *ChangeTicketHandler) notifyChange(c *gin.Context, typ string, t *model.
 		}
 		fixed = append(fixed, l)
 	}
+	reviewerID := int64(0)
+	if isApprovalEvent(typ) {
+		reviewerID = actorIDOf(c)
+	}
 	// 透传请求的 gin.Context：它只用来取 actor 与 IP 写审计。
 	// 早先传 nil，而 auditEventCtx 里会读 c.ClientIP() —— 被 recover 兜住，
 	// 代价是**工单链路的 notify.send 审计 100% 丢失**（消息发得出去，查不到记录）。
 	notifyEvent(c, "change", typ, fixed,
 		"/changes/review", map[string]string{"ticket": itoaInt64(t.ID)},
-		map[string]any{"ticket_id": t.ID, "datasource_id": t.DatasourceID})
+		map[string]any{"ticket_id": t.ID, "datasource_id": t.DatasourceID},
+		t.UserID, reviewerID)
 }
 
 // respondTicket 把工单级执行结果写回响应：请求级错误原样回，否则回结果体。

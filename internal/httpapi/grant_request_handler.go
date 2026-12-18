@@ -194,10 +194,11 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 	}
 	// 通知 DBA 群。用独立 ctx：它与本次请求的成败无关，
 	// 请求刚结束就取消 ctx 的话，异步渠道里那条入队操作也会被掐掉。
+	// 申请人是提单人自己；提交事件没有审批人（传 0）。
 	notifyEvent(c, "grant", "grant.submit",
 		grantNotifyLines(id, ds.Name, req.Days, req.CanExport),
 		"/review", map[string]string{"request": itoaInt64(id)},
-		map[string]any{"request_id": id, "datasource_id": ds.ID})
+		map[string]any{"request_id": id, "datasource_id": ds.ID}, uid, 0)
 
 	c.JSON(http.StatusCreated, gin.H{"id": id})
 }
@@ -300,10 +301,13 @@ func (h *GrantRequestHandler) Approve(c *gin.Context) {
 	// 与工单侧共用同一份实现（早先这里裸调用，测试构造不带 Datasrc 时会 panic）。
 	dsName := datasourceNameForNotify(h.Datasrc, existing.DatasourceID, "")
 
+	// 申请人是**申请单上的那个人**（existing.UserID），不是当前审批人：
+	// 群里读「审批通过」的人要知道这条授权是给谁的。审批人另起一行。
 	notifyEvent(c, "grant", "grant.approve",
 		append(grantNotifyLines(id, dsName, existing.Days, existing.CanExport), "有效期至："+g.ExpiresAt.Format("2006-01-02 15:04")),
 		"/review", map[string]string{"request": itoaInt64(id)},
-		map[string]any{"request_id": id, "grant_id": g.ID, "datasource_id": existing.DatasourceID})
+		map[string]any{"request_id": id, "grant_id": g.ID, "datasource_id": existing.DatasourceID},
+		existing.UserID, uid)
 
 	c.JSON(http.StatusOK, gin.H{"grant_id": g.ID, "expires_at": g.ExpiresAt})
 }
@@ -350,10 +354,12 @@ func (h *GrantRequestHandler) Reject(c *gin.Context) {
 	})
 	// 驳回理由不进群消息：它是审批人的自由文本，可能提到申请人的具体行为，
 	// 而群里可能坐着不相关的人。要理由的人点链接回平台看。
+	// 申请人与审批人两行照给：驳回更需要一个「找谁」的名字。
 	notifyEvent(c, "grant", "grant.reject",
 		[]string{"申请单：#" + itoaInt64(id), "状态：已驳回"},
 		"/review", map[string]string{"request": itoaInt64(id)},
-		map[string]any{"request_id": id, "datasource_id": existing.DatasourceID})
+		map[string]any{"request_id": id, "datasource_id": existing.DatasourceID},
+		existing.UserID, uid)
 	c.JSON(http.StatusOK, gin.H{"status": "rejected"})
 }
 
