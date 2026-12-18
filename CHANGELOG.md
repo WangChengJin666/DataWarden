@@ -12,6 +12,42 @@
 
 ---
 
+## [v0.8.1] - 2026-12-18
+
+**钉钉通知带上申请人与审批人姓名。**
+群消息此前只有单号与目标库，收到的人不知道该找谁；现在每条通知统一带「申请人」，
+审批类事件另带「审批人」。
+
+### 新增
+
+- **每条通知带「申请人」行**：工单与授权申请单的提交人。审批 / 执行结果消息里的操作人
+  往往不是提单人，所以申请人取**单据上的提交人**（`change_ticket.user_id` /
+  `grant_request.user_id`），不是当前操作人。
+- **审批类事件带「审批人」行**：`change.approve` / `change.approve_deferred` /
+  `change.reject` 与 `grant.approve` / `grant.reject` 给当前操作人；提交、执行结果与
+  定时执行不带——定时那条是平台按计划自己跑的，写上审批人会让人以为有人刚点过。
+- **姓名现查**：优先 `display_name`（与授权审批 / 审计页同口径），为空回落登录名
+  （钉钉建出的账号姓名可能还没补上）；账号已删、平台库瞬断或未装配时整行不发，
+  消息仍然可读，审批不会因此变慢或变 500（短超时复用 `notifyLookupTimeout`）。
+
+### 变更
+
+- 通知正文口径：SQL 正文、变更说明、申请理由、驳回理由、数据源 host 与账号**仍不进**
+  消息体；姓名是刻意放进来的展示名，不参与任何判定。`SECURITY.md` / `SECURITY.en.md`
+  的通知边界描述已同步。
+- `notifyEvent` / `notifyEventAs` 新增必填的 `applicantID` / `reviewerID`，人名行在
+  `notifyEventAs` 内统一拼（先复制切片再 append，不改调用方的切片）。
+
+### 升级注意
+
+- **没有新增数据库迁移**（`v0.8.0` 之后无迁移文件），启动时无需额外操作。
+- **没有新增环境变量**，现有 `.env.local` / 部署配置无需改动。
+- **无破坏性 API 变更**：只影响钉钉群消息的正文，不改任何接口结构与鉴权口径。
+- 姓名依赖 `display_name`（`0038` 迁移引入）；老账号没有姓名时消息里显示登录名，
+  需要显示姓名可在「用户管理」页填写，无需回填数据。
+
+---
+
 ## [v0.8.0] - 2026-12-17
 
 **MCP `query_mongo` 与查询页支持 mongosh 原生命令与链式排序；大整数不再丢精度。**
@@ -555,7 +591,8 @@ MCP 不是新的执行路径，只是 querysvc 与建单编排的另一个调用
 
 ---
 
-[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/WangChengJin666/DataWarden/compare/v0.8.1...HEAD
+[v0.8.1]: https://github.com/WangChengJin666/DataWarden/compare/v0.8.0...v0.8.1
 [v0.8.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.7.0...v0.8.0
 [v0.7.0]: https://github.com/WangChengJin666/DataWarden/compare/v0.6.1...v0.7.0
 [v0.6.1]: https://github.com/WangChengJin666/DataWarden/compare/v0.6.0...v0.6.1

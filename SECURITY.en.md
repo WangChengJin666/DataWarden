@@ -290,8 +290,10 @@ adding a key that can be lost. Therefore:
 Delivered. The following boundaries are the **current behaviour** of the code:
 
 - Message bodies contain only ticket number / datasource name / target database / item count /
-  status / link. **No SQL text, no change description or rejection reason, no requester name, no
-  connection information**
+  status / link, plus the **requester name** and (for approval events only) the **reviewer name**:
+  `display_name` first, falling back to the login name; the line is omitted when the account
+  cannot be resolved. Names are display-only and never take part in any decision.
+  **No SQL text, no change description or rejection reason, no connection information**
 - A send failure only logs and audits; **it must never roll back or slow down an approval or
   execution**. Panics in the notification and audit paths are isolated (`httpapi.Safe`, `recover`
   in `audit_helper`), so an approval that already took effect is never reported as a 500
