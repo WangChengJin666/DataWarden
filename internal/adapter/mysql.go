@@ -198,7 +198,24 @@ func (a *mysqlAdapter) QueryInDatabase(ctx context.Context, db, sqlText string, 
 // 调用方负责 Close：连接一旦回收进池，下一个人拿到的就是「库已经被切过」
 // 的连接，这正是要避免的状态。
 func (a *mysqlAdapter) withDedicatedConn(ctx context.Context, db string) (*sql.DB, error) {
-	return a.dedicatedConn(ctx, db, 30*time.Second)
+	return a.dedicatedConn(ctx, db, queryReadTimeout(ctx))
+}
+
+// queryReadTimeout 由 ctx 的剩余时间推算驱动层读超时。
+//
+// 为什么不能写死：查询执行链路是 querysvc 的 execCtx（QUERY_TIMEOUT_SEC，
+// 默认 30s）带着 ctx 下来，而驱动层的 ReadTimeout 是另一条独立的保险丝
+// ——之前硬编码 30s，意味着部署时把 QUERY_TIMEOUT_SEC 调到 60，
+// MySQL 的慢查询照样在 30s 被驱动掐断（报 invalid connection / 读超时），
+// 配置静默失效。改为从 ctx 截止时间推算并加 2s 余量：让 ctx 的超时
+// 先触发，错误信息保持统一的「context deadline exceeded」。
+// ctx 没有截止时间时（不该发生，防御）回落 30s。
+func queryReadTimeout(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 30 * time.Second
+	}
+	return time.Until(deadline) + 2*time.Second
 }
 
 // dedicatedConn 建一条已 USE 到 db 的专用连接，readTimeout 为 0 表示不设读超时

@@ -721,7 +721,13 @@ export async function executeSQL(payload: {
   sql: string
   row_limit?: number
 }): Promise<QueryResult> {
-  const { data } = await http.post<QueryResult>('/query/sql', payload)
+  const { data } = await http.post<QueryResult>('/query/sql', payload, {
+    // 后端执行超时是 QUERY_TIMEOUT_SEC（默认 30s，超时主动中断并回 500），
+    // axios 全局 60s 只是覆盖默认档位。部署若把 QUERY_TIMEOUT_SEC 调大
+    // （大表 count(*) 等全表扫描确实需要更久），必须确认这里也够用，
+    // 否则前端会在后端还在跑时先报超时——与 exportQuery 的 90s 同一取舍。
+    timeout: 90_000,
+  })
   return data
 }
 
