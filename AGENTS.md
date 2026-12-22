@@ -152,6 +152,9 @@ docs/superpowers/         # plans / specs，内部设计资料
     顺序由 `cmd/server` 的 `syncAuthz` 保证。
   - 改开关走 `DatasourceHandler.OnChange` 即时重建策略——关掉开关等于收回权限，
     不能等 `AUTHZ_REFRESH_SEC` 的定时刷新。
+  - 申请页上开了开关的数据源**按钮置灰**（「无需申请」），且 `POST /grant/requests` 回 **409**
+    （`GrantRequestHandler.Create` 判 `ds.OpenQuery`）：免申请数据源没有 `grant_record`，
+    只靠「已申请」那道闸门拦不住，会往审批队列里塞 DBA 没法处理的单子。
   - **三处不走 Casbin、需要单独放行**：`store.CanExportDatabase`（导出闸门读 `grant_record`）、
     `store.MyDatasources`（查询页下拉）、`MetadataHandler.datasourceForTool`（MCP 的「能不能碰这个数据源」）。
     改开关语义时这三处要一起改，否则会出现「能查不能导出」「能查但下拉里没有」「网页能查 AI 说没权限」。

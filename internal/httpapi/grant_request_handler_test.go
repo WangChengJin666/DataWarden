@@ -606,3 +606,91 @@ func doCreate(t *testing.T, h *GrantRequestHandler, body []byte) *httptest.Respo
 	r.ServeHTTP(w, req)
 	return w
 }
+
+// TestCreateGrantRequest_RejectsOpenDatasource 锁住「免申请查询」的数据源不能提交申请。
+//
+// 这类数据源的权限来自 datasource.open_query 本身，不存在 grant_record，
+// 所以 AppliedDatasourceIDs 一定查不到它——只靠「已申请」那道闸门是拦不住的。
+// 申请页会把按钮置灰，但那是展示层：手工调接口、或两个标签页同时点，
+// 都能塞进一张 DBA 没法处理（也不该批）的单子，堆在待审批队列里。
+//
+// 必须用 409 而不是 403：前端全局拦截器对任何 403 都 clearSession() + 跳登录页
+// （见 web/src/api/client.ts），业务性拒绝统一用 409。
+//
+// 变异哨兵（已实测，改坏会红）：
+//   - 删掉 handler 里的 `if ds.OpenQuery` 分支 → 本用例红（会落库并回 201）。
+func TestCreateGrantRequest_RejectsOpenDatasource(t *testing.T) {
+	store := &captureRequests{}
+	h := &GrantRequestHandler{
+		Requests: store,
+		Datasrc: &applyableStub{items: []model.Datasource{{
+			ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+			ApplyEnabled: true, MaxApplyDays: 7, OpenQuery: true,
+		}}},
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"datasource_id": 1, "days": 3, "reason": "想查订单",
+	})
+	w := doCreate(t, h, raw)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409, body=%s", w.Code, w.Body.String())
+	}
+	if len(store.got) != 0 {
+		t.Errorf("免申请数据源不应落库申请单，实际落了 %d 条", len(store.got))
+	}
+}
+
+// TestListApplyable_CarriesOpenQuery 验证 open_query 随列表下发到线上形态。
+//
+// 申请页靠这个字段把按钮置灰成「无需申请」。字段缺失或类型不对时，
+// 前端 `r.open_query` 恒为 undefined，按钮会一直可点，点了才被 409 挡回。
+//
+// 断言打在线上 JSON 上而不是结构体上：字段名写错（openQuery / open_query）
+// 或被 `json:"-"` 藏掉，结构体断言察觉不到。
+func TestListApplyable_CarriesOpenQuery(t *testing.T) {
+	h := &GrantRequestHandler{
+		Requests: &captureRequests{},
+		Datasrc: &applyableStub{items: []model.Datasource{
+			{ID: 1, Name: "shop", Type: model.TypePostgreSQL, ApplyEnabled: true},
+			{ID: 2, Name: "order", Type: model.TypeMySQL, ApplyEnabled: true, OpenQuery: true},
+		}},
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(7))
+		c.Set(ctxUsername, "dev")
+		c.Set(ctxRole, string(model.RoleDeveloper))
+		c.Next()
+	})
+	r.GET("/grant/applyable", h.ListApplyable)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/grant/applyable", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	// 用 map[string]any 解，强制校验类型：这里要的是 JSON 布尔，
+	// 拿到 nil / 字符串都算失败。
+	var resp struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	got := map[int64]any{}
+	for _, it := range resp.Items {
+		id, ok := it["id"].(float64)
+		if !ok {
+			t.Fatalf("item 缺少数字 id: %v", it)
+		}
+		got[int64(id)] = it["open_query"]
+	}
+	if v, ok := got[1].(bool); !ok || v {
+		t.Errorf("数据源 1 未开开关：open_query = %#v，want false", got[1])
+	}
+	if v, ok := got[2].(bool); !ok || !v {
+		t.Errorf("数据源 2 开了开关：open_query = %#v，want true", got[2])
+	}
+}

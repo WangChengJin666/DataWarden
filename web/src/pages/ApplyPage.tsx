@@ -32,6 +32,7 @@ import type {
   GrantRequestStatus,
 } from '@/api/types'
 import { reportError } from '@/api/reportError'
+import { applyButtonState } from './applyButtonState'
 
 const { Text } = Typography
 
@@ -160,8 +161,20 @@ export default function ApplyPage() {
       title: '操作',
       width: 110,
       align: 'right',
-      render: (_, r) =>
-        r.applied ? (
+      render: (_, r) => {
+        // 三态判定抽在 applyButtonState 里（可单测）：免申请 / 已申请 都是
+        // 后端 409 拒绝的形态，按钮必须同样置灰，不能出现「可点但提交被拒」。
+        const state = applyButtonState(r)
+        if (state === 'open') {
+          return (
+            <Tooltip title="该数据源已开启免申请查询，可直接查询，无需申请">
+              <Button size="small" disabled>
+                无需申请
+              </Button>
+            </Tooltip>
+          )
+        }
+        return state === 'applied' ? (
           <Tooltip title="已持有授权或申请正在审批中，无需再次申请">
             <Button size="small" disabled>
               已申请
@@ -171,7 +184,8 @@ export default function ApplyPage() {
           <Button type="primary" size="small" onClick={() => openApply(r)}>
             申请授权
           </Button>
-        ),
+        )
+      },
     },
   ]
 
