@@ -172,6 +172,10 @@ jobs:
       # 一次性弱值，容器随 job 销毁；不涉及任何真实数据
       POSTGRES_PASSWORD: ci_smoke_only_not_real
       JWT_SECRET: ci_smoke_only_jwt_secret_do_not_reuse_0123456789
+      # 数据源密码的加密主密钥。compose 用 ${DATAWARDEN_MASTER_KEY:?} 强制必填，
+      # 而 **compose 的每个子命令都会先解析整份文件并校验必填项**（包括 build），
+      # 漏了它这个 job 会在构建阶段就失败。必须是合法 base64 且解出正好 32 字节。
+      DATAWARDEN_MASTER_KEY: Y2ktc21va2Utb25seS1tYXN0ZXIta2V5LTMyYnl0ZXM=
       # 与 compose 默认值一致。显式写出，供冒烟里的 psql 引用，
       # 也避免以后改 compose 默认值时这里悄悄不同步。
       POSTGRES_USER: datawarden
