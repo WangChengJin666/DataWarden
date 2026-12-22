@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/secret"
 )
 
 // ErrDatasourceNotFound 是「这行真的不存在」的哨兵。
@@ -56,14 +57,26 @@ const envIDForeignKey = "datasource_env_id_fkey"
 
 type DatasourceStore struct {
 	pool *pgxpool.Pool
+	// cipher 负责密码的加解密。**必须非 nil**：没有它就无法把密文还原成
+	// 驱动可用的明文，也不敢再往库里写明文（那正是本次要消灭的东西）。
+	cipher *secret.Cipher
 }
 
-func NewDatasourceStore(pool *pgxpool.Pool) *DatasourceStore {
-	return &DatasourceStore{pool: pool}
+// NewDatasourceStore 构造数据源 store。cipher 必填。
+//
+// 刻意不做「cipher 为 nil 就退化成明文」的兼容：那种构造函数一旦存在，
+// 装配时漏传参数就会静默地把明文写回库里，而所有测试仍然全绿。
+func NewDatasourceStore(pool *pgxpool.Pool, cipher *secret.Cipher) *DatasourceStore {
+	if cipher == nil {
+		panic("store: NewDatasourceStore 需要非 nil 的 secret.Cipher")
+	}
+	return &DatasourceStore{pool: pool, cipher: cipher}
 }
 
 // Create 插入数据源。
-// 密码按明文写入，本层不做任何加解密。
+//
+// 密码写进 password_enc（AES-256-GCM 密文），password 明文列一律写空串——
+// 「不再写明文」是硬要求，不能因为某条路径忘了加密就漏出去。
 func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int64, error) {
 	scopes, err := json.Marshal(orEmptyScopes(ds.ApplyScopes))
 	if err != nil {
@@ -71,13 +84,18 @@ func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int
 	}
 
 	var id int64
+	encPassword, err := s.cipher.Seal(ds.Password)
+	if err != nil {
+		return 0, fmt.Errorf("seal datasource password: %w", err)
+	}
+
 	err = s.pool.QueryRow(ctx,
 		`INSERT INTO datasource
-		   (name, type, host, port, db_name, username, password, auth_source, options,
+		   (name, type, host, port, db_name, username, password, password_enc, auth_source, options,
 		    apply_enabled, max_apply_days, apply_scopes, description, env_id, open_query)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
+		 VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
 		ds.Name, string(ds.Type), ds.Host, ds.Port, ds.Database,
-		ds.Username, ds.Password, ds.AuthSource, orEmptyOptions(ds.Options),
+		ds.Username, encPassword, ds.AuthSource, orEmptyOptions(ds.Options),
 		ds.ApplyEnabled, orDefaultInt(ds.MaxApplyDays, 7), scopes, ds.Description,
 		ds.EnvID, ds.OpenQuery,
 	).Scan(&id)
@@ -101,6 +119,9 @@ func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int
 //
 // 两处「缺省表示不改」的字段，语义刻意一致：
 //   - 密码为空 → 保留原值。前端编辑时没重填密码，不能把已设置的密码清空。
+//     落到 SQL 上是「password_enc 与 password 两列都原样不动」：
+//     遗留明文可能还没被回填（BackfillPasswords 尚未跑过），一并清空会丢密码。
+//     传了新密码则写密文并**清空明文列**——新值必须只有一份事实。
 //   - EnvID 为 nil → 保留原值。**不能**把 nil 写成 NULL：迁移 0025 之后
 //     库里的 env_id 靠启动时的回填 UPDATE 维持在未分类，**列上并没有
 //     NOT NULL 约束**（那是运行时软约束）。写进 NULL 要么被下次启动的回填
@@ -115,18 +136,24 @@ func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) erro
 		return fmt.Errorf("marshal apply scopes: %w", err)
 	}
 
+	encPassword, err := s.cipher.Seal(ds.Password)
+	if err != nil {
+		return fmt.Errorf("seal datasource password: %w", err)
+	}
+
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE datasource SET
 		   name = $1, type = $2, host = $3, port = $4, db_name = $5,
 		   username = $6,
-		   password = CASE WHEN $7 = '' THEN password ELSE $7 END,
+		   password = CASE WHEN $7 = '' THEN password ELSE '' END,
+		   password_enc = CASE WHEN $7 = '' THEN password_enc ELSE $7 END,
 		   apply_enabled = $8, max_apply_days = $9, apply_scopes = $10,
 		   description = $11, auth_source = $12, options = $13,
 		   env_id = COALESCE($14, env_id),
 		   open_query = $15
 		 WHERE id = $16`,
 		ds.Name, string(ds.Type), ds.Host, ds.Port, ds.Database,
-		ds.Username, ds.Password,
+		ds.Username, encPassword,
 		ds.ApplyEnabled, orDefaultInt(ds.MaxApplyDays, 7), scopes, ds.Description,
 		ds.AuthSource, orEmptyOptions(ds.Options), ds.EnvID, ds.OpenQuery, ds.ID)
 	if err != nil {
@@ -179,13 +206,14 @@ func (s *DatasourceStore) Delete(ctx context.Context, id int64) error {
 // 裸列名在这里不再是唯一的，PostgreSQL 会直接报 ambiguous column。
 const datasourceSelect = `
 	SELECT d.id, d.name, d.type, d.host, d.port, d.db_name, d.username, d.password,
+	       d.password_enc,
 	       d.auth_source, d.options, d.created_at, d.apply_enabled, d.max_apply_days,
 	       d.apply_scopes, d.description, d.env_id, COALESCE(e.name, ''),
 	       d.open_query
 	FROM datasource d
 	LEFT JOIN datasource_env e ON e.id = d.env_id`
 
-func scanDatasource(row interface {
+func (s *DatasourceStore) scanDatasource(row interface {
 	Scan(dest ...any) error
 }) (*model.Datasource, error) {
 	var (
@@ -193,16 +221,36 @@ func scanDatasource(row interface {
 		typ     string
 		scopes  []byte
 		optsRaw []byte
+		// plainLegacy 是迁移 0041 之前的明文列，只在回填完成前有值。
+		plainLegacy string
+		enc         string
 	)
 	err := row.Scan(&d.ID, &d.Name, &typ, &d.Host, &d.Port, &d.Database,
-		&d.Username, &d.Password, &d.AuthSource, &optsRaw,
+		&d.Username, &plainLegacy, &enc, &d.AuthSource, &optsRaw,
 		&d.CreatedAt, &d.ApplyEnabled, &d.MaxApplyDays, &scopes, &d.Description,
 		&d.EnvID, &d.EnvName, &d.OpenQuery)
 	if err != nil {
 		return nil, err
 	}
 	d.Type = model.DatasourceType(typ)
-	d.HasPassword = d.Password != ""
+
+	// HasPassword 按**存储形态**判，不按解密结果判：
+	// 解密失败时本函数会直接返回错误，不会走到这里；
+	// 而「库里存着东西」与「解出来是空」是两回事（空密码不会被加密）。
+	d.HasPassword = enc != "" || plainLegacy != ""
+
+	// 密文优先；只有密文列为空时才回落遗留明文（混合期）。
+	if enc != "" {
+		plain, err := s.cipher.Open(enc)
+		if err != nil {
+			// 解不开必须报错，绝不能退化成空密码：
+			// 那样表现为「账号或密码错误」，管理员会去改目标库的密码。
+			return nil, fmt.Errorf("datasource %d: decrypt password: %w", d.ID, err)
+		}
+		d.Password = plain
+	} else {
+		d.Password = plainLegacy
+	}
 
 	var parsed []model.ApplyScope
 	if len(scopes) > 0 {
@@ -248,7 +296,7 @@ func (s *DatasourceStore) List(ctx context.Context) ([]model.Datasource, error) 
 
 	out := []model.Datasource{}
 	for rows.Next() {
-		d, err := scanDatasource(rows)
+		d, err := s.scanDatasource(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan datasource: %w", err)
 		}
@@ -268,7 +316,7 @@ func (s *DatasourceStore) ListApplyable(ctx context.Context) ([]model.Datasource
 
 	out := []model.Datasource{}
 	for rows.Next() {
-		d, err := scanDatasource(rows)
+		d, err := s.scanDatasource(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan datasource: %w", err)
 		}
@@ -307,7 +355,7 @@ func (s *DatasourceStore) OpenDatasourceIDs(ctx context.Context) ([]int64, error
 
 func (s *DatasourceStore) Get(ctx context.Context, id int64) (*model.Datasource, error) {
 	row := s.pool.QueryRow(ctx, datasourceSelect+` WHERE d.id = $1`, id)
-	d, err := scanDatasource(row)
+	d, err := s.scanDatasource(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("datasource %d: %w", id, ErrDatasourceNotFound)
@@ -315,6 +363,76 @@ func (s *DatasourceStore) Get(ctx context.Context, id int64) (*model.Datasource,
 		return nil, fmt.Errorf("query datasource: %w", err)
 	}
 	return d, nil
+}
+
+// BackfillPasswords 把遗留明文密码加密写入 password_enc 并清空明文列。
+//
+// 迁移 0041 只新增 password_enc 列、不动 password 列（迁移只增不改），
+// 因此升级后库里会同时存在「明文列有值、密文列为空」的老行。
+// 本方法在启动时（迁移之后、路由就绪之前）跑一次，把它们收敛成单一事实。
+//
+// 幂等与可重跑：
+//   - 只处理 password <> '' 且 password_enc = '' 的行，已迁移的行天然被跳过；
+//   - UPDATE 的 WHERE 带上「明文列仍等于读到的值」的条件，
+//     中途崩溃后重跑不会把已被别人改过密码的行覆盖掉；
+//   - 逐行提交，不开大事务：数据源数量是几十条的量级，
+//     而一个跨多行的事务在中断时会留下一半锁。
+//
+// ⚠ 关于变异哨兵：SELECT 的 `password_enc = ''` 与 UPDATE 的
+// `password_enc = ''` 是**互为冗余的两道守卫**，去掉任意一道行为不变
+// （另一道仍会拦住），因此**没有单点变异哨兵**——实测去掉 SELECT 那道后
+// 第二次回填仍返回 0 行（UPDATE 守卫挡住）。这是刻意的纵深防御：
+// 单独去掉任一道都不该造成「已迁移的密文被明文重新覆盖」。
+// UPDATE 里 `password = $3` 那一道同理（并发改密码保护），构造不出稳定红用例。
+//
+// 返回处理成功的行数。**任何失败都必须让启动失败**：留着明文继续跑，
+// 等于这次加密白做，而且没有人会记得去补。
+func (s *DatasourceStore) BackfillPasswords(ctx context.Context) (int, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, password FROM datasource
+		  WHERE password <> '' AND password_enc = ''
+		  ORDER BY id`)
+	if err != nil {
+		return 0, fmt.Errorf("query legacy plaintext passwords: %w", err)
+	}
+	type pending struct {
+		id    int64
+		plain string
+	}
+	var todo []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.id, &p.plain); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan legacy password: %w", err)
+		}
+		todo = append(todo, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate legacy passwords: %w", err)
+	}
+	rows.Close()
+
+	n := 0
+	for _, p := range todo {
+		enc, err := s.cipher.Seal(p.plain)
+		if err != nil {
+			return n, fmt.Errorf("seal datasource %d password: %w", p.id, err)
+		}
+		tag, err := s.pool.Exec(ctx,
+			`UPDATE datasource
+			    SET password_enc = $1, password = ''
+			  WHERE id = $2 AND password = $3 AND password_enc = ''`,
+			enc, p.id, p.plain)
+		if err != nil {
+			return n, fmt.Errorf("backfill datasource %d password: %w", p.id, err)
+		}
+		if tag.RowsAffected() == 1 {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func orEmptyScopes(s []model.ApplyScope) []model.ApplyScope {

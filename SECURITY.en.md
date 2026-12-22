@@ -69,7 +69,8 @@ be especially careful when changing them.
 
 ### 1. Datasource credentials and connection privileges
 
-The platform holds the **connection account and plaintext password** of every datasource and uses
+The platform holds the **connection account and password** of every datasource (encrypted at rest,
+decrypted in-process) and uses
 it to run queries and change tickets (see section 7).
 
 - Configure accounts per purpose: **read-only** accounts for query-only datasources;
@@ -194,46 +195,55 @@ If you need a strong "audit records are immutable" guarantee (for a compliance a
 implement it on the database side with a dedicated account and backup policy rather than relying on
 a table trigger.
 
-### 7. Datasource passwords are stored in plaintext
+### 7. Datasource password storage and its boundaries
 
-`datasource.password` holds the connection password **in plaintext**. Not encrypting it is a
-deliberate trade-off; the rationale is in the README and design document section 5.1.
+`datasource.password_enc` holds the connection password as **AES-256-GCM ciphertext**
+(migration `0041`). The master key comes from the `DATAWARDEN_MASTER_KEY` environment variable
+(32 bytes, base64, **required** — a missing or wrong-length key fails startup, because a built-in
+default would mean every deployment shares one key and the encryption buys nothing).
+Encryption and decryption are confined to `internal/secret` and `store.DatasourceStore`;
+adapters, queries and change tickets never see it.
 
-This means **the metadata database's security level must match the business databases**. Specifically:
+**What it does and does not protect against:**
 
-- Give `SELECT` on the `datasource` table only to the platform's service account, never to a shared
-  operations account
-- Database backups, `pg_dump` output and copies of the data in development environments must all be
-  treated as containing production passwords
-- Do not copy the platform database into a test environment for troubleshooting — that is carrying
-  a copy of the production passwords away
+- It protects against: read-only access to the metadata database, leaked backups / `pg_dump`
+  snapshots, SQL-injection dumps, and an operator casually running `SELECT * FROM datasource`
+- It does **not** protect against someone with server process privileges: the master key usually
+  lives on the same machine as the database, and the plaintext must exist in memory to hand to the
+  driver. Closing that gap requires a KMS / HSM
+- The audit log can prove "who used which datasource and when", but it **cannot prove the password
+  was never read**
+
+**Operational requirements:**
+
+- Keep the master key as carefully as the database credentials and **back it up separately**:
+  lose it and no datasource password can be decrypted (it surfaces as "account or password is
+  wrong"), so a DBA has to re-enter every one of them in the UI
+- After a key rotation, old ciphertext reports an explicit "key mismatch" (the ciphertext carries
+  the key fingerprint `kid`); those passwords must be re-entered as well
+- On upgrade, legacy plaintext rows are encrypted into `password_enc` and the plaintext column is
+  cleared by `BackfillPasswords` at startup. The backfill is idempotent and re-runnable, and
+  **a failure fails startup** (running on with plaintext left behind means the encryption did
+  nothing)
+- `SELECT` on the `datasource` table still goes only to the platform's service account; backups no
+  longer contain plaintext passwords but remain sensitive
 - Configure **read-only accounts** for query-only datasources: even if a password leaks, the attack
   surface stays limited to reads. But **datasources that accept change tickets must have a writable
   account**, otherwise tickets fail at execution after approval
-- If the platform database and business databases share a password, one leak compromises both —
-  never reuse them
-
-The audit log can prove "who used which datasource and when", but it **cannot prove the password was
-never read**. If that risk is not acceptable, add another layer beyond `datasource.password`
-(column-level encryption or a dedicated key vault).
+- Never reuse the same password between the platform database and business databases
 
 **Exposure boundaries in the API and UI:**
 
 - Every datasource endpoint (including `GET /datasources` and `GET /datasources/:id`) is DBA /
   superadmin only; developers go through "Request access" and never get the datasource list or
   connection details
-- The list endpoint returns only `has_password`, never the password
-- **The detail endpoint `GET /datasources/:id` returns the plaintext password**, so it can be echoed
-  straight into the edit form. This is an explicit usability trade-off: anyone who can call it can
-  already change that password, so echoing it does not widen the permission boundary — but it means
-  **anyone holding a DBA token can read out every datasource password** (one request each)
-- A DBA token must therefore be protected like a database credential itself: no shared accounts, do
-  not leave it on a shared terminal, rotate immediately after a leak
-- If your environment does not accept plaintext round-tripping, replace `WithPlainPassword()` in
-  `DatasourceHandler.Get` with the masked implementation; the frontend edit form degrades to
-  "leave empty = do not change"
-- The plaintext echo does not change the underlying risk assessment: whoever can read the
-  `datasource` table can still see all passwords in full
+- **No endpoint returns a password**, not even the detail endpoint for a DBA: echoing plaintext
+  would ship it through the browser and the network every time the edit dialog opens, giving back
+  half of what the encryption bought
+- In the edit dialog, **leaving the password empty means "do not change"**; `has_password` tells
+  the UI whether one is configured
+- "Test connection" with an empty password still falls back to the stored one (decrypted on the
+  server); that behaviour is unchanged
 
 ### 8. Security boundary of the datasource "open query" switch
 
@@ -404,8 +414,8 @@ or narrow grants so no sensitive database is included).
 - [ ] All connection strings use TLS (`sslmode=require`, not `disable`)
 - [ ] The platform metadata database is a separate instance, not co-located with business databases
 - [ ] **`SELECT` on `datasource` / `notify_settings` / `dingtalk_login_settings` is restricted, and
-      backups are encrypted** (datasource passwords and both DingTalk credential sets are stored in
-      plaintext)
+      backups are encrypted** (datasource passwords are encrypted at rest; both DingTalk credential
+      sets are still stored in plaintext)
 - [ ] **The application account has lost `DELETE` and `TRUNCATE` on `audit_log`** (the table no
       longer has tamper-proofing triggers; privileges are the only boundary, see section 6)
 - [ ] Datasource accounts are least-privilege: read-only accounts for queries, minimal write

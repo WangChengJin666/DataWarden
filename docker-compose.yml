@@ -57,6 +57,8 @@ services:
       # 容器内连 postgres 用服务名，不是 localhost
       DATABASE_URL: postgres://${POSTGRES_USER:-datawarden}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-datawarden}?sslmode=disable
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET 必须在 .env.docker 里设置（openssl rand -base64 48）}
+      # 数据源密码的加密主密钥。必填：缺它 backend 启动即失败（无默认密钥）。
+      DATAWARDEN_MASTER_KEY: ${DATAWARDEN_MASTER_KEY:?DATAWARDEN_MASTER_KEY 必须在 .env.docker 里设置（openssl rand -base64 32）}
       HTTP_ADDR: ":8080"
       # 其余项用二进制内的默认值；需要调整时在 .env.docker 里加
       QUERY_TIMEOUT_SEC: ${QUERY_TIMEOUT_SEC:-30}

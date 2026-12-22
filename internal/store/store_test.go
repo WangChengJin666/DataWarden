@@ -141,7 +141,7 @@ func TestUserStore_AllRoles(t *testing.T) {
 func TestDatasourceStore_CreateAndList(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
-	s := NewDatasourceStore(pool)
+	s := NewDatasourceStore(pool, testCipher(t))
 
 	id, err := s.Create(ctx, &model.Datasource{
 		Name:     "shop-prod",
@@ -187,7 +187,7 @@ func TestDatasourceStore_CreateAndList(t *testing.T) {
 // 数据源，而真相是数据库连不上（第 13 轮复核：上一轮修的 bug 可以无声回滚）。
 func TestDatasourceStore_GetMissing(t *testing.T) {
 	pool := setupPool(t)
-	s := NewDatasourceStore(pool)
+	s := NewDatasourceStore(pool, testCipher(t))
 	_, err := s.Get(context.Background(), 999999)
 	if err == nil {
 		t.Fatal("expected error for missing datasource")
@@ -210,7 +210,7 @@ func TestDatasourceStore_GetMissing(t *testing.T) {
 func TestDatasourceStore_EnvForeignKeyTranslated(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
-	s := NewDatasourceStore(pool)
+	s := NewDatasourceStore(pool, testCipher(t))
 
 	bogus := int64(999999)
 	_, err := s.Create(ctx, &model.Datasource{
@@ -240,7 +240,7 @@ func TestDatasourceStore_EnvForeignKeyTranslated(t *testing.T) {
 func TestDatasourceStore_NameTakenTranslated(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
-	s := NewDatasourceStore(pool)
+	s := NewDatasourceStore(pool, testCipher(t))
 
 	mk := func() *model.Datasource {
 		return &model.Datasource{Name: "dup-name", Type: model.TypeMySQL, Host: "h", Port: 3306}
@@ -310,7 +310,7 @@ func TestDatasourceStore_EnvForeignKeyNameMatchesSchema(t *testing.T) {
 func TestDatasourceStore_UpdateKeepsEnvWhenNil(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
-	s := NewDatasourceStore(pool)
+	s := NewDatasourceStore(pool, testCipher(t))
 
 	envID, err := s.Create(ctx, &model.Datasource{
 		Name: "ds-env-keep", Type: model.TypeMySQL, Host: "h", Port: 3306,
@@ -376,7 +376,7 @@ func TestDatasourceStore_DeleteBlockedByTicketHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
-	dss := NewDatasourceStore(pool)
+	dss := NewDatasourceStore(pool, testCipher(t))
 	dsID, err := dss.Create(ctx, &model.Datasource{
 		Name: "ds-ticket-hist", Type: model.TypeMySQL, Host: "h", Port: 3306,
 	})
@@ -414,7 +414,7 @@ func TestDatasourceStore_DeleteInUseTranslated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
-	dss := NewDatasourceStore(pool)
+	dss := NewDatasourceStore(pool, testCipher(t))
 	dsID, err := dss.Create(ctx, &model.Datasource{
 		Name: "ds-in-use", Type: model.TypePostgreSQL, Host: "h", Port: 5432, Username: "u", Password: "e",
 	})
@@ -441,7 +441,7 @@ func TestGrantStore_ActiveGrantsExcludesExpired(t *testing.T) {
 	users := NewUserStore(pool)
 	uid, _ := users.Create(ctx, &model.User{Username: "bob", PasswordHash: "x", Role: model.RoleDeveloper})
 
-	dss := NewDatasourceStore(pool)
+	dss := NewDatasourceStore(pool, testCipher(t))
 	dsID, _ := dss.Create(ctx, &model.Datasource{
 		Name: "ds1", Type: model.TypePostgreSQL, Host: "h", Port: 5432, Username: "u", Password: "e",
 	})
@@ -479,7 +479,7 @@ func TestGrantStore_RevokeIdempotent(t *testing.T) {
 
 	users := NewUserStore(pool)
 	uid, _ := users.Create(ctx, &model.User{Username: "carol", PasswordHash: "x", Role: model.RoleDeveloper})
-	dss := NewDatasourceStore(pool)
+	dss := NewDatasourceStore(pool, testCipher(t))
 	dsID, _ := dss.Create(ctx, &model.Datasource{
 		Name: "ds2", Type: model.TypePostgreSQL, Host: "h", Port: 5432, Username: "u", Password: "e",
 	})

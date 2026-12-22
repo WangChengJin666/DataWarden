@@ -98,7 +98,7 @@ func TestUserStore_SoftDelete_RenamesAndKeepsHistory(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
 	us := NewUserStore(pool)
-	ds := NewDatasourceStore(pool)
+	ds := NewDatasourceStore(pool, testCipher(t))
 	gr := NewGrantStore(pool)
 	rr := NewGrantRequestStore(pool)
 

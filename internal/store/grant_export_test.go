@@ -14,7 +14,7 @@ func newGrantFixture(t *testing.T, username, dsName string) (pool *pgxpool.Pool,
 	t.Helper()
 	p := setupPool(t)
 	us := NewUserStore(p)
-	ds := NewDatasourceStore(p)
+	ds := NewDatasourceStore(p, testCipher(t))
 	uid = newUser(t, us, username, model.RoleDeveloper)
 	id, err := ds.Create(context.Background(), &model.Datasource{
 		Name: dsName, Type: model.TypePostgreSQL, Host: "127.0.0.1", Port: 5432,
@@ -36,7 +36,7 @@ func TestGrantStore_CanExportIsPerDatasource(t *testing.T) {
 	ctx := context.Background()
 	gs := NewGrantStore(pool)
 
-	dsStore := NewDatasourceStore(pool)
+	dsStore := NewDatasourceStore(pool, testCipher(t))
 	dsB, err := dsStore.Create(ctx, &model.Datasource{
 		Name: "pg-export-b", Type: model.TypePostgreSQL, Host: "127.0.0.1", Port: 5432,
 		Database: "shop", Username: "ro", Password: "pw",

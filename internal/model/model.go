@@ -221,15 +221,16 @@ type Datasource struct {
 	// 表现为「密码错误」，极难自查，所以必须显式配置。
 	// 留空表示与 Database 相同（mongosh 的默认行为）。
 	AuthSource string `json:"auth_source"`
-	// Password 是明文密码，直接落库。
+	// Password 是**解密后**的明文密码，只在进程内存里存在，
+	// 交给驱动去连目标库。库里存的是 password_enc 列的 AES-256-GCM 密文
+	// （见 internal/secret 与迁移 0041），加解密收口在 store 层。
 	//
-	// 这里不做加密是有意的取舍：平台需要把明文交给驱动去连目标库，
-	// 加密只能提升「数据库被单独拖走」这一种场景的安全性，
-	// 挡不住拿到整机权限的人（密钥通常和数据库在同一台机器上）。
-	// 因此改为如实明文存储，并把保护责任放到数据库访问控制与备份加密上。
+	// 安全边界：加密防得住元数据库被只读访问 / 备份泄露 / 拖库；
+	// 防不住拿到服务器进程权限的人（主密钥与数据库同机，内存里有明文）。
 	//
-	// 本字段永不序列化（json:"-"）：默认任何接口都不吐密码。
-	// 唯一回显明文的入口是 DBA 编辑数据源，走 WithPlainPassword() 填 PlainPassword。
+	// 本字段永不序列化（json:"-"）：**任何接口都不吐密码**，
+	// 包括 DBA 的详情接口——回显明文会让它经浏览器与网络再走一趟，
+	// 把「库里是密文」这点收益又还回去一半。前端编辑时留空即表示不修改。
 	Password string `json:"-"`
 
 	// Options 是连接高级参数，透传给驱动（由 adapter 做白名单校验）。
@@ -262,29 +263,9 @@ type Datasource struct {
 	//
 	// 只影响 developer：dba / superadmin 本来就靠内置策略免授权。
 	OpenQuery bool `json:"open_query"`
-	// HasPassword 供前端判断是否已设置密码。列表响应里只有这个布尔值。
+	// HasPassword 供前端判断是否已设置密码。它按**存储形态**判定
+	// （密文列或遗留明文列非空），不是按解密结果——见 store.scanDatasource。
 	HasPassword bool `json:"has_password"`
-
-	// PlainPassword 是给编辑弹窗回显的明文密码，只在详情接口
-	// （DBA / superadmin 专用）由 WithPlainPassword() 填充。
-	//
-	// 用独立的序列化字段而不是直接放开 Password 的 json tag，
-	// 是为了让「哪个接口会吐密码」在类型和代码搜索上都一目了然：
-	// 只有调用 WithPlainPassword() 的地方会带出这个 key。
-	PlainPassword *string `json:"password,omitempty"`
-}
-
-// WithPlainPassword 把明文密码放进响应字段，供 DBA 编辑数据源时回显。
-//
-// 前提是调用方已经确认过权限（路由层 requireDBAMiddleware）。
-// 列表接口绝不能调用它：一次响应会把全部数据源的密码带到前端。
-func (d Datasource) WithPlainPassword() Datasource {
-	out := d
-	if d.Password != "" {
-		pw := d.Password
-		out.PlainPassword = &pw
-	}
-	return out
 }
 
 // Grant 是生效中的数据源查询授权。Casbin 策略由此表重新生成。

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/opensourceprj/datawarden/internal/secret"
 )
 
 // Config 是全应用唯一的配置来源。所有模块只接受 Config，不直接读环境变量。
@@ -16,6 +18,12 @@ type Config struct {
 	HTTPAddr         string
 	DatabaseURL      string
 	JWTSecret        string
+	// MasterKey 是数据源连接密码的主密钥（32 字节），由 DATAWARDEN_MASTER_KEY
+	// 解 base64 得到。**必填**：缺它就无法解密任何已存凭据，
+	// 与其让服务带着「所有数据源都连不上」跑起来，不如启动直接失败。
+	//
+	// 只在内存里保存解析后的字节；日志、错误信息里一律不回显它的值。
+	MasterKey []byte
 	QueryTimeoutSec  int
 	RedisScanMaxKeys int
 	QueryRowLimit    int
@@ -112,6 +120,14 @@ func Load(getenv func(string) string) (*Config, error) {
 	if cfg.DatabaseURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
+	// 主密钥解析失败必须启动失败：长度不对 / 不是 base64 / 根本没配，
+	// 三种都会让已加密的凭据永远解不开。错误信息只说「哪里不对」，
+	// 不回显变量值（它本身就是密钥）。
+	masterKey, err := secret.ParseKey(getenv("DATAWARDEN_MASTER_KEY"))
+	if err != nil {
+		return nil, fmt.Errorf("DATAWARDEN_MASTER_KEY 无效：%w", err)
+	}
+	cfg.MasterKey = masterKey
 	if cfg.DingTalkWebhook != "" {
 		if err := checkHTTPURL("DINGTALK_WEBHOOK", cfg.DingTalkWebhook); err != nil {
 			return nil, err

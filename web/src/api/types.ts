@@ -24,7 +24,8 @@ export interface Datasource {
   auth_source: string
   /**
    * 是否已设置密码。
-   * 后端永远不会返回密码本身，无论它在库里是明文还是密文。
+   * 后端**永远不返回密码本身**（库里是 AES-256-GCM 密文），
+   * 详情接口对 DBA 也不回显；编辑时留空即表示不修改。
    */
   /**
    * 连接高级参数，透传给驱动。
@@ -33,11 +34,6 @@ export interface Datasource {
    */
   options: Record<string, string>
   has_password: boolean
-  /**
-   * 连接密码明文，只在「DBA 编辑数据源」时由详情接口返回，用于直接填进编辑框。
-   * 列表接口不返回该字段。没有配置密码时该字段不存在。
-   */
-  password?: string
   created_at: string
   apply_enabled: boolean
   max_apply_days: number

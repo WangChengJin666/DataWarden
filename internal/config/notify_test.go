@@ -9,7 +9,7 @@ import (
 // 这样「先把地址填上、机器人等运维去建」这种上线顺序不会被卡住。
 func TestLoad_NotifyDefaultsOff(t *testing.T) {
 	env := map[string]string{"DATABASE_URL": "postgres://localhost/datawarden"}
-	cfg, err := Load(func(key string) string { return env[key] })
+	cfg, err := Load(func(key string) string { return envWithKey(env)[key] })
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestLoad_RejectsInvalidDingTalkWebhook(t *testing.T) {
 			"DATABASE_URL":     "postgres://localhost/datawarden",
 			"DINGTALK_WEBHOOK": wh,
 		}
-		if _, err := Load(func(key string) string { return env[key] }); err == nil {
+		if _, err := Load(func(key string) string { return envWithKey(env)[key] }); err == nil {
 			t.Errorf("webhook %q 应被拒绝", wh)
 		}
 	}
@@ -52,7 +52,7 @@ func TestLoad_AcceptsDingTalkConfig(t *testing.T) {
 		"DINGTALK_SECRET":  "SECxxx",
 		"NOTIFY_BASE_URL":  "https://dw.example.com/",
 	}
-	cfg, err := Load(func(key string) string { return env[key] })
+	cfg, err := Load(func(key string) string { return envWithKey(env)[key] })
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestLoad_RejectsInvalidNotifyBaseURL(t *testing.T) {
 		"DATABASE_URL":    "postgres://localhost/datawarden",
 		"NOTIFY_BASE_URL": "dw.example.com",
 	}
-	if _, err := Load(func(key string) string { return env[key] }); err == nil {
+	if _, err := Load(func(key string) string { return envWithKey(env)[key] }); err == nil {
 		t.Fatal("不带协议头的 NOTIFY_BASE_URL 应被拒绝")
 	}
 }
@@ -87,7 +87,7 @@ func TestLoad_WebhookErrorDoesNotEchoSecret(t *testing.T) {
 		"DATABASE_URL":     "postgres://localhost/datawarden",
 		"DINGTALK_WEBHOOK": "oapi.dingtalk.com/robot/send?access_token=SUPERSECRETVALUE",
 	}
-	_, err := Load(func(key string) string { return env[key] })
+	_, err := Load(func(key string) string { return envWithKey(env)[key] })
 	if err == nil {
 		t.Fatal("漏协议头应被拒绝")
 	}

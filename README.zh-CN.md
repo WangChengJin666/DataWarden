@@ -335,9 +335,9 @@ Redis key 候选、提交变更工单、结果导出一并放行。
 
 本项目会连接生产数据库，部署前请务必了解：
 
-- **数据源密码明文存储**：平台必须把明文交给驱动去连目标库，应用层加密只增加一步解密，
-  挡不住拿到整机权限的人。保护责任放在外部：元数据库访问控制与网络隔离、
-  **备份与 dump 文件加密**（`pg_dump` 里就有明文密码）、连接账号按用途做最小权限授权。
+- **数据源密码加密存储**（AES-256-GCM，主密钥为必填环境变量 `DATAWARDEN_MASTER_KEY`）：
+  防得住元数据库只读访问、备份泄露与拖库；**防不住拿到服务器进程权限的人**（密钥与数据库同机）。
+  密钥丢失 = 所有数据源密码解不开，只能在界面上重填，务必单独备份。
   完整分析见 [SECURITY.md](SECURITY.md)
 - **连接账号按用途区分**：只为查询的数据源配只读账号；**需要提交数据更新工单的数据源必须配可写账号**，
   否则审批执行阶段必然失败
@@ -360,7 +360,7 @@ Redis key 候选、提交变更工单、结果导出一并放行。
 | POST | `/auth/dingtalk/password` | 已登录 | 首次扫码建号后设置自己的密码（已有密码的账号走 `/me/password`） |
 | POST | `/me/password` | 已登录 | 修改自己的密码 |
 | GET | `/datasources` | DBA / 超管 | 数据源列表（只返回 `has_password`） |
-| GET | `/datasources/:id` | DBA / 超管 | 数据源详情（含明文 `password`，供编辑回显） |
+| GET | `/datasources/:id` | DBA / 超管 | 数据源详情（**不含密码**，只回 `has_password`；编辑时留空 = 不修改） |
 | POST / PUT / DELETE | `/datasources`、`/datasources/:id` | DBA / 超管 | 新增 / 修改 / 删除数据源 |
 | POST | `/datasources/test` | DBA / 超管 | 测试连接（不写库） |
 | GET / POST / PUT / DELETE | `/datasource-envs`、`/datasource-envs/:id` | DBA / 超管 | 环境标签（测试 / 预发 / 生产…） |

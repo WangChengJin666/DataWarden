@@ -381,8 +381,12 @@ func TestGetDatasource_RejectsDeveloper(t *testing.T) {
 	}
 }
 
-// DBA 编辑数据源时 Get 回显密码，但只能是掩码：明文绝不能出现在响应里。
-func TestGetDatasource_DBA_GetsMaskedPassword(t *testing.T) {
+// 详情接口**对 DBA 也不回显密码**：库里已经是密文，回显明文等于每次打开
+// 编辑弹窗都把它经浏览器与网络再传一趟。编辑时密码框留空即「不修改」。
+//
+// 变异哨兵：给 handler 的 Get 重新加回 ds.WithPlainPassword() 之类的回显，
+// 或给 model.Datasource 加回可序列化的密码字段 → 本条红。
+func TestGetDatasource_DBA_NeverEchoesPassword(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ds := &memDatasources{items: []model.Datasource{{
 		ID: 1, Name: "shop", Type: model.TypePostgreSQL,
@@ -400,13 +404,21 @@ func TestGetDatasource_DBA_GetsMaskedPassword(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
 	}
-	// 编辑弹窗要直接把密码填进输入框，所以详情接口回显明文
+	body := w.Body.String()
+	if strings.Contains(body, "s3cr3t-prod-pw") {
+		t.Fatalf("详情接口泄漏了明文密码：%s", body)
+	}
+	// 必须在**线上形态**（JSON）上断言「字段不出现」：
+	// 结构体里留一个 nil 指针字段，序列化后 key 依然可能存在。
 	var got map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if pw, _ := got["password"].(string); pw != "s3cr3t-prod-pw" {
-		t.Fatalf("password = %q, want plaintext echo for edit form, body=%s", pw, w.Body.String())
+	if _, ok := got["password"]; ok {
+		t.Fatalf("响应里出现了 password 字段：%s", body)
+	}
+	if got["has_password"] != true {
+		t.Fatalf("has_password 必须仍为 true，前端靠它提示「已配置」：%s", body)
 	}
 }
 

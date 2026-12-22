@@ -374,12 +374,12 @@ provided**, not merely missing:
 
 This project connects to production databases. Before deploying:
 
-- **Datasource passwords are stored in plaintext**: the platform must hand the plaintext to the
-  driver to connect, and application-level encryption only adds a decryption step that does not
-  stop someone with host access. Protection belongs outside the app: metadata-database access
-  control and network isolation, **encrypted backups and dump files** (`pg_dump` contains the
-  plaintext passwords), and least-privilege accounts per purpose. Full analysis in
-  [SECURITY.md](SECURITY.md)
+- **Datasource passwords are stored encrypted** (AES-256-GCM, master key in the required
+  `DATAWARDEN_MASTER_KEY` env var): this protects against read-only access to the metadata
+  database, leaked backups and dumps, but **not** against someone with server process privileges
+  (the key lives on the same machine). Losing the key means no password can be decrypted and every
+  datasource has to be re-entered in the UI — back it up separately.
+  Full analysis in [SECURITY.md](SECURITY.md)
 - **Use separate accounts per purpose**: read-only accounts for query-only datasources;
   **datasources that accept change tickets must have a writable account**, otherwise execution
   after approval will always fail
@@ -405,7 +405,7 @@ All endpoints live under `/api/v1`. Except for `POST /login`, they require
 | POST | `/auth/dingtalk/password` | Authenticated | Set your own password after first-time QR provisioning (accounts that already have a password use `/me/password`) |
 | POST | `/me/password` | Authenticated | Change your own password |
 | GET | `/datasources` | DBA / superadmin | Datasource list (returns only `has_password`) |
-| GET | `/datasources/:id` | DBA / superadmin | Datasource detail (includes the plaintext `password` for edit forms) |
+| GET | `/datasources/:id` | DBA / superadmin | Datasource detail (**no password**, only `has_password`; leave empty in the edit form to keep the existing one) |
 | POST / PUT / DELETE | `/datasources`, `/datasources/:id` | DBA / superadmin | Create / update / delete a datasource |
 | POST | `/datasources/test` | DBA / superadmin | Test a connection (writes nothing) |
 | GET / POST / PUT / DELETE | `/datasource-envs`, `/datasource-envs/:id` | DBA / superadmin | Environment labels |

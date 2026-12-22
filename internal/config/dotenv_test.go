@@ -117,7 +117,8 @@ func TestParseDotEnvLine_RejectsInvalid(t *testing.T) {
 // 真实场景：工作目录下有 .env.local 时，LoadFromOS 应能读到 DATABASE_URL。
 func TestLoadFromOS_ReadsDotEnvLocal(t *testing.T) {
 	dir := t.TempDir()
-	content := "DATABASE_URL=\"postgres://localhost/datawarden\"\nJWT_SECRET=\"smoke-secret\"\n"
+	content := "DATABASE_URL=\"postgres://localhost/datawarden\"\nJWT_SECRET=\"smoke-secret\"\n" +
+		"DATAWARDEN_MASTER_KEY=\"" + testMasterKey + "\"\n"
 	if err := os.WriteFile(filepath.Join(dir, ".env.local"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +134,7 @@ func TestLoadFromOS_ReadsDotEnvLocal(t *testing.T) {
 	defer os.Chdir(oldwd)
 
 	// 清掉可能存在的同名变量，确保读到的是文件内容。
-	for _, k := range []string{"DATABASE_URL", "JWT_SECRET"} {
+	for _, k := range []string{"DATABASE_URL", "JWT_SECRET", "DATAWARDEN_MASTER_KEY"} {
 		if v, ok := os.LookupEnv(k); ok {
 			os.Unsetenv(k)
 			k := k
@@ -194,12 +195,13 @@ func TestLoadFromOS_ExplicitFileMissingErrors(t *testing.T) {
 func TestLoadFromOS_ExplicitFileOverride(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "custom.env")
-	content := "DATABASE_URL=\"postgres://explicit/db\"\nJWT_SECRET=\"explicit-secret\"\n"
+	content := "DATABASE_URL=\"postgres://explicit/db\"\nJWT_SECRET=\"explicit-secret\"\n" +
+		"DATAWARDEN_MASTER_KEY=\"" + testMasterKey + "\"\n"
 	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	for _, k := range []string{"DATABASE_URL", "JWT_SECRET"} {
+	for _, k := range []string{"DATABASE_URL", "JWT_SECRET", "DATAWARDEN_MASTER_KEY"} {
 		if v, ok := os.LookupEnv(k); ok {
 			os.Unsetenv(k)
 			k := k

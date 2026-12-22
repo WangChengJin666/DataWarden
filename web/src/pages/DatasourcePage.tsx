@@ -31,7 +31,6 @@ import {
   createDatasource,
   deleteDatasource,
   getCurrentUser,
-  getDatasource,
   isPrivilegedRole,
   listDatasourceEnvs,
   listDatasources,
@@ -322,8 +321,8 @@ export default function DatasourcePage() {
       // 认证库要一起带进表单，否则编辑时会被空值覆盖掉。
       auth_source: record.auth_source ?? '',
       options: record.options ?? {},
-      // 先留空，随后用详情接口拿到的明文填进去。
-      // 列表接口不回显密码（一次带走全部凭据），只有详情接口返回。
+      // 密码一律留空：后端不再回显明文（库里是密文），
+      // 留空提交即表示「不修改」。
       password: undefined,
       apply_enabled: record.apply_enabled,
       open_query: record.open_query ?? false,
@@ -333,16 +332,6 @@ export default function DatasourcePage() {
       env_id: record.env_id,
     })
     setModalOpen(true)
-    // 详情接口返回明文密码，直接填进密码框，省去管理员去翻密码本的步骤。
-    // 用 setFieldValue 单独写而不是塞进上面的 setFieldsValue：
-    // 它依赖一次异步请求，晚于弹窗打开，不能和初始值一起写。
-    if (record.has_password) {
-      getDatasource(record.id)
-        .then((d) => form.setFieldValue('password', d.password ?? ''))
-        .catch(() => {
-          // 取不到就保持空，按钮旁的提示会说明「留空表示不修改」
-        })
-    }
   }
 
   const submit = async () => {
@@ -359,7 +348,8 @@ export default function DatasourcePage() {
         options: cleanOptions(values.options) ?? {},
       }
       if (editing) {
-        // 编辑时密码留空表示不修改，交给后端保留原密文
+        // 编辑时密码留空表示不修改，交给后端保留原密文。
+        // 后端不再回显明文，所以「已配置」的数据源这里必然是空的。
         if (!input.password) delete input.password
         await updateDatasource(editing.id, input)
         message.success('已更新')
@@ -882,15 +872,15 @@ export default function DatasourcePage() {
               }
               extra={
                 editing && editing.has_password
-                  ? '已回显当前密码，可直接修改；清空则保留原密码'
-                  : '密码明文存入平台库；需提工单的数据源请配可写账号'
+                  ? '已配置密码；留空表示不修改，填新值即覆盖'
+                  : '密码加密存入平台库；需提工单的数据源请配可写账号'
               }
               style={{ flex: 1 }}
             >
               <Input.Password
-                placeholder="请输入密码"
+                placeholder={editing && editing.has_password ? '留空则保留原密码' : '请输入密码'}
                 // 关掉浏览器的自动填充/自动保存提示：
-                // 密码是直接从接口回显的，浏览器若再介入可能覆盖或提示保存。
+                // 编辑时这里刻意留空，浏览器若自动填入旧值会被当成「改了密码」。
                 autoComplete="off"
               />
             </Form.Item>

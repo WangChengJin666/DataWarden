@@ -58,17 +58,10 @@ func (h *DatasourceHandler) List(c *gin.Context) {
 
 // Get 返回单个数据源详情。
 //
-// 编辑弹窗需要把连接密码直接显示在密码框里，所以要返回明文。
-//
-// 为什么可以返回：
-//   - 路由层已限定只有 DBA / superadmin 能访问，和「谁能改这个数据源」完全一致；
-//     拿得到明文的人本来就有权改掉它，掩码并不会让权限更小
-//   - 平台本身就把密码明文存在元数据库里（见 model.Datasource.Password 的说明），
-//     该数据库的读取者早就能看到明文
-//
-// 为什么只在这个接口返回：
-//   - List 一次返回全部数据源，回显密码等于一次响应带走全库凭据
-//   - 编辑只需要一条，因此只有详情接口回显
+// **不回显密码**（连 DBA 也不回显）：密码在库里是密文，回显明文意味着
+// 每次打开编辑弹窗都把它经浏览器与网络再传一趟，把加密的收益还回去一半。
+// 前端密码框留空即表示「不修改」，Update 的语义本来就支持这一点；
+// 需要确认密码是否已配时看 has_password。
 func (h *DatasourceHandler) Get(c *gin.Context) {
 	id, ok := parseID(c, "id")
 	if !ok {
@@ -79,9 +72,7 @@ func (h *DatasourceHandler) Get(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	// 明文不进 Password 字段（它永久 json:"-"），走单独的序列化字段，
-	// 这样「哪些接口会吐密码」在类型上就能一眼看出来。
-	c.JSON(http.StatusOK, ds.WithPlainPassword())
+	c.JSON(http.StatusOK, ds)
 }
 
 type applyScopeReq struct {

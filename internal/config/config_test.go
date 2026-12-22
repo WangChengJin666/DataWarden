@@ -1,10 +1,26 @@
 package config
 
 import (
+	"encoding/base64"
+	"strings"
 	"testing"
 
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 )
+
+// testMasterKey 是测试用的合法主密钥（32 字节的 base64）。
+// 主密钥现在是必填项，任何走 Load 的用例都必须带上它，
+// 否则会因为「没配密钥」而失败——那正是本轮想要的行为。
+var testMasterKey = base64.StdEncoding.EncodeToString(make([]byte, 32))
+
+// envWithKey 在夹具里补上合法主密钥。
+func envWithKey(env map[string]string) map[string]string {
+	if env == nil {
+		env = map[string]string{}
+	}
+	env["DATAWARDEN_MASTER_KEY"] = testMasterKey
+	return env
+}
 
 func TestLoad_RequiresDatabaseURL(t *testing.T) {
 	_, err := Load(func(key string) string { return "" })
@@ -16,14 +32,48 @@ func TestLoad_RequiresDatabaseURL(t *testing.T) {
 	}
 }
 
-// 密码改为明文存储后不再需要主密钥，配了也不会影响启动。
-func TestLoad_IgnoresLegacyMasterKey(t *testing.T) {
+// 主密钥是必填项：缺失、不是 base64、长度不是 32 字节都必须启动失败。
+//
+// 为什么不能「缺省就用固定密钥」：那等于所有部署共用一把密钥，
+// 拿到任意一份部署的二进制就能解另一份的凭据，加密退化成安慰剂。
+//
+// 变异哨兵：把 Load 里的 ParseKey 校验去掉 → 本条全红。
+func TestLoad_RequiresValidMasterKey(t *testing.T) {
+	cases := map[string]string{
+		"缺失":     "",
+		"非base64": "left-over-from-old-version",
+		"太短":     base64.StdEncoding.EncodeToString(make([]byte, 16)),
+		"太长":     base64.StdEncoding.EncodeToString(make([]byte, 48)),
+	}
+	for name, v := range cases {
+		env := map[string]string{
+			"DATABASE_URL":          "postgres://localhost/datawarden",
+			"DATAWARDEN_MASTER_KEY": v,
+		}
+		_, err := Load(func(key string) string { return env[key] })
+		if err == nil {
+			t.Errorf("%s：应当启动失败", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "DATAWARDEN_MASTER_KEY") {
+			t.Errorf("%s：错误信息要指名变量，否则运维不知道改哪里：%v", name, err)
+		}
+		// 错误信息里绝不能回显密钥本身。
+		if v != "" && strings.Contains(err.Error(), v) {
+			t.Errorf("%s：错误信息回显了密钥值", name)
+		}
+	}
+
 	env := map[string]string{
 		"DATABASE_URL":          "postgres://localhost/datawarden",
-		"DATAWARDEN_MASTER_KEY": "left-over-from-old-version",
+		"DATAWARDEN_MASTER_KEY": testMasterKey,
 	}
-	if _, err := Load(func(key string) string { return env[key] }); err != nil {
-		t.Fatalf("legacy master key must not block startup: %v", err)
+	cfg, err := Load(func(key string) string { return env[key] })
+	if err != nil {
+		t.Fatalf("合法主密钥应当通过：%v", err)
+	}
+	if len(cfg.MasterKey) != 32 {
+		t.Fatalf("MasterKey 长度 = %d, want 32", len(cfg.MasterKey))
 	}
 }
 
@@ -31,7 +81,7 @@ func TestLoad_AppliesDefaults(t *testing.T) {
 	env := map[string]string{
 		"DATABASE_URL": "postgres://localhost/datawarden",
 	}
-	cfg, err := Load(func(key string) string { return env[key] })
+	cfg, err := Load(func(key string) string { return envWithKey(env)[key] })
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -60,7 +110,7 @@ func TestLoad_OverridesFromEnv(t *testing.T) {
 		"QUERY_TIMEOUT_SEC":   "15",
 		"REDIS_SCAN_MAX_KEYS": "50",
 	}
-	cfg, err := Load(func(key string) string { return env[key] })
+	cfg, err := Load(func(key string) string { return envWithKey(env)[key] })
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -83,7 +133,7 @@ func TestLoad_InvalidIntFallsBackToDefault(t *testing.T) {
 		"DATABASE_URL":      "postgres://localhost/datawarden",
 		"QUERY_TIMEOUT_SEC": "not-a-number",
 	}
-	cfg, err := Load(func(key string) string { return env[key] })
+	cfg, err := Load(func(key string) string { return envWithKey(env)[key] })
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -110,7 +160,7 @@ func TestLoad_ChangeSnapshotMaxRows(t *testing.T) {
 			"DATABASE_URL":            "postgres://localhost/datawarden",
 			"CHANGE_SNAPSHOT_MAX_ROWS": c.env,
 		}
-		cfg, err := Load(func(key string) string { return env[key] })
+		cfg, err := Load(func(key string) string { return envWithKey(env)[key] })
 		if err != nil {
 			t.Fatalf("env %q: %v", c.env, err)
 		}
@@ -153,7 +203,7 @@ func TestLoad_ChangeScheduleSec(t *testing.T) {
 			"DATABASE_URL":        "postgres://localhost/datawarden",
 			"CHANGE_SCHEDULE_SEC": c.env,
 		}
-		cfg, err := Load(func(key string) string { return env[key] })
+		cfg, err := Load(func(key string) string { return envWithKey(env)[key] })
 		if err != nil {
 			t.Fatalf("env %q: %v", c.env, err)
 		}

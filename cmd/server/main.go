@@ -26,6 +26,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/notify"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
 	"github.com/opensourceprj/datawarden/internal/redisq"
+	"github.com/opensourceprj/datawarden/internal/secret"
 	"github.com/opensourceprj/datawarden/internal/store"
 )
 
@@ -67,9 +68,25 @@ func main() {
 	}
 	log.Println("database migrated")
 
+	// 数据源密码的加解密器。主密钥已由 config.Load 校验过（缺失 / 长度不对
+	// 会在这里之前就启动失败），这里只做 AEAD 构造。
+	passwordCipher, err := secret.NewCipher(cfg.MasterKey)
+	if err != nil {
+		log.Fatalf("init password cipher: %v", err)
+	}
+
 	// 依赖装配
 	userStore := store.NewUserStore(pool)
-	dsStore := store.NewDatasourceStore(pool)
+	dsStore := store.NewDatasourceStore(pool, passwordCipher)
+
+	// 迁移 0041 之后库里可能还有明文密码（password 列有值、password_enc 为空）。
+	// 必须在路由就绪之前收敛成单一事实：回填失败就启动失败——
+	// 留着明文继续跑等于这次加密白做，而且没有人会记得回头补。
+	if n, err := dsStore.BackfillPasswords(ctx); err != nil {
+		log.Fatalf("backfill datasource passwords: %v", err)
+	} else if n > 0 {
+		log.Printf("encrypted %d legacy datasource password(s)", n)
+	}
 	// 环境是数据源的分类维度：只用于展示与配色，不承载权限、
 	// 也不参与流转判定（流转只校验数据源类型一致）。
 	envStore := store.NewEnvStore(pool)

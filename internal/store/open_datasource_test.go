@@ -14,7 +14,7 @@ func newOpenFixture(t *testing.T) (pool *pgxpool.Pool, uid, openID, closedID int
 	t.Helper()
 	p := setupPool(t)
 	us := NewUserStore(p)
-	ds := NewDatasourceStore(p)
+	ds := NewDatasourceStore(p, testCipher(t))
 	ctx := context.Background()
 
 	uid = newUser(t, us, "open-dev", model.RoleDeveloper)
@@ -41,7 +41,7 @@ func newOpenFixture(t *testing.T) (pool *pgxpool.Pool, uid, openID, closedID int
 func TestDatasourceStore_OpenQueryRoundTrip(t *testing.T) {
 	pool, _, openID, closedID := newOpenFixture(t)
 	ctx := context.Background()
-	ds := NewDatasourceStore(pool)
+	ds := NewDatasourceStore(pool, testCipher(t))
 
 	got, err := ds.Get(ctx, openID)
 	if err != nil {
@@ -86,7 +86,7 @@ func TestDatasourceStore_OpenQueryRoundTrip(t *testing.T) {
 // OpenDatasourceIDs 只返回开了开关的数据源。
 func TestDatasourceStore_OpenDatasourceIDs(t *testing.T) {
 	pool, _, openID, closedID := newOpenFixture(t)
-	ds := NewDatasourceStore(pool)
+	ds := NewDatasourceStore(pool, testCipher(t))
 
 	ids, err := ds.OpenDatasourceIDs(context.Background())
 	if err != nil {
@@ -322,7 +322,7 @@ func TestGrantStore_MyDatasources_OpenOverridesGrantScopeAndExport(t *testing.T)
 // 漏掉这一列时，Get / List 的用例都察觉不到，而申请页按钮会一直可点。
 func TestDatasourceStore_ListApplyable_CarriesOpenQuery(t *testing.T) {
 	pool, _, openID, closedID := newOpenFixture(t)
-	ds := NewDatasourceStore(pool)
+	ds := NewDatasourceStore(pool, testCipher(t))
 
 	// 申请页只列开放申请的数据源。
 	for _, id := range []int64{openID, closedID} {
@@ -371,7 +371,7 @@ func TestGrantStore_MyDatasources_SortedByName(t *testing.T) {
 	// 再加一个**名字更小**的免申请数据源：合并是「授权部分在前、免申请部分
 	// 追加在后」，若两段各自有序而拼接后恰好仍有序，去掉 sort.Slice 根本测不出来
 	// （实测踩过：只有 pg-open / pg-closed 时这条变异仍绿）。
-	dds := NewDatasourceStore(pool)
+	dds := NewDatasourceStore(pool, testCipher(t))
 	if _, err := dds.Create(ctx, &model.Datasource{
 		Name: "aaa-open", Type: model.TypePostgreSQL, Host: "127.0.0.1", Port: 5432,
 		Database: "shop", Username: "ro", Password: "pw", OpenQuery: true,

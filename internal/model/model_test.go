@@ -61,7 +61,7 @@ func TestDatasourceJSON_UsesSnakeCase(t *testing.T) {
 }
 
 // 数据源的密码绝不能出现在 API 响应里。
-// 密码虽然改成明文落库，但对外暴露的边界没有变：任何接口都不返回密码。
+// 密码在库里是密文，对外暴露的边界仍然是：任何接口都不返回密码。
 func TestDatasourceJSON_NeverLeaksPassword(t *testing.T) {
 	ds := Datasource{
 		ID: 1, Name: "shop", Type: TypePostgreSQL,
@@ -107,52 +107,30 @@ func TestGrantJSON_OmitsNilRevokedAt(t *testing.T) {
 	}
 }
 
-// WithPlainPassword 只改副本，不改动调用方手里的原对象。
-func TestDatasourceWithPlainPassword_DoesNotMutateOriginal(t *testing.T) {
-	ds := Datasource{ID: 1, Password: "s3cr3t-prod-pw"}
-	out := ds.WithPlainPassword()
-	if ds.Password != "s3cr3t-prod-pw" {
-		t.Fatalf("original password mutated: %q", ds.Password)
-	}
-	if ds.PlainPassword != nil {
-		t.Fatal("original must not gain PlainPassword")
-	}
-	if out.PlainPassword == nil || *out.PlainPassword != "s3cr3t-prod-pw" {
-		t.Fatalf("expected plaintext echo, got %v", out.PlainPassword)
-	}
-}
-
-// 默认序列化绝不能带出密码：不调用 WithPlainPassword 就没有 password 这个 key。
-func TestDatasourceJSON_NoPasswordUnlessEchoed(t *testing.T) {
-	b, err := json.Marshal(Datasource{ID: 1, Password: "s3cr3t-prod-pw", HasPassword: true})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if strings.Contains(string(b), "s3cr3t-prod-pw") {
-		t.Fatalf("plaintext leaked without explicit echo: %s", b)
-	}
-	if strings.Contains(string(b), `"password"`) {
-		t.Fatalf("password key must be absent by default: %s", b)
-	}
-
-	// 显式回显时才出现，且就是明文
-	b, err = json.Marshal(Datasource{ID: 1, Password: "s3cr3t-prod-pw"}.WithPlainPassword())
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if !strings.Contains(string(b), `"password":"s3cr3t-prod-pw"`) {
-		t.Fatalf("expected plaintext password field, got: %s", b)
-	}
-}
-
-// 没有密码的数据源不该凭空多出 password 字段（否则前端会拿到空串误判为「已配置」）。
-func TestDatasourceWithPlainPassword_NoPasswordNoField(t *testing.T) {
-	b, err := json.Marshal(Datasource{ID: 1}.WithPlainPassword())
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if strings.Contains(string(b), `"password"`) {
-		t.Fatalf("unexpected password field for empty password: %s", b)
+// 密码加密存储之后，**没有任何**回显明文的入口：序列化后既不能出现明文，
+// 也不能出现 password 这个 key（否则前端会以为能读到密码）。
+//
+// 变异哨兵：给 Datasource 加回一个 `Password string \`json:"password,omitempty"\``
+// 或 PlainPassword 字段 → 本条红。
+func TestDatasourceJSON_NeverEchoesPassword(t *testing.T) {
+	for _, ds := range []Datasource{
+		{ID: 1, Password: "s3cr3t-prod-pw", HasPassword: true},
+		{ID: 2, Password: "", HasPassword: false},
+	} {
+		b, err := json.Marshal(ds)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		out := string(b)
+		if strings.Contains(out, "s3cr3t-prod-pw") {
+			t.Fatalf("明文密码出现在响应里：%s", out)
+		}
+		// 精确匹配字段名：裸 "password" 会误命中合法的 has_password。
+		for _, bad := range []string{`"password":`, `"Password":`, `"password_enc":`} {
+			if strings.Contains(out, bad) {
+				t.Fatalf("响应里出现了密码字段 %s：%s", bad, out)
+			}
+		}
 	}
 }
 

@@ -218,8 +218,16 @@ docs/superpowers/         # plans / specs，内部设计资料
   有几套生产集群），而前端拦截器对 403 一律 `clearSession()`。工单列表页要给
   环境标签配色，所以 `listDatasourceEnvs()` 带 `skipAuthRedirect: true`，且
   **只在 DBA 身份下发请求**：否则开发者打开「我的工单」会因为一个配色请求被踢下线。
-- **数据源密码以明文存 `datasource` 表**，没有应用层加密（`DATAWARDEN_MASTER_KEY` 已废弃）。
-  平台元数据库权限与备份加密必须按此约束设计。
+- **数据源密码加密存 `datasource.password_enc`**（AES-256-GCM，迁移 `0041`），
+  主密钥是**必填**环境变量 `DATAWARDEN_MASTER_KEY`（32 字节 base64，缺失/长度不对直接启动失败）。
+  加解密收口在 `internal/secret` + `store.DatasourceStore`，上层不感知；
+  `NewDatasourceStore` 必须传 cipher（传 nil 直接 panic，**不做明文退化**）。
+  - 解密失败必须报错，**绝不能退化成空密码**（会表现为「账号密码错」，DBA 会去改目标库密码）。
+  - `HasPassword` 按存储形态判（密文列或遗留明文列非空），不按解密结果判。
+  - Update 留空密码 = 两列都不动；传新密码则写密文并清空明文列。
+  - 启动时 `BackfillPasswords` 把遗留明文加密并清空，幂等可重跑，失败即启动失败。
+  - **任何接口都不回显密码**（含 DBA 详情接口），前端留空 = 不修改。
+  - 安全边界：只防元数据库只读访问 / 备份泄露 / 拖库；**防不住拿到服务器进程权限的人**。
 - **查询鉴权粒度是「数据源 + 库」**：Casbin object 形如 `ds:<id>:<库>:*`，对该库有 read 权限即可查库下所有表。
   SQL 请求的 `tables` 是**选填**，只进审计明细，**不参与鉴权**——SQL 实际访问哪些表由数据库决定，
   按请求体里的表名鉴权等于允许用户少报一张表绕过。缺库返回 `ErrNoDatabase`（fail-closed），缺表不是错误。
@@ -592,7 +600,7 @@ docs/superpowers/         # plans / specs，内部设计资料
   存在单行表 `notify_settings`，`store.NotifySettingsStore` 读写，保存后
   `notify.Hub.Install` 热替换，**不需要重启**。不给 dba：能改 webhook 的人
   等于能决定「待办消息发给谁」，与「审批必须被看见」冲突。
-- **凭据明文入库**，与 `datasource.password` 同一口径（平台要拿原值签名）。
+- **凭据明文入库**（平台要拿原值签名）。注意这与数据源密码**不同口径**：后者已加密（见上文）。
   **接口永不回显凭据**，只回 `has_webhook` / `has_secret`；`model.NotifySettings`
   的 `Webhook` / `Secret` 是 `json:"-"`，只有 `Mask()` 供 handler 用。
   加字段时注意别把它们塞进响应结构体。

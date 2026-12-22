@@ -111,7 +111,7 @@ func TestEnvStore_InUseRejected(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()
 	s := NewEnvStore(pool)
-	ds := NewDatasourceStore(pool)
+	ds := NewDatasourceStore(pool, testCipher(t))
 	cleanupEnvs(t, pool)
 
 	envID, err := s.Create(ctx, &model.DatasourceEnv{Name: "预发", Sort: 20})
@@ -185,7 +185,7 @@ func TestEnvStore_DeleteForeignKeyRaceTranslated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
-	dss := NewDatasourceStore(pool)
+	dss := NewDatasourceStore(pool, testCipher(t))
 	dsID, err := dss.Create(ctx, &model.Datasource{
 		Name: "ds-envrace", Type: model.TypeMySQL, Host: "h", Port: 3306,
 	})

@@ -11,6 +11,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/authz"
 	"github.com/opensourceprj/datawarden/internal/db"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/secret"
 	"github.com/opensourceprj/datawarden/internal/store"
 	"github.com/opensourceprj/datawarden/internal/testutil"
 )
@@ -53,7 +54,7 @@ func TestSyncAuthz_OpenDatasourceFollowsSwitch(t *testing.T) {
 
 	users := store.NewUserStore(pool)
 	grants := store.NewGrantStore(pool)
-	datasources := store.NewDatasourceStore(pool)
+	datasources := store.NewDatasourceStore(pool, testCipher(t))
 
 	hash, err := auth.HashPassword("P@ssw0rd!")
 	if err != nil {
@@ -128,7 +129,7 @@ func TestSyncAuthz_FailsWhenDatabaseUnreadable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new enforcer: %v", err)
 	}
-	if err := syncAuthz(ctx, e, store.NewUserStore(pool), store.NewGrantStore(pool), store.NewDatasourceStore(pool)); err == nil {
+	if err := syncAuthz(ctx, e, store.NewUserStore(pool), store.NewGrantStore(pool), store.NewDatasourceStore(pool, testCipher(t))); err == nil {
 		t.Fatal("平台库不可读时 syncAuthz 必须返回 error")
 	}
 }
@@ -347,8 +348,22 @@ func TestRefreshAuthzOnce_RestoresBuiltinPoliciesOnFailure(t *testing.T) {
 //
 // Envs 不装的后果是「指向已删环境」的保存撞外键变 500（见 main 注释）；
 // Tester 不装则测试连接接口回 503。写成内联字面量时删掉任一项不会有用例变红。
+// testCipher 是测试用的密码加解密器（固定密钥）。
+func testCipher(t *testing.T) *secret.Cipher {
+	t.Helper()
+	key := make([]byte, secret.KeyLen)
+	for i := range key {
+		key[i] = byte(i * 5)
+	}
+	c, err := secret.NewCipher(key)
+	if err != nil {
+		t.Fatalf("new test cipher: %v", err)
+	}
+	return c
+}
+
 func TestNewDatasourceHandler_WiresDependencies(t *testing.T) {
-	h := newDatasourceHandler(store.NewDatasourceStore(nil), store.NewEnvStore(nil),
+	h := newDatasourceHandler(store.NewDatasourceStore(nil, testCipher(t)), store.NewEnvStore(nil),
 		func(context.Context) {})
 	if h.Store == nil {
 		t.Error("Store 必须装上")
