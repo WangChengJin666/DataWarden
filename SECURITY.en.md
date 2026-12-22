@@ -235,6 +235,32 @@ never read**. If that risk is not acceptable, add another layer beyond `datasour
 - The plaintext echo does not change the underlying risk assessment: whoever can read the
   `datasource` table can still see all passwords in full
 
+### 8. Security boundary of the datasource "open query" switch
+
+A datasource can have "Open query" turned on (`datasource.open_query`, migration `0040`), after
+which **every developer can query that datasource without requesting access**. This is a
+deliberate relaxation with the following boundaries:
+
+- **Equivalent to a full-datasource grant**: the policy is identical in shape to a normal grant
+  (`developer, ds:<datasource-id>:*:* , read`), so queries, schema metadata, Redis key candidates,
+  ticket submission and **result export** are all allowed. Turning it on hands the full read
+  permission of that datasource to every developer — use it only for test or dictionary databases.
+- **No grant record is created**: the switch writes nothing to `grant_record`; that table still
+  records only approved requests. Authorization goes through the same path as a normal grant, so
+  there is no second source of truth, and expiry / revocation semantics are unaffected.
+- **No privilege escalation, no write access**: it applies to `developer` only (DBAs and
+  superadmins are already exempt via the built-in policy), and writes still require a change
+  ticket approved by a DBA.
+- **Disabled / deleted accounts are excluded**: the policy takes effect through role bindings,
+  which are built only for accounts with `status = 'active'`.
+- **Turning it off takes effect promptly**: a toggle triggers an immediate policy rebuild. If that
+  rebuild fails (e.g. a metadata database blip), the periodic `AUTHZ_REFRESH_SEC` refresh (60s by
+  default) catches up within one interval, and the write itself is unaffected.
+- **Audited**: every toggle is written to the audit log with the before / after values, so you can
+  answer "who opened which datasource, and when".
+- **The request entry point does not open up**: such a datasource is greyed out on the Request
+  access page, and the backend answers its grant requests with 409.
+
 ## DingTalk QR Login (implemented)
 
 The following are the **actual behaviours of the current code**; changes need security review:
@@ -391,3 +417,6 @@ or narrow grants so no sensitive database is included).
       sensitive tables have been narrowed at the target account privilege and grant-scope level
 - [ ] You can answer "who can execute write statements against production" (answer: whoever holds
       a grant on that datasource, plus DBA approval)
+- [ ] **You have reviewed which datasources have "Open query" turned on** (Datasources page),
+      and production datasources keep it off — turning it on hands the full read permission of
+      that datasource (result export included) to every developer

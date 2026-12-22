@@ -186,6 +186,30 @@ Casbin policies live in memory and are maintained through two paths:
 |---|---|---|
 | Expiry | Background full rebuild from `grant_record` (`AUTHZ_REFRESH_SEC`, default 60s) | ≤ 1 minute |
 | Immediate revocation | "Revoke" on the Grants page | Immediate |
+| Open-query switch turned off | "Open query" switched off on the Datasources page (policies are rebuilt) | Immediate (at most one refresh interval if the rebuild fails) |
+
+### The open-query switch (off by default)
+
+A datasource carries an "Open query" switch that DBAs toggle on the Datasources page. Once it
+is on, **every developer can query that datasource without requesting access**, exactly as if
+they held a full-datasource grant: queries, schema completion, Redis key candidates, ticket
+submission and result export are all allowed.
+
+Boundaries that are easy to get wrong:
+
+- **No grant record is written**: `grant_record` still records only one source of truth —
+  an approved request. The switch is a property of the datasource itself and is implemented
+  as a role-based policy (`developer, ds:<datasource-id>:*:* , read`), so it goes through the
+  same authorization path as a normal grant. There is no second source of truth.
+- **Developers only**: DBAs / superadmins are already exempt from grants, and any future
+  non-privileged role will not automatically inherit open access.
+- **Disabled / deleted accounts are excluded**: the policy takes effect through role
+  bindings, and bindings are built only for accounts with `status = 'active'`.
+- **The request button is greyed out**: on the Request access page such a datasource shows
+  "No request needed", and the backend refuses submissions for it as well.
+- **Think before turning it on**: it hands the full query permission of that datasource
+  (export included) to every developer. Use it for test or dictionary databases, not for
+  production. Every toggle is written to the audit log.
 
 ### Environment labels and cross-datasource promotion
 
