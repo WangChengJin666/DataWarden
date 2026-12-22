@@ -94,7 +94,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("init enforcer: %v", err)
 	}
-	if err := syncAuthz(ctx, enforcer, userStore, grantStore); err != nil {
+	if err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore); err != nil {
 		log.Fatalf("sync authz: %v", err)
 	}
 	log.Println("authz policies loaded")
@@ -114,7 +114,7 @@ func main() {
 
 	// 审批通过后立即刷新 Casbin，无需重启
 	refreshAuthz := func(ctx context.Context) {
-		if err := syncAuthz(ctx, enforcer, userStore, grantStore); err != nil {
+		if err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore); err != nil {
 			log.Printf("refresh authz failed: %v", err)
 			return
 		}
@@ -134,7 +134,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := syncAuthz(ctx, enforcer, userStore, grantStore); err != nil {
+				if err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore); err != nil {
 					log.Printf("periodic authz refresh failed: %v", err)
 					continue
 				}
@@ -332,6 +332,11 @@ func main() {
 			// Envs 用于写入前校验 env_id 是否存在：不装的话，指向已删环境的
 			// 保存请求会撞外键变 500，用户看到的是英文 SQL 错误。
 			Envs: envStore,
+			// 「免申请查询」开关是权限开关，改完必须立刻重建策略：
+			// 关掉开关等于收回权限，等 60 秒的定时刷新不可接受。
+			OnChange: func(ctx context.Context) {
+				refreshAuthz(ctx)
+			},
 		},
 		// 环境标签：仅 DBA 维护，只用于展示与配色。
 		DatasourceEnv: &httpapi.DatasourceEnvHandler{Store: envStore},
@@ -468,7 +473,11 @@ func (m metadataStore) GrantScopes(ctx context.Context, userID, datasourceID int
 
 // syncAuthz 用数据库现状重建 Casbin 策略。
 // 顺序必须是先 SyncRoles 再 SyncGrants，否则 g 段为空导致角色权限失效。
-func syncAuthz(ctx context.Context, e *authz.Enforcer, users *store.UserStore, grants *store.GrantStore) error {
+//
+// 第三步 AddOpenDatasourcePolicies 必须放在 SyncGrants 之后：SyncGrants 会
+// 清空整个 p 段，先加的免申请策略会被清掉（与 reAddBuiltinPolicies 同一个陷阱）。
+// 它按数据库当前的开关注重新生成，因此关掉开关后策略不再出现、立即失效。
+func syncAuthz(ctx context.Context, e *authz.Enforcer, users *store.UserStore, grants *store.GrantStore, datasources *store.DatasourceStore) error {
 	roles, err := users.AllRoles(ctx)
 	if err != nil {
 		return err
@@ -490,7 +499,18 @@ func syncAuthz(ctx context.Context, e *authz.Enforcer, users *store.UserStore, g
 			Action:       g.Action,
 		})
 	}
-	return e.SyncGrants(policies)
+	if err := e.SyncGrants(policies); err != nil {
+		return err
+	}
+
+	// 免申请查询的数据源：为 developer 角色补整源策略。
+	// 查询失败必须报错而不是当成「没有开放的数据源」——那会让 DBA
+	// 以为开关没生效而去查配置，实际是平台库读失败。
+	openIDs, err := datasources.OpenDatasourceIDs(ctx)
+	if err != nil {
+		return err
+	}
+	return e.AddOpenDatasourcePolicies(openIDs)
 }
 
 // makeRedisTargetFactory 按数据源 ID 与 db 号构造 Redis 查询目标。

@@ -74,12 +74,12 @@ func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int
 	err = s.pool.QueryRow(ctx,
 		`INSERT INTO datasource
 		   (name, type, host, port, db_name, username, password, auth_source, options,
-		    apply_enabled, max_apply_days, apply_scopes, description, env_id)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id`,
+		    apply_enabled, max_apply_days, apply_scopes, description, env_id, open_query)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
 		ds.Name, string(ds.Type), ds.Host, ds.Port, ds.Database,
 		ds.Username, ds.Password, ds.AuthSource, orEmptyOptions(ds.Options),
 		ds.ApplyEnabled, orDefaultInt(ds.MaxApplyDays, 7), scopes, ds.Description,
-		ds.EnvID,
+		ds.EnvID, ds.OpenQuery,
 	).Scan(&id)
 	if err != nil {
 		// 两类冲突都要翻译：重名是用户输入问题；env_id 指向不存在的环境
@@ -122,12 +122,13 @@ func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) erro
 		   password = CASE WHEN $7 = '' THEN password ELSE $7 END,
 		   apply_enabled = $8, max_apply_days = $9, apply_scopes = $10,
 		   description = $11, auth_source = $12, options = $13,
-		   env_id = COALESCE($14, env_id)
-		 WHERE id = $15`,
+		   env_id = COALESCE($14, env_id),
+		   open_query = $15
+		 WHERE id = $16`,
 		ds.Name, string(ds.Type), ds.Host, ds.Port, ds.Database,
 		ds.Username, ds.Password,
 		ds.ApplyEnabled, orDefaultInt(ds.MaxApplyDays, 7), scopes, ds.Description,
-		ds.AuthSource, orEmptyOptions(ds.Options), ds.EnvID, ds.ID)
+		ds.AuthSource, orEmptyOptions(ds.Options), ds.EnvID, ds.OpenQuery, ds.ID)
 	if err != nil {
 		// 与 Create 同口径：重名与「环境不在了」都是用户能改的输入问题。
 		// Update 撞外键的路径更真实——编辑弹窗打开后环境被别人删掉，
@@ -174,7 +175,8 @@ func (s *DatasourceStore) Delete(ctx context.Context, id int64) error {
 const datasourceSelect = `
 	SELECT d.id, d.name, d.type, d.host, d.port, d.db_name, d.username, d.password,
 	       d.auth_source, d.options, d.created_at, d.apply_enabled, d.max_apply_days,
-	       d.apply_scopes, d.description, d.env_id, COALESCE(e.name, '')
+	       d.apply_scopes, d.description, d.env_id, COALESCE(e.name, ''),
+	       d.open_query
 	FROM datasource d
 	LEFT JOIN datasource_env e ON e.id = d.env_id`
 
@@ -190,7 +192,7 @@ func scanDatasource(row interface {
 	err := row.Scan(&d.ID, &d.Name, &typ, &d.Host, &d.Port, &d.Database,
 		&d.Username, &d.Password, &d.AuthSource, &optsRaw,
 		&d.CreatedAt, &d.ApplyEnabled, &d.MaxApplyDays, &scopes, &d.Description,
-		&d.EnvID, &d.EnvName)
+		&d.EnvID, &d.EnvName, &d.OpenQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +268,34 @@ func (s *DatasourceStore) ListApplyable(ctx context.Context) ([]model.Datasource
 			return nil, fmt.Errorf("scan datasource: %w", err)
 		}
 		out = append(out, *d)
+	}
+	return out, rows.Err()
+}
+
+// OpenDatasourceIDs 返回开启了「免申请查询」的数据源 ID（迁移 0040）。
+//
+// 供 Casbin 策略重建使用：每条这样的数据源会为 developer 角色生成一条
+// 整源策略（ds:<id>:*:*），效果与「该用户拿到整源授权」等价。
+//
+// 查不到就是空切片，不是错误：没有任何数据源开开关是正常状态。
+// 查询本身失败必须报错——策略重建把故障当成「没有开放的数据源」，
+// 方向上是 fail-closed（开发者退回需要申请），但那会让 DBA 以为
+// 「开关没生效」而去查配置，实际是平台库连不上。
+func (s *DatasourceStore) OpenDatasourceIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id FROM datasource WHERE open_query = true ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("query open datasources: %w", err)
+	}
+	defer rows.Close()
+
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan open datasource: %w", err)
+		}
+		out = append(out, id)
 	}
 	return out, rows.Err()
 }

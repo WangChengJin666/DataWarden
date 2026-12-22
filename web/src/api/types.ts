@@ -42,6 +42,12 @@ export interface Datasource {
   apply_enabled: boolean
   max_apply_days: number
   apply_scopes: ApplyScope[]
+  /**
+   * 免申请查询开关：true 时所有开发者无需申请即可查询该数据源，
+   * 效果等同「拿到该数据源的整源授权」（含元数据、提交变更工单、结果导出）。
+   * 只影响开发者，dba / superadmin 本来就免授权。
+   */
+  open_query: boolean
   description: string
   /**
    * 环境标签 id。
@@ -104,6 +110,11 @@ export interface DatasourceInput {
   apply_enabled: boolean
   max_apply_days: number
   apply_scopes: ApplyScope[]
+  /**
+   * 免申请查询开关。缺省时后端按 false（需要申请）处理，
+   * 与加这个字段之前的行为完全一致。
+   */
+  open_query?: boolean
   description: string
   /**
    * 环境标签 id。新建时前端强制选一个（后端缺省会落到内置「未分类」，
@@ -181,6 +192,11 @@ export interface DatasourceBrief {
    * 前端直接用它控制「导出 Excel」按钮的显隐，不需要自己再判断。
    */
   can_export: boolean
+  /**
+   * 这个数据源开了「免申请查询」开关：当前用户并没有一条授权记录，
+   * 权限来自数据源自身的属性。仅用于展示标注，不参与任何判定。
+   */
+  open?: boolean
 }
 
 export interface GrantRequest {

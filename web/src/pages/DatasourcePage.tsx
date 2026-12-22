@@ -297,6 +297,8 @@ export default function DatasourcePage() {
       auth_source: '',
       options: {},
       apply_enabled: false,
+      // 免申请查询默认关闭：开关是权限口子，必须由 DBA 显式打开。
+      open_query: false,
       max_apply_days: 7,
       // 默认选第一个**非内置**环境：「未分类」是兜底值，主动选它等于主动放弃
       // 按环境筛选，界面不该替人做这个决定。没有自建环境时回落到第一个；
@@ -324,6 +326,7 @@ export default function DatasourcePage() {
       // 列表接口不回显密码（一次带走全部凭据），只有详情接口返回。
       password: undefined,
       apply_enabled: record.apply_enabled,
+      open_query: record.open_query ?? false,
       max_apply_days: record.max_apply_days,
       description: record.description,
       // 环境必须带回表单，否则保存时会被 undefined 覆盖成「未分类」。
@@ -532,6 +535,19 @@ export default function DatasourcePage() {
           </Space>
         ) : (
           <Tag style={{ marginInlineEnd: 0 }}>未开放</Tag>
+        ),
+    },
+    {
+      title: '免申请',
+      dataIndex: 'open_query',
+      width: 120,
+      render: (v: boolean) =>
+        v ? (
+          <Tag color="processing" style={{ marginInlineEnd: 0 }}>
+            已开启
+          </Tag>
+        ) : (
+          <Tag style={{ marginInlineEnd: 0 }}>关闭</Tag>
         ),
     },
     {
@@ -974,6 +990,14 @@ export default function DatasourcePage() {
               label="开放申请"
               valuePropName="checked"
               extra="关闭后开发者无法在「申请授权」页看到该数据源"
+            >
+              <Switch />
+            </Form.Item>
+            <Form.Item
+              name="open_query"
+              label="免申请查询"
+              valuePropName="checked"
+              extra="开启后所有开发者无需申请即可查询该数据源（含提交变更工单与导出）"
             >
               <Switch />
             </Form.Item>

@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opensourceprj/datawarden/internal/authz"
 	"github.com/opensourceprj/datawarden/internal/model"
@@ -182,7 +184,101 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 		b.Scopes = parseScopes(rawScopes)
 		out = append(out, b)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 免申请查询的数据源（迁移 0040）也要出现在下拉里。
+	//
+	// 与执行侧必须同一个口径：策略层已经给 developer 放行了整源，
+	// 下拉里却看不到，用户只会认为「平台坏了」——界面不给选、后端却允许。
+	// 反过来只改下拉不改执行侧则是「能选但一点就 403」。
+	open, err := s.OpenDatasources(ctx)
+	if err != nil {
+		return nil, err
+	}
+	granted := make(map[int64]bool, len(out))
+	for _, b := range out {
+		granted[b.ID] = true
+	}
+	for _, b := range open {
+		if granted[b.ID] {
+			// 已有授权的数据源按授权展示（Open 仍标 true，
+			// 让用户知道这个源本来就不需要申请）。
+			for i := range out {
+				if out[i].ID == b.ID {
+					out[i].Open = true
+				}
+			}
+			continue
+		}
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// OpenDatasources 返回开启了「免申请查询」的数据源（迁移 0040）。
+//
+// 形态与 MyDatasources 的元素一致：Scopes 固定为「整数据源」一档
+// （与审批通过写入的 scope 完全同形），CanExport 恒为 true——
+// 免申请开关按用户要求覆盖导出，不区分库。
+//
+// 查不到就是空切片；查询失败必须报错：把故障当成「没有开放的数据源」
+// 会让下拉与执行侧口径不一致（执行侧策略重建同样会失败）。
+func (s *GrantStore) OpenDatasources(ctx context.Context) ([]model.DatasourceBrief, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT d.id, d.name, d.type, d.description, d.db_name,
+		        d.env_id, COALESCE(e.name, '')
+		 FROM datasource d
+		 LEFT JOIN datasource_env e ON e.id = d.env_id
+		 WHERE d.open_query = true
+		 ORDER BY d.name`)
+	if err != nil {
+		return nil, fmt.Errorf("query open datasources: %w", err)
+	}
+	defer rows.Close()
+
+	out := []model.DatasourceBrief{}
+	for rows.Next() {
+		var (
+			b   model.DatasourceBrief
+			typ string
+		)
+		if err := rows.Scan(&b.ID, &b.Name, &typ, &b.Description, &b.Database,
+			&b.EnvID, &b.EnvName); err != nil {
+			return nil, fmt.Errorf("scan open datasource: %w", err)
+		}
+		b.Type = model.DatasourceType(typ)
+		b.Scopes = []model.ScopeView{{Database: authz.ScopeAllDatabases}}
+		b.CanExport = true
+		b.Open = true
+		out = append(out, b)
+	}
 	return out, rows.Err()
+}
+
+// openDatasourceForActiveUser 判断「该数据源开了免申请」**且**「该账号仍是 active」。
+//
+// 与查询侧同口径：免申请策略经 g 段（AllRoles 只取 active）生效，
+// 停用 / 已删账号在查询侧拿不到任何权限，导出侧不能更宽。
+func (s *GrantStore) openDatasourceForActiveUser(ctx context.Context, userID, datasourceID int64) (bool, error) {
+	var open bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT d.open_query FROM datasource d
+		  WHERE d.id = $1
+		    AND EXISTS (
+		        SELECT 1 FROM app_user u
+		         WHERE u.id = $2 AND u.status = 'active'
+		    )`, datasourceID, userID).Scan(&open)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// 数据源不存在、或账号不是 active：都不是「可导出」，也不是故障。
+			return false, nil
+		}
+		return false, fmt.Errorf("query open datasource for user: %w", err)
+	}
+	return open, nil
 }
 
 // AllDatasources 返回全量数据源的精简视图，供 dba / superadmin 的查询页下拉使用。
@@ -426,6 +522,24 @@ func (s *GrantStore) CanExportDatabase(ctx context.Context, userID, datasourceID
 		// 库名未知就无法判定覆盖关系。fail-closed：不放行，
 		// 由上层决定提示"请先选库"还是"没有权限"。
 		return false, nil
+	}
+
+	// 免申请查询的数据源（迁移 0040）：开关的语义就是「等同整源授权」，
+	// 导出属于授权的一部分，一并放行。
+	//
+	// 必须放在库名非空校验**之后**：空库名仍然是 fail-closed，
+	// 否则「没选库」会变成一个绕过闸门导出全部库的入口。
+	//
+	// 这里必须连账号状态一起判（openDatasourceForActiveUser），不能只判数据源：
+	// 查询侧的免申请策略靠 g 段绑定生效，而 AllRoles 只取 status='active'，
+	// 停用账号查不了。若这里只看 open_query，一个被停用但 token 还在有效期
+	// （12 小时）的账号就会变成「查不了、却能导出」——导出比查询更宽。
+	open, err := s.openDatasourceForActiveUser(ctx, userID, datasourceID)
+	if err != nil {
+		return false, err
+	}
+	if open {
+		return true, nil
 	}
 
 	rows, err := s.pool.Query(ctx,

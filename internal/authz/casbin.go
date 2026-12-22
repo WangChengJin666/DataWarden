@@ -146,6 +146,46 @@ func (e *Enforcer) Enforce(subject, object, action string) bool {
 	return ok
 }
 
+// OpenPolicySubject 是「免申请查询」策略的 subject：developer 角色名本身。
+//
+// 为什么可以直接用角色名当 subject：matcher 是
+// `(r.sub == p.sub || g(r.sub, p.sub))`，而 SyncRoles 会把每个 active 用户
+// 绑到自己的角色上（g 段：u:<id> → developer）。于是
+// `p, developer, ds:<id>:*:*, read` 对**所有** developer 生效，
+// 不需要为每个用户生成一条策略（用户数 × 开放数据源数会随规模膨胀）。
+//
+// 只绑 developer：dba / superadmin 已由内置策略 ds:*:*:* 覆盖；
+// 将来若新增「需要申请的普通角色」，它不会自动获得免申请权限——
+// 免申请是显式选择，不是「除了管理员之外的所有人」。
+const OpenPolicySubject = string(appmodel.RoleDeveloper)
+
+// AddOpenDatasourcePolicies 为「免申请查询」的数据源补上 developer 整源策略。
+//
+// 调用时机：必须在 SyncGrants **之后**——SyncGrants 会清空整个 p 段，
+// 先加的策略会被清掉（与 reAddBuiltinPolicies 同一个陷阱）。
+//
+// 策略形态与「用户拿到整源授权」完全一致（ds:<id>:*:*），因此查询、
+// 元数据、Redis key 候选、提交工单、SQL 连库校验全部自动放行，
+// 不存在第二套判定。
+//
+// 幂等：casbin 的 AddPolicy 对已存在的策略返回 false 且不报错。
+//
+// 这里不做「先清后加」：调用方（syncAuthz）每次都从数据库重算开放列表，
+// 而清空 p 段是 SyncGrants 的职责；在这里再清一次会把刚重建的普通授权
+// 与内置策略一起清掉。
+func (e *Enforcer) AddOpenDatasourcePolicies(datasourceIDs []int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	for _, id := range datasourceIDs {
+		object := fmt.Sprintf("ds:%d:%s", id, ScopeDatabaseAll)
+		if _, err := e.e.AddPolicy(OpenPolicySubject, object, "read"); err != nil {
+			return fmt.Errorf("add open datasource policy: %w", err)
+		}
+	}
+	return nil
+}
+
 // NormalizeScope 把授权范围规范成「与鉴权对象同构」的形态。
 //
 // 鉴权对象是 ds:<数据源ID>:<库>:<表>，因此 scope 必须恰好是 <库>:<表>：

@@ -143,6 +143,18 @@ docs/superpowers/         # plans / specs，内部设计资料
 - **路由注册顺序**：`/datasources/test` 必须写在 `/datasources/:id` 之前，否则 `test` 会被当成 id。
 - **开发者与 DBA 的数据源接口是两套**：`GET /datasources` 仅 DBA（返回 host/port/username），
   开发者用 `GET /grants/mine` 拿自己可查的数据源。
+- **数据源「免申请查询」开关（`datasource.open_query`，迁移 0040）**：
+  开启后所有 developer 无需申请即可查询该数据源，效果**等同整源授权**——查询 / 元数据 /
+  Redis key 候选 / 提交变更工单 / 结果导出全部放行。
+  - 实现上**不写 `grant_record`**，而是给 `developer` 角色补一条 `ds:<id>:*:*` 策略
+    （`authz.AddOpenDatasourcePolicies`），所以判定层与普通授权是同一条路径，没有第二套事实。
+  - 补挂必须在 `SyncGrants` **之后**（它会清空 p 段），与 `reAddBuiltinPolicies` 同一个陷阱；
+    顺序由 `cmd/server` 的 `syncAuthz` 保证。
+  - 改开关走 `DatasourceHandler.OnChange` 即时重建策略——关掉开关等于收回权限，
+    不能等 `AUTHZ_REFRESH_SEC` 的定时刷新。
+  - **三处不走 Casbin、需要单独放行**：`store.CanExportDatabase`（导出闸门读 `grant_record`）、
+    `store.MyDatasources`（查询页下拉）、`MetadataHandler.datasourceForTool`（MCP 的「能不能碰这个数据源」）。
+    改开关语义时这三处要一起改，否则会出现「能查不能导出」「能查但下拉里没有」「网页能查 AI 说没权限」。
 - **`GET /datasources/:id/schema`（编辑器字段补全）不再「整库无权限就 403」**：
   申请人还没拿到授权时也要能打字（提交工单页有补全），整库回 403 会让前端拦截器
   清会话跳登录，把「没授权」误报成「权限已变更」。现在的口径是

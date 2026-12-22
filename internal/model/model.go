@@ -249,6 +249,19 @@ type Datasource struct {
 	MaxApplyDays int          `json:"max_apply_days"`
 	ApplyScopes  []ApplyScope `json:"apply_scopes"`
 	Description  string       `json:"description"`
+
+	// OpenQuery 是「免申请查询」开关（迁移 0040）。
+	//
+	// true 时所有 developer 无需申请即可查询该数据源，效果与拿到该数据源的
+	// 整源授权完全等价（查询 / 元数据 / 提交变更工单 / 结果导出都放行）。
+	//
+	// 它**不写 grant_record**：授权表仍然只记录「审批通过」这一种来源。
+	// 实现上落成一条按 developer 角色授予的 Casbin 策略
+	// （authz.OpenDatasourcePolicy），因此与普通授权在判定层走同一条路径，
+	// 不存在第二套事实；开关关掉后策略不再生成，立即失效。
+	//
+	// 只影响 developer：dba / superadmin 本来就靠内置策略免授权。
+	OpenQuery bool `json:"open_query"`
 	// HasPassword 供前端判断是否已设置密码。列表响应里只有这个布尔值。
 	HasPassword bool `json:"has_password"`
 
@@ -379,6 +392,12 @@ type DatasourceBrief struct {
 	//   - 开发者：该数据源上存在任一生效且 can_export=true 的授权（取「或」）；
 	//   - 管理角色（dba / superadmin）恒为 true，与免授权查询同一口径。
 	CanExport bool `json:"can_export"`
+	// Open 标注这个数据源是「免申请查询」开关打开的（迁移 0040），
+	// 即当前用户并没有一条 grant_record，权限来自数据源自身的属性。
+	//
+	// 只用于展示（查询页下拉标注「免授权」），**不参与任何判定**：
+	// 真正的放行仍然由 Casbin 策略与导出闸门决定。
+	Open bool `json:"open"`
 }
 
 // AuditLog 是一条审计记录。

@@ -38,6 +38,13 @@ type DatasourceHandler struct {
 	// 为 nil 时不校验（旧装配 / 只测其它接口的夹具）：这时外键仍会拦住脏数据，
 	// 只是错误形态退化成 500。生产装配在 main 里必须给它赋值。
 	Envs EnvStore
+	// OnChange 在数据源写入（新建 / 修改 / 删除）成功后触发，用于立即重建
+	// Casbin 策略。为 nil 时不刷新，等下一次定时刷新（默认 60s）生效。
+	//
+	// 为什么必须即时刷新：「免申请查询」开关是权限开关，关掉它属于收回权限，
+	// 与吊销授权同一性质——等一分钟的窗口意味着这一分钟里开发者仍能免申请
+	// 查询一个已经被关掉的数据源。
+	OnChange func(ctx context.Context)
 }
 
 func (h *DatasourceHandler) List(c *gin.Context) {
@@ -99,6 +106,9 @@ type datasourceReq struct {
 	// 兼容旧版前端（会带一个空数组），服务端一律忽略。
 	ApplyScopes []applyScopeReq `json:"apply_scopes"`
 	Description string          `json:"description"`
+	// OpenQuery 是「免申请查询」开关（迁移 0040）。缺省按 false 处理：
+	// 旧版前端不带这个字段时，行为必须与加字段之前完全一致（需要申请）。
+	OpenQuery bool `json:"open_query"`
 	// EnvID 是环境标签。新建时前端强制选，但服务端允许缺省——
 	// 缺省时由迁移里那条「env_id IS NULL 就回填未分类」保证不会出现没有环境的数据源。
 	EnvID *int64 `json:"env_id"`
@@ -139,6 +149,7 @@ func (r datasourceReq) toModel() *model.Datasource {
 		MaxApplyDays: r.MaxApplyDays,
 		Description:  r.Description,
 		EnvID:        r.EnvID,
+		OpenQuery:    r.OpenQuery,
 	}
 }
 
@@ -252,8 +263,10 @@ func (h *DatasourceHandler) Create(c *gin.Context) {
 		"host":          ds.Host,
 		"username":      ds.Username,
 		"apply_enabled": ds.ApplyEnabled,
+		"open_query":    ds.OpenQuery,
 		"env_id":        ds.EnvID,
 	})
+	h.notifyChanged(c)
 	c.JSON(http.StatusCreated, gin.H{"id": id})
 }
 
@@ -304,8 +317,10 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 		"apply_enabled":  ds.ApplyEnabled,
 		"max_apply_days": ds.MaxApplyDays,
 		"password_reset": req.Password != "",
+		"open_query":     ds.OpenQuery,
 		"env_id":         ds.EnvID,
 	})
+	h.notifyChanged(c)
 	c.JSON(http.StatusOK, gin.H{"id": id})
 }
 
@@ -345,7 +360,20 @@ func (h *DatasourceHandler) Delete(c *gin.Context) {
 		return
 	}
 	auditEvent(c, uid, username, "datasource.delete", id, nil)
+	h.notifyChanged(c)
 	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
+}
+
+// notifyChanged 在写入成功后触发策略重建。
+//
+// 刷新失败**不能**影响这次写入的响应：数据源已经落库，回 500 会让 DBA
+// 以为没保存成功而再点一次。刷新本身在 main 里已记日志，失败时权限
+// 会在下一次定时刷新（默认 60s）后跟上。
+func (h *DatasourceHandler) notifyChanged(c *gin.Context) {
+	if h.OnChange == nil {
+		return
+	}
+	h.OnChange(c.Request.Context())
 }
 
 // writeDatasourceStoreError 把数据源写入失败的 store 错误映射成响应。
