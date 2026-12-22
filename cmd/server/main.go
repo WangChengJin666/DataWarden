@@ -114,12 +114,7 @@ func main() {
 
 	// 审批通过后立即刷新 Casbin，无需重启
 	refreshAuthz := func(ctx context.Context) {
-		err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore)
-		// 无论成败都必须补内置策略：syncAuthz 内部的 SyncGrants 会清空整个 p 段，
-		// 失败时策略停在「只有普通授权」的状态，dba / superadmin 的 ds:*:*:* 缺失
-		// → 管理角色全线 403，直到下一次定时刷新成功。
-		reAddBuiltinPolicies(enforcer)
-		if err != nil {
+		if err := refreshAuthzOnce(ctx, enforcer, userStore, grantStore, dsStore); err != nil {
 			log.Printf("refresh authz failed: %v", err)
 			return
 		}
@@ -138,11 +133,9 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore)
-				// 与 refreshAuthz 同一处理由：失败也要先把内置策略补回来，
+				// 失败也要补内置策略（refreshAuthzOnce 内部保证），
 				// 否则管理角色会一直 403 到下一次刷新成功。
-				reAddBuiltinPolicies(enforcer)
-				if err != nil {
+				if err := refreshAuthzOnce(ctx, enforcer, userStore, grantStore, dsStore); err != nil {
 					log.Printf("periodic authz refresh failed: %v", err)
 					continue
 				}
@@ -467,13 +460,33 @@ func (m metadataStore) GrantScopes(ctx context.Context, userID, datasourceID int
 	return m.grants.GrantScopes(ctx, userID, datasourceID)
 }
 
-// openDatasourceLister 是 syncAuthz 对数据源侧的最小依赖。
-//
-// 抽成接口只为能注入「只有免申请列表读失败」这一种故障：直接传具体 store
-// 的话，测试只能靠关掉整个连接池，让 AllRoles 先失败，OpenDatasourceIDs 的
-// err 分支就永远没人走（实测变异仍绿）。
+// syncAuthz 的三个读依赖都抽成最小接口，只为让「读失败不得动已有策略」
+// 这条约束有一条**不依赖数据库**的用例：直接传具体 store 时，测试只能靠
+// 关掉整个连接池，而那会让 AllRoles 先失败——OpenDatasourceIDs 与 ActiveGrants
+// 的 err 分支就永远没人走（实测变异仍绿）。
+type rolesLister interface {
+	AllRoles(ctx context.Context) (map[int64]string, error)
+}
+
+type activeGrantsLister interface {
+	ActiveGrants(ctx context.Context) ([]model.Grant, error)
+}
+
 type openDatasourceLister interface {
 	OpenDatasourceIDs(ctx context.Context) ([]int64, error)
+}
+
+// refreshAuthzOnce 重建策略，并**无条件**补一次内置策略。
+//
+// 抽成包级函数是为了让「失败也要补」这条能被用例钉住：写成 main 里的闭包时，
+// 把 reAddBuiltinPolicies 挪回 `if err != nil { return }` 之后不会有任何用例变红，
+// 而后果是 dba / superadmin 在平台库瞬断期间全线 403。
+func refreshAuthzOnce(ctx context.Context, e *authz.Enforcer, users rolesLister, grants activeGrantsLister, datasources openDatasourceLister) error {
+	err := syncAuthz(ctx, e, users, grants, datasources)
+	// 无论成败都必须补内置策略：syncAuthz 内部的 SyncGrants 会清空整个 p 段，
+	// 失败时策略停在「只有普通授权」的状态，管理角色的 ds:*:*:* 缺失。
+	reAddBuiltinPolicies(e)
+	return err
 }
 
 // syncAuthz 用数据库现状重建 Casbin 策略。
@@ -490,7 +503,7 @@ type openDatasourceLister interface {
 //
 // 即便如此，调用方仍须在 syncAuthz 失败时补一次 reAddBuiltinPolicies：
 // SyncGrants 自身失败同样会留下被清空的 p 段。
-func syncAuthz(ctx context.Context, e *authz.Enforcer, users *store.UserStore, grants *store.GrantStore, datasources openDatasourceLister) error {
+func syncAuthz(ctx context.Context, e *authz.Enforcer, users rolesLister, grants activeGrantsLister, datasources openDatasourceLister) error {
 	roles, err := users.AllRoles(ctx)
 	if err != nil {
 		return err

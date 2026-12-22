@@ -3,12 +3,15 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"github.com/opensourceprj/datawarden/internal/model"
 )
 
@@ -24,8 +27,11 @@ import (
 //
 // 变异哨兵（已实测，改坏会红）：
 //   - 去掉 Update 里的 `if req.OpenQuery == nil { ds.OpenQuery = old.OpenQuery }`
-//     → 「缺省保留」那条红；
-//   - 把 req.OpenQuery 改回值类型 bool → 缺省与显式 false 不可区分，「缺省保留」红。
+//     → 「缺省保留」那条红。
+//
+// 如实说明一条**不会**让本用例变红的写法：把 req.OpenQuery 改回值类型 bool。
+// 那会让本测试文件本身编译失败（`OpenQuery: &yes`），不是运行期变红——
+// 「缺省与显式 false 不可区分」这件事由类型系统保证，不需要用例守。
 func TestDatasource_UpdateKeepsOpenQueryWhenAbsent(t *testing.T) {
 	newStore := func() *memDatasources {
 		return &memDatasources{items: []model.Datasource{
@@ -50,6 +56,36 @@ func TestDatasource_UpdateKeepsOpenQueryWhenAbsent(t *testing.T) {
 		}
 	})
 
+	// null 与「缺失」同义（Go 解成 nil）→ 保留原值。这条口径要写进契约：
+	// 显式传了 null 却没生效，调用方需要知道这是有意的。
+	t.Run("null 等价于缺省", func(t *testing.T) {
+		store := newStore()
+		r := newDatasourceHandlerRouter(&DatasourceHandler{Store: store})
+		w := doJSON(r, http.MethodPut, "/datasources/7",
+			`{"name":"shop-prod","type":"mysql","host":"h","port":3306,"open_query":null}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+		}
+		got, err := store.Get(context.Background(), 7)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if !got.OpenQuery {
+			t.Error("open_query=null 必须按「没传」处理：保留原值 true")
+		}
+	})
+
+	// 类型错必须回 400，不能被当成 true 或 false 静默接受。
+	t.Run("类型错回 400", func(t *testing.T) {
+		store := newStore()
+		r := newDatasourceHandlerRouter(&DatasourceHandler{Store: store})
+		w := doJSON(r, http.MethodPut, "/datasources/7",
+			`{"name":"shop-prod","type":"mysql","host":"h","port":3306,"open_query":"true"}`)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400, body=%s", w.Code, w.Body.String())
+		}
+	})
+
 	t.Run("显式 false 才关掉", func(t *testing.T) {
 		store := newStore()
 		r := newDatasourceHandlerRouter(&DatasourceHandler{Store: store})
@@ -68,12 +104,44 @@ func TestDatasource_UpdateKeepsOpenQueryWhenAbsent(t *testing.T) {
 	})
 }
 
-// open_query=true 且 apply_enabled=false 是自洽配置（既然免申请，就不需要申请入口）。
-// 此时必须回 409 而不是 apply_enabled 那条拒绝：403 会让前端 clearSession()
-// 跳登录页，把一个合法请求变成「登录死循环」。
+// Update 的「先读旧值」读**失败**时必须回 500，而不是 404。
 //
-// 变异哨兵（已实测，改坏会红）：把 handler 里 OpenQuery 判定挪回
-// apply_enabled 之后 → 这条红（会拿到 apply_enabled 的拒绝）。
+// 这正是本仓库反复修的那类缺陷：把故障说成「不存在」会引导 DBA 去核对数据源
+// 名称、甚至重建数据源，而真相是平台库连不上。memDatasources 的 getErr 就是为
+// 守这条而存在的（见 testhelper_test.go 的注释），但此前没有用例用它。
+//
+// 变异哨兵（已实测，改坏会红）：把 handler 里的 `isDatasourceMissing(err)`
+// 改成 `err != nil`（故障也回 404）→ 这条红。
+func TestDatasource_UpdateReadFailureIs500(t *testing.T) {
+	store := &memDatasources{
+		items:  []model.Datasource{{ID: 7, Name: "shop-prod", Type: model.TypeMySQL, Host: "h", Port: 3306}},
+		getErr: map[int64]error{7: errors.New("conn reset")},
+	}
+	calls := 0
+	h := &DatasourceHandler{
+		Store:    store,
+		OnChange: func(context.Context) { calls++ },
+	}
+	r := newDatasourceHandlerRouter(h)
+
+	w := doJSON(r, http.MethodPut, "/datasources/7",
+		`{"name":"shop-prod","type":"mysql","host":"h","port":3306,"open_query":true}`)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500（读失败 ≠ 不存在）, body=%s", w.Code, w.Body.String())
+	}
+	if calls != 0 {
+		t.Errorf("读失败时不应触发策略重建，实际 %d 次", calls)
+	}
+}
+
+// open_query=true 且 apply_enabled=false 是自洽配置（既然免申请，就不需要申请入口）。
+// 此时必须命中**免申请**那条拒绝，而不是 apply_enabled 那条。
+//
+// 两条拒绝现在都是 409（业务性拒绝统一 409：403 会让前端 clearSession() 跳登录），
+// 所以只判状态码分不清命中的是哪条——必须断言文案。
+//
+// 变异哨兵（已实测，改坏会红）：把 handler 里 OpenQuery 判定挪回 apply_enabled
+// 之后，或整段删掉 → 文案断言红。
 func TestCreateGrantRequest_OpenBeforeApplyGate(t *testing.T) {
 	store := &captureRequests{}
 	h := &GrantRequestHandler{
@@ -101,12 +169,11 @@ func TestCreateGrantRequest_OpenBeforeApplyGate(t *testing.T) {
 	}
 }
 
-// 写入**失败**时不能触发策略重建：notifyChanged 的语义是「写入成功后刷新」，
-// 失败时刷新只会把一次失败请求变成一次无谓的全量策略重建。
+// 数据源不存在时不能触发策略重建：notifyChanged 的语义是「写入成功后刷新」。
 //
-// 这条走的是 Update 现在新增的「先读旧值」路径：数据源不存在 → 404，
-// 既不落库也不刷新。
-func TestDatasource_FailedWriteDoesNotTriggerAuthzRefresh(t *testing.T) {
+// 这条只覆盖 Update 新增的「先读旧值」路径（不存在 → 404，既不落库也不刷新）；
+// 读**故障**（500）由 TestDatasource_UpdateReadFailureIs500 覆盖。
+func TestDatasource_UpdateMissingDoesNotTriggerAuthzRefresh(t *testing.T) {
 	store := &memDatasources{items: []model.Datasource{}}
 	calls := 0
 	h := &DatasourceHandler{
@@ -134,7 +201,9 @@ func (g *grantsMineStub) ListActive(ctx context.Context, limit int) ([]model.Gra
 	return nil, nil
 }
 func (g *grantsMineStub) Get(ctx context.Context, id int64) (*model.Grant, error) {
-	return nil, nil
+	// 与真实 GrantStore.Get 同语义：未命中回包装后的 pgx.ErrNoRows，
+	// 不能回 (nil, nil)——那会让调用方把「不存在」当成「存在但为空」而空指针。
+	return nil, fmt.Errorf("query grant %d: %w", id, pgx.ErrNoRows)
 }
 func (g *grantsMineStub) Revoke(ctx context.Context, id int64) error { return nil }
 func (g *grantsMineStub) SetCanExport(ctx context.Context, id int64, canExport bool) (bool, error) {

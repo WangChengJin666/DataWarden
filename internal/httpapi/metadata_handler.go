@@ -670,6 +670,10 @@ func (h *MetadataHandler) datasourceForTool(ctx context.Context, uid, datasource
 	// 换成 ds:<id>:*:* 会让「零授权」判定失效（整源授权的开发者会命中它），
 	// 于是「先 Enforce 整源、再查 GrantScopes」变成多余；而这里把整源 Enforce
 	// 当作**额外放行条件**是安全的——它与授权判定同形，不引入第二套事实。
+	//
+	// 注意 `h.Enforcer != nil` 这个短路：Enforcer 为 nil 时**本函数不鉴权**，
+	// 任意身份都能拿到数据源。这是既有行为（生产装配在 main 里一定会装 Enforcer），
+	// 与本文件其它 fail-closed 注释并不一致；别把它当成「nil = 拒绝」。
 	if h.Enforcer != nil && h.Enforcer.Enforce(SubjectOf(uid), fmt.Sprintf("ds:%d:%s", datasourceID, authz.ScopeDatabaseAll), "read") {
 		return ds, nil
 	}

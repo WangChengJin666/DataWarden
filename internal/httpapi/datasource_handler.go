@@ -417,6 +417,9 @@ func (h *DatasourceHandler) notifyChanged(c *gin.Context) {
 // 收进来会让一个「删不掉」误报成「环境不存在」。
 func writeDatasourceStoreError(c *gin.Context, op string, err error) {
 	switch {
+	case errors.Is(err, store.ErrDatasourceNotFound):
+		// Update 先读后写，读与写之间被并发删除时命中这里。
+		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 	case errors.Is(err, store.ErrDatasourceNameTaken):
 		c.JSON(http.StatusConflict, gin.H{"error": "数据源名称已存在，请换一个"})
 	case errors.Is(err, store.ErrEnvNotFound):

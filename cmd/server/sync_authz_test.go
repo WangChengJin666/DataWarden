@@ -237,3 +237,159 @@ func TestSyncAuthz_OpenReadFailureLeavesPoliciesIntact(t *testing.T) {
 		t.Error("读失败必须发生在清空 p 段之前：已有策略不应被清掉")
 	}
 }
+
+// —— 以下用例不依赖数据库：三个读依赖都注入替身 ——
+
+type stubRoles struct {
+	roles map[int64]string
+	err   error
+}
+
+func (s stubRoles) AllRoles(ctx context.Context) (map[int64]string, error) {
+	return s.roles, s.err
+}
+
+type stubGrants struct {
+	grants []model.Grant
+	err    error
+}
+
+func (s stubGrants) ActiveGrants(ctx context.Context) ([]model.Grant, error) {
+	return s.grants, s.err
+}
+
+type stubOpen struct {
+	ids []int64
+	err error
+}
+
+func (s stubOpen) OpenDatasourceIDs(ctx context.Context) ([]int64, error) {
+	return s.ids, s.err
+}
+
+// 任意一次读失败都不得动已有策略。
+//
+// 这是本轮 High 的核心约束，之前只由一条依赖数据库的用例钉住；这里用纯替身
+// 覆盖三个读依赖各自的失败，**不需要 TEST_DATABASE_URL**。
+//
+// 变异哨兵（已实测，改坏会红）：把任一读操作挪到 SyncGrants 之后 → 对应子用例的
+// 「已有策略不应被清掉」红。
+func TestSyncAuthz_ReadFailureNeverTouchesPolicies(t *testing.T) {
+	cases := []struct {
+		name  string
+		roles rolesLister
+		grant activeGrantsLister
+		open  openDatasourceLister
+	}{
+		{"roles 读失败", stubRoles{err: errors.New("boom")}, stubGrants{}, stubOpen{}},
+		{"grants 读失败", stubRoles{roles: map[int64]string{}}, stubGrants{err: errors.New("boom")}, stubOpen{}},
+		{"open 读失败", stubRoles{roles: map[int64]string{}}, stubGrants{}, stubOpen{err: errors.New("boom")}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e, err := authz.NewEnforcer()
+			if err != nil {
+				t.Fatalf("new enforcer: %v", err)
+			}
+			if err := e.SyncGrants([]authz.GrantPolicy{
+				{UserID: 1, DatasourceID: 1, Scope: "*", Action: "read"},
+			}); err != nil {
+				t.Fatalf("seed grants: %v", err)
+			}
+			if !e.Enforce("u:1", "ds:1:shop:orders", "read") {
+				t.Fatal("前置条件：种子策略应已生效")
+			}
+
+			if err := syncAuthz(context.Background(), e, c.roles, c.grant, c.open); err == nil {
+				t.Fatal("读失败时必须返回 error")
+			}
+			if !e.Enforce("u:1", "ds:1:shop:orders", "read") {
+				t.Error("读失败必须发生在清空 p 段之前：已有策略不应被清掉")
+			}
+		})
+	}
+}
+
+// 重建失败时也必须补回内置策略，否则 dba / superadmin 全线 403 直到下次刷新成功。
+//
+// 变异哨兵（已实测，改坏会红）：把 refreshAuthzOnce 里的 reAddBuiltinPolicies
+// 挪到 `if err != nil { return err }` 之后 → 这条红。
+func TestRefreshAuthzOnce_RestoresBuiltinPoliciesOnFailure(t *testing.T) {
+	e, err := authz.NewEnforcer()
+	if err != nil {
+		t.Fatalf("new enforcer: %v", err)
+	}
+	// 手动清空 p 段，模拟「SyncGrants 已经清空、随后失败」的中间态。
+	// （现在读失败发生在清空之前，所以要自己造这个状态，否则前置条件就是
+	//   「内置策略还在」，补不补都测不出来。）
+	if err := e.SyncGrants(nil); err != nil {
+		t.Fatalf("clear policies: %v", err)
+	}
+	if e.Enforce(string(model.RoleDBA), authz.BuiltinPolicyObject, "read") {
+		t.Fatal("前置条件：内置策略应已被清空")
+	}
+
+	err = refreshAuthzOnce(context.Background(), e,
+		stubRoles{roles: map[int64]string{1: string(model.RoleDBA)}},
+		stubGrants{},
+		stubOpen{err: errors.New("boom")})
+	if err == nil {
+		t.Fatal("读失败时必须返回 error")
+	}
+	// 内置策略的 subject 是角色名本身（见 reAddBuiltinPolicies），
+	// 这里直接用角色名断言，不依赖 g 段绑定。
+	if !e.Enforce(string(model.RoleDBA), authz.BuiltinPolicyObject, "read") {
+		t.Error("重建失败时也必须补回内置策略，否则管理角色全线 403")
+	}
+}
+
+// 装配完整性：Store / Envs / Tester 必须都装上。
+//
+// Envs 不装的后果是「指向已删环境」的保存撞外键变 500（见 main 注释）；
+// Tester 不装则测试连接接口回 503。写成内联字面量时删掉任一项不会有用例变红。
+func TestNewDatasourceHandler_WiresDependencies(t *testing.T) {
+	h := newDatasourceHandler(store.NewDatasourceStore(nil), store.NewEnvStore(nil),
+		func(context.Context) {})
+	if h.Store == nil {
+		t.Error("Store 必须装上")
+	}
+	if h.Envs == nil {
+		t.Error("Envs 必须装上：否则指向已删环境的保存会撞外键变 500")
+	}
+	if h.Tester == nil {
+		t.Error("Tester 必须装上：否则测试连接接口回 503")
+	}
+}
+
+// OnChange 传给策略重建的 ctx 必须：脱离请求的取消信号、**带独立超时**、
+// 且保留 ctx 里的值（trace / 租户信息）。
+//
+// 只断言「不带取消信号」不够：把 WithTimeout 去掉（refresh 可无限挂死）
+// 或换成 context.Background()（丢值）都测不出来。
+func TestNewDatasourceHandler_OnChangeContextShape(t *testing.T) {
+	type ctxKey struct{}
+	var (
+		called     bool
+		hasTimeout bool
+		value      any
+	)
+	h := newDatasourceHandler(nil, nil, func(ctx context.Context) {
+		called = true
+		_, hasTimeout = ctx.Deadline()
+		value = ctx.Value(ctxKey{})
+	})
+
+	reqCtx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "trace-1"))
+	cancel() // 模拟 DBA 浏览器断开
+	h.OnChange(reqCtx)
+
+	if !called {
+		t.Fatal("refresh 必须被调用")
+	}
+	if !hasTimeout {
+		t.Error("必须带独立超时，否则策略重建可能无限挂死")
+	}
+	if value != "trace-1" {
+		t.Errorf("必须保留请求 ctx 里的值（WithoutCancel 而非 Background），实际 %#v", value)
+	}
+}

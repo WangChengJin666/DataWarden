@@ -642,6 +642,8 @@ const detailOrder = [
   'from_env', 'to_env',
   'target_user', 'user_id', 'username', 'display_name', 'display_name_cleared', 'name', 'type', 'host', 'role', 'status',
   'days', 'can_export', 'password_reset', 'apply_enabled', 'max_apply_days',
+  // 免申请查询开关：权限开关，紧跟申请相关的键；before 在后，读起来是「现在 → 之前」。
+  'open_query', 'open_query_before',
   'enabled', 'before_enabled', 'active', 'base_url', 'has_webhook', 'has_secret',
   'webhook_changed', 'secret_changed', 'cleared',
   // 钉钉登录 / 离职同步的键：主体在前、结果在后，读起来才是「谁 → 什么 → 多少」。

@@ -51,7 +51,7 @@ export default function ApplyPage() {
   const [selected, setSelected] = useState<Datasource | null>(null)
   const [form] = Form.useForm()
 
-  // 管理角色本页无意义（他们本就免授权，提交也会被后端 403）。
+  // 管理角色本页无意义（他们本就免授权，提交会被后端 409 拒绝）。
   // App.tsx 的 RequireDeveloper 与菜单已经在前面挡过，这里兜底是为了
   // 「改浏览器 localStorage 里的角色」或将来有人复用这个组件时不至于
   // 打出一串注定失败的请求。

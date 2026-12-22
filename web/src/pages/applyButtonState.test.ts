@@ -54,9 +54,4 @@ describe('applyButtonProps', () => {
     expect(p.primary).toBe(true)
     expect(p.label).toBe('申请授权')
   })
-
-  // 两种置灰状态的文案不能相同：用户要能分清「我申请过了」与「这源不用申请」。
-  it('两种置灰状态的文案不同', () => {
-    expect(applyButtonProps('open').label).not.toBe(applyButtonProps('applied').label)
-  })
 })

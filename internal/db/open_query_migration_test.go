@@ -69,6 +69,12 @@ func TestMigrate_DatasourceOpenQueryColumn(t *testing.T) {
 			t.Logf("cleanup probe: %v", err)
 		}
 	})
+	// 先清一次：上一次运行若在注册 Cleanup 之前崩溃，残留行会让这次 INSERT
+	// 撞 name 唯一约束。
+	if _, err := pool.Exec(ctx,
+		`DELETE FROM datasource WHERE name = '__open_query_probe__'`); err != nil {
+		t.Fatalf("pre-clean probe: %v", err)
+	}
 	var got bool
 	if err := pool.QueryRow(ctx,
 		`INSERT INTO datasource (name, type, host, port)

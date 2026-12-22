@@ -392,3 +392,39 @@ func TestGrantStore_MyDatasources_SortedByName(t *testing.T) {
 		}
 	}
 }
+
+// 免申请的口径是「active 的 developer」，不是「任何登录用户」。
+//
+// 免申请策略发给 developer 角色并靠 g 段生效，而 AllRoles 只取 status='active'
+// 的用户、按其角色绑定。所以一个 active 的 dba 用户拿不到这条策略（他靠内置
+// ds:*:*:*，走的是 AllDatasources 而不是 grants/mine），这里必须同样不放行，
+// 否则下拉与导出都会比执行侧宽。
+//
+// 变异哨兵（已实测，改坏会红）：把 OpenDatasources / openDatasourceForActiveUser
+// 里的 `u.role = $N` 条件删掉 → 这条红。
+func TestGrantStore_OpenDatasourceRejectsNonDeveloperRole(t *testing.T) {
+	pool, _, openID, _ := newOpenFixture(t)
+	ctx := context.Background()
+	gs := NewGrantStore(pool)
+	us := NewUserStore(pool)
+
+	dbaID := newUser(t, us, "open-dba", model.RoleDBA)
+
+	items, err := gs.MyDatasources(ctx, dbaID)
+	if err != nil {
+		t.Fatalf("my datasources: %v", err)
+	}
+	for _, b := range items {
+		if b.ID == openID {
+			t.Error("非 developer 角色不应在 grants/mine 里看到免申请数据源（该接口只服务开发者）")
+		}
+	}
+
+	ok, err := gs.CanExportDatabase(ctx, dbaID, openID, "shop")
+	if err != nil {
+		t.Fatalf("can export: %v", err)
+	}
+	if ok {
+		t.Error("非 developer 角色不应凭免申请开关导出（管理角色走自己的全量路径）")
+	}
+}

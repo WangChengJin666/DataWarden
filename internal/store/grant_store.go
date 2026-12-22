@@ -233,6 +233,15 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 // 名称与库名，就是「能选一点就 403」+ 信息泄漏（AuthMiddleware 只验 JWT，
 // token 在 12 小时内仍然有效）。这里与执行侧取同一口径：active + developer。
 //
+// 为什么这与主查询的 `u.status <> 'deleted'` **不同**、而且必须不同：
+// 主查询读的是 grant_record，而授权策略的 subject 是 `u:<id>`（matcher 直接相等，
+// 不经 g 段），ActiveGrants 只排除 deleted —— 所以**停用但仍有生效授权**的用户
+// 在执行侧确实能按授权范围查，展示侧就该按授权子集展示。
+// 免申请策略则相反：它发给 developer 角色、靠 g 段生效，而 g 段只绑 active，
+// 于是停用用户拿不到整源放行。若这里为了「口径统一」放宽成 `<> 'deleted'`，
+// 反而会让停用用户在 open 数据源上被归一成整源 + 可导出，展示比执行宽。
+// 两种口径的差异正是两条策略生效方式不同带来的，不是遗漏。
+//
 // 查不到就是空切片；查询失败必须报错：把故障当成「没有开放的数据源」
 // 会让下拉与执行侧口径不一致（执行侧策略重建同样会失败）。
 func (s *GrantStore) OpenDatasources(ctx context.Context, userID int64) ([]model.DatasourceBrief, error) {

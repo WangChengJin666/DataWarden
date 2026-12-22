@@ -142,7 +142,12 @@ func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) erro
 		return fmt.Errorf("update datasource: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("datasource %d not found", ds.ID)
+		// 用哨兵而不是普通 error：handler 的 Update 现在会先 Get 再写，
+		// 两者之间被并发删除时必须回 404（与「读不到」区分开），而不是 500。
+		//
+		// 这条**没有变异哨兵**：并发窗口构造不出稳定的红用例（handler 已先 Get，
+		// 单测里走不到「Get 成功、Update 命中 0 行」）。它靠类型与哨兵语义保证。
+		return ErrDatasourceNotFound
 	}
 	return nil
 }
