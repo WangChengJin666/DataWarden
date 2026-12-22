@@ -496,10 +496,13 @@ func mustSeal(t *testing.T, plain string) string {
 	}
 	return enc
 }
-// CountUndecryptable 只数「解不开」的行，好行不算；查询失败必须报错。
+// CountUndecryptable 只数「解不开」的行，好行不算。
 //
 // 变异哨兵：把循环里的 `if _, err := s.cipher.Open(enc); err != nil { n++ }`
-// 改成无条件 n++ → 本条红。
+// 改成数「能解开的」（判据写反）→ 本条红（夹具刻意 2 坏 1 好，见用例内注释）。
+//
+// ⚠ 本条**不覆盖**「查询本身失败必须报错」那个分支（要关掉连接池才构造得出，
+// 而那会让同包其它用例一起红）。该分支靠类型与哨兵语义保证，没有变异哨兵。
 func TestDatasourceStore_CountUndecryptable(t *testing.T) {
 	pool := setupPool(t)
 	ctx := context.Background()

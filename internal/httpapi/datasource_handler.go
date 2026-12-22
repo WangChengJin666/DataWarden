@@ -324,18 +324,6 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 		return
 	}
 
-	// 解不开的密码**必须**重填：留空提交会被 store 当成「不修改」，
-	// 坏密文原样保留，用户却看到「保存成功」——恢复动作可以无限次空转，
-	// 审计里的 password_reset=false 也看不出任何异常。
-	//
-	// 业务性拒绝统一用 409（不用 403：前端对任何 403 都 clearSession 跳登录）。
-	if old.PasswordUndecryptable && strings.TrimSpace(req.Password) == "" {
-		c.JSON(http.StatusConflict, gin.H{
-			"error": "当前主密钥解不开这条数据源已存的密码，必须重新填写",
-		})
-		return
-	}
-
 	ds := req.toModel()
 	ds.ID = id
 	if req.OpenQuery == nil {
@@ -353,6 +341,24 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 	// 与 Create 同一处校验：编辑弹窗里带回的 env_id 可能是**已删除**的环境
 	// （打开弹窗后环境被别人删掉），不校验就会撞外键变 500。
 	if !h.checkEnvExists(c, ds.EnvID) {
+		return
+	}
+	// 解不开的密码**必须**重填：留空提交会被 store 当成「不修改」，
+	// 坏密文原样保留，用户却看到「保存成功」——恢复动作可以无限次空转，
+	// 审计里的 password_reset=false 也看不出任何异常。
+	//
+	// 判据刻意与 store 完全一致（`$7 = ''`，即 `req.Password == ""`，**不 trim**）：
+	// 本项目允许纯空格密码（validateDatasource 与 store 都把它当「有密码」），
+	// 若这里 trim，用户「填了密码却被告知必须重填」，就成了无法经界面修复的死角。
+	//
+	// 位置放在既有校验**之后**：解不开的行若同时 payload 非法（缺库名、env 已被删），
+	// 应该先看到真正的 400/409，而不是被「必须重填密码」误导一次。
+	//
+	// 业务性拒绝统一用 409（不用 403：前端对任何 403 都 clearSession 跳登录）。
+	if old.PasswordUndecryptable && req.Password == "" {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "当前主密钥解不开这条数据源已存的密码，必须重新填写",
+		})
 		return
 	}
 	if err := h.Store.Update(c.Request.Context(), ds); err != nil {

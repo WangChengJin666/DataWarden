@@ -220,9 +220,14 @@ adapters, queries and change tickets never see it.
   lose it and no datasource password can be decrypted (it surfaces as "account or password is
   wrong"), so a DBA has to re-enter every one of them in the UI
 - After a key rotation the old ciphertext can no longer be decrypted and **the UI tags those rows
-  "password cannot be decrypted, please re-enter"**. Endpoints return a generic 500 only; the
-  decryption detail (including the `kid` stored in the ciphertext) goes to the server log — do not
-  expect to read "key mismatch" from a response body
+  "password cannot be decrypted, please re-enter"**: list / detail still return 200 with
+  `password_undecryptable`, Update without a new password returns 409, and the execution side
+  (queries / tickets / test connection) returns a generic 500. The decryption detail (including the
+  `kid` stored in the ciphertext) goes to the server log — do not expect to read "key mismatch"
+  from a response body
+- ⚠ Until the password is re-entered, **no other field of such a datasource can be changed either**
+  (including revoking the "open query" switch): Update is rejected with 409. To revoke access
+  urgently, re-enter the password first or handle it directly in the database
 - **Recovery is through the UI, not by editing the database**: after a wrong key change the
   datasource page still opens, the affected rows are tagged "password cannot be decrypted, please
   re-enter", and typing a new password in the edit dialog overwrites the old ciphertext. The
