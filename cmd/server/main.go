@@ -114,11 +114,15 @@ func main() {
 
 	// 审批通过后立即刷新 Casbin，无需重启
 	refreshAuthz := func(ctx context.Context) {
-		if err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore); err != nil {
+		err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore)
+		// 无论成败都必须补内置策略：syncAuthz 内部的 SyncGrants 会清空整个 p 段，
+		// 失败时策略停在「只有普通授权」的状态，dba / superadmin 的 ds:*:*:* 缺失
+		// → 管理角色全线 403，直到下一次定时刷新成功。
+		reAddBuiltinPolicies(enforcer)
+		if err != nil {
 			log.Printf("refresh authz failed: %v", err)
 			return
 		}
-		reAddBuiltinPolicies(enforcer)
 		log.Println("authz refreshed after approval")
 	}
 
@@ -134,11 +138,14 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore); err != nil {
+				err := syncAuthz(ctx, enforcer, userStore, grantStore, dsStore)
+				// 与 refreshAuthz 同一处理由：失败也要先把内置策略补回来，
+				// 否则管理角色会一直 403 到下一次刷新成功。
+				reAddBuiltinPolicies(enforcer)
+				if err != nil {
 					log.Printf("periodic authz refresh failed: %v", err)
 					continue
 				}
-				reAddBuiltinPolicies(enforcer)
 			}
 		}
 	}()
@@ -326,18 +333,7 @@ func main() {
 			Updater:  dingtalkStore,
 			Syncer:   dingtalkSyncer,
 		},
-		Datasource: &httpapi.DatasourceHandler{
-			Store:  dsStore,
-			Tester: adapterProbe{},
-			// Envs 用于写入前校验 env_id 是否存在：不装的话，指向已删环境的
-			// 保存请求会撞外键变 500，用户看到的是英文 SQL 错误。
-			Envs: envStore,
-			// 「免申请查询」开关是权限开关，改完必须立刻重建策略：
-			// 关掉开关等于收回权限，等 60 秒的定时刷新不可接受。
-			OnChange: func(ctx context.Context) {
-				refreshAuthz(ctx)
-			},
-		},
+		Datasource: newDatasourceHandler(dsStore, envStore, refreshAuthz),
 		// 环境标签：仅 DBA 维护，只用于展示与配色。
 		DatasourceEnv: &httpapi.DatasourceEnvHandler{Store: envStore},
 		Query:         queryHandler,
@@ -471,23 +467,47 @@ func (m metadataStore) GrantScopes(ctx context.Context, userID, datasourceID int
 	return m.grants.GrantScopes(ctx, userID, datasourceID)
 }
 
+// openDatasourceLister 是 syncAuthz 对数据源侧的最小依赖。
+//
+// 抽成接口只为能注入「只有免申请列表读失败」这一种故障：直接传具体 store
+// 的话，测试只能靠关掉整个连接池，让 AllRoles 先失败，OpenDatasourceIDs 的
+// err 分支就永远没人走（实测变异仍绿）。
+type openDatasourceLister interface {
+	OpenDatasourceIDs(ctx context.Context) ([]int64, error)
+}
+
 // syncAuthz 用数据库现状重建 Casbin 策略。
 // 顺序必须是先 SyncRoles 再 SyncGrants，否则 g 段为空导致角色权限失效。
 //
-// 第三步 AddOpenDatasourcePolicies 必须放在 SyncGrants 之后：SyncGrants 会
-// 清空整个 p 段，先加的免申请策略会被清掉（与 reAddBuiltinPolicies 同一个陷阱）。
-// 它按数据库当前的开关注重新生成，因此关掉开关后策略不再出现、立即失效。
-func syncAuthz(ctx context.Context, e *authz.Enforcer, users *store.UserStore, grants *store.GrantStore, datasources *store.DatasourceStore) error {
+// 两道顺序约束，都踩过就回不来：
+//  1. 三份数据（roles / grants / openIDs）必须**全部先读出来**，再动策略。
+//     任何一次读失败都发生在清空 p 段之前，不会留下「p 段已清空但策略不全」
+//     的中间态。免申请开关的 OpenDatasourceIDs 就是因为放在 SyncGrants 之后
+//     才引入了一个新的失败窗口（平台库瞬断 → 管理角色全线 403）。
+//  2. AddOpenDatasourcePolicies 必须放在 SyncGrants **之后**：SyncGrants 会
+//     清空整个 p 段，先加的免申请策略会被清掉（与 reAddBuiltinPolicies 同一个陷阱）。
+//     它按数据库当前的开关注重新生成，因此关掉开关后策略不再出现、立即失效。
+//
+// 即便如此，调用方仍须在 syncAuthz 失败时补一次 reAddBuiltinPolicies：
+// SyncGrants 自身失败同样会留下被清空的 p 段。
+func syncAuthz(ctx context.Context, e *authz.Enforcer, users *store.UserStore, grants *store.GrantStore, datasources openDatasourceLister) error {
 	roles, err := users.AllRoles(ctx)
 	if err != nil {
 		return err
 	}
-	if err := e.SyncRoles(roles); err != nil {
+	active, err := grants.ActiveGrants(ctx)
+	if err != nil {
+		return err
+	}
+	// 免申请查询的数据源：为 developer 角色补整源策略。
+	// 查询失败必须报错而不是当成「没有开放的数据源」——那会让 DBA
+	// 以为开关没生效而去查配置，实际是平台库读失败。
+	openIDs, err := datasources.OpenDatasourceIDs(ctx)
+	if err != nil {
 		return err
 	}
 
-	active, err := grants.ActiveGrants(ctx)
-	if err != nil {
+	if err := e.SyncRoles(roles); err != nil {
 		return err
 	}
 	policies := make([]authz.GrantPolicy, 0, len(active))
@@ -500,14 +520,6 @@ func syncAuthz(ctx context.Context, e *authz.Enforcer, users *store.UserStore, g
 		})
 	}
 	if err := e.SyncGrants(policies); err != nil {
-		return err
-	}
-
-	// 免申请查询的数据源：为 developer 角色补整源策略。
-	// 查询失败必须报错而不是当成「没有开放的数据源」——那会让 DBA
-	// 以为开关没生效而去查配置，实际是平台库读失败。
-	openIDs, err := datasources.OpenDatasourceIDs(ctx)
-	if err != nil {
 		return err
 	}
 	return e.AddOpenDatasourcePolicies(openIDs)
@@ -603,6 +615,32 @@ func makeAdapterFactory(ctx context.Context, dsStore *store.DatasourceStore) htt
 			AuthSource: ds.AuthSource,
 			Options:    ds.Options,
 		})
+	}
+}
+
+// newDatasourceHandler 装配数据源 handler。
+//
+// 抽成函数是为了让「OnChange 必须非 nil」这条能被用例钉住：写成内联字面量时，
+// 把 OnChange 删掉不会有任何用例变红，而后果是关掉「免申请查询」开关后
+// 要等 AUTHZ_REFRESH_SEC（默认 60s）的定时刷新才失效——收回权限等一分钟
+// 不可接受。
+//
+// Envs 用于写入前校验 env_id 是否存在：不装的话，指向已删环境的保存请求
+// 会撞外键变 500，用户看到的是英文 SQL 错误。
+//
+// OnChange 必须脱离请求 ctx：策略重建中途被取消（DBA 浏览器断开 / 请求超时）
+// 会留下「p 段已清空但策略不全」的中间态。WithoutCancel 保留 ctx 里的值
+// （trace / 租户信息），只去掉取消信号，再加独立超时防挂死。
+func newDatasourceHandler(dsStore *store.DatasourceStore, envStore *store.EnvStore, refresh func(context.Context)) *httpapi.DatasourceHandler {
+	return &httpapi.DatasourceHandler{
+		Store:  dsStore,
+		Tester: adapterProbe{},
+		Envs:   envStore,
+		OnChange: func(ctx context.Context) {
+			c2, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			refresh(c2)
+		},
 	}
 }
 

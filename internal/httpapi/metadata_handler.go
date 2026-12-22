@@ -659,14 +659,18 @@ func (h *MetadataHandler) datasourceForTool(ctx context.Context, uid, datasource
 	}
 	// 管理角色对所有数据源免授权（内置策略 ds:*:*:*），与 grants/mine 口径一致。
 	//
-	// 免申请查询的数据源（迁移 0040）：开关打开时开发者本就可以查，
-	// 这里不放行的话 MCP 会回「数据源不存在或无权限」，与网页侧口径不一致
-	// ——同一件事（能不能碰这个数据源）必须只有一种说法。
+	// 免申请查询的数据源（迁移 0040）：放行条件是**策略层已经授予整源**
+	// （authz.AddOpenDatasourcePolicies 生成的 ds:<id>:*:*），而不是读
+	// ds.OpenQuery 这一列。读列会绕过账号状态与角色：免申请策略靠 g 段生效，
+	// 而 AllRoles 只取 active 用户、策略只发给 developer——停用账号（token
+	// 12 小时内仍有效）就能经 MCP 枚举开放数据源的存在与 Redis 的全部 db 号
+	// （databasesForTool 的 Redis 分支明确不做权限过滤）。
 	//
-	// 判定用数据源自身的列，不走 Casbin：下面那段 Enforce 判的是
-	// 「是不是管理角色」（ds:*:*:*），免申请策略是按 developer 角色授予的
-	// ds:<id>:*:*，两者不是一回事，混用会让「零授权」判定失效。
-	if ds.OpenQuery {
+	// 下面那段判「是不是管理角色」的 Enforce 必须继续用 ds:*:*:*：
+	// 换成 ds:<id>:*:* 会让「零授权」判定失效（整源授权的开发者会命中它），
+	// 于是「先 Enforce 整源、再查 GrantScopes」变成多余；而这里把整源 Enforce
+	// 当作**额外放行条件**是安全的——它与授权判定同形，不引入第二套事实。
+	if h.Enforcer != nil && h.Enforcer.Enforce(SubjectOf(uid), fmt.Sprintf("ds:%d:%s", datasourceID, authz.ScopeDatabaseAll), "read") {
 		return ds, nil
 	}
 	// 这里必须判 **ds:*:*:*** 这个管理角色专用的对象，不能判 ds:<id>:*:*：

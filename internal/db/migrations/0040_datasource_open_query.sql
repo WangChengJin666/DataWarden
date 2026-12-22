@@ -23,8 +23,9 @@
 --
 -- ⚠ db.Migrate 没有版本表，**每次服务启动都会重跑本脚本**：
 --   ADD COLUMN 必须带 IF NOT EXISTS（不带的话第二次启动直接报错、迁移整体失败）。
---   注释只放在文件开头这一块，语句之间不要夹 `--` 注释
---   （pgx 按分号切分后，以 `--` 开头的一段会被整段当注释丢掉）。
+--   注释仍集中放在文件开头这一块：db.Migrate 是整文件 conn.Exec（多语句与
+--   `--` 注释都能正常执行），但把说明夹在语句之间会让「这条语句到底做什么」
+--   在 diff 里难以对应，后续迁移沿用同一写法即可。
 
 ALTER TABLE datasource ADD COLUMN IF NOT EXISTS open_query BOOLEAN NOT NULL DEFAULT false;
 

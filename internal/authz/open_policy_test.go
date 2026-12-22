@@ -70,9 +70,12 @@ func TestOpenDatasourcePolicy_MatchesWholeDatasourceGrant(t *testing.T) {
 
 // 免申请策略必须在 SyncGrants **之后**补挂：SyncGrants 会清空整个 p 段。
 //
-// 这条钉的是装配顺序，而不是策略本身：main 里若把 AddOpenDatasourcePolicies
-// 挪到 SyncGrants 之前，开关会在每次策略重建后静默失效（表现为「开关开着，
-// 开发者还是要申请」），而这条用例能立刻变红。
+// 如实说明这条用例守的是什么、不守什么：
+//   - 守「SyncGrants 会清空 p 段」这个**前提**（改动前就成立的行为）。
+//   - **不守装配顺序**：本用例只调 AddOpenDatasourcePolicies + SyncGrants，
+//     根本不经过 syncAuthz，main 里把顺序写错它照样绿。
+//     顺序由 cmd/server/sync_authz_test.go 的 TestSyncAuthz_OpenDatasourceFollowsSwitch
+//     钉住（那条把策略挪到 SyncGrants 之前会红）。别因为看到这条就以为顺序已被守住。
 func TestOpenDatasourcePolicy_IsClearedBySyncGrants(t *testing.T) {
 	e := newOpenEnforcer(t)
 	if err := e.AddOpenDatasourcePolicies([]int64{7}); err != nil {

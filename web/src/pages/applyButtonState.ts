@@ -17,3 +17,43 @@ export function applyButtonState(r: { open_query?: boolean; applied: boolean }):
   if (r.applied) return 'applied'
   return 'apply'
 }
+
+export interface ApplyButtonProps {
+  label: string
+  disabled: boolean
+  tooltip: string
+  primary: boolean
+}
+
+/**
+ * 状态 → 按钮外观。
+ *
+ * 也抽成纯函数：ApplyPage 里那段 JSX 分支写错（例如 open 忘了 disabled）
+ * 不会有任何用例变红，而用户看到的是一个可点、点了却被 409 挡回的按钮。
+ * 这里把「置灰」变成可断言的数据。
+ */
+export function applyButtonProps(state: ApplyButtonState): ApplyButtonProps {
+  switch (state) {
+    case 'open':
+      return {
+        label: '无需申请',
+        disabled: true,
+        tooltip: '该数据源已开启免申请查询，可直接查询，无需申请',
+        primary: false,
+      }
+    case 'applied':
+      return {
+        label: '已申请',
+        disabled: true,
+        tooltip: '已持有授权或申请正在审批中，无需再次申请',
+        primary: false,
+      }
+    default:
+      return {
+        label: '申请授权',
+        disabled: false,
+        tooltip: '',
+        primary: true,
+      }
+  }
+}

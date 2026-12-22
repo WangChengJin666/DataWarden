@@ -193,7 +193,7 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 	// 与执行侧必须同一个口径：策略层已经给 developer 放行了整源，
 	// 下拉里却看不到，用户只会认为「平台坏了」——界面不给选、后端却允许。
 	// 反过来只改下拉不改执行侧则是「能选但一点就 403」。
-	open, err := s.OpenDatasources(ctx)
+	open, err := s.OpenDatasources(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -203,11 +203,15 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 	}
 	for _, b := range open {
 		if granted[b.ID] {
-			// 已有授权的数据源按授权展示（Open 仍标 true，
-			// 让用户知道这个源本来就不需要申请）。
+			// 同一数据源既开了开关、又有生效授权：展示必须跟随**执行侧**。
+			// 策略层给的是整源（ds:<id>:*:*）且导出放行，若这里仍按授权的
+			// 子集展示，就会出现「下拉写着只能查 shop，其实哪个库都能查」
+			// 以及「can_export=false 隐藏了导出按钮，后端却放行」。
 			for i := range out {
 				if out[i].ID == b.ID {
 					out[i].Open = true
+					out[i].Scopes = b.Scopes
+					out[i].CanExport = true
 				}
 			}
 			continue
@@ -218,22 +222,31 @@ func (s *GrantStore) MyDatasources(ctx context.Context, userID int64) ([]model.D
 	return out, nil
 }
 
-// OpenDatasources 返回开启了「免申请查询」的数据源（迁移 0040）。
+// OpenDatasources 返回该用户可见的、开启了「免申请查询」的数据源（迁移 0040）。
 //
 // 形态与 MyDatasources 的元素一致：Scopes 固定为「整数据源」一档
 // （与审批通过写入的 scope 完全同形），CanExport 恒为 true——
 // 免申请开关按用户要求覆盖导出，不区分库。
 //
+// **必须带账号条件**：免申请策略经 g 段生效，而 AllRoles 只取 status='active'
+// 且只绑 developer。停用 / 已删账号在执行侧拿不到任何权限，下拉里却能看到
+// 名称与库名，就是「能选一点就 403」+ 信息泄漏（AuthMiddleware 只验 JWT，
+// token 在 12 小时内仍然有效）。这里与执行侧取同一口径：active + developer。
+//
 // 查不到就是空切片；查询失败必须报错：把故障当成「没有开放的数据源」
 // 会让下拉与执行侧口径不一致（执行侧策略重建同样会失败）。
-func (s *GrantStore) OpenDatasources(ctx context.Context) ([]model.DatasourceBrief, error) {
+func (s *GrantStore) OpenDatasources(ctx context.Context, userID int64) ([]model.DatasourceBrief, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT d.id, d.name, d.type, d.description, d.db_name,
 		        d.env_id, COALESCE(e.name, '')
 		 FROM datasource d
 		 LEFT JOIN datasource_env e ON e.id = d.env_id
 		 WHERE d.open_query = true
-		 ORDER BY d.name`)
+		   AND EXISTS (
+		        SELECT 1 FROM app_user u
+		         WHERE u.id = $1 AND u.status = 'active' AND u.role = $2
+		    )
+		 ORDER BY d.name`, userID, string(model.RoleDeveloper))
 	if err != nil {
 		return nil, fmt.Errorf("query open datasources: %w", err)
 	}
@@ -258,10 +271,12 @@ func (s *GrantStore) OpenDatasources(ctx context.Context) ([]model.DatasourceBri
 	return out, rows.Err()
 }
 
-// openDatasourceForActiveUser 判断「该数据源开了免申请」**且**「该账号仍是 active」。
+// openDatasourceForActiveUser 判断「该数据源开了免申请」**且**
+// 「该账号是 active 的 developer」。
 //
-// 与查询侧同口径：免申请策略经 g 段（AllRoles 只取 active）生效，
-// 停用 / 已删账号在查询侧拿不到任何权限，导出侧不能更宽。
+// 与查询侧同口径：免申请策略经 g 段生效，而 AllRoles 只取 status='active'
+// 的用户并按其角色绑定；策略本身只发给 developer。停用 / 已删账号、以及
+// 将来新增的「需要申请的普通角色」在查询侧都拿不到权限，导出侧不能更宽。
 func (s *GrantStore) openDatasourceForActiveUser(ctx context.Context, userID, datasourceID int64) (bool, error) {
 	var open bool
 	err := s.pool.QueryRow(ctx,
@@ -269,8 +284,8 @@ func (s *GrantStore) openDatasourceForActiveUser(ctx context.Context, userID, da
 		  WHERE d.id = $1
 		    AND EXISTS (
 		        SELECT 1 FROM app_user u
-		         WHERE u.id = $2 AND u.status = 'active'
-		    )`, datasourceID, userID).Scan(&open)
+		         WHERE u.id = $2 AND u.status = 'active' AND u.role = $3
+		    )`, datasourceID, userID, string(model.RoleDeveloper)).Scan(&open)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// 数据源不存在、或账号不是 active：都不是「可导出」，也不是故障。

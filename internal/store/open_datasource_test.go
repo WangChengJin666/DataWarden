@@ -236,3 +236,159 @@ func TestGrantStore_CanExportDatabase_UnknownDatasource(t *testing.T) {
 		t.Error("不存在的数据源必须拒绝导出")
 	}
 }
+
+// 停用账号不能在 grants/mine 里看到免申请数据源。
+//
+// 免申请策略经 g 段生效，而 AllRoles 只取 status='active'；AuthMiddleware 只验
+// JWT，停用后已签发的 token 在 12 小时内仍然可用。若下拉不过滤账号状态，
+// 停用账号会「能选一点就 403」，还会看到数据源名称与库名。
+//
+// 变异哨兵（已实测，改坏会红）：把 OpenDatasources 里的 EXISTS 子句去掉 → 这条红。
+func TestGrantStore_MyDatasources_OpenDatasourceRejectsDisabledUser(t *testing.T) {
+	pool, uid, openID, _ := newOpenFixture(t)
+	ctx := context.Background()
+	gs := NewGrantStore(pool)
+	us := NewUserStore(pool)
+
+	items, err := gs.MyDatasources(ctx, uid)
+	if err != nil {
+		t.Fatalf("my datasources: %v", err)
+	}
+	if len(items) == 0 {
+		t.Fatal("前置条件：active 用户应能看到免申请数据源")
+	}
+
+	if err := us.SetStatus(ctx, uid, model.StatusDisabled); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	items, err = gs.MyDatasources(ctx, uid)
+	if err != nil {
+		t.Fatalf("my datasources after disable: %v", err)
+	}
+	for _, b := range items {
+		if b.ID == openID {
+			t.Error("停用账号不应在 grants/mine 里看到免申请数据源（执行侧同样查不了）")
+		}
+	}
+}
+
+// 同一数据源「既开开关、又有生效授权」时，展示必须跟随执行侧：
+// 策略层给的是整源（ds:<id>:*:*）且导出放行，下拉若仍按授权子集展示，
+// 就会出现「写着只能查 shop，其实哪个库都能查」与「can_export=false 隐藏了
+// 导出按钮、后端却放行」。
+//
+// 变异哨兵（已实测，改坏会红）：把合并分支里的 Scopes / CanExport 归一去掉
+// → 这条红。
+func TestGrantStore_MyDatasources_OpenOverridesGrantScopeAndExport(t *testing.T) {
+	pool, uid, openID, _ := newOpenFixture(t)
+	ctx := context.Background()
+	gs := NewGrantStore(pool)
+
+	// 一条只覆盖单库、且没批导出的授权。
+	if _, err := gs.Create(ctx, &model.Grant{
+		UserID: uid, DatasourceID: openID, Scope: "shop", Action: "read",
+		CanExport: false, ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create grant: %v", err)
+	}
+
+	items, err := gs.MyDatasources(ctx, uid)
+	if err != nil {
+		t.Fatalf("my datasources: %v", err)
+	}
+	var got *model.DatasourceBrief
+	for i := range items {
+		if items[i].ID == openID {
+			got = &items[i]
+		}
+	}
+	if got == nil {
+		t.Fatal("数据源必须出现在列表里")
+	}
+	if !got.Open {
+		t.Error("开了开关的数据源必须标注 Open")
+	}
+	if len(got.Scopes) != 1 || got.Scopes[0].Database != "*" {
+		t.Errorf("Scopes 必须归一为「整数据源」，实际 %+v", got.Scopes)
+	}
+	if !got.CanExport {
+		t.Error("CanExport 必须为 true：导出闸门对免申请数据源放行，展示不能更窄")
+	}
+}
+
+// ListApplyable（申请页列表）也必须带出 open_query：申请页靠它把按钮置灰。
+//
+// 它与 Get / List 共用 datasourceSelect + scanDatasource，但单独写 SELECT
+// 漏掉这一列时，Get / List 的用例都察觉不到，而申请页按钮会一直可点。
+func TestDatasourceStore_ListApplyable_CarriesOpenQuery(t *testing.T) {
+	pool, _, openID, closedID := newOpenFixture(t)
+	ds := NewDatasourceStore(pool)
+
+	// 申请页只列开放申请的数据源。
+	for _, id := range []int64{openID, closedID} {
+		d, err := ds.Get(context.Background(), id)
+		if err != nil {
+			t.Fatalf("get %d: %v", id, err)
+		}
+		d.ApplyEnabled = true
+		if err := ds.Update(context.Background(), d); err != nil {
+			t.Fatalf("enable apply %d: %v", id, err)
+		}
+	}
+
+	items, err := ds.ListApplyable(context.Background())
+	if err != nil {
+		t.Fatalf("list applyable: %v", err)
+	}
+	got := map[int64]bool{}
+	for _, it := range items {
+		got[it.ID] = it.OpenQuery
+	}
+	if v, ok := got[openID]; !ok || !v {
+		t.Errorf("开了开关的数据源必须读回 true，实际 %#v", got[openID])
+	}
+	if v, ok := got[closedID]; !ok || v {
+		t.Errorf("未开开关的数据源必须读回 false，实际 %#v", got[closedID])
+	}
+}
+
+// 合并后的列表必须按名称排序：授权部分原本就是 ORDER BY d.name，
+// 免申请部分不能插到前面把顺序打乱（用户按名字找数据源）。
+//
+// 变异哨兵（已实测，改坏会红）：去掉合并后的 sort.Slice → 这条红。
+func TestGrantStore_MyDatasources_SortedByName(t *testing.T) {
+	pool, uid, _, closedID := newOpenFixture(t)
+	ctx := context.Background()
+	gs := NewGrantStore(pool)
+
+	// 让未开开关的那个也出现（靠授权），否则列表只有一个元素、排序无从断言。
+	if _, err := gs.Create(ctx, &model.Grant{
+		UserID: uid, DatasourceID: closedID, Scope: "*", Action: "read",
+		CanExport: false, ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create grant: %v", err)
+	}
+	// 再加一个**名字更小**的免申请数据源：合并是「授权部分在前、免申请部分
+	// 追加在后」，若两段各自有序而拼接后恰好仍有序，去掉 sort.Slice 根本测不出来
+	// （实测踩过：只有 pg-open / pg-closed 时这条变异仍绿）。
+	dds := NewDatasourceStore(pool)
+	if _, err := dds.Create(ctx, &model.Datasource{
+		Name: "aaa-open", Type: model.TypePostgreSQL, Host: "127.0.0.1", Port: 5432,
+		Database: "shop", Username: "ro", Password: "pw", OpenQuery: true,
+	}); err != nil {
+		t.Fatalf("create aaa-open: %v", err)
+	}
+
+	items, err := gs.MyDatasources(ctx, uid)
+	if err != nil {
+		t.Fatalf("my datasources: %v", err)
+	}
+	if len(items) < 2 {
+		t.Fatalf("前置条件：至少两个数据源，实际 %d 个", len(items))
+	}
+	for i := 1; i < len(items); i++ {
+		if items[i-1].Name > items[i].Name {
+			t.Errorf("列表必须按名称升序：%q 出现在 %q 之前", items[i-1].Name, items[i].Name)
+		}
+	}
+}

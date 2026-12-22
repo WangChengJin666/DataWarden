@@ -1464,8 +1464,10 @@ export default function QueryPage() {
             optionFilterProp="label"
             options={datasources.map((d) => ({
               value: d.id,
-              // 免申请的数据源标出来：用户没有授权记录，不标会以为是别人的权限配置错了。
-              label: `${d.name} (${d.type})${d.open ? ' · 免授权' : ''}`,
+              // 免申请的数据源标出来：用户可能没有授权记录，不标会以为是别人的权限配置错了。
+              // 用「免申请」而不是「免授权」：同一数据源既开开关又有生效授权时，
+              // 后者会被读成「我的授权没了」。
+              label: `${d.name} (${d.type})${d.open ? ' · 免申请' : ''}`,
             }))}
           />
 

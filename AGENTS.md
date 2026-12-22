@@ -155,6 +155,19 @@ docs/superpowers/         # plans / specs，内部设计资料
   - 申请页上开了开关的数据源**按钮置灰**（「无需申请」），且 `POST /grant/requests` 回 **409**
     （`GrantRequestHandler.Create` 判 `ds.OpenQuery`）：免申请数据源没有 `grant_record`，
     只靠「已申请」那道闸门拦不住，会往审批队列里塞 DBA 没法处理的单子。
+    **该 409 必须排在 `apply_enabled` 判定之前**：两者都是 409，但顺序颠倒会让
+    「关申请 + 开免申请」这个自洽组合命中后者的 403（前端清会话跳登录）。
+  - **免申请的口径一律走策略层，不读 `open_query` 列**：MCP 的 `datasourceForTool` 曾按
+    `ds.OpenQuery` 早退，绕过了账号状态与角色（g 段只绑 active 的 developer），
+    停用账号可经 MCP 枚举开放数据源与 Redis 的全部 db 号。现在改判
+    `Enforce(ds:<id>:*:*)`。`MyDatasources` 的合并段同样带 `active + developer` 条件。
+  - **Update 是全量覆盖**：`open_query` 用 `*bool`，**缺省即不改**（与 `env_id` 的 COALESCE 同一口径）；
+    把没传当 false 会让旧版前端 / curl 的一次 PUT 静默关掉开关。审计同时记 `open_query_before`
+    ——权限开关「从开到关」必须可追溯。
+  - **策略重建的失败窗口**：`syncAuthz` 现在把 roles / grants / openIDs **三份数据先读齐再动策略**
+    （读失败发生在清空 p 段之前），调用方（`refreshAuthz` 与定时任务）**无论成败都补
+    `reAddBuiltinPolicies`**；`OnChange` 用 `context.WithoutCancel` + 独立超时脱离请求 ctx。
+    早期把 openIDs 查询放在 `SyncGrants` 之后，平台库瞬断会让管理角色全线 403 到下次刷新。
   - **三处不走 Casbin、需要单独放行**：`store.CanExportDatabase`（导出闸门读 `grant_record`）、
     `store.MyDatasources`（查询页下拉）、`MetadataHandler.datasourceForTool`（MCP 的「能不能碰这个数据源」）。
     改开关语义时这三处要一起改，否则会出现「能查不能导出」「能查但下拉里没有」「网页能查 AI 说没权限」。

@@ -147,22 +147,24 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 		return
 	}
-	if !ds.ApplyEnabled {
-		c.JSON(http.StatusForbidden, gin.H{"error": "this datasource is not open for application"})
-		return
-	}
 	// 免申请查询的数据源（迁移 0040）：开发者本来就能直接查，提交申请只会
 	// 在审批队列里堆一张 DBA 没法处理（也不该批）的单子。
 	//
-	// 与「已持有授权」同口径用 409 而不是 403：403 在前端全局拦截器里会
-	// clearSession() + 跳登录页（见 client.ts），业务性拒绝统一用 409。
-	//
-	// 位置放在 apply_enabled 之后：apply_enabled=false 的数据源根本不进
-	// 申请页列表，这里的语义是「能申请但不必申请」，两者别颠倒。
+	// 必须排在 apply_enabled **之前**：open_query=true 且 apply_enabled=false
+	// 是自洽配置（既然免申请，就不需要申请入口），此时若先命中下面那条拒绝，
+	// 手工调接口的人会被踢进「登录 → 403 → 再登录」的死循环。
 	if ds.OpenQuery {
 		c.JSON(http.StatusConflict, gin.H{
 			"error": "该数据源已开启免申请查询，无需提交授权申请",
 		})
+		return
+	}
+	// 业务性拒绝统一用 409，不用 403：web/src/api/client.ts 对**任何 403** 都
+	// clearSession() + 跳登录页（那个分支的本意是「本地缓存的身份过期了」）。
+	// 这里的语义恰恰相反——请求本身合法，只是该数据源当前不开放申请
+	// （例如 DBA 刚把 apply_enabled 关掉，而页面还没刷新）。
+	if !ds.ApplyEnabled {
+		c.JSON(http.StatusConflict, gin.H{"error": "该数据源当前不开放授权申请"})
 		return
 	}
 	if req.Days <= 0 || req.Days > ds.MaxApplyDays {

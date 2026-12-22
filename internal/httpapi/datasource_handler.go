@@ -106,9 +106,14 @@ type datasourceReq struct {
 	// 兼容旧版前端（会带一个空数组），服务端一律忽略。
 	ApplyScopes []applyScopeReq `json:"apply_scopes"`
 	Description string          `json:"description"`
-	// OpenQuery 是「免申请查询」开关（迁移 0040）。缺省按 false 处理：
-	// 旧版前端不带这个字段时，行为必须与加字段之前完全一致（需要申请）。
-	OpenQuery bool `json:"open_query"`
+	// OpenQuery 是「免申请查询」开关（迁移 0040）。指针用来区分「没传」与「false」：
+	//
+	//   - Create：缺省按 false（需要申请），与加字段之前完全一致。
+	//   - Update：**缺省即不改**。Update 是全量覆盖，若把没传当成 false，
+	//     任何旧版前端 / 脚本 / curl 的一次 PUT（哪怕只改描述）都会静默关掉
+	//     免申请开关——用户「本来能查，突然又要申请」，而 DBA 什么都没动过。
+	//     与 env_id 的 COALESCE 同一口径。
+	OpenQuery *bool `json:"open_query"`
 	// EnvID 是环境标签。新建时前端强制选，但服务端允许缺省——
 	// 缺省时由迁移里那条「env_id IS NULL 就回填未分类」保证不会出现没有环境的数据源。
 	EnvID *int64 `json:"env_id"`
@@ -149,7 +154,8 @@ func (r datasourceReq) toModel() *model.Datasource {
 		MaxApplyDays: r.MaxApplyDays,
 		Description:  r.Description,
 		EnvID:        r.EnvID,
-		OpenQuery:    r.OpenQuery,
+		// Create 语义：没传就是 false（需要申请）。
+		OpenQuery: r.OpenQuery != nil && *r.OpenQuery,
 	}
 }
 
@@ -291,8 +297,26 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 		return
 	}
 
+	// 先读旧值：open_query 缺省时保留原值（见字段注释），审计也要记变更前的状态
+	// ——权限开关从 true 翻成 false 是收回权限，只记新值的话事后无法与
+	// 「本来就是 false」区分。
+	old, err := h.Store.Get(c.Request.Context(), id)
+	if err != nil {
+		// 读失败 ≠ 不存在：故障回 500，不能报成 404 引导人去核对数据源名称。
+		if isDatasourceMissing(err) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
+			return
+		}
+		log.Printf("update datasource: read %d: %v", id, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+		return
+	}
+
 	ds := req.toModel()
 	ds.ID = id
+	if req.OpenQuery == nil {
+		ds.OpenQuery = old.OpenQuery
+	}
 
 	// 与 Create 同一套校验。注意 Password 留空表示"不修改"，
 	// 此时不能因为 ds.Password 为空就跳过账号检查——
@@ -312,13 +336,14 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 		return
 	}
 	auditEvent(c, uid, username, "datasource.update", id, map[string]any{
-		"name":           ds.Name,
-		"username":       ds.Username,
-		"apply_enabled":  ds.ApplyEnabled,
-		"max_apply_days": ds.MaxApplyDays,
-		"password_reset": req.Password != "",
-		"open_query":     ds.OpenQuery,
-		"env_id":         ds.EnvID,
+		"name":              ds.Name,
+		"username":          ds.Username,
+		"apply_enabled":     ds.ApplyEnabled,
+		"max_apply_days":    ds.MaxApplyDays,
+		"password_reset":    req.Password != "",
+		"open_query":        ds.OpenQuery,
+		"open_query_before": old.OpenQuery,
+		"env_id":            ds.EnvID,
 	})
 	h.notifyChanged(c)
 	c.JSON(http.StatusOK, gin.H{"id": id})

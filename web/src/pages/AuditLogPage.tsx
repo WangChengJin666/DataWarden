@@ -182,6 +182,11 @@ const actionMeta: Record<string, ActionMeta> = {
  * 排查时就再也找不到那条线索了。
  */
 const detailLabels: Record<string, string> = {
+  // 免申请查询开关：权限开关的变更必须一眼能看出来。
+  // open_query_before 是变更前的值——只有新值时，「从开到关（收回权限）」
+  // 与「本来就是关」在审计里无法区分。
+  open_query: '免申请查询',
+  open_query_before: '免申请查询（变更前）',
   ticket_id: '工单号',
   target_ticket_id: '目标工单号',
   source_ticket_id: '源工单号',

@@ -178,7 +178,8 @@ func TestCreateGrantRequest_StillValidatesApplyGate(t *testing.T) {
 		raw, _ := json.Marshal(map[string]any{
 			"datasource_id": 1, "days": 3, "reason": "x",
 		})
-		if w := doCreate(t, h, raw); w.Code != http.StatusForbidden {
+		// 业务性拒绝统一 409：403 会让前端 clearSession() 跳登录页。
+		if w := doCreate(t, h, raw); w.Code != http.StatusConflict {
 			t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
 		}
 		if len(store.got) != 0 {

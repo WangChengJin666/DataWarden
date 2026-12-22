@@ -43,13 +43,21 @@ func doJSON(r *gin.Engine, method, path, body string) *httptest.ResponseRecorder
 // 变异哨兵：toModel 里漏掉 OpenQuery → 第一条红；把字段写成
 // `OpenQuery: r.OpenQuery || true` 之类的默认值 → 第二条红。
 func TestDatasourceReq_ToModel_CarriesOpenQuery(t *testing.T) {
-	on := datasourceReq{Type: string(model.TypeMySQL), Name: "n", Host: "h", Port: 3306, OpenQuery: true}
+	yes := true
+	on := datasourceReq{Type: string(model.TypeMySQL), Name: "n", Host: "h", Port: 3306, OpenQuery: &yes}
 	if !on.toModel().OpenQuery {
 		t.Error("open_query=true 必须带到模型上")
 	}
 	off := datasourceReq{Type: string(model.TypeMySQL), Name: "n", Host: "h", Port: 3306}
 	if off.toModel().OpenQuery {
 		t.Error("不带 open_query 时必须是 false（需要申请），不能被默认打开")
+	}
+	// 显式 false 与「没传」在 toModel 上同值，但 Update 侧语义不同（见
+	// TestDatasource_UpdateKeepsOpenQueryWhenAbsent），别把两者合并成一种。
+	no := false
+	explicit := datasourceReq{Type: string(model.TypeMySQL), Name: "n", Host: "h", Port: 3306, OpenQuery: &no}
+	if explicit.toModel().OpenQuery {
+		t.Error("open_query=false 必须带到模型上（显式关闭）")
 	}
 }
 
@@ -118,29 +126,57 @@ func TestDatasource_UpdatePersistsOpenQuery(t *testing.T) {
 	}
 }
 
-// MCP 侧的「这个身份能不能碰这个数据源」判定：免申请数据源必须放行。
+// MCP 侧的「这个身份能不能碰这个数据源」判定。
 //
-// 与网页侧必须同口径，否则 AI 客户端会拿到「数据源不存在或无权限」，
-// 而网页能查——同一件事两种说法。
+// 放行条件是**策略层已授予整源**（ds:<id>:*:*），而不是读 ds.OpenQuery 这一列：
+// 免申请策略靠 g 段生效，AllRoles 只取 active 用户、策略只发给 developer。
+// 读列会绕过账号状态与角色，让停用账号（token 12 小时内仍有效）经 MCP
+// 枚举开放数据源的存在与 Redis 的全部 db 号（Redis 分支不做权限过滤）。
 //
-// 变异哨兵：把 datasourceForTool 里的 ds.OpenQuery 早退删掉 → 开放源那条红；
-// 把判断写成恒真 → 未开放源那条红。
+// 变异哨兵（已实测，改坏会红）：
+//   - 把 Enforce 的 object 写成别的（如 ds:<id>:shop:*）→ 「开放源放行」红；
+//   - 把整源 Enforce 写成恒真 → 「零授权 / 无策略时拒绝」红；
+//   - 把判定改回 `if ds.OpenQuery { return ds, nil }` → 「无策略时必须拒绝」红。
 func TestMetadata_DatasourceForTool_OpenDatasource(t *testing.T) {
-	openStore := &grantStorer{
-		memDatasources: &memDatasources{items: []model.Datasource{
-			{ID: 1, Name: "pg-open", Type: model.TypePostgreSQL, Database: "shop", OpenQuery: true},
-			{ID: 2, Name: "pg-closed", Type: model.TypePostgreSQL, Database: "shop"},
-		}},
-		scopes: nil, // 零授权
+	newStore := func() *grantStorer {
+		return &grantStorer{
+			memDatasources: &memDatasources{items: []model.Datasource{
+				{ID: 1, Name: "pg-open", Type: model.TypePostgreSQL, Database: "shop", OpenQuery: true},
+				{ID: 2, Name: "pg-closed", Type: model.TypePostgreSQL, Database: "shop"},
+			}},
+			scopes: nil, // 零授权
+		}
 	}
-	h := &MetadataHandler{Store: openStore, Enforcer: denyAll{}}
 
-	if _, err := h.datasourceForTool(context.Background(), 1, 1); err != nil {
-		t.Errorf("免申请数据源应放行，实际 %v", err)
-	}
-	if _, err := h.datasourceForTool(context.Background(), 1, 2); err == nil {
-		t.Error("未开开关且零授权的数据源必须拒绝")
-	}
+	t.Run("策略已授予整源时放行", func(t *testing.T) {
+		e, err := authz.NewEnforcer()
+		if err != nil {
+			t.Fatalf("new enforcer: %v", err)
+		}
+		if err := e.AddRoleForUser("u:1", "developer"); err != nil {
+			t.Fatalf("bind role: %v", err)
+		}
+		if err := e.AddOpenDatasourcePolicies([]int64{1}); err != nil {
+			t.Fatalf("add open policies: %v", err)
+		}
+		h := &MetadataHandler{Store: newStore(), Enforcer: e}
+
+		if _, err := h.datasourceForTool(context.Background(), 1, 1); err != nil {
+			t.Errorf("免申请数据源应放行，实际 %v", err)
+		}
+		if _, err := h.datasourceForTool(context.Background(), 1, 2); err == nil {
+			t.Error("未开开关且零授权的数据源必须拒绝")
+		}
+	})
+
+	// 开关开着但策略还没重建（或账号已被停用、g 段已解绑）时必须拒绝：
+	// 这正是「读列早退」会漏掉的情形。
+	t.Run("开关开着但策略未授予时拒绝", func(t *testing.T) {
+		h := &MetadataHandler{Store: newStore(), Enforcer: denyAll{}}
+		if _, err := h.datasourceForTool(context.Background(), 1, 1); err == nil {
+			t.Error("策略层没有整源授权时必须拒绝，不能只凭 open_query 列放行")
+		}
+	})
 }
 
 // 免申请数据源的库列表要按权限过滤后的**全量**返回：
