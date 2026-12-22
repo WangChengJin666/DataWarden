@@ -487,6 +487,35 @@ func (s *DatasourceStore) BackfillPasswords(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+// CountUndecryptable 统计「库里存着密文、但当前主密钥解不开」的数据源条数。
+//
+// 启动时调用一次并打告警：lenient 路径刻意不逐行 log（列表会把日志刷爆），
+// 执行路径又只在那台数据源真的被用到时才 500——没有这条启动告警，
+// 「换错了主密钥」要等到有人去查那台库才会被发现。
+//
+// 只返回条数，**不回显任何密文、密钥或指纹**。查询本身失败必须报错，
+// 不能当成「0 条解不开」——那会让告警静默消失。
+func (s *DatasourceStore) CountUndecryptable(ctx context.Context) (int, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT password_enc FROM datasource WHERE password_enc <> ''`)
+	if err != nil {
+		return 0, fmt.Errorf("query encrypted passwords: %w", err)
+	}
+	defer rows.Close()
+
+	n := 0
+	for rows.Next() {
+		var enc string
+		if err := rows.Scan(&enc); err != nil {
+			return 0, fmt.Errorf("scan encrypted password: %w", err)
+		}
+		if _, err := s.cipher.Open(enc); err != nil {
+			n++
+		}
+	}
+	return n, rows.Err()
+}
+
 func orEmptyScopes(s []model.ApplyScope) []model.ApplyScope {
 	if s == nil {
 		return []model.ApplyScope{}

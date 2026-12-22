@@ -88,10 +88,18 @@ func (m *memDatasources) List(ctx context.Context) ([]model.Datasource, error) {
 	if m.listErr != nil {
 		return nil, m.listErr
 	}
-	if m.items == nil {
-		return []model.Datasource{}, nil
+	out := []model.Datasource{}
+	for _, d := range m.items {
+		// 与真实 store 的 lenient 扫描同语义：解不开的行标记 + 密码留空，
+		// 而不是整表报错。替身若不表达这一点，将来在 handler 层加
+		// 「列表必须标记」的断言会空转。
+		if m.undecryptable[d.ID] {
+			d.Password = ""
+			d.PasswordUndecryptable = true
+		}
+		out = append(out, d)
 	}
-	return m.items, nil
+	return out, nil
 }
 
 func (m *memDatasources) Get(ctx context.Context, id int64) (*model.Datasource, error) {
@@ -214,9 +222,14 @@ func (m *memDatasources) ListApplyable(ctx context.Context) ([]model.Datasource,
 	}
 	out := []model.Datasource{}
 	for _, d := range m.items {
-		if d.ApplyEnabled {
-			out = append(out, d)
+		if !d.ApplyEnabled {
+			continue
 		}
+		if m.undecryptable[d.ID] {
+			d.Password = ""
+			d.PasswordUndecryptable = true
+		}
+		out = append(out, d)
 	}
 	return out, nil
 }

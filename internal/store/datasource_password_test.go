@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -494,4 +495,50 @@ func mustSeal(t *testing.T, plain string) string {
 		t.Fatalf("seal: %v", err)
 	}
 	return enc
+}
+// CountUndecryptable 只数「解不开」的行，好行不算；查询失败必须报错。
+//
+// 变异哨兵：把循环里的 `if _, err := s.cipher.Open(enc); err != nil { n++ }`
+// 改成无条件 n++ → 本条红。
+func TestDatasourceStore_CountUndecryptable(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewDatasourceStore(pool, testCipher(t))
+
+	// 夹具刻意是 **2 条坏 + 1 条好**：只有 1 坏 1 好时，
+	// 把判据写反（改成数「能解开的」）恰好也得到 1，用例会假绿。
+	goodID, err := s.Create(ctx, &model.Datasource{
+		Name: "ds-count-good", Type: model.TypePostgreSQL, Host: "h", Port: 5432,
+		Username: "ro", Password: "pw",
+	})
+	if err != nil {
+		t.Fatalf("create good: %v", err)
+	}
+	var badIDs []int64
+	for i := 0; i < 2; i++ {
+		id, err := s.Create(ctx, &model.Datasource{
+			Name: fmt.Sprintf("ds-count-bad-%d", i), Type: model.TypePostgreSQL,
+			Host: "h", Port: 5432, Username: "ro", Password: "pw",
+		})
+		if err != nil {
+			t.Fatalf("create bad %d: %v", i, err)
+		}
+		badIDs = append(badIDs, id)
+	}
+	for _, id := range badIDs {
+		if _, err := pool.Exec(ctx,
+			`UPDATE datasource SET password_enc = $1 WHERE id = $2`,
+			"dwenc:v1:deadbeef:AAAA", id); err != nil {
+			t.Fatalf("tamper %d: %v", id, err)
+		}
+	}
+	_ = goodID
+
+	n, err := s.CountUndecryptable(ctx)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("解不开的行数 = %d, want 2", n)
+	}
 }

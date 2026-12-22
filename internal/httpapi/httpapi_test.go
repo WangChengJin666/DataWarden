@@ -690,3 +690,134 @@ func TestListApplyable_FailureDoesNotLeakErrorDetail(t *testing.T) {
 		}
 	}
 }
+// 解不开的密码**留空提交必须被拒**（409）：store 把空密码当「不修改」，
+// 放过去就等于坏密文原样保留、用户却看到「保存成功」，恢复动作可以无限次空转。
+//
+// 变异哨兵：去掉 Update 里的 `old.PasswordUndecryptable &&` 那道拦截 → 本条红。
+func TestUpdateDatasource_UndecryptableRejectsEmptyPassword(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ds := &memDatasources{
+		items: []model.Datasource{{
+			ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+			Host: "h", Port: 5432, Database: "db",
+			Username: "readonly", Password: "s3cr3t-prod-pw", HasPassword: true,
+		}},
+		undecryptable: map[int64]bool{1: true},
+	}
+	r := buildRouterWithStore(t, ds, "dba")
+
+	tok := loginAndGetToken(t, r, "alice", "correct")
+	body, _ := json.Marshal(map[string]any{
+		"name": "shop", "type": "postgresql", "host": "h", "port": 5432,
+		"database": "db", "username": "readonly", // 故意不传 password
+	})
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/datasources/1", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	// 业务性拒绝统一 409：403 会让前端 clearSession 跳登录。
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409, body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "必须重新填写") {
+		t.Fatalf("文案要说明该怎么做：%s", w.Body.String())
+	}
+	if len(ds.items) != 1 || ds.items[0].Password != "s3cr3t-prod-pw" {
+		t.Fatalf("被拒的请求不该改动任何东西：%+v", ds.items)
+	}
+}
+
+// 列表必须标记解不开的行（替身与真实 store 同语义），且标记不会让整表失败。
+func TestListDatasources_MarksUndecryptableRows(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ds := &memDatasources{
+		items: []model.Datasource{
+			{ID: 1, Name: "ok", Type: model.TypePostgreSQL, Password: "pw", HasPassword: true},
+			{ID: 2, Name: "bad", Type: model.TypePostgreSQL, Password: "pw", HasPassword: true},
+		},
+		undecryptable: map[int64]bool{2: true},
+	}
+	r := buildRouterWithStore(t, ds, "dba")
+
+	tok := loginAndGetToken(t, r, "alice", "correct")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/datasources", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Items) != 2 {
+		t.Fatalf("应当返回 2 条，实际 %d", len(resp.Items))
+	}
+	byName := map[string]map[string]any{}
+	for _, it := range resp.Items {
+		name, _ := it["name"].(string)
+		byName[name] = it
+	}
+	if byName["bad"]["password_undecryptable"] != true {
+		t.Fatalf("坏行必须标记：%v", byName["bad"])
+	}
+	if _, ok := byName["ok"]["password_undecryptable"]; ok {
+		t.Fatalf("好行不该带标记：%v", byName["ok"])
+	}
+	if _, ok := byName["bad"]["password"]; ok {
+		t.Fatalf("任何行都不该带 password 字段：%v", byName["bad"])
+	}
+}
+// 申请页对**所有登录用户**开放，不该带出「这条数据源的密码解不开」这种
+// 内部运维状态（管理页才需要它）。
+//
+// 变异哨兵：去掉 ListApplyable 里清 PasswordUndecryptable 的那道循环 → 本条红。
+func TestListApplyable_DoesNotExposeUndecryptableFlag(t *testing.T) {
+	h := &GrantRequestHandler{
+		Requests: &captureRequests{},
+		Datasrc: &memDatasources{
+			items: []model.Datasource{{
+				ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+				ApplyEnabled: true, HasPassword: true,
+			}},
+			undecryptable: map[int64]bool{1: true},
+		},
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(7))
+		c.Set(ctxUsername, "dev")
+		c.Set(ctxRole, string(model.RoleDeveloper))
+		c.Next()
+	})
+	r.GET("/grant/applyable", h.ListApplyable)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/grant/applyable", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Items) != 1 {
+		t.Fatalf("应当返回 1 条，实际 %d", len(resp.Items))
+	}
+	if _, ok := resp.Items[0]["password_undecryptable"]; ok {
+		t.Fatalf("申请页不该带出 password_undecryptable：%v", resp.Items[0])
+	}
+	if _, ok := resp.Items[0]["password"]; ok {
+		t.Fatalf("任何接口都不该带 password：%v", resp.Items[0])
+	}
+}

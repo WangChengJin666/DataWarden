@@ -350,7 +350,15 @@ export default function DatasourcePage() {
       if (editing) {
         // 编辑时密码留空表示不修改，交给后端保留原密文。
         // 后端不再回显明文，所以「已配置」的数据源这里必然是空的。
-        if (!input.password) delete input.password
+        if (!input.password) {
+          // 解不开的行留空提交毫无意义：后端会保留坏密文，Tag 永远不消失。
+          // 表单 rules 已经拦了一层，这里再拦一次防绕过。
+          if (editing.password_undecryptable) {
+            message.warning('当前密码解不开，必须重新填写')
+            return
+          }
+          delete input.password
+        }
         await updateDatasource(editing.id, input)
         message.success('已更新')
       } else {
@@ -877,9 +885,14 @@ export default function DatasourcePage() {
               name="password"
               label="连接密码"
               rules={
-                editing
-                  ? []
-                  : [{ required: true, message: '请输入连接密码' }]
+                !editing
+                  ? [{ required: true, message: '请输入连接密码' }]
+                  : editing.password_undecryptable
+                    ? // 解不开时**必须**重填：留空提交会被后端当成「不修改」，
+                      // 坏密文原样保留，列表上的告警 Tag 永远不会消失，
+                      // 用户却以为修好了。
+                      [{ required: true, message: '当前密码解不开，必须重新填写' }]
+                    : []
               }
               extra={
                 editing && editing.password_undecryptable

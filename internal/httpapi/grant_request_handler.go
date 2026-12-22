@@ -92,6 +92,12 @@ func (h *GrantRequestHandler) ListApplyable(c *gin.Context) {
 		applied = nil
 	}
 
+	// 申请页对**所有登录用户**开放，不该带出「这条数据源的密码解不开」这种
+	// 内部运维状态（虽然只是布尔，但对开发者毫无意义）。管理页仍会显示它。
+	for i := range items {
+		items[i].PasswordUndecryptable = false
+	}
+
 	out := make([]applyableItem, 0, len(items))
 	for _, d := range items {
 		out = append(out, applyableItem{Datasource: d, Applied: applied[d.ID]})

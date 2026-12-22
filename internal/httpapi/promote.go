@@ -280,6 +280,11 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 	// 「真的不存在」与「读不出来」必须分开：平台库瞬断时若照旧报
 	// 「源数据源不存在」，用户会以为数据源被删了去重建，而真相是数据库连不上。
 	// errors.Is 之外的一切错误都往上抛（走 5xx），审计落「internal error」。
+	// ⚠ 刻意保持严格的 Get，没有改成 GetForEdit（复核意见提过，这里说明为什么不改）：
+	//   流转后续要调 createTicket，而建单会探写权限、必须拿真密码连库，走的是严格路径。
+	//   也就是说密码解不开时，流转**最终一定失败**——把前置读改成容忍只会把
+	//   失败点往后挪，报错从「读取源数据源失败」变成建单阶段的错误，收益为零，
+	//   却会让人误以为「流转不再受密钥影响」。
 	srcDS, err := h.Datasrc.Get(ctx, src.DatasourceID)
 	if err != nil {
 		if !isDatasourceMissing(err) {

@@ -219,8 +219,10 @@ adapters, queries and change tickets never see it.
 - Keep the master key as carefully as the database credentials and **back it up separately**:
   lose it and no datasource password can be decrypted (it surfaces as "account or password is
   wrong"), so a DBA has to re-enter every one of them in the UI
-- After a key rotation, old ciphertext reports an explicit "key mismatch" (the ciphertext carries
-  the key fingerprint `kid`); those passwords must be re-entered as well
+- After a key rotation the old ciphertext can no longer be decrypted and **the UI tags those rows
+  "password cannot be decrypted, please re-enter"**. Endpoints return a generic 500 only; the
+  decryption detail (including the `kid` stored in the ciphertext) goes to the server log — do not
+  expect to read "key mismatch" from a response body
 - **Recovery is through the UI, not by editing the database**: after a wrong key change the
   datasource page still opens, the affected rows are tagged "password cannot be decrypted, please
   re-enter", and typing a new password in the edit dialog overwrites the old ciphertext. The
@@ -407,9 +409,11 @@ or narrow grants so no sensitive database is included).
 - [ ] **`DATAWARDEN_MASTER_KEY` generated with `openssl rand -base64 32`** and **backed up
       separately** from the database credentials. Without it the service refuses to start;
       losing it means no datasource password can be decrypted and every one must be re-entered
-- [ ] The startup log line `datasource password master key loaded (kid=...)` matches what you
-      expect (`config.LoadFromOS` silently fills gaps from `.env*` files found while walking up
-      from the working directory, so a missing variable can quietly pick up a key of unknown origin)
+- [ ] The startup log line `datasource password master key loaded (kid=...)` **matches the value
+      recorded at first deployment** (`kid` = hex of the first 4 bytes of `sha256(master key)`,
+      see `secret.NewCipher`). **Record that log line on the first deployment** and compare on every
+      upgrade — `config.LoadFromOS` silently fills gaps from `.env*` files found while walking up
+      from the working directory, so a missing variable can quietly pick up a key of unknown origin
 - [ ] `JWT_SECRET` replaced with a sufficiently long random string (`openssl rand -base64 48`)
 - [ ] **Behind nginx / an LB, `TRUSTED_PROXIES` is configured** with the address of the **hop
       directly in front of the backend** (not `0.0.0.0/0`, and do not lazily use a whole subnet).

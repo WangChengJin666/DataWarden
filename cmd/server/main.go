@@ -96,6 +96,20 @@ func main() {
 	} else if n > 0 {
 		log.Printf("encrypted %d legacy datasource password(s)", n)
 	}
+	// 启动期主动告警「有密码解不开」，而不是等某台数据源被用到时才发现。
+	// **只告警不退出**：解不开的只是部分数据源，其余功能仍可用；
+	// 恢复路径是 DBA 在「数据源管理」页面逐个重填。
+	// 检查本身失败也不能启动失败（那会让一次平台库抖动挡住整个服务）。
+	//
+	// ⚠ 没有变异哨兵：这条只产生一行日志，没有可断言的返回值，
+	// 写成 go 用例只能测「CountUndecryptable 被调用过」，那与行为无关。
+	// 计数逻辑本身由 store 层的 TestDatasourceStore_CountUndecryptable 守着。
+	if n, err := dsStore.CountUndecryptable(ctx); err != nil {
+		log.Printf("WARNING: 无法检查数据源密码是否可解密：%v", err)
+	} else if n > 0 {
+		log.Printf("WARNING: %d 条数据源的密码用当前主密钥解不开"+
+			"（换过 DATAWARDEN_MASTER_KEY 或密文损坏）；请在「数据源管理」页面逐个重填", n)
+	}
 	// 环境是数据源的分类维度：只用于展示与配色，不承载权限、
 	// 也不参与流转判定（流转只校验数据源类型一致）。
 	envStore := store.NewEnvStore(pool)

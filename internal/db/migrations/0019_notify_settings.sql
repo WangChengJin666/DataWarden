@@ -39,3 +39,7 @@ CREATE TABLE IF NOT EXISTS notify_settings (
 );
 
 INSERT INTO notify_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+--
+-- 注记（0041 之后）：本文件提到的「与 datasource.password 同一口径 / 主密钥那套已废弃」
+--   只在写这份迁移时成立。0041 起数据源密码已重新加密存储（见 SECURITY 第 7 节），
+--   而 notify_settings 的凭据仍然是明文——两者的口径不再相同。

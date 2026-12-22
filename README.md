@@ -367,7 +367,7 @@ provided**, not merely missing:
 |---|---|
 | Executing writes while bypassing ticket approval | Approval is the only gate for writes |
 | "Submit-and-execute" for MCP / automation | Being able to submit a ticket equals being able to modify the database, which removes the gate |
-| Application-level encryption of datasource passwords | Evaluated and rejected; see [SECURITY.md](SECURITY.md). The better direction is tighter database privileges and encrypted backups |
+| Handing datasource passwords to a KMS / HSM | Evaluated and rejected (single-instance deployment, no KMS infrastructure; it would add a network dependency and a new startup failure mode). Passwords are still encrypted at the application layer — see "Security Notes" and [SECURITY.md](SECURITY.md) section 7 |
 | Redis `KEYS` instead of `SCAN` | `KEYS` is O(N) and blocks the single-threaded main loop |
 | Authorizing by the table names in a request body | See "Grant granularity" above |
 | A built-in default admin in production deployments | A built-in weak password is a public backdoor. The demo accounts in the Docker trial environment are local-only |

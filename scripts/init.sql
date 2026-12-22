@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS datasource (
     db_name      TEXT        NOT NULL DEFAULT '',
     -- 连接目标库使用的账号，每个数据源独立配置
     username     TEXT        NOT NULL DEFAULT '',
-    -- 连接密码，明文保存。平台不做应用层加密，
+    -- 连接密码（历史明文列）。迁移 0041 起不再写入：密码加密存 password_enc 列
+    （由迁移 0003/0041 补齐），启动时由 BackfillPasswords 加密历史明文并清空本列，
     -- 因此本表所在库必须有严格的访问控制与备份加密
     password     TEXT        NOT NULL DEFAULT '',
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),

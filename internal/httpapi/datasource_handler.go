@@ -324,6 +324,18 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 		return
 	}
 
+	// 解不开的密码**必须**重填：留空提交会被 store 当成「不修改」，
+	// 坏密文原样保留，用户却看到「保存成功」——恢复动作可以无限次空转，
+	// 审计里的 password_reset=false 也看不出任何异常。
+	//
+	// 业务性拒绝统一用 409（不用 403：前端对任何 403 都 clearSession 跳登录）。
+	if old.PasswordUndecryptable && strings.TrimSpace(req.Password) == "" {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "当前主密钥解不开这条数据源已存的密码，必须重新填写",
+		})
+		return
+	}
+
 	ds := req.toModel()
 	ds.ID = id
 	if req.OpenQuery == nil {
