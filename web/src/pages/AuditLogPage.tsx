@@ -550,6 +550,11 @@ function friendlyBool(key: string, v: boolean): string {
       return v ? '姓名已清空' : ''
     case 'apply_enabled':
       return v ? '允许申请' : '不允许申请'
+    // 免申请查询开关：权限开关，读成「已开启 / 已关闭」比「是 / 否」明确。
+    // before 键同文案，详情里两行分别是「免申请查询（变更前）」与「免申请查询」。
+    case 'open_query':
+    case 'open_query_before':
+      return v ? '已开启' : '已关闭'
     case 'truncated':
       return v ? '已截断' : ''
     // 流转的两个布尔：v=false 时返回空串让整条消失，而不是读成「否」——

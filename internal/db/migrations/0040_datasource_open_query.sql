@@ -14,7 +14,8 @@
 --     与本列无关。
 --   * **不写 grant_record**：授权表仍然只记录「审批通过」这一种来源。
 --     开关是数据源自身的属性，实现上落成一条按角色（developer）授予的
---     Casbin 策略（见 authz.OpenDatasourcePolicy），因此它与普通授权
+--     Casbin 策略（见 authz.AddOpenDatasourcePolicies / authz.OpenPolicySubject），
+--     因此它与普通授权
 --     在判定层走同一条路径，不存在第二套事实。
 --   * 关掉开关立即失效：策略每次重建都按当前列值重算，不留残留。
 --

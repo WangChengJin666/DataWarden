@@ -151,8 +151,9 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 	// 在审批队列里堆一张 DBA 没法处理（也不该批）的单子。
 	//
 	// 必须排在 apply_enabled **之前**：open_query=true 且 apply_enabled=false
-	// 是自洽配置（既然免申请，就不需要申请入口），此时若先命中下面那条拒绝，
-	// 手工调接口的人会被踢进「登录 → 403 → 再登录」的死循环。
+	// 是自洽配置（既然免申请，就不需要申请入口），先命中下面那条会把
+	// 「这个源免申请」误报成「这个源不开放申请」，调用方按提示去开申请入口就错了。
+	// （两条现在都是 409；403 会让前端清会话跳登录，所以业务性拒绝统一用 409。）
 	if ds.OpenQuery {
 		c.JSON(http.StatusConflict, gin.H{
 			"error": "该数据源已开启免申请查询，无需提交授权申请",
