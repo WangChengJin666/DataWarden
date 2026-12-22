@@ -79,6 +79,7 @@ You only need Docker and Docker Compose.
 ```bash
 cp .env.docker.example .env.docker
 openssl rand -base64 48        # put the output into JWT_SECRET, and set POSTGRES_PASSWORD
+openssl rand -base64 32        # put the output into DATAWARDEN_MASTER_KEY (required; encrypts datasource passwords)
 docker compose --env-file .env.docker up -d --build
 docker compose --env-file .env.docker ps   # wait until backend is healthy
 ```
@@ -106,7 +107,8 @@ Default ports: frontend `8081`, backend `8080`, PostgreSQL `5432`. If they confl
 
 ```bash
 # Backend
-cp .env.example .env.local     # fill in DATABASE_URL / TEST_DATABASE_URL / TEST_REDIS_ADDR
+cp .env.example .env.local     # fill in DATABASE_URL / TEST_DATABASE_URL / TEST_REDIS_ADDR / DATAWARDEN_MASTER_KEY
+openssl rand -base64 32        # put the output into DATAWARDEN_MASTER_KEY (required; startup fails without it)
 go run ./cmd/server            # migrations run automatically; listens on :8080
 
 # Frontend (in a second terminal)

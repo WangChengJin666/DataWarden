@@ -511,3 +511,182 @@ func TestUpdateDatasource_NewPasswordIsSaved(t *testing.T) {
 		t.Fatalf("password = %q, want new value saved", got)
 	}
 }
+// 换错主密钥后，详情接口必须**照常打开**并标记 password_undecryptable：
+// DBA 要靠这个弹窗重填密码。若这里 500 或 404，文档承诺的恢复路径就不存在了。
+//
+// 变异哨兵：把 handler 的 Get 改回严格的 h.Store.Get → 本条红。
+func TestGetDatasource_UndecryptableStillOpensForReentry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ds := &memDatasources{
+		items: []model.Datasource{{
+			ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+			Host: "h", Port: 5432, Database: "db",
+			Username: "readonly", Password: "s3cr3t-prod-pw", HasPassword: true,
+		}},
+		undecryptable: map[int64]bool{1: true},
+	}
+	r := buildRouterWithStore(t, ds, "dba")
+
+	tok := loginAndGetToken(t, r, "alice", "correct")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/datasources/1", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200（解不开也必须能打开编辑弹窗）, body=%s", w.Code, w.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got["password_undecryptable"] != true {
+		t.Fatalf("必须标记 password_undecryptable：%s", w.Body.String())
+	}
+	if _, ok := got["password"]; ok {
+		t.Fatalf("响应里出现了 password 字段：%s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "s3cr3t-prod-pw") {
+		t.Fatalf("响应里出现了明文密码：%s", w.Body.String())
+	}
+}
+
+// 测试连接回落到库里密码时，解密失败必须回 500 + 通用文案：
+// 绝不能报成 404「数据源不存在」（那会让 DBA 去核对 / 重建数据源，
+// 而真相是密钥配错），也不能把错误细节（含密钥指纹）吐给前端。
+//
+// 变异哨兵：把 conn_test_handler 的回落改成 `c.JSON(404, gin.H{"error": err.Error()})`
+// → 本条红。
+func TestTestConnection_DecryptFailureIs500Not404(t *testing.T) {
+	ds := &memDatasources{
+		items: []model.Datasource{{
+			ID: 7, Name: "shop", Type: model.TypePostgreSQL,
+			Host: "h", Port: 5432, Database: "shop", Username: "readonly",
+		}},
+		undecryptable: map[int64]bool{7: true},
+	}
+	st := &stubTester{res: &TestConnResult{OK: true}}
+	r := testConnRouter(t, "dba", st, ds)
+
+	tok := loginAndGetToken(t, r, "alice", "pw")
+	w := postTestConn(t, r, tok, map[string]any{
+		"type":          "postgresql",
+		"host":          "h",
+		"port":          5432,
+		"database":      "shop",
+		"username":      "readonly",
+		"datasource_id": 7,
+		// 故意不传 password → 走「回落库里密码」这条路径
+	})
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500（解不开是故障，不是「不存在」）, body=%s",
+			w.Code, w.Body.String())
+	}
+	out := w.Body.String()
+	if strings.Contains(out, "kid") || strings.Contains(out, "decrypt") {
+		t.Fatalf("响应泄漏了解密错误细节：%s", out)
+	}
+	// 方向断言：解不开时**绝不能拿空密码去连目标库**——那会表现为
+	// 「账号或密码错误」，管理员会去改目标库的密码，越修越乱。
+	if st.call {
+		t.Fatal("解密失败时不该调用连接测试器（会拿空密码去连库）")
+	}
+}
+// 换错主密钥后，**保存**必须仍然可用——这是整条恢复路径的终点。
+// Update 的前置读只为拿 open_query 旧值，与密码无关；若它用严格的 Get，
+// 换错密钥后 DBA 就再也存不进新密码，只能手工改库。
+//
+// 变异哨兵：把 handler Update 的前置读改回 h.Store.Get → 本条红。
+func TestUpdateDatasource_UndecryptableCanBeReentered(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ds := &memDatasources{
+		items: []model.Datasource{{
+			ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+			Host: "h", Port: 5432, Database: "db",
+			Username: "readonly", Password: "s3cr3t-prod-pw", HasPassword: true,
+		}},
+		undecryptable: map[int64]bool{1: true},
+	}
+	r := buildRouterWithStore(t, ds, "dba")
+
+	tok := loginAndGetToken(t, r, "alice", "correct")
+	body, _ := json.Marshal(map[string]any{
+		"name": "shop", "type": "postgresql", "host": "h", "port": 5432,
+		"database": "db", "username": "readonly", "password": "brand-new-pw",
+	})
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/datasources/1", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200（解不开也必须能重填保存）, body=%s",
+			w.Code, w.Body.String())
+	}
+	if len(ds.items) != 1 || ds.items[0].Password != "brand-new-pw" {
+		t.Fatalf("新密码没写进去：%+v", ds.items)
+	}
+}
+
+// 列表查询失败时只给通用文案：底层错误里可能带库名、约束名、密钥指纹。
+//
+// 变异哨兵：把 List / ListApplyable 的 500 改回 gin.H{"error": err.Error()}
+// → 本条红。
+func TestListDatasources_FailureDoesNotLeakErrorDetail(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ds := &memDatasources{listErr: errors.New(
+		"query datasources: password_enc ciphertext kid=deadbeef, detail=secret")}
+	r := buildRouterWithStore(t, ds, "dba")
+
+	tok := loginAndGetToken(t, r, "alice", "correct")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/datasources", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
+	}
+	out := w.Body.String()
+	for _, leak := range []string{"kid", "password_enc", "ciphertext"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("响应泄漏了底层错误细节（%s）：%s", leak, out)
+		}
+	}
+}
+// 申请页列表失败时同样只给通用文案：这个接口对**所有登录用户**开放，
+// 底层错误里可能带库名、约束名、密钥指纹，不能吐给普通开发者。
+//
+// 变异哨兵：把 ListApplyable 的 500 改回 gin.H{"error": err.Error()} → 本条红。
+func TestListApplyable_FailureDoesNotLeakErrorDetail(t *testing.T) {
+	h := &GrantRequestHandler{
+		Requests: &captureRequests{},
+		Datasrc: &applyableStub{listErr: errors.New(
+			"query datasources: password_enc ciphertext kid=deadbeef, detail=secret")},
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(7))
+		c.Set(ctxUsername, "dev")
+		c.Set(ctxRole, string(model.RoleDeveloper))
+		c.Next()
+	})
+	r.GET("/grant/applyable", h.ListApplyable)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/grant/applyable", nil))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
+	}
+	out := w.Body.String()
+	for _, leak := range []string{"kid", "password_enc", "ciphertext"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("响应泄漏了底层错误细节（%s）：%s", leak, out)
+		}
+	}
+}

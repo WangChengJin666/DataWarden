@@ -34,6 +34,14 @@ export interface Datasource {
    */
   options: Record<string, string>
   has_password: boolean
+  /**
+   * 库里存着密文、但当前主密钥解不开它（换过 DATAWARDEN_MASTER_KEY 或密文损坏）。
+   *
+   * 只在管理与展示路径出现：列表与编辑弹窗必须能打开，DBA 才能重填密码。
+   * 执行路径（查询 / 工单 / 测试连接）遇到它会直接报错，不会拿空密码去连库。
+   * 前端应醒目提示「请重新填写密码」，否则用户只会看到「账号或密码错误」。
+   */
+  password_undecryptable?: boolean
   created_at: string
   apply_enabled: boolean
   max_apply_days: number
@@ -96,7 +104,8 @@ export interface DatasourceInput {
   username: string
   /**
    * 新建时必填；编辑时留空表示不修改密码。
-   * 平台按明文保存，不会加密。
+   * 平台以 AES-256-GCM 密文保存（主密钥为必填环境变量 DATAWARDEN_MASTER_KEY），
+   * **任何接口都不会回显它**——包括 DBA 的详情接口。
    */
   password?: string
   /** 仅 MongoDB：账号所在的认证库，留空表示 admin。 */

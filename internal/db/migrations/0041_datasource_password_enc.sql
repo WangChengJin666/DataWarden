@@ -25,6 +25,13 @@
 -- ⚠ db.Migrate 没有版本表，**每次服务启动都会重跑本脚本**：
 --   ADD COLUMN 必须带 IF NOT EXISTS。
 --   注释集中放在文件开头这一块（沿用 0040 的写法）。
+--
+-- ⚠ 与 0003 / 0004 的重跑交互（已逐行核对，安全）：
+--   0003 每次启动都会 `ADD COLUMN IF NOT EXISTS password_enc`，0004 只在
+--   「有 password_enc 且**无** password」时才 RENAME + 清空。0041 之后 password 列
+--   始终存在，0004 的守卫挡住改名，**密文不会被 0004 误清空**。
+--   老库上本条的 ADD COLUMN 是 no-op（列已由 0003 反复重建），保留是为了让全新
+--   安装与只跑增量迁移的环境都有这一列。
 
 ALTER TABLE datasource ADD COLUMN IF NOT EXISTS password_enc TEXT NOT NULL DEFAULT '';
 

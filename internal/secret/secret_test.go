@@ -149,15 +149,20 @@ func TestOpen_TamperedCiphertextFails(t *testing.T) {
 		t.Fatalf("Seal: %v", err)
 	}
 
-	// 改 payload 的最后一个字符（落在 tag 上）。
+	// 翻转 payload **中间**的字节（解码后再编码），而不是改最后一个 base64 字符。
+	//
+	// 为什么不能改末字符：payload 长度不是 3 的倍数时，末字符只承载 1~2 个有效
+	// bit，其余是 padding bit，而 RawURLEncoding 不校验 trailing bit——改末字符有
+	// 约 1/4 概率解码出**完全相同的字节**，篡改等于没改。实测这条曾随机红
+	// （-count=1000 失败 237 次），会把 CI 变成不可信噪声。
 	parts := strings.SplitN(sealed, ":", 4)
-	payload := []byte(parts[3])
-	if payload[len(payload)-1] == 'A' {
-		payload[len(payload)-1] = 'B'
-	} else {
-		payload[len(payload)-1] = 'A'
+	raw, derr := base64.RawURLEncoding.DecodeString(parts[3])
+	if derr != nil {
+		t.Fatalf("decode payload: %v", derr)
 	}
-	tampered := strings.Join([]string{parts[0], parts[1], parts[2], string(payload)}, ":")
+	raw[len(raw)/2] ^= 0xFF
+	tampered := strings.Join([]string{parts[0], parts[1], parts[2],
+		base64.RawURLEncoding.EncodeToString(raw)}, ":")
 
 	got, err := c.Open(tampered)
 	if err == nil {
@@ -180,6 +185,47 @@ func TestOpen_UnknownVersion(t *testing.T) {
 	_, err := c.Open(strings.Join(parts, ":"))
 	if !errors.Is(err, ErrUnsupportedVersion) {
 		t.Fatalf("err = %v, want ErrUnsupportedVersion", err)
+	}
+}
+
+// payload 恰好只有 nonce（缺密文与 tag）必须报 ErrMalformed，而不是落到
+// GCM 的「认证失败」（ErrDecrypt）——后者会把「结构残缺」误报成
+// 「密文被篡改 / 密钥不对」，引导排查方向跑偏。
+//
+// 变异哨兵：把 Open 的长度下界改回 `len(raw) < nonceSize` → 本条红。
+func TestOpen_PayloadWithoutTagIsMalformed(t *testing.T) {
+	c := mustCipher(t)
+	nonce := make([]byte, c.aead.NonceSize())
+	in := "dwenc:v1:" + c.KeyID() + ":" + base64.RawURLEncoding.EncodeToString(nonce)
+	if _, err := c.Open(in); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("Open(%q) err = %v, want ErrMalformed", in, err)
+	}
+}
+
+// 换错主密钥的错误信息里**不能带当前密钥的指纹**：kid 是密钥的确定性指纹，
+// 回显给客户端等于送出离线验证候选密钥的判据。
+//
+// 变异哨兵：把 ErrKeyMismatch 的错误信息改回带 `current kid=%s` → 本条红。
+func TestOpen_KeyMismatchErrorDoesNotLeakCurrentKID(t *testing.T) {
+	c := mustCipher(t)
+	otherKey := make([]byte, KeyLen)
+	for i := range otherKey {
+		otherKey[i] = byte(200 - i)
+	}
+	other, err := NewCipher(otherKey)
+	if err != nil {
+		t.Fatalf("new cipher: %v", err)
+	}
+	sealed, err := other.Seal("pw")
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	_, err = c.Open(sealed)
+	if !errors.Is(err, ErrKeyMismatch) {
+		t.Fatalf("err = %v, want ErrKeyMismatch", err)
+	}
+	if strings.Contains(err.Error(), c.KeyID()) {
+		t.Fatalf("错误信息回显了当前主密钥的指纹：%v", err)
 	}
 }
 

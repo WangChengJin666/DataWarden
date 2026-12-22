@@ -221,6 +221,13 @@ adapters, queries and change tickets never see it.
   wrong"), so a DBA has to re-enter every one of them in the UI
 - After a key rotation, old ciphertext reports an explicit "key mismatch" (the ciphertext carries
   the key fingerprint `kid`); those passwords must be re-entered as well
+- **Recovery is through the UI, not by editing the database**: after a wrong key change the
+  datasource page still opens, the affected rows are tagged "password cannot be decrypted, please
+  re-enter", and typing a new password in the edit dialog overwrites the old ciphertext. The
+  execution side (queries / tickets / test connection) still **fails hard** on an undecryptable
+  password and never connects with an empty one
+- The startup log prints the master key fingerprint `kid` (never the key itself); use it to confirm
+  the expected key is in use
 - On upgrade, legacy plaintext rows are encrypted into `password_enc` and the plaintext column is
   cleared by `BackfillPasswords` at startup. The backfill is idempotent and re-runnable, and
   **a failure fails startup** (running on with plaintext left behind means the encryption did
@@ -341,7 +348,10 @@ superadmin on the "System → Notifications" page and effective immediately. The
 operational: changing a channel must not require a restart, while the env-var approach required
 touching the machine.
 
-This is the same trade-off as `datasource.password`. Protection responsibilities therefore increase:
+This is **not** the same trade-off as datasource passwords, which are stored encrypted (see
+section 7). Here the platform must hold the original value to sign with, and application-level
+encryption would not stop someone with host access — it only adds a key that can be lost.
+Protection responsibilities therefore increase:
 
 - **`SELECT` on `notify_settings` must be restricted separately** (more strictly than `datasource`:
   it decides where the platform sends messages, and a tampered value could silently redirect
@@ -394,6 +404,12 @@ or narrow grants so no sensitive database is included).
 
 ## Pre-Deployment Checklist
 
+- [ ] **`DATAWARDEN_MASTER_KEY` generated with `openssl rand -base64 32`** and **backed up
+      separately** from the database credentials. Without it the service refuses to start;
+      losing it means no datasource password can be decrypted and every one must be re-entered
+- [ ] The startup log line `datasource password master key loaded (kid=...)` matches what you
+      expect (`config.LoadFromOS` silently fills gaps from `.env*` files found while walking up
+      from the working directory, so a missing variable can quietly pick up a key of unknown origin)
 - [ ] `JWT_SECRET` replaced with a sufficiently long random string (`openssl rand -base64 48`)
 - [ ] **Behind nginx / an LB, `TRUSTED_PROXIES` is configured** with the address of the **hop
       directly in front of the backend** (not `0.0.0.0/0`, and do not lazily use a whole subnet).

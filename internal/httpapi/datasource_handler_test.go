@@ -389,6 +389,11 @@ func (s *staleWriteDatasources) Get(context.Context, int64) (*model.Datasource, 
 	return &model.Datasource{ID: 1, Name: "race-ds", Type: model.TypeMySQL}, nil
 }
 
+// GetForEdit：这里只测「读得到旧值、但写失败」的竞态，不涉及密码。
+func (s *staleWriteDatasources) GetForEdit(context.Context, int64) (*model.Datasource, error) {
+	return &model.Datasource{ID: 1, Name: "race-ds", Type: model.TypeMySQL}, nil
+}
+
 func (s *staleWriteDatasources) Create(context.Context, *model.Datasource) (int64, error) {
 	if s.createErr != nil {
 		return 0, s.createErr

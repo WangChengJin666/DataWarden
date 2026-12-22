@@ -15,7 +15,13 @@ import (
 // DatasourceStore 是数据源持久化的最小接口。
 type DatasourceStore interface {
 	List(ctx context.Context) ([]model.Datasource, error)
+	// Get 是**严格**读取：解密失败会报错。执行路径（查询 / 工单 / 测试连接 /
+	// MCP）必须用它，绝不能拿到空密码去连目标库。
 	Get(ctx context.Context, id int64) (*model.Datasource, error)
+	// GetForEdit 是**管理**读取：解密失败不报错，只标记 PasswordUndecryptable。
+	// 详情弹窗与 Update 前置读必须用它——否则换错主密钥后 DBA 打不开编辑弹窗，
+	// 文档承诺的「在界面上逐个重填密码」这条自救路径就不存在了。
+	GetForEdit(ctx context.Context, id int64) (*model.Datasource, error)
 	Create(ctx context.Context, ds *model.Datasource) (int64, error)
 	Update(ctx context.Context, ds *model.Datasource) error
 	Delete(ctx context.Context, id int64) error
@@ -50,7 +56,9 @@ type DatasourceHandler struct {
 func (h *DatasourceHandler) List(c *gin.Context) {
 	items, err := h.Store.List(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		// 错误细节只进日志：底层 SQL / 解密错误里可能带库名、约束名、密钥指纹。
+		log.Printf("list datasources: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
@@ -67,9 +75,18 @@ func (h *DatasourceHandler) Get(c *gin.Context) {
 	if !ok {
 		return
 	}
-	ds, err := h.Store.Get(c.Request.Context(), id)
+	// 用 GetForEdit（容忍解不开）而不是 Get：换错主密钥后 DBA 必须还能打开
+	// 编辑弹窗重填密码。若这里因解密失败而 500，整条恢复路径就被自己堵死了。
+	ds, err := h.Store.GetForEdit(c.Request.Context(), id)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		// 读失败 ≠ 不存在：故障回 500，不能报成 404 引导人去核对数据源名称。
+		// 错误信息也不回显（底层错误可能带密钥指纹）。
+		if !isDatasourceMissing(err) {
+			log.Printf("get datasource: read %d: %v", id, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+			return
+		}
+		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 		return
 	}
 	c.JSON(http.StatusOK, ds)
@@ -291,7 +308,11 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 	// 先读旧值：open_query 缺省时保留原值（见字段注释），审计也要记变更前的状态
 	// ——权限开关从 true 翻成 false 是收回权限，只记新值的话事后无法与
 	// 「本来就是 false」区分。
-	old, err := h.Store.Get(c.Request.Context(), id)
+	//
+	// 必须用 GetForEdit：这里读旧值只是为了拿 open_query，与密码无关。
+	// 若用严格的 Get，换错主密钥后这一步就会 500，DBA 再也存不进新密码——
+	// 而「重填密码」正是唯一的恢复手段。
+	old, err := h.Store.GetForEdit(c.Request.Context(), id)
 	if err != nil {
 		// 读失败 ≠ 不存在：故障回 500，不能报成 404 引导人去核对数据源名称。
 		if isDatasourceMissing(err) {

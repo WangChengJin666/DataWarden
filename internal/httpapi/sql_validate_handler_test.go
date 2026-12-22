@@ -25,6 +25,9 @@ func (s validateStubStore) List(context.Context) ([]model.Datasource, error) { r
 func (s validateStubStore) Get(context.Context, int64) (*model.Datasource, error) {
 	return s.ds, s.err
 }
+func (s validateStubStore) GetForEdit(context.Context, int64) (*model.Datasource, error) {
+	return s.ds, s.err
+}
 func (s validateStubStore) Create(context.Context, *model.Datasource) (int64, error) { return 0, nil }
 func (s validateStubStore) Update(context.Context, *model.Datasource) error          { return nil }
 func (s validateStubStore) Delete(context.Context, int64) error                      { return nil }

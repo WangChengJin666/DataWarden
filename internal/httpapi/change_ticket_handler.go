@@ -543,15 +543,19 @@ func (h *ChangeTicketHandler) Approve(c *gin.Context) {
 //  2. **带超时**：审批 / 执行路径上的同步调用，平台库一慢就会把响应拖住。
 //  3. **失败即空**：查不到名字不算错，消息里还有单号与目标库，足够定位；
 //     空值那一行由发送侧过滤掉。
+//
+// 用 GetForEdit 而不是严格的 Get：这里只要名字，与密码无关。
+// 若用 Get，换错主密钥后连通知正文里的数据源名都会变成空串，
+// 把「密钥配错」伪装成「数据源不见了」。
 func datasourceNameForNotify(src interface {
-	Get(ctx context.Context, id int64) (*model.Datasource, error)
+	GetForEdit(ctx context.Context, id int64) (*model.Datasource, error)
 }, id int64, known string) string {
 	if known != "" || src == nil || id <= 0 {
 		return known
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), notifyLookupTimeout)
 	defer cancel()
-	ds, err := src.Get(ctx, id)
+	ds, err := src.GetForEdit(ctx, id)
 	if err != nil || ds == nil {
 		return ""
 	}

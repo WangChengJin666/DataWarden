@@ -159,8 +159,10 @@ func (c *Cipher) Open(stored string) (string, error) {
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedVersion, parts[1])
 	}
 	if parts[2] != c.kid {
-		return "", fmt.Errorf("%w: ciphertext kid=%s, current kid=%s",
-			ErrKeyMismatch, parts[2], c.kid)
+		// **绝不回显当前主密钥的 kid**：它是密钥的确定性指纹，
+		// 送到客户端就等于送出「离线验证候选密钥」的判据。
+		// 库里的 kid 只是历史事实，留着便于运维比对是哪把密钥封的。
+		return "", fmt.Errorf("%w: ciphertext kid=%s", ErrKeyMismatch, parts[2])
 	}
 
 	raw, err := base64.RawURLEncoding.DecodeString(parts[3])
@@ -168,8 +170,12 @@ func (c *Cipher) Open(stored string) (string, error) {
 		return "", fmt.Errorf("%w: %v", ErrMalformed, err)
 	}
 	nonceSize := c.aead.NonceSize()
-	if len(raw) < nonceSize {
-		return "", fmt.Errorf("%w: payload shorter than nonce", ErrMalformed)
+	// 长度下界必须**含 GCM 的 tag**：恰好只有 nonce 的 payload 会让 Open 落到
+	// 「认证失败」（ErrDecrypt），把「结构残缺」误报成「密文被篡改 / 密钥不对」，
+	// 排查方向直接跑偏。
+	if min := nonceSize + c.aead.Overhead(); len(raw) < min {
+		return "", fmt.Errorf("%w: payload must be at least %d bytes, got %d",
+			ErrMalformed, min, len(raw))
 	}
 	plain, err := c.aead.Open(nil, raw[:nonceSize], raw[nonceSize:], nil)
 	if err != nil {

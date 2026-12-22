@@ -227,6 +227,13 @@ docs/superpowers/         # plans / specs，内部设计资料
   - Update 留空密码 = 两列都不动；传新密码则写密文并清空明文列。
   - 启动时 `BackfillPasswords` 把遗留明文加密并清空，幂等可重跑，失败即启动失败。
   - **任何接口都不回显密码**（含 DBA 详情接口），前端留空 = 不修改。
+  - **读取分两路，别混**：`Get` 严格（解密失败报错）给执行路径（查询 / 工单 / 测试连接 / MCP）；
+    `GetForEdit` 与 `List` / `ListApplyable` 容忍（标记 `PasswordUndecryptable`、密码留空）。
+    理由是恢复能力：换错主密钥后若列表与编辑都 500，DBA 无法「在界面上重填」，
+    一次误配就等于所有数据源永久不可用。执行路径绝不能拿空密码去连库。
+  - 错误信息**不回显主密钥指纹**（`secret.Open` 的 ErrKeyMismatch 不带 current kid）；
+    指纹只进服务端启动日志。handler 侧 `Get` 失败一律 `isDatasourceMissing` 分流，
+    其余 500 + 通用文案，不把 `err.Error()` 吐给前端。
   - 安全边界：只防元数据库只读访问 / 备份泄露 / 拖库；**防不住拿到服务器进程权限的人**。
 - **查询鉴权粒度是「数据源 + 库」**：Casbin object 形如 `ds:<id>:<库>:*`，对该库有 read 权限即可查库下所有表。
   SQL 请求的 `tables` 是**选填**，只进审计明细，**不参与鉴权**——SQL 实际访问哪些表由数据库决定，

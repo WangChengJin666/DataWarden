@@ -289,9 +289,14 @@ func TestCreateGrantRequest_MissingDatasourceSaysNotFound(t *testing.T) {
 type applyableStub struct {
 	items  []model.Datasource
 	getErr error
+	// listErr 注入「列表查询本身失败」，守「错误细节不回显给普通开发者」。
+	listErr error
 }
 
 func (a *applyableStub) ListApplyable(ctx context.Context) ([]model.Datasource, error) {
+	if a.listErr != nil {
+		return nil, a.listErr
+	}
 	return a.items, nil
 }
 
@@ -303,7 +308,7 @@ func (a *applyableStub) ListApplyable(ctx context.Context) ([]model.Datasource, 
 // 用 errNotFound{} 冒充「不存在」是不行的：它不带哨兵语义，
 // 调用方正确的 errors.Is 判定会把它当成故障，于是「真不存在」
 // 反而回 500——替身与真实实现不一致，测试就在替身上测。
-func (a *applyableStub) Get(ctx context.Context, id int64) (*model.Datasource, error) {
+func (a *applyableStub) GetForEdit(ctx context.Context, id int64) (*model.Datasource, error) {
 	if a.getErr != nil {
 		return nil, a.getErr
 	}

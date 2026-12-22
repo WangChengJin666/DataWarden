@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -216,5 +217,48 @@ func TestLoadFromOS_ExplicitFileOverride(t *testing.T) {
 	}
 	if cfg.DatabaseURL != "postgres://explicit/db" {
 		t.Errorf("DatabaseURL = %q", cfg.DatabaseURL)
+	}
+}
+// 生产入口（LoadFromOS，不是 Load 那层纯函数）上，主密钥缺失或非法必须启动失败，
+// 且错误信息指名变量、不回显密钥值本身。
+//
+// 为什么要在这一层也钉一条：LoadFromOS 会从 .env* 静默补值，主密钥又是必填项——
+// 「补不到」必须失败，绝不能带着某把默认密钥跑起来（所有部署共用一把等于没加密）。
+func TestLoadFromOS_RejectsMissingOrInvalidMasterKey(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]string{
+		"missing":   "",
+		"not-base64": "not-base64-at-all",
+	}
+	for name, v := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(dir, name+".env")
+			content := "DATABASE_URL=\"postgres://explicit/db\"\n"
+			if v != "" {
+				content += "DATAWARDEN_MASTER_KEY=\"" + v + "\"\n"
+			}
+			if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{"DATABASE_URL", "DATAWARDEN_MASTER_KEY"} {
+				if old, ok := os.LookupEnv(k); ok {
+					os.Unsetenv(k)
+					k, old := k, old
+					t.Cleanup(func() { os.Setenv(k, old) })
+				}
+			}
+			t.Setenv(envFileOverride, p)
+
+			_, err := LoadFromOS()
+			if err == nil {
+				t.Fatal("主密钥缺失/非法时必须启动失败")
+			}
+			if !strings.Contains(err.Error(), "DATAWARDEN_MASTER_KEY") {
+				t.Errorf("错误信息要指名变量，否则运维不知道改哪里：%v", err)
+			}
+			if v != "" && strings.Contains(err.Error(), v) {
+				t.Errorf("错误信息回显了密钥值：%v", err)
+			}
+		})
 	}
 }

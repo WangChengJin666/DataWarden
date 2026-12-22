@@ -220,10 +220,48 @@ func TestDatasourceStore_DecryptFailureIsError(t *testing.T) {
 		t.Fatalf("err = %v, want 包装了 secret.ErrKeyMismatch（kid 不匹配）", err)
 	}
 
-	// List 同样不能静默吞掉：一条坏行会让列表整体报错，
-	// 而不是把那条数据源显示成「未配置密码」。
-	if _, err := s.List(ctx); err == nil {
-		t.Fatal("List 遇到解不开的行必须报错")
+	// 管理路径必须**降级而不是整体失败**：换错主密钥后 DBA 要能打开列表页
+	// 看见哪一条要重填密码。若 List 整体 500，「在界面上逐个重填」这条
+	// 文档承诺的恢复路径就不存在了（变异哨兵：把 List 改回严格扫描 → 本条红）。
+	items, err := s.List(ctx)
+	if err != nil {
+		t.Fatalf("List 不该因单行解不开而整体失败：%v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("List 应返回 1 条，实际 %d", len(items))
+	}
+	if !items[0].PasswordUndecryptable {
+		t.Fatalf("坏行必须标记 PasswordUndecryptable：%+v", items[0])
+	}
+	if items[0].Password != "" {
+		t.Fatalf("解不开时密码必须留空，不能带出半截数据：%q", items[0].Password)
+	}
+	if !items[0].HasPassword {
+		t.Fatal("HasPassword 按存储形态判，仍应为 true")
+	}
+
+	// GetForEdit 同理：编辑前置读不能报错，否则改不了密码。
+	ed, err := s.GetForEdit(ctx, id)
+	if err != nil {
+		t.Fatalf("GetForEdit 不该因解不开而失败：%v", err)
+	}
+	if !ed.PasswordUndecryptable || ed.Password != "" {
+		t.Fatalf("GetForEdit 的坏行标记不对：%+v", ed)
+	}
+
+	// 重填密码必须能修好它：这是整条恢复路径的终点。
+	if err := s.Update(ctx, &model.Datasource{
+		ID: id, Name: "ds-bad-enc", Type: model.TypePostgreSQL, Host: "h", Port: 5432,
+		Username: "ro", Password: "re-entered",
+	}); err != nil {
+		t.Fatalf("重填密码: %v", err)
+	}
+	fixed, err := s.Get(ctx, id)
+	if err != nil {
+		t.Fatalf("重填后应能正常读取：%v", err)
+	}
+	if fixed.Password != "re-entered" || fixed.PasswordUndecryptable {
+		t.Fatalf("重填后状态不对：%+v", fixed)
 	}
 }
 

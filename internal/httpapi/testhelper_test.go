@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/auth"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/secret"
 	"github.com/opensourceprj/datawarden/internal/store"
 )
 
@@ -68,9 +69,25 @@ type memDatasources struct {
 
 	// inUse 标记哪些数据源被授权/申请引用，Delete 时回 ErrDatasourceInUse。
 	inUse map[int64]bool
+
+	// undecryptable 标记哪些数据源「库里密文在、当前主密钥解不开」。
+	//
+	// 替身必须同时表达两路，否则 handler 层「执行路径报错 / 管理路径降级」
+	// 这条分界线在测试里永远看不见：
+	//   - Get（执行路径）→ 返回解密错误
+	//   - GetForEdit（管理路径）→ 返回对象，标记 PasswordUndecryptable、密码留空
+	undecryptable map[int64]bool
+
+	// listErr 注入「列表查询本身失败」（平台库瞬断、连接被重置）。
+	// 守的是「错误细节不回显给前端」：List / ListApplyable 的 500 必须只给
+	// 通用文案，底层 SQL / 解密错误里可能带库名、约束名、密钥指纹。
+	listErr error
 }
 
 func (m *memDatasources) List(ctx context.Context) ([]model.Datasource, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
 	if m.items == nil {
 		return []model.Datasource{}, nil
 	}
@@ -86,7 +103,31 @@ func (m *memDatasources) Get(ctx context.Context, id int64) (*model.Datasource, 
 	}
 	for i := range m.items {
 		if m.items[i].ID == id {
+			// 与真实 store 同语义：执行路径遇到解不开的密文必须报错，
+			// 且错误里带密钥指纹（真实实现如此，测试要断言响应不回显它）。
+			if m.undecryptable[id] {
+				return nil, fmt.Errorf("query datasource: datasource %d: decrypt password: %w",
+					id, secret.ErrKeyMismatch)
+			}
 			d := m.items[i]
+			return &d, nil
+		}
+	}
+	return nil, fmt.Errorf("datasource %d: %w", id, store.ErrDatasourceNotFound)
+}
+
+// GetForEdit 与 Get 的差别只有一条：解不开时**不报错**，标记后照常返回。
+func (m *memDatasources) GetForEdit(ctx context.Context, id int64) (*model.Datasource, error) {
+	if err, ok := m.getErr[id]; ok {
+		return nil, fmt.Errorf("query datasource: %w", err)
+	}
+	for i := range m.items {
+		if m.items[i].ID == id {
+			d := m.items[i]
+			if m.undecryptable[id] {
+				d.Password = ""
+				d.PasswordUndecryptable = true
+			}
 			return &d, nil
 		}
 	}
@@ -168,6 +209,9 @@ func (m *memDatasources) Delete(ctx context.Context, id int64) error {
 }
 
 func (m *memDatasources) ListApplyable(ctx context.Context) ([]model.Datasource, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
 	out := []model.Datasource{}
 	for _, d := range m.items {
 		if d.ApplyEnabled {

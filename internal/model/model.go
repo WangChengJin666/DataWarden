@@ -266,6 +266,17 @@ type Datasource struct {
 	// HasPassword 供前端判断是否已设置密码。它按**存储形态**判定
 	// （密文列或遗留明文列非空），不是按解密结果——见 store.scanDatasource。
 	HasPassword bool `json:"has_password"`
+
+	// PasswordUndecryptable 表示库里存着密文、但当前主密钥解不开它
+	// （换错密钥 / 密文被篡改）。
+	//
+	// **只出现在管理与展示路径**（列表、详情、编辑前置读）：这些路径必须能
+	// 打开，否则 DBA 连「在界面上重填密码」这条自救路径都走不到——
+	// 一次误换 DATAWARDEN_MASTER_KEY 就会让所有数据源永久不可用。
+	//
+	// **执行路径**（查询 / 工单 / 测试连接 / MCP）仍然硬报错，
+	// 绝不拿空密码去连目标库——那会表现为「账号或密码错误」。
+	PasswordUndecryptable bool `json:"password_undecryptable,omitempty"`
 }
 
 // Grant 是生效中的数据源查询授权。Casbin 策略由此表重新生成。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -83,9 +84,20 @@ func (h *DatasourceHandler) TestConnection(c *gin.Context) {
 	// 密码解析顺序：请求里填了就用请求的；没填则回退到库里已存的值。
 	password := req.Password
 	if password == "" && req.DatasourceID != 0 {
+		// 这里**必须用严格的 Get**：回落库里密码就是要拿真密码去连库，
+		// 解不开必须报错，绝不能拿空密码去试——那会表现为「账号或密码错误」，
+		// 管理员会去改目标库的密码，越修越乱。
 		existing, err := h.Store.Get(c.Request.Context(), req.DatasourceID)
 		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			// 读失败 ≠ 不存在：故障回 500。**绝不能**把「主密钥不匹配」报成
+			// 404「数据源不存在」——那会让 DBA 去核对 / 重建数据源，
+			// 而真相是密钥配错。错误细节只进日志：解密错误里带密钥指纹。
+			if !isDatasourceMissing(err) {
+				log.Printf("test connection: read datasource %d: %v", req.DatasourceID, err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+				return
+			}
+			c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 			return
 		}
 		password = existing.Password

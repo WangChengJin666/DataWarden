@@ -29,7 +29,9 @@ type GrantRequestStore interface {
 // ApplyableDatasourceLister 列出开放申请的数据源。
 type ApplyableDatasourceLister interface {
 	ListApplyable(ctx context.Context) ([]model.Datasource, error)
-	Get(ctx context.Context, id int64) (*model.Datasource, error)
+	// GetForEdit：申请授权只看 open_query / apply_enabled，与密码无关。
+	// 用它而不是严格的 Get——换错主密钥不该让开发者连申请都提交不了。
+	GetForEdit(ctx context.Context, id int64) (*model.Datasource, error)
 }
 
 type GrantRequestHandler struct {
@@ -74,7 +76,10 @@ type applyableItem struct {
 func (h *GrantRequestHandler) ListApplyable(c *gin.Context) {
 	items, err := h.Datasrc.ListApplyable(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		// 这个接口对**所有登录用户**开放：错误细节（含库名 / 密钥指纹）
+		// 只进日志，不回显给普通开发者。
+		log.Printf("list applyable datasources: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
 
@@ -132,7 +137,7 @@ func (h *GrantRequestHandler) Create(c *gin.Context) {
 		return
 	}
 
-	ds, err := h.Datasrc.Get(c.Request.Context(), req.DatasourceID)
+	ds, err := h.Datasrc.GetForEdit(c.Request.Context(), req.DatasourceID)
 	if err != nil {
 		// 读失败 ≠ 不存在（与 promote / createTicket 同一处修正）。
 		//

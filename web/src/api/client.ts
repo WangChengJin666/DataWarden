@@ -466,11 +466,6 @@ export async function listDatasources(): Promise<Datasource[]> {
   return data.items ?? []
 }
 
-export async function getDatasource(id: number): Promise<Datasource> {
-  const { data } = await http.get<Datasource>(`/datasources/${id}`)
-  return data
-}
-
 export async function createDatasource(input: DatasourceInput): Promise<number> {
   const { data } = await http.post<{ id: number }>('/datasources', input)
   return data.id

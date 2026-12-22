@@ -213,9 +213,29 @@ const datasourceSelect = `
 	FROM datasource d
 	LEFT JOIN datasource_env e ON e.id = d.env_id`
 
+// scanDatasource 是**严格**扫描：解密失败直接报错。
+// 用于执行路径（Get），调用方要拿真密码去连目标库，绝不能拿到空串。
 func (s *DatasourceStore) scanDatasource(row interface {
 	Scan(dest ...any) error
 }) (*model.Datasource, error) {
+	return s.scanDatasourceWith(row, false)
+}
+
+// scanDatasourceLenient 是**容忍**扫描：解密失败不报错，而是把该行标记成
+// PasswordUndecryptable、密码留空。
+//
+// 只用于管理与展示路径（List / ListApplyable / GetForEdit）。理由是恢复能力：
+// 换错主密钥后若列表与编辑都 500，DBA 无法「在界面上逐个重填密码」，
+// 一次误配就等于所有数据源永久不可用，只能手工改库。
+func (s *DatasourceStore) scanDatasourceLenient(row interface {
+	Scan(dest ...any) error
+}) (*model.Datasource, error) {
+	return s.scanDatasourceWith(row, true)
+}
+
+func (s *DatasourceStore) scanDatasourceWith(row interface {
+	Scan(dest ...any) error
+}, tolerateUndecryptable bool) (*model.Datasource, error) {
 	var (
 		d       model.Datasource
 		typ     string
@@ -242,12 +262,19 @@ func (s *DatasourceStore) scanDatasource(row interface {
 	// 密文优先；只有密文列为空时才回落遗留明文（混合期）。
 	if enc != "" {
 		plain, err := s.cipher.Open(enc)
-		if err != nil {
-			// 解不开必须报错，绝不能退化成空密码：
+		switch {
+		case err == nil:
+			d.Password = plain
+		case tolerateUndecryptable:
+			// 管理/展示路径：标记出来，密码留空，让 DBA 能看见并重填。
+			// **不要**在这里 log：List 会逐行扫，日志会被刷爆；
+			// 启动时打印主密钥 kid 已经足够定位「密钥配错」。
+			d.PasswordUndecryptable = true
+		default:
+			// 执行路径：解不开必须报错，绝不能退化成空密码：
 			// 那样表现为「账号或密码错误」，管理员会去改目标库的密码。
 			return nil, fmt.Errorf("datasource %d: decrypt password: %w", d.ID, err)
 		}
-		d.Password = plain
 	} else {
 		d.Password = plainLegacy
 	}
@@ -296,7 +323,8 @@ func (s *DatasourceStore) List(ctx context.Context) ([]model.Datasource, error) 
 
 	out := []model.Datasource{}
 	for rows.Next() {
-		d, err := s.scanDatasource(rows)
+		// 容忍单行解不开：列表页必须能打开，DBA 才能看见哪一条要重填密码。
+		d, err := s.scanDatasourceLenient(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan datasource: %w", err)
 		}
@@ -316,7 +344,9 @@ func (s *DatasourceStore) ListApplyable(ctx context.Context) ([]model.Datasource
 
 	out := []model.Datasource{}
 	for rows.Next() {
-		d, err := s.scanDatasource(rows)
+		// 申请页对**所有登录用户**开放，绝不能因一行坏密文整体 500
+		// ——那会让全体开发者连申请页都打不开。
+		d, err := s.scanDatasourceLenient(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan datasource: %w", err)
 		}
@@ -353,9 +383,31 @@ func (s *DatasourceStore) OpenDatasourceIDs(ctx context.Context) ([]int64, error
 	return out, rows.Err()
 }
 
+// Get 读取单个数据源，**解密失败会报错**（执行路径专用：查询 / 工单 /
+// 测试连接 / MCP 都要拿真密码去连库）。
+//
+// 管理路径（详情弹窗、Update 前置读）必须用 GetForEdit——否则换错主密钥后
+// DBA 打不开编辑弹窗，也就无法按文档「在界面上重填密码」自救。
 func (s *DatasourceStore) Get(ctx context.Context, id int64) (*model.Datasource, error) {
 	row := s.pool.QueryRow(ctx, datasourceSelect+` WHERE d.id = $1`, id)
 	d, err := s.scanDatasource(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("datasource %d: %w", id, ErrDatasourceNotFound)
+		}
+		return nil, fmt.Errorf("query datasource: %w", err)
+	}
+	return d, nil
+}
+
+// GetForEdit 读取单个数据源用于**管理与编辑**，解密失败不报错，
+// 而是标记 PasswordUndecryptable 并把密码留空。
+//
+// 「查不到」仍然是错误（哨兵 ErrDatasourceNotFound），与 Get 同语义——
+// 容忍的只有「密文解不开」，不是「读不出来」。
+func (s *DatasourceStore) GetForEdit(ctx context.Context, id int64) (*model.Datasource, error) {
+	row := s.pool.QueryRow(ctx, datasourceSelect+` WHERE d.id = $1`, id)
+	d, err := s.scanDatasourceLenient(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("datasource %d: %w", id, ErrDatasourceNotFound)

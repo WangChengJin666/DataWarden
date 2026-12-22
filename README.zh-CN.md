@@ -73,6 +73,7 @@
 ```bash
 cp .env.docker.example .env.docker
 openssl rand -base64 48        # 输出填给 JWT_SECRET，同时设置 POSTGRES_PASSWORD
+openssl rand -base64 32        # 输出填给 DATAWARDEN_MASTER_KEY（数据源密码的加密主密钥，必填）
 docker compose --env-file .env.docker up -d --build
 docker compose --env-file .env.docker ps   # 等 backend 变成 healthy
 ```
@@ -99,7 +100,8 @@ docker compose --env-file .env.docker ps   # 等 backend 变成 healthy
 
 ```bash
 # 后端
-cp .env.example .env.local     # 填 DATABASE_URL / TEST_DATABASE_URL / TEST_REDIS_ADDR
+cp .env.example .env.local     # 填 DATABASE_URL / TEST_DATABASE_URL / TEST_REDIS_ADDR / DATAWARDEN_MASTER_KEY
+openssl rand -base64 32        # 输出填给 DATAWARDEN_MASTER_KEY（必填，缺它启动失败）
 go run ./cmd/server            # 自动执行迁移，监听 :8080
 
 # 前端（另开终端）

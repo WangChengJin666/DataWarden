@@ -486,6 +486,17 @@ export default function DatasourcePage() {
           ? r.has_password && !!v
           : r.has_password
 
+        // 库里密文在、但当前主密钥解不开（换过 DATAWARDEN_MASTER_KEY 或密文损坏）：
+        // 必须一眼看见并去重填。否则表现成「账号或密码错误」，
+        // 会被误当成目标库的密码被改了，越修越乱。
+        if (r.password_undecryptable) {
+          return (
+            <Tag color="error" style={{ marginInlineEnd: 0 }}>
+              密码解不开，请重填
+            </Tag>
+          )
+        }
+
         if (!ready) {
           return (
             <Tag color="warning" style={{ marginInlineEnd: 0 }}>
@@ -871,14 +882,22 @@ export default function DatasourcePage() {
                   : [{ required: true, message: '请输入连接密码' }]
               }
               extra={
-                editing && editing.has_password
-                  ? '已配置密码；留空表示不修改，填新值即覆盖'
-                  : '密码加密存入平台库；需提工单的数据源请配可写账号'
+                editing && editing.password_undecryptable
+                  ? '当前主密钥解不开这条已存的密码（换过 DATAWARDEN_MASTER_KEY 或密文损坏）；请重新填写'
+                  : editing && editing.has_password
+                    ? '已配置密码；留空表示不修改，填新值即覆盖'
+                    : '密码加密存入平台库；需提工单的数据源请配可写账号'
               }
               style={{ flex: 1 }}
             >
               <Input.Password
-                placeholder={editing && editing.has_password ? '留空则保留原密码' : '请输入密码'}
+                placeholder={
+                  editing && editing.password_undecryptable
+                    ? '必须重新填写'
+                    : editing && editing.has_password
+                      ? '留空则保留原密码'
+                      : '请输入密码'
+                }
                 // 关掉浏览器的自动填充/自动保存提示：
                 // 编辑时这里刻意留空，浏览器若自动填入旧值会被当成「改了密码」。
                 autoComplete="off"

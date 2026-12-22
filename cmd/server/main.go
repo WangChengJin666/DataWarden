@@ -74,6 +74,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("init password cipher: %v", err)
 	}
+	// 打印主密钥的**指纹**（不是密钥本身）：运维靠它确认「跑的是不是预期那把
+	// 密钥」。指纹来自 sha256(key) 前 4 字节，不可逆推出密钥；它只进服务端
+	// 日志，绝不出现在任何 API 响应里（见 secret.Open 的错误信息）。
+	//
+	// 为什么需要它：config.LoadFromOS 会从工作目录 / 可执行文件目录逐级向上
+	// 静默补 .env* 里的值。生产漏配 DATAWARDEN_MASTER_KEY 时，可能悄悄用上一把
+	// 没人知道来源的密钥——而 BackfillPasswords 紧接着会用它加密并清空明文。
+	// 没有这行日志，这种「用错密钥并不可逆加密」的事故无法被发现。
+	log.Printf("datasource password master key loaded (kid=%s)", passwordCipher.KeyID())
 
 	// 依赖装配
 	userStore := store.NewUserStore(pool)
@@ -459,6 +468,10 @@ func (m metadataStore) List(ctx context.Context) ([]model.Datasource, error) {
 
 func (m metadataStore) Get(ctx context.Context, id int64) (*model.Datasource, error) {
 	return m.ds.Get(ctx, id)
+}
+
+func (m metadataStore) GetForEdit(ctx context.Context, id int64) (*model.Datasource, error) {
+	return m.ds.GetForEdit(ctx, id)
 }
 
 func (m metadataStore) Create(ctx context.Context, ds *model.Datasource) (int64, error) {
