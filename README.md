@@ -435,7 +435,7 @@ All endpoints live under `/api/v1`. Except for `POST /login`, they require
 | POST | `/change-tickets/:id/items/:seq/recover` | DBA / superadmin | Put a statement stuck in "executing" back to pending |
 | POST | `/change-tickets/:id/items/:seq/skip-rollback` | DBA / superadmin | Mark a statement with an indeterminate outcome as not needing rollback |
 | GET / POST / DELETE | `/tokens/mine`, `/tokens`, `/tokens/:id` | Authenticated | List / create / delete your own access tokens |
-| GET | `/admin/tokens` | Superadmin | Platform-wide token list (read-only, for troubleshooting) |
+| GET | `/admin/tokens` | Superadmin | Platform-wide token list (with owner, for troubleshooting) |
 | POST / DELETE | `/admin/tokens/:id/disable`, `/admin/tokens/:id` | Superadmin | Disable (re-enable later) / delete someone else's token |
 | ANY | `/users`, `/groups` and sub-paths | **Superadmin** | Account and group management |
 | GET | `/audit-logs`, `/audit-logs/actions` | Superadmin | Audit log search / available action types |

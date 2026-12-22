@@ -361,6 +361,9 @@ The following boundaries are the **current behaviour** of the code:
   values returned verbatim)
 - **Tokens are checked against the database on every call** — owner deletion, superadmin disable,
   disabled account, deleted account. Unlike JWTs (12 hours), revocation is immediate
+- **A superadmin sees the platform-wide token list** (with each token's owner username and display
+  name, never the plaintext or the hash) on the "Access tokens" page for leak triage, and can
+  disable / delete anyone's token from there
 
 **Result masking (must-know before deploying)**:
 

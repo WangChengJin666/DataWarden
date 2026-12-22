@@ -390,7 +390,7 @@ Redis key 候选、提交变更工单、结果导出一并放行。
 | POST | `/change-tickets/:id/items/:seq/recover` | DBA / 超管 | 把停在「执行中」的语句放回待执行 |
 | POST | `/change-tickets/:id/items/:seq/skip-rollback` | DBA / 超管 | 标记一条「结果未定」的语句无需回滚 |
 | GET / POST / DELETE | `/tokens/mine`、`/tokens`、`/tokens/:id` | 已登录 | 查看 / 创建 / 删除自己的访问令牌 |
-| GET | `/admin/tokens` | 超管 | 全平台令牌列表（只读，排查用） |
+| GET | `/admin/tokens` | 超管 | 全平台令牌列表（含归属人，排查用） |
 | POST / DELETE | `/admin/tokens/:id/disable`、`/admin/tokens/:id` | 超管 | 禁用（保留可再启用）/ 删除他人令牌 |
 | ANY | `/users`、`/groups` 及其子路径 | **超管** | 账号与组管理 |
 | GET | `/audit-logs`、`/audit-logs/actions` | 超管 | 审计日志检索 / 可选动作类型 |
