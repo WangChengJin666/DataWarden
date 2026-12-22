@@ -19,7 +19,8 @@ import (
 type TokenStore interface {
 	Create(ctx context.Context, t *model.AccessToken, hash string) (int64, error)
 	ListByUser(ctx context.Context, userID int64) ([]model.AccessToken, error)
-	ListAll(ctx context.Context, limit int) ([]model.AccessToken, map[int64]string, error)
+	// ListAll 返回全平台令牌与归属人（登录名 + 姓名），仅超管路径调用。
+	ListAll(ctx context.Context, limit int) ([]model.AccessToken, map[int64]model.TokenOwner, error)
 	// Get 取一条未删除的令牌；userID=0 表示不校验归属（超管用）。
 	Get(ctx context.Context, id, userID int64) (*model.AccessToken, error)
 	// Delete 物理删除一条令牌。userID=0 表示不校验归属（超管代删）。
@@ -272,18 +273,43 @@ func (h *TokenHandler) AdminDisable(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
+// adminTokenItem 在令牌之上补归属人，供全平台列表直接显示「谁的令牌」。
+//
+// 归属人必须**行内**带出：早期版本是把 usernames 作为一张并列的 map 一起返回，
+// 前端只取了 items、丢掉了那张表，界面上就只剩 `#<user_id>`（实测）。
+// 并列结构天然鼓励「忘记合并」，所以改成每行自带。
+type adminTokenItem struct {
+	model.AccessToken
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+}
+
 // ListAll 列出全平台令牌，仅 superadmin（路由与 handler 双校验）。
 func (h *TokenHandler) ListAll(c *gin.Context) {
 	if _, _, ok := requireSuperAdmin(c); !ok {
 		return
 	}
 	limit, _ := strconv.Atoi(c.Query("limit"))
-	items, names, err := h.Store.ListAll(c.Request.Context(), limit)
+	items, owners, err := h.Store.ListAll(c.Request.Context(), limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "usernames": names})
+	// 变异哨兵：把行内的 username / display_name 去掉（退回并列 map 或只回 items），
+	// TestToken_AdminListAllCarriesOwner 会红。
+	out := make([]adminTokenItem, 0, len(items))
+	names := make(map[int64]string, len(owners))
+	for _, t := range items {
+		owner := owners[t.UserID]
+		out = append(out, adminTokenItem{
+			AccessToken: t,
+			Username:    owner.Username,
+			DisplayName: owner.DisplayName,
+		})
+		names[t.UserID] = owner.Username
+	}
+	// usernames 保留只为兼容旧版前端；新的口径一律读 items[i].username / display_name。
+	c.JSON(http.StatusOK, gin.H{"items": out, "usernames": names})
 }
 
 // parseTokenID 解析路径里的令牌 id，失败时已写好 400。

@@ -750,8 +750,13 @@ export interface AccessToken {
   deleted_at: string | null
   /** 旧版「撤销」列，存量数据可能非空，展示层当作「已删除」。 */
   revoked_at: string | null
-  /** 仅全平台列表（/admin/tokens）返回：归属人用户名。 */
+  /** 仅全平台列表（/admin/tokens）返回：归属人登录名，用于对账号与追责。 */
   username?: string
+  /**
+   * 仅全平台列表返回：归属人**当前**的姓名（联表带出）。只是展示名，不参与任何判定；
+   * 空串 / 缺省表示老账号没有姓名来源，界面回落显示 username。
+   */
+  display_name?: string
 }
 
 /** 创建令牌的响应。token 字段此后永远拿不到，必须当场提示用户保存。 */

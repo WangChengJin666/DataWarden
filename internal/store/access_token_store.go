@@ -118,14 +118,14 @@ func (s *AccessTokenStore) ListByUser(ctx context.Context, userID int64) ([]mode
 	return out, rows.Err()
 }
 
-// ListAll 返回全平台令牌（仅超管查看），带归属人用户名。
-func (s *AccessTokenStore) ListAll(ctx context.Context, limit int) ([]model.AccessToken, map[int64]string, error) {
+// ListAll 返回全平台令牌（仅超管查看），带归属人的登录名与姓名。
+func (s *AccessTokenStore) ListAll(ctx context.Context, limit int) ([]model.AccessToken, map[int64]model.TokenOwner, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
 	rows, err := s.pool.Query(ctx,
 		`SELECT t.id, t.user_id, t.name, t.prefix, t.created_at, t.last_used_at,
-		        t.expires_at, t.disabled_at, t.deleted_at, t.revoked_at, u.username
+		        t.expires_at, t.disabled_at, t.deleted_at, t.revoked_at, u.username, u.display_name
 		 FROM access_token t
 		 JOIN app_user u ON u.id = t.user_id
 		 WHERE t.deleted_at IS NULL
@@ -135,17 +135,17 @@ func (s *AccessTokenStore) ListAll(ctx context.Context, limit int) ([]model.Acce
 	}
 	defer rows.Close()
 	out := []model.AccessToken{}
-	names := map[int64]string{}
+	owners := map[int64]model.TokenOwner{}
 	for rows.Next() {
-		var username string
-		t, err := scanToken(rows, &username)
+		var owner model.TokenOwner
+		t, err := scanToken(rows, &owner.Username, &owner.DisplayName)
 		if err != nil {
 			return nil, nil, fmt.Errorf("scan token: %w", err)
 		}
 		out = append(out, *t)
-		names[t.UserID] = username
+		owners[t.UserID] = owner
 	}
-	return out, names, rows.Err()
+	return out, owners, rows.Err()
 }
 
 // Get 取一条**未删除**的令牌。userID 传 0 表示不校验归属（超管操作）。

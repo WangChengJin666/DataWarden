@@ -302,10 +302,18 @@ type memTokens struct {
 	next int64
 	rows map[int64]*model.AccessToken
 	hash map[int64]string
+	// owners 是归属人（登录名 + 姓名），对齐 store.ListAll 的联表结果。
+	// 用例往里塞数据来验证「列表带不带归属人」——替身不守这个语义，
+	// 上层用例就会空转。
+	owners map[int64]model.TokenOwner
 }
 
 func newMemTokens() *memTokens {
-	return &memTokens{rows: map[int64]*model.AccessToken{}, hash: map[int64]string{}}
+	return &memTokens{
+		rows:   map[int64]*model.AccessToken{},
+		hash:   map[int64]string{},
+		owners: map[int64]model.TokenOwner{},
+	}
 }
 
 func (m *memTokens) Create(_ context.Context, t *model.AccessToken, hash string) (int64, error) {
@@ -340,14 +348,18 @@ func (m *memTokens) ListByUser(_ context.Context, userID int64) ([]model.AccessT
 	return out, nil
 }
 
-func (m *memTokens) ListAll(_ context.Context, _ int) ([]model.AccessToken, map[int64]string, error) {
+func (m *memTokens) ListAll(_ context.Context, _ int) ([]model.AccessToken, map[int64]model.TokenOwner, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []model.AccessToken{}
 	for _, r := range m.rows {
 		out = append(out, *r)
 	}
-	return out, map[int64]string{}, nil
+	owners := map[int64]model.TokenOwner{}
+	for uid, o := range m.owners {
+		owners[uid] = o
+	}
+	return out, owners, nil
 }
 
 // Get 取一条未删除的令牌；userID=0 表示不校验归属。

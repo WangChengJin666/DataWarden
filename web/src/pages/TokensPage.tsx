@@ -13,6 +13,7 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
@@ -260,7 +261,18 @@ export default function TokensPage() {
                 title: '归属用户',
                 dataIndex: 'user_id',
                 width: 160,
-                render: (uid: number, t: AccessToken) => t.username || `#${uid}`,
+                // 姓名优先、登录名兜底：钉钉建号的 username 是手机号，光看号码认不出人。
+                // 登录名与用户 ID 必须留在 tooltip 里：真正对账号、追责、查库的仍是它们。
+                // 口径与授权管理 / 授权审批 / 审计日志「操作人」列一致。
+                render: (uid: number, t: AccessToken) => {
+                  const label = t.display_name?.trim() || t.username
+                  if (!label) return `#${uid}`
+                  return (
+                    <Tooltip title={`登录名 ${t.username ?? '—'} · 用户 ID ${uid}`}>
+                      <span>{label}</span>
+                    </Tooltip>
+                  )
+                },
               },
               { title: '名称', dataIndex: 'name', ellipsis: true },
               {

@@ -62,3 +62,13 @@ const (
 func ValidTokenTTLDays(days int) bool {
 	return days >= MinTokenTTLDays && days <= MaxTokenTTLDays
 }
+
+// TokenOwner 是令牌归属人的展示信息，由全平台列表联表带出（非表字段）。
+//
+// 口径同 GrantView.DisplayName / AuditLog.ActorDisplayName：Username 用于对账号与追责，
+// DisplayName 只是让人认得出号码式的登录名（钉钉建号的 username 是手机号），
+// 空串表示老账号没有姓名来源，前端回落显示 Username。**不要拿它参与任何判定。**
+type TokenOwner struct {
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+}

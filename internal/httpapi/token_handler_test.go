@@ -129,6 +129,53 @@ func TestToken_DeleteOthersIs404(t *testing.T) {
 	}
 }
 
+// TestToken_AdminListAllCarriesOwner 守住「全平台列表每行自带归属人」。
+//
+// 变异哨兵：把 handler 里行内的 username / display_name 去掉（退回并列 map 或只回 items），
+// 本用例会红。前端曾因只取 items、丢掉并列的 usernames 而把归属人显示成 `#<user_id>`。
+func TestToken_AdminListAllCarriesOwner(t *testing.T) {
+	r, tokens := buildRouterAsSuperAdmin(t)
+	jwt := loginAs(t, r, "root")
+	if _, err := tokens.Create(context.Background(), &appmodel.AccessToken{
+		UserID: 7, Name: "别人的", Prefix: "abcdefgh", ExpiresAt: time.Now().Add(time.Hour),
+	}, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	tokens.owners[7] = appmodel.TokenOwner{Username: "13800000000", DisplayName: "张三"}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/tokens", nil)
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		Items []struct {
+			UserID      int64  `json:"user_id"`
+			Username    string `json:"username"`
+			DisplayName string `json:"display_name"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v, body=%s", err, w.Body.String())
+	}
+	if len(resp.Items) != 1 {
+		t.Fatalf("items = %d, want 1, body=%s", len(resp.Items), w.Body.String())
+	}
+	got := resp.Items[0]
+	if got.UserID != 7 {
+		t.Errorf("user_id = %d, want 7", got.UserID)
+	}
+	if got.Username != "13800000000" {
+		t.Errorf("username = %q, want 13800000000", got.Username)
+	}
+	if got.DisplayName != "张三" {
+		t.Errorf("display_name = %q, want 张三", got.DisplayName)
+	}
+}
+
 func TestToken_ListAllRequiresSuperAdmin(t *testing.T) {
 	r, _ := buildRouterWithTokens(t)
 	jwt := loginAsAlice(t, r) // alice 是 developer
