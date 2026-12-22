@@ -821,3 +821,74 @@ func TestListApplyable_DoesNotExposeUndecryptableFlag(t *testing.T) {
 		t.Fatalf("任何接口都不该带 password：%v", resp.Items[0])
 	}
 }
+// 判据必须与 store 一致（**不 trim**）：解不开的行提交纯空格密码应被接受并覆盖坏密文。
+//
+// 变异哨兵：把拦截判据改回 `strings.TrimSpace(req.Password) == ""` → 本条红
+// （用户「填了密码却被告知必须重填」，成为无法经界面修复的死角）。
+func TestUpdateDatasource_UndecryptableAcceptsWhitespacePassword(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ds := &memDatasources{
+		items: []model.Datasource{{
+			ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+			Host: "h", Port: 5432, Database: "db",
+			Username: "readonly", Password: "s3cr3t-prod-pw", HasPassword: true,
+		}},
+		undecryptable: map[int64]bool{1: true},
+	}
+	r := buildRouterWithStore(t, ds, "dba")
+
+	tok := loginAndGetToken(t, r, "alice", "correct")
+	body, _ := json.Marshal(map[string]any{
+		"name": "shop", "type": "postgresql", "host": "h", "port": 5432,
+		"database": "db", "username": "readonly", "password": " ",
+	})
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/datasources/1", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200（纯空格密码算「填了」）, body=%s", w.Code, w.Body.String())
+	}
+	if len(ds.items) != 1 || ds.items[0].Password != " " {
+		t.Fatalf("纯空格密码必须原样写入：%+v", ds.items)
+	}
+}
+
+// 拦截必须在既有校验**之后**：解不开的行若同时 payload 非法（PostgreSQL 缺库名），
+// 应先看到真正的 400，而不是被「必须重填密码」误导一次。
+//
+// 变异哨兵：把这道拦截挪回 `req.toModel()` 之前 → 本条红。
+func TestUpdateDatasource_UndecryptableReportsPayloadErrorFirst(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ds := &memDatasources{
+		items: []model.Datasource{{
+			ID: 1, Name: "shop", Type: model.TypePostgreSQL,
+			Host: "h", Port: 5432, Database: "db",
+			Username: "readonly", Password: "s3cr3t-prod-pw", HasPassword: true,
+		}},
+		undecryptable: map[int64]bool{1: true},
+	}
+	r := buildRouterWithStore(t, ds, "dba")
+
+	tok := loginAndGetToken(t, r, "alice", "correct")
+	// 库名留空 → validateDatasource 必须先拦
+	body, _ := json.Marshal(map[string]any{
+		"name": "shop", "type": "postgresql", "host": "h", "port": 5432,
+		"database": "", "username": "readonly",
+	})
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/datasources/1", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400（payload 非法优先于「必须重填密码」）, body=%s",
+			w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "必须重新填写") {
+		t.Fatalf("不该先报「必须重填密码」：%s", w.Body.String())
+	}
+}
