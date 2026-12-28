@@ -10,7 +10,7 @@ import (
 // serverVersion 是 MCP 客户端看到的「服务能力版本」。
 // 只在**工具集合变化时**手动改，不跟平台发版号联动：
 // 客户端会把它当作能力缓存依据，跟着每次发版跳变没有意义。
-const serverVersion = "0.4.0"
+const serverVersion = "0.5.0"
 
 // Server 持有工具实现所需的依赖。
 type Server struct {
@@ -35,7 +35,8 @@ func New(deps Deps, maxRows int) *Server {
 	}, &sdkmcp.ServerOptions{
 		Instructions: "DataWarden 是受控数据查询平台。所有查询都在调用人本人的授权范围内，" +
 			"每次调用都会记入审计。写操作只能通过 submit_change_ticket 提交工单，" +
-			"审批与执行由 DBA 在平台上完成——你没有审批权限，也不应假设工单会被执行。",
+			"审批与执行由 DBA 在平台上完成——你没有审批权限，也不应假设工单会被执行。" +
+			"查询被拒（没有授权）时可以用 request_grant 提交授权申请，同样需要 DBA 审批。",
 	})
 
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
@@ -106,6 +107,32 @@ func New(deps Deps, maxRows int) *Server {
 			"回滚语句由平台按提交时的数据快照自动生成，不要自己编写。" +
 			"提交前请先用 query_* 确认影响范围。",
 	}, s.submitChange)
+
+	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
+		Name: "list_applyable_datasources",
+		Description: "列出**开放授权申请**的数据源（不含主机、端口、账号）。" +
+			"当 query_* 返回「没有查询授权」时用它找到可以申请的数据源，再用 request_grant 提交申请。" +
+			"applied=true 的表示你已经申请过或已持有授权，open_query=true 的免申请、直接可查。",
+	}, s.listApplyable)
+
+	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
+		Name: "request_grant",
+		Description: "为某个数据源提交一张授权申请单，等价于在网页上提交。" +
+			"**这不是授权**：申请进入待审批队列，由 DBA 在平台上审批通过后你才能查询。" +
+			"申请粒度是整个数据源（不需要指定库或表），回滚与执行都与你无关。" +
+			"days 不能超过该数据源的 max_apply_days；reason 是审批人唯一的判断依据，必填。",
+	}, s.requestGrant)
+
+	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
+		Name:        "list_grant_requests",
+		Description: "列出你自己提交过的授权申请单及其状态（pending / approved / rejected / canceled）。",
+	}, s.listGrantRequests)
+
+	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
+		Name: "cancel_grant_request",
+		Description: "撤销你自己一张**待审批**的授权申请单。" +
+			"只能撤销自己的、且仍处于 pending 的单子；已批准的授权不能由此收回，那需要 DBA 在网页上操作。",
+	}, s.cancelGrantRequest)
 
 	s.sdk = sdk
 	return s

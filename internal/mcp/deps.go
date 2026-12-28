@@ -8,6 +8,7 @@ package mcp
 
 import (
 	"context"
+	"time"
 
 	"github.com/opensourceprj/datawarden/internal/model"
 )
@@ -44,6 +45,25 @@ type Deps struct {
 	QueryRedis func(ctx context.Context, id Identity, in RedisQuery) (*QueryOutput, error)
 	// SubmitChange 复用 httpapi 的共享建单编排。
 	SubmitChange func(ctx context.Context, id Identity, in CreateTicketInput) (*TicketResult, error)
+	// ---------- 授权申请（提交 / 列表 / 撤销） ----------
+	//
+	// 为什么这三个能力也进 MCP：模型在 query_* 上撞到「没有查询授权」之后，
+	// 唯一能继续推进的动作就是申请授权。如果平台不给它这个能力，模型只能
+	// 让用户「去网页上申请」，而用户回到对话里又要重新描述一遍需求——
+	// 授权是「人做的动作」这件事并没有变，变的是发起入口。
+	//
+	// 边界刻意只到「撤销自己的待审单」：审批与吊销仍然只能在网页上由 DBA 完成，
+	// 模型既不能批也不能收回任何人的权限。
+	//
+	// ListApplyable 返回**可申请**的数据源（不含主机 / 端口 / 账号）。
+	ListApplyable func(ctx context.Context, id Identity) ([]ApplyableDatasource, error)
+	// RequestGrant 提交一张授权申请单。校验与网页同一套（角色 / 免申请开关 /
+	// 是否开放申请 / 天数上限 / 重复申请），由 httpapi 侧实现，MCP 不重写。
+	RequestGrant func(ctx context.Context, id Identity, in GrantRequestInput) (*GrantRequestResult, error)
+	// ListGrantRequests 只返回调用人**自己**的申请单。
+	ListGrantRequests func(ctx context.Context, id Identity) ([]GrantRequestItem, error)
+	// CancelGrantRequest 撤销自己的待审申请。
+	CancelGrantRequest func(ctx context.Context, id Identity, requestID int64) error
 	// Record 写一条 mcp.call 审计。实现方必须自己吞掉错误与 panic。
 	Record func(ctx context.Context, id Identity, ev CallEvent)
 }
@@ -136,4 +156,53 @@ type CallEvent struct {
 	ElapsedMs    int64
 	ErrText      string
 	DatasourceID int64
+}
+
+// ApplyableDatasource 是「可以申请授权」的数据源在 MCP 侧的精简视图。
+//
+// 刻意不带 Host / Port / Username：申请页对所有登录用户开放，但那些字段
+// 是连接凭据，模型拿它们没有任何用处，只会让它们进入对话记录。
+// MaxApplyDays 必须给：模型要靠它填一个不会被拒的 days。
+type ApplyableDatasource struct {
+	ID           int64
+	Name         string
+	Type         string
+	Description  string
+	MaxApplyDays int
+	// Applied 表示「已经有待审申请或生效授权」，此时再申请会被拒绝。
+	Applied bool
+	// OpenQuery 表示该数据源开启了免申请查询（迁移 0040）：直接可查，
+	// 申请它只会在审批队列里堆一张 DBA 没法处理的单子。
+	OpenQuery bool
+}
+
+// GrantRequestInput 是授权申请的入参。
+//
+// 不含 scope：申请粒度就是整个数据源（与网页同口径），落库值由服务端决定。
+type GrantRequestInput struct {
+	DatasourceID int64
+	Days         int
+	Reason       string
+	CanExport    bool
+}
+
+// GrantRequestResult 是提交成功后模型需要知道的字段。
+type GrantRequestResult struct {
+	RequestID      int64
+	DatasourceName string
+	Days           int
+	CanExport      bool
+}
+
+// GrantRequestItem 是「我的申请单」列表的一行。
+type GrantRequestItem struct {
+	ID             int64
+	DatasourceID   int64
+	DatasourceName string
+	Days           int
+	Reason         string
+	CanExport      bool
+	Status         string
+	ReviewComment  string
+	CreatedAt      time.Time
 }

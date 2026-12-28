@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -330,10 +332,10 @@ func queryResult(out *QueryOutput, err error) (*sdkmcp.CallToolResult, queryOut,
 // ---------- submit_change_ticket ----------
 
 type submitChangeIn struct {
-	DatasourceID int64  `json:"datasource_id"`
-	Database     string `json:"database" jsonschema:"目标库；Redis 填 db 号；PostgreSQL 填 schema"`
-	DBName       string `json:"db_name,omitempty" jsonschema:"PostgreSQL 必填：目标 database 名；其它类型不填"`
-	Description  string `json:"description" jsonschema:"变更说明：为什么改、改什么、影响范围。审批人唯一的判断依据"`
+	DatasourceID int64    `json:"datasource_id"`
+	Database     string   `json:"database" jsonschema:"目标库；Redis 填 db 号；PostgreSQL 填 schema"`
+	DBName       string   `json:"db_name,omitempty" jsonschema:"PostgreSQL 必填：目标 database 名；其它类型不填"`
+	Description  string   `json:"description" jsonschema:"变更说明：为什么改、改什么、影响范围。审批人唯一的判断依据"`
 	Statements   []string `json:"statements" jsonschema:"变更语句，按执行顺序，1..20 条。回滚语句由平台自动生成，不要填"`
 }
 
@@ -384,6 +386,208 @@ func (s *Server) submitChange(ctx context.Context, _ *sdkmcp.CallToolRequest, in
 		Status:         "pending",
 		StatementCount: res.StatementCount,
 		Note:           note,
+	}, nil
+}
+
+// grantNotConfiguredMsg 是四个授权工具在依赖未装配时的统一说法。
+//
+// 与 httpapi 侧 MCPDeps.grantNotConfigured 的文案保持一致：两层说的必须是同一件事。
+// 工具是**无条件注册**的，deps 里的这四个函数却是可选注入的——不判空就是
+// 一次 nil 函数调用 panic。
+const grantNotConfiguredMsg = "授权申请服务未配置，请到 DataWarden 网页申请授权"
+
+// ---------- 授权申请四件套 ----------
+
+type listApplyableIn struct{}
+
+type applyableOut struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	Type         string `json:"type"`
+	Description  string `json:"description,omitempty"`
+	MaxApplyDays int    `json:"max_apply_days"`
+	Applied      bool   `json:"applied"`
+	OpenQuery    bool   `json:"open_query"`
+}
+
+type listApplyableOut struct {
+	Items []applyableOut `json:"items"`
+	Hint  string         `json:"hint"`
+}
+
+func (s *Server) listApplyable(ctx context.Context, _ *sdkmcp.CallToolRequest, _ listApplyableIn) (*sdkmcp.CallToolResult, listApplyableOut, error) {
+	id := identityOf(ctx)
+	var got []ApplyableDatasource
+	// 不碰具体数据源，dsID 传 0（mcp.call 审计的 object 落到 token 维度）
+	err := s.invoke(ctx, "list_applyable_datasources", 0, func() error {
+		if s.deps.ListApplyable == nil {
+			return toolErr("%s", grantNotConfiguredMsg)
+		}
+		var e error
+		got, e = s.deps.ListApplyable(ctx, id)
+		return e
+	})
+	if err != nil {
+		return failureOf(err), listApplyableOut{}, err
+	}
+	out := listApplyableOut{
+		Items: make([]applyableOut, 0, len(got)),
+		Hint: "只列出**开放申请**的数据源。applied=true 表示你已经有待审申请或生效授权，" +
+			"不要再申请；open_query=true 表示该数据源免申请、直接可查，也不需要申请。" +
+			"申请用 request_grant，审批由 DBA 在网页上完成，你无法自行批准。",
+	}
+	for _, d := range got {
+		out.Items = append(out.Items, applyableOut{
+			ID: d.ID, Name: d.Name, Type: d.Type, Description: d.Description,
+			MaxApplyDays: d.MaxApplyDays, Applied: d.Applied, OpenQuery: d.OpenQuery,
+		})
+	}
+	return nil, out, nil
+}
+
+type requestGrantIn struct {
+	DatasourceID int64  `json:"datasource_id"`
+	Days         int    `json:"days" jsonschema:"申请的有效天数，1..该数据源的 max_apply_days（见 list_applyable_datasources）"`
+	Reason       string `json:"reason" jsonschema:"申请理由：为什么要查这个数据源。审批人唯一的判断依据，必填"`
+	CanExport    bool   `json:"can_export,omitempty" jsonschema:"是否同时申请「把查询结果导出成 Excel」的权限；不需要就别填"`
+}
+
+type requestGrantOut struct {
+	RequestID      int64  `json:"request_id"`
+	DatasourceName string `json:"datasource_name"`
+	Days           int    `json:"days"`
+	CanExport      bool   `json:"can_export"`
+	Status         string `json:"status"`
+	Note           string `json:"note"`
+}
+
+func (s *Server) requestGrant(ctx context.Context, _ *sdkmcp.CallToolRequest, in requestGrantIn) (*sdkmcp.CallToolResult, requestGrantOut, error) {
+	id := identityOf(ctx)
+	// 参数校验也要过 invoke：与 submit_change_ticket 同一理由——
+	// 「模型在循环提交」必须在 mcp.call 审计里留痕。
+	var validateErr error
+	if in.DatasourceID <= 0 {
+		validateErr = toolErr("datasource_id 必填，先用 list_applyable_datasources 查可申请的数据源")
+	} else if strings.TrimSpace(in.Reason) == "" {
+		validateErr = toolErr("reason 必填：审批人只看得见这个理由")
+	}
+	var res *GrantRequestResult
+	err := s.invoke(ctx, "request_grant", in.DatasourceID, func() error {
+		if validateErr != nil {
+			return validateErr
+		}
+		if s.deps.RequestGrant == nil {
+			return toolErr("%s", grantNotConfiguredMsg)
+		}
+		var e error
+		res, e = s.deps.RequestGrant(ctx, id, GrantRequestInput{
+			DatasourceID: in.DatasourceID,
+			Days:         in.Days,
+			Reason:       in.Reason,
+			CanExport:    in.CanExport,
+		})
+		return e
+	})
+	if err != nil {
+		return failureOf(err), requestGrantOut{}, err
+	}
+	if res == nil {
+		e := toolErr("内部错误：申请没有返回结果")
+		return failureOf(e), requestGrantOut{}, e
+	}
+	note := "申请已提交，等待 DBA 审批。审批通过后你才能查询该数据源；" +
+		"在通过之前不要声称已经拿到权限，也不要反复重新提交（重复申请会被拒绝）。"
+	return nil, requestGrantOut{
+		RequestID:      res.RequestID,
+		DatasourceName: res.DatasourceName,
+		Days:           res.Days,
+		CanExport:      res.CanExport,
+		Status:         "pending",
+		Note:           note,
+	}, nil
+}
+
+type listGrantRequestsIn struct{}
+
+type grantRequestOut struct {
+	ID             int64  `json:"id"`
+	DatasourceID   int64  `json:"datasource_id"`
+	DatasourceName string `json:"datasource_name"`
+	Days           int    `json:"days"`
+	Reason         string `json:"reason"`
+	CanExport      bool   `json:"can_export"`
+	Status         string `json:"status"`
+	ReviewComment  string `json:"review_comment,omitempty"`
+	CreatedAt      string `json:"created_at"`
+}
+
+type listGrantRequestsOut struct {
+	Items []grantRequestOut `json:"items"`
+	Hint  string            `json:"hint"`
+}
+
+func (s *Server) listGrantRequests(ctx context.Context, _ *sdkmcp.CallToolRequest, _ listGrantRequestsIn) (*sdkmcp.CallToolResult, listGrantRequestsOut, error) {
+	id := identityOf(ctx)
+	var got []GrantRequestItem
+	err := s.invoke(ctx, "list_grant_requests", 0, func() error {
+		if s.deps.ListGrantRequests == nil {
+			return toolErr("%s", grantNotConfiguredMsg)
+		}
+		var e error
+		got, e = s.deps.ListGrantRequests(ctx, id)
+		return e
+	})
+	if err != nil {
+		return failureOf(err), listGrantRequestsOut{}, err
+	}
+	out := listGrantRequestsOut{
+		Items: make([]grantRequestOut, 0, len(got)),
+		Hint:  "只包含你自己提交的申请单。status=pending 的可以撤销（cancel_grant_request）；approved / rejected / canceled 是终态。",
+	}
+	for _, r := range got {
+		out.Items = append(out.Items, grantRequestOut{
+			ID: r.ID, DatasourceID: r.DatasourceID, DatasourceName: r.DatasourceName,
+			Days: r.Days, Reason: r.Reason, CanExport: r.CanExport,
+			Status: r.Status, ReviewComment: r.ReviewComment,
+			CreatedAt: r.CreatedAt.Format(time.RFC3339),
+		})
+	}
+	return nil, out, nil
+}
+
+type cancelGrantRequestIn struct {
+	RequestID int64 `json:"request_id" jsonschema:"申请单 ID，来自 list_grant_requests"`
+}
+
+type cancelGrantRequestOut struct {
+	RequestID int64  `json:"request_id"`
+	Status    string `json:"status"`
+	Note      string `json:"note"`
+}
+
+func (s *Server) cancelGrantRequest(ctx context.Context, _ *sdkmcp.CallToolRequest, in cancelGrantRequestIn) (*sdkmcp.CallToolResult, cancelGrantRequestOut, error) {
+	id := identityOf(ctx)
+	var validateErr error
+	if in.RequestID <= 0 {
+		validateErr = toolErr("request_id 必填，先用 list_grant_requests 查自己的申请单")
+	}
+	// 撤销只能按 request_id 定位，mcp.call 审计的 object 落到 token 维度
+	err := s.invoke(ctx, "cancel_grant_request", 0, func() error {
+		if validateErr != nil {
+			return validateErr
+		}
+		if s.deps.CancelGrantRequest == nil {
+			return toolErr("%s", grantNotConfiguredMsg)
+		}
+		return s.deps.CancelGrantRequest(ctx, id, in.RequestID)
+	})
+	if err != nil {
+		return failureOf(err), cancelGrantRequestOut{}, err
+	}
+	return nil, cancelGrantRequestOut{
+		RequestID: in.RequestID,
+		Status:    "canceled",
+		Note:      "申请已撤销。撤销的是**申请**，不是已生效的授权——已批下来的权限只能由 DBA 在网页上收回。",
 	}, nil
 }
 

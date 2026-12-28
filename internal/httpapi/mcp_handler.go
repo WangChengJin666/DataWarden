@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opensourceprj/datawarden/internal/adapter"
+	"github.com/opensourceprj/datawarden/internal/authz"
 	appmcp "github.com/opensourceprj/datawarden/internal/mcp"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
@@ -105,6 +107,14 @@ type MCPDeps struct {
 	// 测试里也常常绕开 NewRouter 直接拼。装配漏了不会有编译错，
 	// 只会让「MCP 提的工单在审计里查不到」——最难发现的那类缺失。
 	Audit EventRecorder
+	// GrantRequests / Applyable 是授权申请四件套（列表 / 提交 / 我的申请 / 撤销）
+	// 的持久化与数据源来源，类型与 GrantRequestHandler 上的是**同一组接口**：
+	// 两条入口走同一套校验，不会出现「网页拒了、MCP 放过」。
+	//
+	// 故意不直接把 *GrantRequestHandler 装进来：那个 handler 的方法全是
+	// gin 形态（要 *gin.Context 才能发通知与写审计），MCP 侧没有 gin 上下文。
+	GrantRequests GrantRequestStore
+	Applyable     ApplyableDatasourceLister
 }
 
 // GrantLister 是「我能查哪些数据源」的来源（与 GET /grants/mine 同源）。
@@ -121,6 +131,11 @@ func NewMCPServer(d *MCPDeps, maxRows int) *appmcp.Server {
 	// 装配自检：漏装一律在这里喊一声。写成日志而不是返回 error，
 	// 是因为这些字段缺了只影响「某个能力不可用」，不该让整个服务起不来；
 	// 但也不能静默——静默的装配缺陷要等第一次用到才暴露，那时已经在生产上。
+	if d.GrantRequests == nil || d.Applyable == nil {
+		// 缺了不会让服务起不来，但四个授权工具会全部返回「服务未配置」，
+		// 而模型会把它当成「没有可申请的数据源」——静默的功能缺失最贵。
+		log.Printf("mcp: GrantRequests/Applyable not configured — grant tools (list_applyable_datasources / request_grant / list_grant_requests / cancel_grant_request) will be unavailable")
+	}
 	if d.Audit == nil {
 		// 唯一允许为 nil 的依赖：工单落库后审计失败不能反过来让工具报错。
 		// 但 nil 意味着「MCP 提的单子在审计里完全查不到」，必须让人看见。
@@ -136,6 +151,10 @@ func NewMCPServer(d *MCPDeps, maxRows int) *appmcp.Server {
 		QueryMongo:      d.queryMongo,
 		QueryRedis:      d.queryRedis,
 		SubmitChange:    d.submitChange,
+		ListApplyable:      d.listApplyable,
+		RequestGrant:       d.requestGrant,
+		ListGrantRequests:  d.listGrantRequests,
+		CancelGrantRequest: d.cancelGrantRequest,
 		Record: func(_ context.Context, id appmcp.Identity, ev appmcp.CallEvent) {
 			recordMCPCall(id.UserID, id.Username, string(id.Role), ev.Tool,
 				ev.OK, ev.ElapsedMs, ev.ErrText, ev.DatasourceID)
@@ -433,6 +452,223 @@ func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, res 
 	if err != nil {
 		// 吞掉：工单已经建好了，审计失败不该让模型以为没建成。
 		log.Printf("mcp submit_change_ticket: audit ticket %d: %v", res.TicketID, err)
+	}
+}
+
+// ---------- 授权申请四件套 ----------
+//
+// 与网页（GrantRequestHandler）共用同一组 store 接口，校验顺序也刻意一致：
+// 角色 → 数据源是否可读 → 免申请开关 → 是否开放申请 → 天数 → 重复申请 → 落库。
+// 顺序本身是语义：open_query 必须排在 apply_enabled 之前，否则
+// 「这个源免申请」会被误报成「这个源不开放申请」（见 GrantRequestHandler.Create）。
+
+// grantNotConfigured 是四个授权工具共用的装配缺失提示。
+//
+// 用 toolInputError 而不是普通 error：模型读到「服务未配置」才知道要改用网页，
+// 而脱敏后的通用文案会让它以为「没有可申请的数据源」。
+func (d *MCPDeps) grantNotConfigured() error {
+	return &toolInputError{"授权申请服务未配置，请到 DataWarden 网页申请授权"}
+}
+
+// listApplyable 返回可申请的数据源（已裁剪掉主机 / 端口 / 账号）。
+func (d *MCPDeps) listApplyable(ctx context.Context, id appmcp.Identity) ([]appmcp.ApplyableDatasource, error) {
+	if id.UserID == 0 {
+		return nil, errNoIdentity
+	}
+	if d.Applyable == nil || d.GrantRequests == nil {
+		return nil, d.grantNotConfigured()
+	}
+	// 管理角色免授权：与 Create 的拒绝同一口径、同一句文案。
+	// 列表也拒，而不是给一份「你其实用不上」的清单——模型会照着它去申请，
+	// 然后在 request_grant 上被同一句话再拒一次。
+	if id.Role.IsPrivileged() {
+		return nil, &toolInputError{"当前角色已拥有全部数据源的查询权限，无需提交授权申请"}
+	}
+	items, err := d.Applyable.ListApplyable(ctx)
+	if err != nil {
+		// 原文可能带库名 / 密钥指纹，只进日志（与网页 ListApplyable 一致）。
+		log.Printf("mcp list_applyable_datasources: %v", err)
+		return nil, fmt.Errorf("list applyable datasources: %w", err)
+	}
+	// 查「已申请」集合失败不整体报错：此时最多是 applied 标记缺失，
+	// 真去申请会在 requestGrant 被挡回来——与网页 ListApplyable 同一降级方向。
+	applied, err := d.GrantRequests.AppliedDatasourceIDs(ctx, id.UserID)
+	if err != nil {
+		applied = nil
+	}
+	out := make([]appmcp.ApplyableDatasource, 0, len(items))
+	for _, ds := range items {
+		out = append(out, appmcp.ApplyableDatasource{
+			ID: ds.ID, Name: ds.Name, Type: string(ds.Type), Description: ds.Description,
+			MaxApplyDays: ds.MaxApplyDays,
+			Applied:      applied[ds.ID],
+			OpenQuery:    ds.OpenQuery,
+		})
+	}
+	return out, nil
+}
+
+// requestGrant 提交一张授权申请单。
+func (d *MCPDeps) requestGrant(ctx context.Context, id appmcp.Identity, in appmcp.GrantRequestInput) (*appmcp.GrantRequestResult, error) {
+	if id.UserID == 0 {
+		return nil, errNoIdentity
+	}
+	if d.Applyable == nil || d.GrantRequests == nil {
+		return nil, d.grantNotConfigured()
+	}
+	if id.Role.IsPrivileged() {
+		return nil, &toolInputError{"当前角色已拥有全部数据源的查询权限，无需提交授权申请"}
+	}
+	// reason 必填。工具层已经查过一次，这里再守一次：deps 是包内可复用的
+	// 实现，漏了这条就等于「换个调用点就能提交空理由的单子」。
+	if strings.TrimSpace(in.Reason) == "" {
+		return nil, &toolInputError{"reason 必填：审批人只看得见这个理由"}
+	}
+
+	ds, err := d.Applyable.GetForEdit(ctx, in.DatasourceID)
+	if err != nil {
+		// 读失败 ≠ 不存在（与网页 Create / promote / createTicket 同一处修正）：
+		// 把平台库瞬断报成「数据源不存在」会让人去核对数据源名甚至找管理员重建。
+		if !isDatasourceMissing(err) {
+			log.Printf("mcp request_grant: read datasource %d: %v", in.DatasourceID, err)
+			return nil, fmt.Errorf("read datasource: %w", err)
+		}
+		return nil, &toolInputError{"数据源不存在"}
+	}
+	if ds.OpenQuery {
+		return nil, &toolInputError{"该数据源已开启免申请查询，无需提交授权申请，可以直接查询"}
+	}
+	if !ds.ApplyEnabled {
+		return nil, &toolInputError{"该数据源当前不开放授权申请"}
+	}
+	if in.Days <= 0 || in.Days > ds.MaxApplyDays {
+		return nil, &toolInputError{"days 必须在 1 到 " + itoaInt(ds.MaxApplyDays) + " 之间"}
+	}
+	// 已持有待审申请或生效授权就拒绝重复提交：与网页 Create 用同一个方法判定。
+	// 查失败时放行——宁可审批队列里多一条，也不要把「平台库瞬断」变成
+	// 「申请提交不了」（网页那边是 `err == nil && applied[...]`，同一口径）。
+	applied, err := d.GrantRequests.AppliedDatasourceIDs(ctx, id.UserID)
+	if err == nil && applied[in.DatasourceID] {
+		return nil, &toolInputError{"该数据源已有待审批的申请或生效中的授权，无需重复申请"}
+	}
+
+	reqID, err := d.GrantRequests.Create(ctx, &model.GrantRequest{
+		UserID:       id.UserID,
+		DatasourceID: in.DatasourceID,
+		// 服务端决定，不接受调用方指定（与网页同一理由：旧客户端传的
+		// "shop" 会落成只覆盖单库的授权，而界面上两者看起来一样）。
+		Scope:     authz.ScopeAllDatabases,
+		Days:      in.Days,
+		Reason:    in.Reason,
+		CanExport: in.CanExport,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create grant request: %w", err)
+	}
+
+	// 落库之后才是通知：失败只写日志，绝不让工具报错——
+	// 报错会让模型以为没提交成功而重试，重试就是第二张重复申请。
+	d.afterGrantRequested(id, reqID, ds, in)
+
+	return &appmcp.GrantRequestResult{
+		RequestID:      reqID,
+		DatasourceName: ds.Name,
+		Days:           in.Days,
+		CanExport:      in.CanExport,
+	}, nil
+}
+
+// afterGrantRequested 给 MCP 提交的申请补上群通知（内含 notify.send 审计）。
+func (d *MCPDeps) afterGrantRequested(id appmcp.Identity, reqID int64, ds *model.Datasource, in appmcp.GrantRequestInput) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("mcp request_grant: recover from notify (ignored): %v", r)
+		}
+	}()
+	deliverGrantSubmitted(id.UserID, id.Username, reqID, ds.Name, ds.ID, in.Days, in.CanExport)
+}
+
+// listGrantRequests 只返回调用人自己的申请单（与 GET /grant/requests/mine 同源）。
+func (d *MCPDeps) listGrantRequests(ctx context.Context, id appmcp.Identity) ([]appmcp.GrantRequestItem, error) {
+	if id.UserID == 0 {
+		return nil, errNoIdentity
+	}
+	if d.GrantRequests == nil {
+		return nil, d.grantNotConfigured()
+	}
+	items, err := d.GrantRequests.ListByUser(ctx, id.UserID, 50)
+	if err != nil {
+		return nil, fmt.Errorf("list grant requests: %w", err)
+	}
+	out := make([]appmcp.GrantRequestItem, 0, len(items))
+	for _, r := range items {
+		out = append(out, appmcp.GrantRequestItem{
+			ID: r.ID, DatasourceID: r.DatasourceID, DatasourceName: r.DatasourceName,
+			Days: r.Days, Reason: r.Reason, CanExport: r.CanExport,
+			Status: string(r.Status), ReviewComment: r.ReviewComment, CreatedAt: r.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+// cancelGrantRequest 撤销调用人自己的待审申请。
+func (d *MCPDeps) cancelGrantRequest(ctx context.Context, id appmcp.Identity, requestID int64) error {
+	if id.UserID == 0 {
+		return errNoIdentity
+	}
+	if d.GrantRequests == nil {
+		return d.grantNotConfigured()
+	}
+	if err := d.GrantRequests.Cancel(ctx, requestID, id.UserID); err != nil {
+		// Cancel 的失败原因有四种（不存在 / 不是你的 / 已非待审 / 平台故障），
+		// 全塞进一句「无法撤销」模型无从下手；但也不能把 store 原文直接给出去
+		// ——那是英文且带内部 id 格式。所以失败时再查一次做归因：
+		// 查得到就给出用户能行动的原因，查不到就按内部故障脱敏。
+		if r, gerr := d.GrantRequests.Get(ctx, requestID); gerr == nil && r != nil {
+			if r.UserID != id.UserID {
+				return &toolInputError{"只能撤销你自己提交的申请单"}
+			}
+			if r.Status != model.RequestPending {
+				return &toolInputError{"只有待审批的申请单可以撤销（当前状态：" + string(r.Status) + "）"}
+			}
+		}
+		return fmt.Errorf("cancel grant request: %w", err)
+	}
+
+	// 撤销已经生效，审计失败不能反过来让工具报错（模型会重试撤销）。
+	d.writeGrantCancelAudit(id, requestID)
+	return nil
+}
+
+// writeGrantCancelAudit 落一条 grant.cancel，字段与网页那条逐一对齐
+// （action / datasourceID=0 / detail 只带 request_id），额外加 source=mcp。
+func (d *MCPDeps) writeGrantCancelAudit(id appmcp.Identity, requestID int64) {
+	if d.Audit == nil {
+		log.Printf("mcp cancel_grant_request: Audit not configured, request %d has no audit record", requestID)
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("mcp cancel_grant_request: recover from audit (ignored): %v", r)
+		}
+	}()
+	detail := map[string]any{"request_id": requestID, "source": "mcp"}
+	object, objectType, objectID := auditObjectFor(0, detail)
+	actx, acancel := context.WithTimeout(context.Background(), changeAuditTimeout)
+	defer acancel()
+	if err := d.Audit.Record(actx, querysvc.AuditEvent{
+		ActorID:    id.UserID,
+		ActorName:  id.Username,
+		ActorRole:  string(id.Role),
+		Action:     "grant.cancel",
+		Object:     object,
+		ObjectType: objectType,
+		ObjectID:   objectID,
+		Detail:     detail,
+		IP:         id.IP,
+		UserAgent:  id.UA,
+	}); err != nil {
+		log.Printf("mcp cancel_grant_request: audit request %d: %v", requestID, err)
 	}
 }
 

@@ -134,8 +134,11 @@ func TestMCP_ToolsList(t *testing.T) {
 	}
 	out := w.Body.String()
 	for _, name := range []string{
-		"list_datasources", "list_databases", "list_tables", "describe_table",
+		"list_datasources", "list_databases", "list_schemas", "list_tables", "describe_table",
 		"query_sql", "query_mongo", "query_redis", "submit_change_ticket",
+		// 授权申请四件套（提交 / 列表 / 撤销）：漏注册一个，模型就只能在
+		// 「没有授权」时让用户回网页——而这条用例正是唯一会红的地方。
+		"list_applyable_datasources", "request_grant", "list_grant_requests", "cancel_grant_request",
 	} {
 		if !strings.Contains(out, name) {
 			t.Errorf("tools/list missing %q", name)

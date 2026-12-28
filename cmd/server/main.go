@@ -344,6 +344,10 @@ func main() {
 		// 审计：MCP 提的工单也必须有 change.submit 记录。
 		// 不靠 NewRouter 里的包级变量——那个赋值得更晚，且测试里常绕开。
 		Audit: auditLogger,
+		// 授权申请四件套：与网页 GrantReq 用的是同一组 store 实例，
+		// 校验口径（角色 / 免申请 / 是否开放 / 天数 / 重复申请）只有一份。
+		GrantRequests: grantReqStore,
+		Applyable:     dsStore,
 	}, cfg.MCPMaxRows)
 
 	router := httpapi.NewRouter(httpapi.Deps{

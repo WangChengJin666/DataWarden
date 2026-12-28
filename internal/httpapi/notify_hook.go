@@ -406,6 +406,24 @@ func deliverChangeSubmitted(actorID int64, actorName string, res *BuildTicketRes
 		detail, actorID, 0)
 }
 
+// deliverGrantSubmitted 在「没有 gin.Context」的入口上投递「有新授权申请待审批」。
+//
+// 目前只有 MCP 的 request_grant 走这里（工具拿不到 gin.Context）。
+// 与 deliverChangeSubmitted 同一理由：正文、跳转链接、审计动作三者必须与
+// 网页那一份（GrantRequestHandler.Create）逐字相同，另拼一遍必然分叉。
+//
+// actorID / actorName 必须是真实申请人：notify.send 审计靠它与同一张申请单对上人。
+// 申请人不带进 detail——人名行由 notifyEventAs 统一补，detail 里再放一份会分叉。
+func deliverGrantSubmitted(actorID int64, actorName string, requestID int64, dsName string, dsID int64, days int, canExport bool) {
+	notifyEventAs(nil, actorID, actorName,
+		"grant", "grant.submit",
+		grantNotifyLines(requestID, dsName, days, canExport),
+		"/review", map[string]string{"request": itoaInt64(requestID)},
+		// source=mcp：审计里要能区分这条通知是网页点的还是脚本触发的。
+		map[string]any{"request_id": requestID, "datasource_id": dsID, "source": "mcp"},
+		actorID, 0)
+}
+
 // changeTicketSubmitLines 是「新工单待审批」消息的正文。
 //
 // 网页与 MCP 两条入口共用一份：这两处各写一遍时，改了一处忘了另一处，
