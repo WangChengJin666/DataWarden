@@ -295,6 +295,28 @@ type Datasource struct {
 	PasswordUndecryptable bool `json:"password_undecryptable,omitempty"`
 }
 
+// AllowsDatabase 判断 PostgreSQL 的库白名单（Databases，迁移 0042）是否放行 db。
+//
+// 留空白名单 = 自动发现 = 全部放行：真正的限制来自 PG 账号自身的 CONNECT 权限
+// 与平台的 Casbin 授权，白名单不重复设卡。
+//
+// 非空白名单 = 只放行列表里的库，多一个都不行。这是 DBA 主动收窄的口子，
+// **不能**因为「账号本来就能连上」而绕过——那正是白名单想防的事：
+// 一个为了查 A 库而配的账号，实例上还能连 B 库（工资库、人事库）。
+//
+// 只对 PostgreSQL 有意义：其它类型没有 database 这一层的白名单，一律返回 true。
+func (d *Datasource) AllowsDatabase(db string) bool {
+	if d.Type != TypePostgreSQL || len(d.Databases) == 0 {
+		return true
+	}
+	for _, name := range d.Databases {
+		if name == db {
+			return true
+		}
+	}
+	return false
+}
+
 // Grant 是生效中的数据源查询授权。Casbin 策略由此表重新生成。
 //
 // Scope 现取值两种：authz.ScopeAllDatabases（"*"，整个数据源，

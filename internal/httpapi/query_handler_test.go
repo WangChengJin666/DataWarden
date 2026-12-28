@@ -55,7 +55,7 @@ func buildSQLRouter(t *testing.T, role string, enf querysvc.Enforcer) *gin.Engin
 		AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}, role: role}, Issuer: issuer},
 		Query: &QueryHandler{
 			Service: newTestQueryServiceWithEnforcer(&recordingAuditor{}, enf),
-			Factory: func(int64) (adapter.Adapter, error) { return failingQueryAdapter{}, nil },
+			Factory: legacyFactory(func(int64) (adapter.Adapter, error) { return failingQueryAdapter{}, nil }),
 		},
 	})
 }

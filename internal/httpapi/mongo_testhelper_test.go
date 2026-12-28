@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
+	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
 )
 
@@ -69,16 +70,16 @@ func postJSON(t *testing.T, r http.Handler, token, path string, body map[string]
 // stubMongoFactory 返回一个始终报错的工厂。
 // 写命令应在进入工厂前就被拒绝，所以这里报错反而能验证「没有查库」。
 func stubMongoFactory() AdapterFactory {
-	return func(datasourceID int64) (adapter.Adapter, error) {
-		return nil, errStubFactoryReached
+	return func(datasourceID int64, _ string) (adapter.Adapter, *model.Datasource, error) {
+		return nil, nil, errStubFactoryReached
 	}
 }
 
 // stubMongoAdapterFactory 返回一个可用的 Mongo 替身，用于验证响应结构。
 type stubMongoAdapterFactory struct{}
 
-func (stubMongoAdapterFactory) factory(datasourceID int64) (adapter.Adapter, error) {
-	return nil, errStubFactoryReached
+func (stubMongoAdapterFactory) factory(datasourceID int64, _ string) (adapter.Adapter, *model.Datasource, error) {
+	return nil, nil, errStubFactoryReached
 }
 
 type stubFactoryErr string

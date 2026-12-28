@@ -12,6 +12,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/querysvc"
 	"github.com/opensourceprj/datawarden/internal/store"
 )
 
@@ -32,6 +33,12 @@ type Actor struct {
 type CreateTicketInput struct {
 	DatasourceID int64
 	Database     string
+	// DBName 是 PostgreSQL 的目标 **database**（迁移 0042 的 change_ticket.db_name）。
+	//
+	// PG 一条连接只绑一个 database，审批通过后由平台自动执行，执行时才知道
+	// 该连哪个库，所以建单时必须记下。PG 必填；其它类型留空——它们的
+	// Database 已经包含库维度。
+	DBName       string
 	Description  string
 	Statements   []string
 	// PromotedFrom 非空表示这次建单是「流转」产生的。
@@ -75,9 +82,11 @@ type PromotedFrom struct {
 
 // BuildTicketResult 是建单成功的结果。
 type BuildTicketResult struct {
-	TicketID       int64
-	DatasourceID   int64
-	Database       string
+	TicketID     int64
+	DatasourceID int64
+	Database     string
+	// DBName 是 PostgreSQL 的目标 database（迁移 0042），审计与通知正文要用。
+	DBName         string
 	DatasourceName string
 	// Description 是**实际落库**的变更说明（已 trim）。
 	// 调用方写审计时必须用这个，不要用入参里的原文：
@@ -192,6 +201,21 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		database = normalized
 	}
 
+	// PostgreSQL 多库（迁移 0042）：目标 database 单独一个字段，database 在 PG 上
+	// 是 schema。缺 db_name 一律拒绝——回落引导库等于把语句发到没打算改的库上。
+	// 白名单（ds.Databases）在这里再核一次：建单要连库，不能等到执行时才发现
+	// 这个库压根没开放。
+	dbName := ""
+	if ds.Type == model.TypePostgreSQL {
+		dbName = strings.TrimSpace(in.DBName)
+		if dbName == "" {
+			return nil, &inputError{msg: "PostgreSQL 工单必须指定目标 database（db_name）"}
+		}
+		if !ds.AllowsDatabase(dbName) {
+			return nil, &inputError{msg: fmt.Sprintf("该数据源未开放库「%s」，无法提交该库的工单", dbName)}
+		}
+	}
+
 	stmts := make([]string, 0, len(in.Statements))
 	for i, raw := range in.Statements {
 		s := strings.TrimSpace(raw)
@@ -227,14 +251,20 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 			// 网页回 503（部署问题），MCP 回脱敏后的通用文案。
 			return nil, ErrAuthzNotConfigured
 		}
-		obj := fmt.Sprintf("ds:%d:%s:*", in.DatasourceID, database)
+		// 鉴权对象与 querysvc 用同一条拼装函数：PG 是五段（db_name + schema），
+		// 其它类型是四段（库名）。两边各拼一份，迟早只改一处。
+		authzDB, authzSchema := database, ""
+		if ds.Type == model.TypePostgreSQL {
+			authzDB, authzSchema = dbName, database
+		}
+		obj := querysvc.SQLAuthzObject(in.DatasourceID, ds.Type, authzDB, authzSchema, "*")
 		if !h.Enforcer.Enforce(SubjectOf(actor.UserID), obj, "read") {
 			return nil, &inputError{msg: "你对目标库没有查询授权，无法提交该库的变更工单"}
 		}
 	}
 
 	// 打开一次变更连接：写权限探测、前置状态采集、自动回滚生成都在它上面做。
-	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, database)
+	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, database, dbName)
 	if err != nil {
 		// 「后端没装配」也是部署缺陷，不能包成 inputError：
 		// 否则网页回 400「无法连接数据源：变更执行未配置」，把配置问题说成用户的问题。
@@ -272,6 +302,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		UserID:       actor.UserID,
 		DatasourceID: in.DatasourceID,
 		Database:     database,
+		DBName:       dbName,
 		Description:  strings.TrimSpace(in.Description),
 		ScheduledAt:  in.ScheduledAt,
 		// 来源标记：详情页据此显示「↑ 来自 #12」，也是「这单是流转来的」在库里
@@ -337,6 +368,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 		TicketID:       id,
 		DatasourceID:   in.DatasourceID,
 		Database:       database,
+		DBName:         dbName,
 		DatasourceName: ds.Name,
 		Description:    strings.TrimSpace(in.Description),
 		StatementCount: len(stmts),

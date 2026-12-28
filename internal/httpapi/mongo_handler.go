@@ -77,11 +77,14 @@ func (h *QueryHandler) ExecuteMongo(c *gin.Context) {
 		return
 	}
 
-	ad, err := h.Factory(req.DatasourceID)
+	// MongoDB 的库随每条命令一起传，连接串里的默认库由数据源配置决定：
+	// 第二个参数传空串，工厂不会覆盖它（见 makeAdapterFactory：只对 PG 生效）。
+	ad, _, err := h.Factory(req.DatasourceID, "")
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	defer func() { _ = ad.Close() }()
 
 	res, err := h.Service.ExecuteMongo(c.Request.Context(), querysvc.MongoRequest{
 		Subject:      subject,

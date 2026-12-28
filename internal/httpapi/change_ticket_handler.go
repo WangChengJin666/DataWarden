@@ -113,6 +113,9 @@ type changeStatementReq struct {
 type createChangeTicketReq struct {
 	DatasourceID int64  `json:"datasource_id" binding:"required"`
 	Database     string `json:"database" binding:"required"`
+	// DBName 是 PostgreSQL 的目标 database（迁移 0042）。PG 必填，
+	// 其它类型留空——它们的 database 已经包含库维度。
+	DBName string `json:"db_name"`
 	// Description 是变更说明：为什么改、改什么、影响范围，一段话说完。
 	// 它取代了早先分开的 title / reason 两个字段（申请页只填一栏）。
 	Description string `json:"description"`
@@ -172,6 +175,7 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 		return
 	}
 	req.Database = strings.TrimSpace(req.Database)
+	req.DBName = strings.TrimSpace(req.DBName)
 	req.Description = strings.TrimSpace(req.Description)
 	// 老调用方只带 title / reason：拼成一段说明，别让他们平白吃 400。
 	if req.Description == "" {
@@ -219,6 +223,7 @@ func (h *ChangeTicketHandler) Create(c *gin.Context) {
 	}, CreateTicketInput{
 		DatasourceID: req.DatasourceID,
 		Database:     req.Database,
+		DBName:       req.DBName,
 		Description:  req.Description,
 		Statements:   stmts,
 		ScheduledAt:  scheduledAt,

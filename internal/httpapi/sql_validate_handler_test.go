@@ -152,13 +152,15 @@ func TestSQLValidate_DatasourceReadErrorIsNot404(t *testing.T) {
 func TestSQLValidate_ProbesWhenAdapterAvailable(t *testing.T) {
 	h := &SQLValidateHandler{
 		Datasrc:  validateStubStore{ds: &model.Datasource{ID: 7, Type: model.TypePostgreSQL}},
-		Factory:  func(int64) (adapter.Adapter, error) { return validateProbeAdapter{}, nil },
+		Factory:  legacyFactory(func(int64) (adapter.Adapter, error) { return validateProbeAdapter{}, nil }),
 		Enforcer: allowEnforcer{},
 		Logf:     func(string, ...any) {},
 	}
 	// 必须给 database：连库校验要以「对该库有 read 授权」为前提，
 	// 没选库时按设计就不连库（见 TestSQLValidate_EmptyDatabaseNeverConnects）。
-	code, out := doValidate(t, h, `{"datasource_id":7,"database":"shop","statements":["UPDATE app_user SET name = 'x'"],"mode":"change"}`)
+	// PostgreSQL 必须同时给 database 与 schema（迁移 0042）：缺 schema 拼不出
+	// 五段鉴权对象，连库校验会降级成「未执行」。
+	code, out := doValidate(t, h, `{"datasource_id":7,"database":"shop","schema":"public","statements":["UPDATE app_user SET name = 'x'"],"mode":"change"}`)
 	if code != http.StatusOK {
 		t.Fatalf("状态码 = %d", code)
 	}
@@ -174,7 +176,7 @@ func TestSQLValidate_ProbesWhenAdapterAvailable(t *testing.T) {
 func TestSQLValidate_FactoryFailureIsNotError(t *testing.T) {
 	h := &SQLValidateHandler{
 		Datasrc:  validateStubStore{ds: &model.Datasource{ID: 7, Type: model.TypeMySQL}},
-		Factory:  func(int64) (adapter.Adapter, error) { return nil, errors.New("dial tcp: timeout") },
+		Factory:  legacyFactory(func(int64) (adapter.Adapter, error) { return nil, errors.New("dial tcp: timeout") }),
 		Enforcer: allowEnforcer{},
 		Logf:     func(string, ...any) {},
 	}
@@ -246,7 +248,7 @@ func TestSQLValidate_NoGrantNeverConnects(t *testing.T) {
 	calls := 0
 	h := &SQLValidateHandler{
 		Datasrc:  validateStubStore{ds: &model.Datasource{ID: 7, Type: model.TypeMySQL}},
-		Factory:  countingFactory{n: &calls, ad: validateProbeAdapter{}}.make,
+		Factory:  legacyFactory(countingFactory{n: &calls, ad: validateProbeAdapter{}}.make),
 		Enforcer: denyEnforcer{},
 		Logf:     func(string, ...any) {},
 	}
@@ -275,7 +277,7 @@ func TestSQLValidate_NilEnforcerNeverConnects(t *testing.T) {
 	calls := 0
 	h := &SQLValidateHandler{
 		Datasrc: validateStubStore{ds: &model.Datasource{ID: 7, Type: model.TypePostgreSQL}},
-		Factory: countingFactory{n: &calls, ad: validateProbeAdapter{}}.make,
+		Factory: legacyFactory(countingFactory{n: &calls, ad: validateProbeAdapter{}}.make),
 		Logf:    func(string, ...any) {},
 	}
 	_, out := doValidate(t, h, `{"datasource_id":7,"database":"shop","statements":["UPDATE t SET a = 1"],"mode":"change"}`)
@@ -295,7 +297,7 @@ func TestSQLValidate_EmptyDatabaseNeverConnects(t *testing.T) {
 	calls := 0
 	h := &SQLValidateHandler{
 		Datasrc:  validateStubStore{ds: &model.Datasource{ID: 7, Type: model.TypeMySQL}},
-		Factory:  countingFactory{n: &calls, ad: validateProbeAdapter{}}.make,
+		Factory:  legacyFactory(countingFactory{n: &calls, ad: validateProbeAdapter{}}.make),
 		Enforcer: allowEnforcer{},
 		Logf:     func(string, ...any) {},
 	}
@@ -318,7 +320,7 @@ func TestSQLValidate_RejectsTooManyStatements(t *testing.T) {
 	calls := 0
 	h := &SQLValidateHandler{
 		Datasrc:  validateStubStore{ds: &model.Datasource{ID: 7, Type: model.TypeMySQL}},
-		Factory:  countingFactory{n: &calls, ad: validateProbeAdapter{}}.make,
+		Factory:  legacyFactory(countingFactory{n: &calls, ad: validateProbeAdapter{}}.make),
 		Enforcer: allowEnforcer{},
 		Logf:     func(string, ...any) {},
 	}
@@ -349,7 +351,7 @@ func TestSQLValidate_RejectsOverlongStatement(t *testing.T) {
 	calls := 0
 	h := &SQLValidateHandler{
 		Datasrc:  validateStubStore{ds: &model.Datasource{ID: 7, Type: model.TypeMySQL}},
-		Factory:  countingFactory{n: &calls, ad: validateProbeAdapter{}}.make,
+		Factory:  legacyFactory(countingFactory{n: &calls, ad: validateProbeAdapter{}}.make),
 		Enforcer: allowEnforcer{},
 		Logf:     func(string, ...any) {},
 	}

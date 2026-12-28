@@ -15,6 +15,13 @@ type pgAdapter struct {
 	cfg ConnConfig
 }
 
+// pgBootstrapDB 是引导库：数据源没填库名、调用方也没指定 database 时用它连上
+// 实例。几乎所有 PostgreSQL 实例都有它，且不需要业务权限。
+//
+// 它只用于**探路**（测试连接、列库），不参与查询语义——用户查询走
+// AdapterFactory 显式传入的 database。
+const pgBootstrapDB = "postgres"
+
 func newPostgres(cfg ConnConfig) (*pgAdapter, error) {
 	// sslmode 之前硬编码成 disable：云厂商的 PG（RDS / ApsaraDB / TencentDB）
 	// 基本强制 SSL，这条写死的 disable 会让它们一律连不上，
@@ -32,22 +39,24 @@ func newPostgres(cfg ConnConfig) (*pgAdapter, error) {
 			"sslmode 只支持 disable / allow / prefer / require / verify-ca / verify-full，当前为 %q", sslMode)
 	}
 
-	// dbname 与「查询时用的库」是两回事，不能共用一个字段。
+	// 连接到的 database。优先级：高级参数 connect_db > 调用方指定的 database
+	// > 数据源配置的引导库 > postgres。
 	//
-	// PostgreSQL 的一条连接绑定一个 database（DSN 的 dbname），
-	// 而用户在查询页选的「库」其实是 schema（pg_namespace），
-	// 用于拼 schema.table 和 information_schema.table_schema。
+	// 多库之后（迁移 0042）数据源的 db_name 只是**引导库**，而查询 / 工单真正
+	// 落在哪个 database 由调用方通过 ConnConfig.Database 传进来（AdapterFactory
+	// 的第二个参数）。全部留空时回落到 postgres——几乎所有实例都有它，且不需要
+	// 业务权限。
 	//
-	// 数据源表单只有一个「默认库」输入框，语义是**连接到的 database**；
-	// 查询页的 db 参数是 schema，由元数据接口（ListDatabases 返回 nspname）
-	// 提供下拉，不经过这里。
-	//
-	// 若将来需要「连接 datawarden 库、默认查 biz schema」这类组合，
-	// 用高级参数 connect_db 覆盖 dbname 即可——但默认两者一致，
-	// 保持与表单单一输入框的直觉相符。
+	// 为什么必须在**构造连接时**一次定死，而不是让每个方法各自带一个 database
+	// 参数：后者一旦某个调用点漏传，就会静默地连到引导库上执行用户的语句——
+	// 那正是「改错库」的生产事故，而且没有任何编译期信号。走工厂参数的话，
+	// 签名一变，编译器会把全部调用点逐个指出来。
 	connectDB := cfg.Options["connect_db"]
 	if connectDB == "" {
 		connectDB = cfg.Database
+	}
+	if connectDB == "" {
+		connectDB = pgBootstrapDB
 	}
 
 	// 用 key=value 形式而不是 URL：密码里出现 @ / : / ? 时 URL 需要转义，
@@ -86,26 +95,34 @@ func (a *pgAdapter) Ping(ctx context.Context) error {
 	return a.db.PingContext(ctx)
 }
 
-// ListDatabases 列出当前连上的 database 下可访问的 schema。
+// ListDatabases 列出当前账号可 CONNECT 的 **database**。
 //
-// 为什么返回 schema 而不是 database 名：
-// PostgreSQL 的一条连接只绑定一个 database（DSN 里固定），
-// 用户真正需要选的是「表在哪，schema.table 的那个 schema」。
-// 之前这里返回 pg_database 里的 database 名，而 ListTables / 列名查询
-// 都按 schema 过滤——两者概念不一致，导致：
-//   - 下拉里显示的是 database 名（通常是 datawarden / postgres 之类）
-//   - 拿它去查 information_schema.tables WHERE table_schema = <database 名>
-//     永远匹配不到，于是「表」下拉恒为空
+// 多库之后（迁移 0042）这里返回的是真正的 database，不再是 schema——schema
+// 改由 ListSchemas 提供。这与 MySQL 的语义终于对齐了（那边 ListDatabases
+// 一直就是库名）。
 //
-// 排除 pg_catalog / information_schema：它们是系统 schema，
-// 在补全里列出来只会干扰用户（且基本都是无关内容）。
+// ## 为什么必须自己加 has_database_privilege
+//
+// MySQL 的 SHOW DATABASES 自带权限过滤，而 pg_database 是**共享目录**：
+// 任何连得上的账号都能看到实例上全部库名，与它有没有权限无关。不加这一句
+// 等于把「这个实例上有哪些业务库」（工资库、人事库……）泄露给每一个能连上
+// 的账号。
+//
+// ## 它不保证什么
+//
+// 只说明「能连上」，**不说明「库里有表可读」**——表 / 列权限必须连进那个库
+// 查 information_schema 才知道。所以它只是候选列表，不能当授权判据；
+// 真正的判定在 querysvc 的 Casbin。
+//
+// 排除 datallowconn = false 的库（template0）与模板库：它们连不上，列出来
+// 只会让用户选一个必然报错的项。
 func (a *pgAdapter) ListDatabases(ctx context.Context) ([]string, error) {
 	rows, err := a.db.QueryContext(ctx,
-		`SELECT nspname FROM pg_namespace
-		 WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-		   AND nspname NOT LIKE 'pg_temp%'
-		   AND nspname NOT LIKE 'pg_toast_temp%'
-		 ORDER BY nspname`)
+		`SELECT datname FROM pg_database
+		 WHERE datallowconn
+		   AND NOT datistemplate
+		   AND has_database_privilege(datname, 'CONNECT')
+		 ORDER BY datname`)
 	if err != nil {
 		return nil, fmt.Errorf("list databases: %w", err)
 	}
@@ -122,9 +139,46 @@ func (a *pgAdapter) ListDatabases(ctx context.Context) ([]string, error) {
 	return out, rows.Err()
 }
 
+// ListSchemas 列出**当前连接所在 database** 下可访问的 schema。
+//
+// 它是迁移 0042 之前 ListDatabases 的实现：那时「库」这一层在 PG 上指的
+// 就是 schema。现在 database 归 ListDatabases，schema 归这里。
+//
+// 调用方必须用「已经连到目标 database」的适配器来调（AdapterFactory 的
+// 第二个参数传目标库）——schema 清单是**每个 database 各一份**的，
+// 在 A 库上查不到 B 库的 schema。
+//
+// 排除 pg_catalog / information_schema：它们是系统 schema，在补全里列出来
+// 只会干扰用户（且基本都是无关内容）。
+func (a *pgAdapter) ListSchemas(ctx context.Context) ([]string, error) {
+	rows, err := a.db.QueryContext(ctx,
+		`SELECT nspname FROM pg_namespace
+		 WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+		   AND nspname NOT LIKE 'pg_temp%'
+		   AND nspname NOT LIKE 'pg_toast_temp%'
+		 ORDER BY nspname`)
+	if err != nil {
+		return nil, fmt.Errorf("list schemas: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
 // ListTables 列出指定 schema 下的表与视图。
 //
-// db 参数语义是 schema（与 ListDatabases 的返回值一致）。
+// db 参数语义是 **schema**（与 ListSchemas 的返回值一致，不是 ListDatabases）。
+// 表在哪个 database 由适配器连的那个库决定——调用方必须用连到目标 database
+// 的适配器来调。
+//
 // 显式限定 table_type：只排除系统表，保留 VIEW / MATERIALIZED VIEW，
 // 因为只读查询里查视图是常态，补全列表里没有它反而奇怪。
 func (a *pgAdapter) ListTables(ctx context.Context, db string) ([]string, error) {

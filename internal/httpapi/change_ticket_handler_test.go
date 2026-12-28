@@ -971,12 +971,12 @@ func newChangeFixture(t *testing.T, role string, readOnly bool) *changeFixture {
 	f.handler = &ChangeTicketHandler{
 		Tickets: f.tickets,
 		Datasrc: f.datasrc,
-		Factory: func(int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
 			if f.factoryErr != nil {
 				return nil, f.factoryErr
 			}
 			return f.stub, nil
-		},
+		}),
 		Service:  &changesvc.Service{Timeout: time.Second},
 		Enforcer: f.enf,
 	}
@@ -1309,7 +1309,7 @@ func TestChangeTicket_Create_AllDatasourceTypes(t *testing.T) {
 		wantStoredDB  string
 		wantFactoryDB int
 	}{
-		{"postgresql", `{"datasource_id":1,"database":"public","description":"t","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated, "", "public", -1},
+		{"postgresql", `{"datasource_id":1,"database":"public","db_name":"shop","description":"t","sql_text":"UPDATE cfg SET v = 1 WHERE id = 1","rollback_sql":"UPDATE cfg SET v = 0 WHERE id = 1"}`, http.StatusCreated, "", "public", -1},
 		{"redis", `{"datasource_id":2,"database":"3","description":"t","sql_text":"SET a 1\nHSET h f v","rollback_sql":"DEL a"}`, http.StatusCreated, "", "3", 3},
 		// db 号归一：前导零对库级授权 ds:<id>:3:* 才对得上，落库与展示也只留 "3"
 		{"redis db 号前导零归一", `{"datasource_id":2,"database":"03","description":"t","sql_text":"SET a 1","rollback_sql":"DEL a"}`, http.StatusCreated, "", "3", 3},
@@ -1577,7 +1577,7 @@ func TestChangeTicket_DDL_Index_Postgres(t *testing.T) {
 	f.datasrc.items = []model.Datasource{{ID: 1, Name: "pg", Type: model.TypePostgreSQL}}
 	alice := loginAndGetToken(t, f.engine, "alice", "correct")
 	f.stub.tableMissing = true
-	body := `{"datasource_id":1,"database":"shop","description":"加索引","statements":[` +
+	body := `{"datasource_id":1,"database":"shop","db_name":"shop","description":"加索引","statements":[` +
 		`{"sql_text":"CREATE INDEX idx_a ON cfg (a DESC) WHERE a IS NOT NULL"},` +
 		`{"sql_text":"ALTER TABLE cfg ADD COLUMN b int, ADD CONSTRAINT uq_b UNIQUE (b)"}]}`
 	code, resp := f.do(t, alice, http.MethodPost, "/api/v1/change-tickets", body)

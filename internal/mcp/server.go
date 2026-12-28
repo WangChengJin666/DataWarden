@@ -10,7 +10,7 @@ import (
 // serverVersion 是 MCP 客户端看到的「服务能力版本」。
 // 只在**工具集合变化时**手动改，不跟平台发版号联动：
 // 客户端会把它当作能力缓存依据，跟着每次发版跳变没有意义。
-const serverVersion = "0.3.0"
+const serverVersion = "0.4.0"
 
 // Server 持有工具实现所需的依赖。
 type Server struct {
@@ -46,24 +46,34 @@ func New(deps Deps, maxRows int) *Server {
 
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
 		Name: "list_databases",
-		Description: "列出某个数据源上你有权访问的库（PostgreSQL 的库指 schema；Redis 返回 db 号）。" +
+		Description: "列出某个数据源上你有权访问的库（PostgreSQL 是 database；Redis 返回 db 号）。" +
 			"只返回有权限的库名，看不到的库就是没授权。",
 	}, s.listDatabases)
 
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
+		Name: "list_schemas",
+		Description: "列出 PostgreSQL 某个 database 下的 schema。" +
+			"PostgreSQL 是 database → schema → table 三层，query_sql / list_tables / describe_table 都要带 schema；" +
+			"其它类型没有这一层，返回空列表。",
+	}, s.listSchemas)
+
+	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
 		Name:        "list_tables",
-		Description: "列出某个库下的表名。表清单已按你的授权裁剪，只含你有权读的表。",
+		Description: "列出某个库下的表名（PostgreSQL 必须同时给 database 与 schema）。" +
+			"表清单已按你的授权裁剪，只含你有权读的表。",
 	}, s.listTables)
 
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
 		Name:        "describe_table",
-		Description: "返回一张表的字段名清单（按定义顺序）。写 SQL 前先调它确认字段名拼写。",
+		Description: "返回一张表的字段名清单（按定义顺序；PostgreSQL 必须同时给 database 与 schema）。" +
+			"写 SQL 前先调它确认字段名拼写。",
 	}, s.describeTable)
 
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
 		Name: "query_sql",
 		Description: "在 MySQL / PostgreSQL 上执行**单条只读**语句（SELECT / SHOW / EXPLAIN 等）。" +
 			"写语句会被拒绝。查询结果不做脱敏，字段按原文返回（明文可见）。" +
+			"PostgreSQL 必须同时给 database 与 schema。" +
 			"返回行数有上限，请用 WHERE / LIMIT 收窄。",
 	}, s.querySQL)
 

@@ -95,6 +95,7 @@ func newMetadataRouter(t *testing.T, h *MetadataHandler) *gin.Engine {
 	})
 	g := r.Group("/datasources/:id")
 	g.GET("/databases", h.ListDatabases)
+	g.GET("/schemas", h.ListSchemas)
 	g.GET("/tables", h.ListTables)
 	g.GET("/columns", h.Columns)
 	g.GET("/schema", h.Schema)
@@ -115,7 +116,7 @@ func seedDS() *memDatasources {
 func TestMetadata_ListDatabases_ErrorIs502(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    seedDS(),
-		Factory:  func(id int64) (adapter.Adapter, error) { return &errAdapter{err: errors.New("connection refused")}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &errAdapter{err: errors.New("connection refused")}, nil }),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
@@ -135,7 +136,7 @@ func TestMetadata_ListDatabases_ErrorIs502(t *testing.T) {
 func TestMetadata_ListDatabases_FactoryErrorIs502(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    seedDS(),
-		Factory:  func(id int64) (adapter.Adapter, error) { return nil, errors.New("bad tls config") },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return nil, errors.New("bad tls config") }),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
@@ -153,7 +154,7 @@ func TestMetadata_ListDatabases_FactoryErrorIs502(t *testing.T) {
 func TestMetadata_ListDatabases_EmptyIs200(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    seedDS(),
-		Factory:  func(id int64) (adapter.Adapter, error) { return &okAdapter{databases: nil}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &okAdapter{databases: nil}, nil }),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
@@ -172,13 +173,13 @@ func TestMetadata_ListDatabases_EmptyIs200(t *testing.T) {
 func TestMetadata_ListTables_ErrorIs502(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    seedDS(),
-		Factory:  func(id int64) (adapter.Adapter, error) { return &errAdapter{err: errors.New("timeout")}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &errAdapter{err: errors.New("timeout")}, nil }),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
@@ -190,10 +191,10 @@ func TestMetadata_ListTables_RedisReturnsEmpty(t *testing.T) {
 	called := false
 	h := &MetadataHandler{
 		Store: seedDS(),
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			called = true
 			return &okAdapter{}, nil
-		},
+		}),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
@@ -219,17 +220,17 @@ func TestMetadata_ListTables_UsesGrantScopesWhenPartiallyAuthorized(t *testing.T
 	called := false
 	h := &MetadataHandler{
 		Store: store,
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			called = true
 			return &okAdapter{tables: []string{"secret_table"}}, nil
-		},
+		}),
 		// 先拒绝 db 通配，走 scope 分支
-		Enforcer: partialAuthz{allowObj: "ds:1:shop:orders"},
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:public:orders"},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
@@ -280,15 +281,15 @@ func TestMetadata_ListTables_AllDatabasesScopeListsTables(t *testing.T) {
 	}
 	h := &MetadataHandler{
 		Store: store,
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return &okAdapter{tables: []string{"users", "orders"}}, nil
-		},
+		}),
 		Enforcer: enforcer,
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
@@ -315,16 +316,16 @@ func TestMetadata_ListTables_AllDatabasesScopeCoversEveryDatabase(t *testing.T) 
 			memDatasources: seedDS(),
 			scopes:         []string{authz.ScopeAllDatabases},
 		},
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return &okAdapter{tables: []string{"trades"}}, nil
-		},
+		}),
 		Enforcer: enforcer,
 	}
 	r := newMetadataRouter(t, h)
 
 	// payment 库从未出现在任何 scope 里，整源授权下同样可列
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=payment", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=payment&schema=public", nil))
 
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "trades") {
 		t.Fatalf("整数据源授权应覆盖任意库，status=%d body=%s", w.Code, w.Body.String())
@@ -349,15 +350,15 @@ func TestMetadata_ListTables_AllDatabasesScopeIsPerDatasource(t *testing.T) {
 			}},
 			scopes: []string{authz.ScopeAllDatabases},
 		},
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return &okAdapter{tables: []string{"should_not_leak"}}, nil
-		},
+		}),
 		Enforcer: enforcer,
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/2/tables?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/2/tables?db=shop&schema=public", nil))
 
 	if strings.Contains(w.Body.String(), "should_not_leak") {
 		t.Errorf("数据源 1 的整源授权不能覆盖数据源 2，body=%s", w.Body.String())
@@ -373,15 +374,15 @@ func TestMetadata_ListTables_PartialScopeStillFiltered(t *testing.T) {
 	}
 	h := &MetadataHandler{
 		Store: store,
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return &okAdapter{tables: []string{"orders", "users", "secrets"}}, nil
-		},
+		}),
 		Enforcer: denyAll{},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop&schema=public", nil))
 
 	body := w.Body.String()
 	if !strings.Contains(body, "orders") {
@@ -398,13 +399,13 @@ func TestMetadata_ListTables_MissingScopeListerIs502(t *testing.T) {
 	store := &plainStorer{memDatasources: seedDS()}
 	h := &MetadataHandler{
 		Store:    store,
-		Factory:  func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil }),
 		Enforcer: denyAll{},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/tables?db=shop&schema=public", nil))
 
 	if w.Code == http.StatusOK && strings.Contains(w.Body.String(), `"items":[]`) {
 		t.Fatal("Store 未实现 GrantScopes 时不能静默返回空数组——那是部署缺陷，不是「没有表」")
@@ -415,13 +416,13 @@ func TestMetadata_ListTables_MissingScopeListerIs502(t *testing.T) {
 func TestMetadata_Columns_ForbiddenWithoutGrant(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    seedDS(),
-		Factory:  func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil }),
 		Enforcer: denyAll{},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/columns?db=shop&table=orders", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/columns?db=shop&schema=public&table=orders", nil))
 
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403（无表权限不能拿列名）, body=%s", w.Code, w.Body.String())
@@ -431,7 +432,7 @@ func TestMetadata_Columns_ForbiddenWithoutGrant(t *testing.T) {
 func TestMetadata_Columns_MissingParamsIs400(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    seedDS(),
-		Factory:  func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil }),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
@@ -480,20 +481,20 @@ func (s *schemaAdapter) ListTableSchema(ctx context.Context, db, table string) (
 func TestMetadata_Schema_ReturnsColumns(t *testing.T) {
 	h := &MetadataHandler{
 		Store: seedDS(),
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return &schemaAdapter{
 				okAdapter: &okAdapter{},
 				tables: []adapter.TableColumns{
 					{Table: "app_user", Columns: []string{"id", "name", "email"}},
 				},
 			}, nil
-		},
+		}),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
@@ -509,13 +510,13 @@ func TestMetadata_Schema_ReturnsColumns(t *testing.T) {
 func TestMetadata_Schema_UnsupportedAdapterIsEmpty(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    seedDS(),
-		Factory:  func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil }),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
@@ -529,15 +530,15 @@ func TestMetadata_Schema_UnsupportedAdapterIsEmpty(t *testing.T) {
 func TestMetadata_Schema_ForbiddenWithoutGrant(t *testing.T) {
 	h := &MetadataHandler{
 		Store: &grantStorer{memDatasources: seedDS()},
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return &schemaAdapter{okAdapter: &okAdapter{}}, nil
-		},
+		}),
 		Enforcer: denyAll{},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
@@ -564,16 +565,16 @@ func TestMetadata_Schema_PartialTablesOnlyReturnsGranted(t *testing.T) {
 	}
 	h := &MetadataHandler{
 		Store: store,
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return &schemaCountingAdapter{schemaAdapter: ad, onListSchema: func() { listedWholeDB = true }}, nil
-		},
+		}),
 		// 只放行 orders 这张表
-		Enforcer: partialAuthz{allowObj: "ds:1:shop:orders"},
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:public:orders"},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
@@ -617,13 +618,13 @@ func TestMetadata_Schema_AllDatabasesScopeListsWholeDB(t *testing.T) {
 	}
 	h := &MetadataHandler{
 		Store:    &grantStorer{memDatasources: seedDS(), scopes: []string{authz.ScopeAllDatabases}},
-		Factory:  func(id int64) (adapter.Adapter, error) { return ad, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return ad, nil }),
 		Enforcer: enforcer,
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
@@ -652,13 +653,13 @@ func (s *schemaCountingAdapter) ListSchema(ctx context.Context, db string) ([]ad
 func TestMetadata_Schema_MissingScopeListerIs502(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    &plainStorer{memDatasources: seedDS()},
-		Factory:  func(id int64) (adapter.Adapter, error) { return &schemaAdapter{okAdapter: &okAdapter{}}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &schemaAdapter{okAdapter: &okAdapter{}}, nil }),
 		Enforcer: denyAll{},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
@@ -670,7 +671,7 @@ func TestMetadata_Schema_MissingScopeListerIs502(t *testing.T) {
 func TestMetadata_Schema_WildcardDBIs400(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    &grantStorer{memDatasources: seedDS(), scopes: []string{"*"}},
-		Factory:  func(id int64) (adapter.Adapter, error) { return &schemaAdapter{okAdapter: &okAdapter{}}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &schemaAdapter{okAdapter: &okAdapter{}}, nil }),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
@@ -694,15 +695,15 @@ func TestMetadata_Schema_PartialAllFailIs502(t *testing.T) {
 	}
 	h := &MetadataHandler{
 		Store: store,
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return &failingTableSchemaAdapter{schemaAdapter: &schemaAdapter{okAdapter: &okAdapter{}}}, nil
-		},
-		Enforcer: partialAuthz{allowObj: "ds:1:shop:orders"},
+		}),
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:public:orders"},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502（全表读取失败是故障，不能当成空库）, body=%s", w.Code, w.Body.String())
@@ -724,13 +725,13 @@ func TestMetadata_Schema_PartialSomeMissingIs200(t *testing.T) {
 	}
 	h := &MetadataHandler{
 		Store:    store,
-		Factory:  func(id int64) (adapter.Adapter, error) { return ad, nil },
-		Enforcer: partialAuthz{allowObj: "ds:1:shop:orders"},
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return ad, nil }),
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:public:orders"},
 	}
 	r := newMetadataRouter(t, h)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop", nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/datasources/1/schema?db=shop&schema=public", nil))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
@@ -757,7 +758,7 @@ func (f *failingTableSchemaAdapter) ListTableSchema(ctx context.Context, db, tab
 func TestMetadata_UnknownDatasourceIs404(t *testing.T) {
 	h := &MetadataHandler{
 		Store:    seedDS(),
-		Factory:  func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil },
+		Factory:  legacyFactory(func(id int64) (adapter.Adapter, error) { return &okAdapter{}, nil }),
 		Enforcer: allowAll{},
 	}
 	r := newMetadataRouter(t, h)
@@ -796,9 +797,9 @@ func redisMetadataHandler(lister *stubDBLister, enf querysvcEnforcer, factoryErr
 	h := &MetadataHandler{
 		Store:    seedDS(),
 		Enforcer: enf,
-		Factory: func(id int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(id int64) (adapter.Adapter, error) {
 			return nil, errors.New("adapter factory must not be called for redis")
-		},
+		}),
 	}
 	if factoryErr == nil && lister != nil {
 		h.RedisFactory = func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
@@ -966,7 +967,7 @@ func TestMetadata_ListDatabases_RedisFailuresAreReported(t *testing.T) {
 	// 工厂返回的 Queryer 不是 QueryService（测试替身 / 装配错误）→ 503
 	h := &MetadataHandler{
 		Store: seedDS(), Enforcer: allowAll{},
-		Factory: func(int64) (adapter.Adapter, error) { return &okAdapter{}, nil },
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) { return &okAdapter{}, nil }),
 		RedisFactory: func(context.Context, int64, int) (*RedisTarget, error) {
 			return &RedisTarget{Query: &stubRedisQueryer{}}, nil
 		},
@@ -988,7 +989,7 @@ func TestMetadataTool_ZeroGrantDoesNotLeakExistence(t *testing.T) {
 	// 该用户对 ds:1 没有任何 scope：grantStorer.scopes 为空切片
 	m := &MetadataHandler{
 		Store:    &grantStorer{memDatasources: ds},
-		Factory:  func(int64) (adapter.Adapter, error) { return nil, errors.New("should not connect") },
+		Factory:  legacyFactory(func(int64) (adapter.Adapter, error) { return nil, errors.New("should not connect") }),
 		Enforcer: &recordingEnforcer{allowed: false},
 	}
 

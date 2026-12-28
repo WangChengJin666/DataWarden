@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
+	"github.com/opensourceprj/datawarden/internal/model"
 )
 
 var (
@@ -19,12 +20,48 @@ var (
 	// 曾经叫 ErrNoTables（逐表鉴权时代的命名）。授权粒度改成「数据源 + 库」
 	// 后表清单不再参与鉴权，缺表是合法的、缺库才是错误，故更名。
 	ErrNoDatabase = errors.New("no database declared in request")
+	// ErrNoSchema 表示 PostgreSQL 请求未声明 schema（迁移 0042）。
+	//
+	// PG 的鉴权对象是五段 ds:<id>:<db>:<schema>:<表>。缺 schema 时**不能**
+	// 退化成四段去判：四段对象对整源授权 ds:<id>:*:*（前缀 ds:<id>:）照样
+	// 命中，判定会「通过」，而 SQL 实际连在哪个库、查哪个 schema 都不受约束——
+	// 那是鉴权对象与执行目标不一致，正是 ExecuteSQL 开头那段注释说的 fail-closed
+	// 要防的事。所以缺 schema 必须拒，而不是少拼一段。
+	ErrNoSchema = errors.New("no schema declared in request")
 	// ErrNoCollection 表示 MongoDB 查询未指定集合，无法定位查询目标。
 	// 这是执行前置条件，不是权限错误。
 	ErrNoCollection = errors.New("no collection declared in request")
 	// ErrNotReadOnly 表示语句不是只读的。
 	ErrNotReadOnly = errors.New("statement is not read-only")
 )
+
+// SQLAuthzObject 拼 SQL 类查询的鉴权对象。
+//
+// PostgreSQL 多库（迁移 0042）之后多一层 schema，是五段：
+//
+//	ds:<id>:<db>:<schema>:<表>
+//
+// 其它类型（MySQL / MongoDB）没有 schema 这一层，仍是四段：
+//
+//	ds:<id>:<db>:<表>
+//
+// ## 为什么分两个形状而不是统一五段
+//
+// 统一五段（给非 PG 填 schema="*"）在 keyMatch 的前缀语义下是兼容的——整源
+// 授权 ds:<id>:*:* 的前缀只有 ds:<id>:，五段照样命中。但 Redis 的 key 级判定
+// 另有一套候选展开（KeyCandidates），改它等于动一条与本次需求无关、且已经
+// 被多轮复核钉住的链路。所以这里按类型分形状，把爆炸半径限制在 PG 上。
+//
+// ## 为什么 PG 缺 schema 直接报错而不是少拼一段
+//
+// 见 ErrNoSchema 的注释：少拼一段不会让判定失败，只会让它**在错误的语义下
+// 成功**，比拒绝危险得多。
+func SQLAuthzObject(dsID int64, typ model.DatasourceType, db, schema, table string) string {
+	if typ == model.TypePostgreSQL {
+		return fmt.Sprintf("ds:%d:%s:%s:%s", dsID, db, schema, table)
+	}
+	return fmt.Sprintf("ds:%d:%s:%s", dsID, db, table)
+}
 
 // Enforcer 是权限判定的最小接口，便于测试替换。
 type Enforcer interface {
@@ -79,7 +116,19 @@ type SQLRequest struct {
 	ActorRole    string
 	ActorName    string
 	DatasourceID int64
-	Database     string
+	// DatasourceType 决定鉴权对象的形状：PostgreSQL 五段（含 schema），
+	// 其它类型四段（见 SQLAuthzObject）。
+	//
+	// 它由调用方从数据源行里取，**不要**从 adapter 反推——反推要把
+	// adapter 的具体类型暴露给 querysvc，而「权限判定在 querysvc、不在
+	// adapter」这条边界要求 querysvc 只依赖接口。
+	DatasourceType model.DatasourceType
+	// Database 是查询落在哪个 **database**：MySQL / MongoDB 是库名，
+	// PostgreSQL 多库改造后也是 database（迁移 0042 之前这里存的是 schema）。
+	Database string
+	// Schema 是 PostgreSQL 的 schema。PG 必填——缺了直接拒（见 ErrNoSchema）。
+	// 其它类型留空，不参与鉴权对象。
+	Schema string
 	// Tables 是本次查询涉及的表，**不参与鉴权**，只写进审计便于事后追溯。
 	// 传空合法：授权粒度是库，用户不需要为了执行一条 SQL 先去勾表。
 	Tables    []string
@@ -156,13 +205,24 @@ func (s *Service) ExecuteSQL(ctx context.Context, req SQLRequest, ad adapter.Ada
 		return nil, ErrNoDatabase
 	}
 
-	obj := fmt.Sprintf("ds:%d:%s:*", req.DatasourceID, req.Database)
+	// PostgreSQL 的 schema 与 database 同为鉴权对象的组成部分，缺了必须拒。
+	// 理由见 ErrNoSchema：少拼一段不会让判定失败，只会让它在错误的语义下成功。
+	if req.DatasourceType == model.TypePostgreSQL && strings.TrimSpace(req.Schema) == "" {
+		s.audit(ctx, req, "query.denied", map[string]any{
+			"reason":   "no schema declared",
+			"database": req.Database,
+		})
+		return nil, ErrNoSchema
+	}
+
+	obj := SQLAuthzObject(req.DatasourceID, req.DatasourceType, req.Database, req.Schema, "*")
 	if !s.Enforcer.Enforce(req.Subject, obj, "read") {
 		// 不提示具体缺什么权限：库级的拒绝已经足够明确，
 		// 再细说就等于告诉用户「这个数据源上有哪些库」
 		s.audit(ctx, req, "query.denied", map[string]any{
 			"reason":   "no grant",
 			"database": req.Database,
+			"schema":   req.Schema,
 		})
 		return nil, ErrForbidden
 	}
@@ -182,6 +242,10 @@ func (s *Service) ExecuteSQL(ctx context.Context, req SQLRequest, ad adapter.Ada
 	// 用户在查询页选的库从未参与连接，SQL 里写裸表名（补全会主动省掉
 	// 库前缀）时直接报 Error 1046 No database selected。其它类型不实现
 	// 该方法，走原来的 Query——它们的库名要么在连接串里，要么随命令传。
+	//
+	// PostgreSQL 属于「库名在连接串里」那一类：多库改造把目标 database
+	// 放在**构造适配器时**（AdapterFactory 的第二个参数），所以这里拿到的
+	// ad 已经连在 req.Database 上，直接 Query 即可，schema 由语句自己带前缀。
 	limit := s.rowLimit(req.RowLimit)
 	execCtx, cancel := context.WithTimeout(ctx, s.executeTimeout())
 	defer cancel()
@@ -192,6 +256,7 @@ func (s *Service) ExecuteSQL(ctx context.Context, req SQLRequest, ad adapter.Ada
 		s.audit(ctx, req, "query.failed", map[string]any{
 			"error":      err.Error(),
 			"database":   req.Database,
+			"schema":     req.Schema,
 			"elapsed_ms": time.Since(start).Milliseconds(),
 		})
 		return nil, fmt.Errorf("execute query: %w", err)

@@ -76,11 +76,11 @@ func fakeDeps(c *captured) Deps {
 			c.ds = ds
 			return DatabasesResult{Items: []string{"shop", "crm"}}, nil
 		},
-		ListTables: func(_ context.Context, _ Identity, _ int64, db string) ([]string, error) {
+		ListTables: func(_ context.Context, _ Identity, _ int64, db, _ string) ([]string, error) {
 			c.db = db
 			return []string{"orders"}, nil
 		},
-		ListColumns: func(_ context.Context, _ Identity, _ int64, _, _ string) ([]string, error) {
+		ListColumns: func(_ context.Context, _ Identity, _ int64, _, _, _ string) ([]string, error) {
 			return []string{"id", "amount"}, nil
 		},
 		QuerySQL: func(_ context.Context, _ Identity, in SQLQuery) (*QueryOutput, error) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
@@ -39,12 +40,15 @@ type ChangeBackend struct {
 // Open 打开一次变更所需的连接。
 //
 // database 是工单的目标库：Redis 下是 db 号（数据源不绑定 db，申请人提交时选），
-// SQL / MongoDB 下是库名或 schema，目前只有 Redis 的连接依赖它——
-// SQL 适配器按数据源建连后由执行器自己 USE 目标库，Mongo 走适配器自带的默认库。
+// MySQL 下是库名（执行器自己 USE），PostgreSQL 下是 **schema**，MongoDB 下是库名。
+//
+// dbName 是 PostgreSQL 的目标 **database**（迁移 0042 的 change_ticket.db_name）：
+// PG 一条连接只绑一个 database，连哪个库必须在建连接时定死，所以它单独一个参数，
+// 不能与 database（schema）混用。其它类型传空串，工厂不会覆盖它们的默认库。
 //
 // 返回的 close 只会关闭本次新建的连接；复用型客户端（Redis）不动它。
 // 调用方必须 defer close()。
-func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.Backend, func(), error) {
+func (f *ChangeBackend) Open(ds *model.Datasource, database, dbName string) (changesvc.Backend, func(), error) {
 	var b changesvc.Backend
 	switch ds.Type {
 	case model.TypeRedis:
@@ -81,7 +85,7 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.B
 		if f.SQL == nil {
 			return b, nil, ErrChangeBackendNotConfigured
 		}
-		ad, err := f.SQL(ds.ID)
+		ad, _, err := f.SQL(ds.ID, "")
 		if err != nil {
 			return b, nil, err
 		}
@@ -92,7 +96,13 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database string) (changesvc.B
 		if f.SQL == nil {
 			return b, nil, ErrChangeBackendNotConfigured
 		}
-		ad, err := f.SQL(ds.ID)
+		// 只有 PG 需要按 dbName 连库：MySQL 的库由执行器 USE 切换，
+		// 传值过去反而会覆盖数据源配置的默认库（见 makeAdapterFactory）。
+		connectDB := ""
+		if ds.Type == model.TypePostgreSQL {
+			connectDB = dbName
+		}
+		ad, _, err := f.SQL(ds.ID, connectDB)
 		if err != nil {
 			return b, nil, err
 		}
@@ -140,6 +150,28 @@ func checkTicketRedisDB(ds *model.Datasource, dsErr error, rollback bool, databa
 	if canonical, err := normalizeTicketRedisDB(database); err != nil || canonical != database {
 		return fmt.Errorf("[没有执行] 工单记录的 Redis db 号「%s」不是规范的非负整数，语句没有发出去。"+
 			"请重新提交工单，在「目标 db 号」里填写 0 或正整数", database)
+	}
+	return nil
+}
+
+// checkTicketPGDB 是执行前的第二道闸：PostgreSQL 工单必须记着目标 database。
+//
+// 存量工单（迁移 0042 之前提交的）这一列是空的。**执行**必须拒：回落引导库
+// 等于把语句落在建单时根本没打算改的库上——那正是「改错库」的生产事故，
+// 而且它会在没有任何报错的情况下生效。
+//
+// 回滚**不拦**：存量单当初就是在数据源配置的那个库上执行的，回滚落回同一个库
+// 恰好是对的；拦住它等于让已经改进去的数据无法撤回。这与 checkTicketRedisDB
+// 「回滚路径刻意不拦」是同一条理由。
+//
+// 数据源读不到（dsErr != nil）时交回调用方原有的「没有执行」处理，这里不重复报。
+func checkTicketPGDB(ds *model.Datasource, dsErr error, rollback bool, dbName string) error {
+	if dsErr != nil || rollback || ds.Type != model.TypePostgreSQL {
+		return nil
+	}
+	if strings.TrimSpace(dbName) == "" {
+		return fmt.Errorf("[没有执行] 这张工单没有记录目标 database（迁移 0042 之前提交的存量工单），" +
+			"语句没有发出去。请重新提交工单并选择目标库")
 	}
 	return nil
 }

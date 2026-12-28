@@ -10,6 +10,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/changesvc"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/querysvc"
 )
 
 // SQLValidateHandler 提供「这条语句写得对不对」的前置校验。
@@ -46,7 +47,11 @@ type sqlValidateRequest struct {
 	// DatasourceID 为 0 表示只做离线检查（查询页尚未选数据源时就是这样）。
 	DatasourceID int64 `json:"datasource_id"`
 	// Database 是目标库；MySQL 必须有它才能解析裸表名。
+	// PostgreSQL 多库（迁移 0042）之后它是 **database**，schema 单独一个字段。
 	Database string `json:"database"`
+	// Schema 只有 PostgreSQL 用。缺了它拼不出五段鉴权对象，连库校验直接降级
+	// （不连库、不报错）：校验只是辅助，不该因为少一个参数挡住用户打字。
+	Schema string `json:"schema"`
 	// Statements 是前端已拆好的语句。为空时退化为「一整段」。
 	Statements []string `json:"statements"`
 	// Mode 是 "query" 或 "change"（缺省 query），决定只读 / 写语义。
@@ -161,17 +166,24 @@ func (h *SQLValidateHandler) Validate(c *gin.Context) {
 	probeNote := ""
 	if h.Factory != nil && req.DatasourceID > 0 {
 		db := strings.TrimSpace(req.Database)
+		schema := strings.TrimSpace(req.Schema)
 		uid, _, _ := currentUser(c)
 		switch {
 		case db == "":
 			probeNote = "未选择库，数据库校验未执行"
+		case kind == model.TypePostgreSQL && schema == "":
+			// PG 的鉴权对象是五段，缺 schema 拼不出来——少拼一段不会让判定失败，
+			// 只会让它在错误的语义下成功，所以这里不连库。
+			probeNote = "未选择 schema，数据库校验未执行"
 		case h.Enforcer == nil:
 			// 没有装配鉴权一律不连库：宁可少校验，也不能开一个越权探测的口子。
 			probeNote = "数据库校验未启用"
-		case !h.Enforcer.Enforce(SubjectOf(uid), fmt.Sprintf("ds:%d:%s:*", req.DatasourceID, db), "read"):
+		case !h.Enforcer.Enforce(SubjectOf(uid),
+			querysvc.SQLAuthzObject(req.DatasourceID, kind, db, schema, "*"), "read"):
 			probeNote = "没有该库的查询授权，数据库校验未执行"
 		default:
-			got, err := h.Factory(req.DatasourceID)
+			// PG 必须连到目标 database：PREPARE 解析裸表名依赖连接所在的那个库。
+			got, _, err := h.Factory(req.DatasourceID, db)
 			if err != nil {
 				probeNote = "无法连接数据源，数据库校验未执行：" + err.Error()
 			} else {

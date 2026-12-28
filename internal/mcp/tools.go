@@ -133,11 +133,38 @@ func (s *Server) listDatabases(ctx context.Context, _ *sdkmcp.CallToolRequest, i
 	}, nil
 }
 
+// ---------- list_schemas ----------
+
+type listSchemasIn struct {
+	DatasourceID int64  `json:"datasource_id"`
+	Database     string `json:"database" jsonschema:"PostgreSQL 的 database 名，来自 list_databases"`
+}
+
+type listSchemasOut struct {
+	Items []string `json:"items"`
+}
+
+// listSchemas 只对 PostgreSQL 有意义：其它类型返回空列表（没有这一层）。
+func (s *Server) listSchemas(ctx context.Context, _ *sdkmcp.CallToolRequest, in listSchemasIn) (*sdkmcp.CallToolResult, listSchemasOut, error) {
+	id := identityOf(ctx)
+	var items []string
+	err := s.invoke(ctx, "list_schemas", in.DatasourceID, func() error {
+		var e error
+		items, e = s.deps.ListSchemas(ctx, id, in.DatasourceID, in.Database)
+		return e
+	})
+	if err != nil {
+		return failureOf(err), listSchemasOut{}, err
+	}
+	return nil, listSchemasOut{Items: items}, nil
+}
+
 // ---------- list_tables ----------
 
 type listTablesIn struct {
 	DatasourceID int64  `json:"datasource_id"`
-	Database     string `json:"database" jsonschema:"库名（PostgreSQL 是 schema，Redis 不适用）"`
+	Database     string `json:"database" jsonschema:"库名；PostgreSQL 是 database 名，Redis 不适用"`
+	Schema       string `json:"schema,omitempty" jsonschema:"PostgreSQL 必填：schema 名（先用 list_schemas 查看）；其它类型忽略"`
 }
 
 type listTablesOut struct {
@@ -149,7 +176,7 @@ func (s *Server) listTables(ctx context.Context, _ *sdkmcp.CallToolRequest, in l
 	var items []string
 	err := s.invoke(ctx, "list_tables", in.DatasourceID, func() error {
 		var e error
-		items, e = s.deps.ListTables(ctx, id, in.DatasourceID, in.Database)
+		items, e = s.deps.ListTables(ctx, id, in.DatasourceID, in.Database, in.Schema)
 		return e
 	})
 	if err != nil {
@@ -163,6 +190,7 @@ func (s *Server) listTables(ctx context.Context, _ *sdkmcp.CallToolRequest, in l
 type describeTableIn struct {
 	DatasourceID int64  `json:"datasource_id"`
 	Database     string `json:"database"`
+	Schema       string `json:"schema,omitempty" jsonschema:"PostgreSQL 必填：schema 名；其它类型忽略"`
 	Table        string `json:"table"`
 }
 
@@ -176,7 +204,7 @@ func (s *Server) describeTable(ctx context.Context, _ *sdkmcp.CallToolRequest, i
 	var cols []string
 	err := s.invoke(ctx, "describe_table", in.DatasourceID, func() error {
 		var e error
-		cols, e = s.deps.ListColumns(ctx, id, in.DatasourceID, in.Database, in.Table)
+		cols, e = s.deps.ListColumns(ctx, id, in.DatasourceID, in.Database, in.Schema, in.Table)
 		return e
 	})
 	if err != nil {
@@ -189,7 +217,8 @@ func (s *Server) describeTable(ctx context.Context, _ *sdkmcp.CallToolRequest, i
 
 type querySQLIn struct {
 	DatasourceID int64  `json:"datasource_id"`
-	Database     string `json:"database" jsonschema:"库名，必填"`
+	Database     string `json:"database" jsonschema:"库名，必填；PostgreSQL 是 database 名"`
+	Schema       string `json:"schema,omitempty" jsonschema:"PostgreSQL 必填：schema 名（先用 list_schemas 查看）；其它类型忽略"`
 	SQL          string `json:"sql" jsonschema:"单条只读 SQL（SELECT / SHOW / EXPLAIN）"`
 	RowLimit     int    `json:"row_limit,omitempty" jsonschema:"最多返回行数，上限由服务端配置决定"`
 }
@@ -232,6 +261,7 @@ func (s *Server) querySQL(ctx context.Context, _ *sdkmcp.CallToolRequest, in que
 		res, e = s.deps.QuerySQL(ctx, id, SQLQuery{
 			DatasourceID: in.DatasourceID,
 			Database:     in.Database,
+			Schema:       in.Schema,
 			SQL:          in.SQL,
 			RowLimit:     s.clampRows(in.RowLimit),
 		})
@@ -300,9 +330,10 @@ func queryResult(out *QueryOutput, err error) (*sdkmcp.CallToolResult, queryOut,
 // ---------- submit_change_ticket ----------
 
 type submitChangeIn struct {
-	DatasourceID int64    `json:"datasource_id"`
-	Database     string   `json:"database" jsonschema:"目标库；Redis 填 db 号"`
-	Description  string   `json:"description" jsonschema:"变更说明：为什么改、改什么、影响范围。审批人唯一的判断依据"`
+	DatasourceID int64  `json:"datasource_id"`
+	Database     string `json:"database" jsonschema:"目标库；Redis 填 db 号；PostgreSQL 填 schema"`
+	DBName       string `json:"db_name,omitempty" jsonschema:"PostgreSQL 必填：目标 database 名；其它类型不填"`
+	Description  string `json:"description" jsonschema:"变更说明：为什么改、改什么、影响范围。审批人唯一的判断依据"`
 	Statements   []string `json:"statements" jsonschema:"变更语句，按执行顺序，1..20 条。回滚语句由平台自动生成，不要填"`
 }
 
@@ -333,6 +364,7 @@ func (s *Server) submitChange(ctx context.Context, _ *sdkmcp.CallToolRequest, in
 		res, e = s.deps.SubmitChange(ctx, id, CreateTicketInput{
 			DatasourceID: in.DatasourceID,
 			Database:     in.Database,
+			DBName:       in.DBName,
 			Description:  in.Description,
 			Statements:   in.Statements,
 		})

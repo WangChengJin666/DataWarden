@@ -129,6 +129,7 @@ func NewMCPServer(d *MCPDeps, maxRows int) *appmcp.Server {
 	return appmcp.New(appmcp.Deps{
 		ListDatasources: d.listDatasources,
 		ListDatabases:   d.listDatabases,
+		ListSchemas:     d.listSchemas,
 		ListTables:      d.listTables,
 		ListColumns:     d.listColumns,
 		QuerySQL:        d.querySQL,
@@ -167,12 +168,16 @@ func (d *MCPDeps) listDatabases(ctx context.Context, id appmcp.Identity, dsID in
 	}, nil
 }
 
-func (d *MCPDeps) listTables(ctx context.Context, id appmcp.Identity, dsID int64, database string) ([]string, error) {
-	return d.Metadata.tablesForTool(ctx, id.UserID, dsID, database)
+func (d *MCPDeps) listSchemas(ctx context.Context, id appmcp.Identity, dsID int64, database string) ([]string, error) {
+	return d.Metadata.schemasForTool(ctx, id.UserID, dsID, database)
 }
 
-func (d *MCPDeps) listColumns(ctx context.Context, id appmcp.Identity, dsID int64, database, table string) ([]string, error) {
-	return d.Metadata.columnsForTool(ctx, id.UserID, dsID, database, table)
+func (d *MCPDeps) listTables(ctx context.Context, id appmcp.Identity, dsID int64, database, schema string) ([]string, error) {
+	return d.Metadata.tablesForTool(ctx, id.UserID, dsID, database, schema)
+}
+
+func (d *MCPDeps) listColumns(ctx context.Context, id appmcp.Identity, dsID int64, database, schema, table string) ([]string, error) {
+	return d.Metadata.columnsForTool(ctx, id.UserID, dsID, database, schema, table)
 }
 
 // ensureVisible 是**所有** MCP 工具统一的前置判定：这个身份到底能不能碰这个数据源。
@@ -190,35 +195,43 @@ func (d *MCPDeps) ensureVisible(ctx context.Context, uid, datasourceID int64) er
 	return err
 }
 
-// handlerFor 取一个按数据源构造的连接。
-func (d *MCPDeps) handlerFor(datasourceID int64) (adapter.Adapter, error) {
+// handlerFor 取一个连到目标 database 的连接，并回传数据源行。
+//
+// 回传数据源行是必须的：querysvc 拼鉴权对象要知道类型（PG 五段、其它四段）。
+func (d *MCPDeps) handlerFor(datasourceID int64, database string) (adapter.Adapter, *model.Datasource, error) {
 	if d.Query == nil || d.Query.Service == nil || d.Query.Factory == nil {
-		return nil, fmt.Errorf("query service not configured")
+		return nil, nil, fmt.Errorf("query service not configured")
 	}
-	ad, err := d.Query.Factory(datasourceID)
+	ad, ds, err := d.Query.Factory(datasourceID, database)
 	if err != nil {
 		// 不把构造失败的原文给模型：里面常带 host / port / 账号
-		return nil, &toolInputError{"无法连接该数据源"}
+		return nil, nil, &toolInputError{"无法连接该数据源"}
 	}
-	return ad, nil
+	if ds == nil {
+		return nil, nil, fmt.Errorf("datasource row missing")
+	}
+	return ad, ds, nil
 }
 
 func (d *MCPDeps) querySQL(ctx context.Context, id appmcp.Identity, in appmcp.SQLQuery) (*appmcp.QueryOutput, error) {
 	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
 		return nil, err
 	}
-	ad, err := d.handlerFor(in.DatasourceID)
+	ad, ds, err := d.handlerFor(in.DatasourceID, in.Database)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = ad.Close() }()
 	res, err := d.Query.Service.ExecuteSQL(ctx, querysvc.SQLRequest{
-		Subject:      SubjectOf(id.UserID),
-		ActorID:      id.UserID,
-		ActorRole:    string(id.Role),
-		ActorName:    id.Username,
-		DatasourceID: in.DatasourceID,
-		Database:     in.Database,
-		SQL:          in.SQL,
+		Subject:        SubjectOf(id.UserID),
+		ActorID:        id.UserID,
+		ActorRole:      string(id.Role),
+		ActorName:      id.Username,
+		DatasourceID:   in.DatasourceID,
+		DatasourceType: ds.Type,
+		Database:       in.Database,
+		Schema:         in.Schema,
+		SQL:            in.SQL,
 		RowLimit:     in.RowLimit,
 		IP:           id.IP,
 		UserAgent:    id.UA,
@@ -241,10 +254,12 @@ func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.
 	if err != nil {
 		return nil, &toolInputError{err.Error()}
 	}
-	ad, err := d.handlerFor(in.DatasourceID)
+	// MongoDB 的库随命令传，连接串里的默认库由数据源配置决定：传空串。
+	ad, _, err := d.handlerFor(in.DatasourceID, "")
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = ad.Close() }()
 	res, err := d.Query.Service.ExecuteMongo(ctx, querysvc.MongoRequest{
 		Subject:      SubjectOf(id.UserID),
 		ActorID:      id.UserID,
@@ -315,6 +330,7 @@ func (d *MCPDeps) submitChange(ctx context.Context, id appmcp.Identity, in appmc
 	}, CreateTicketInput{
 		DatasourceID: in.DatasourceID,
 		Database:     in.Database,
+		DBName:       in.DBName,
 		Description:  in.Description,
 		Statements:   in.Statements,
 	})
@@ -386,6 +402,7 @@ func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, res 
 	detail := map[string]any{
 		"ticket_id":   res.TicketID,
 		"database":    res.Database,
+		"db_name":     res.DBName,
 		// 用 res.Description（已 trim 的落库值），不是入参原文：
 		// 网页入口记的就是落库值，两边不一致会让「按说明检索」漏掉 MCP 的单子。
 		"description": res.Description,
@@ -454,7 +471,9 @@ func mcpQueryError(err error) error {
 	case errors.Is(err, querysvc.ErrForbidden):
 		return &toolInputError{"你对目标库没有查询授权。请先用 list_databases 查看有权限的库，或到 DataWarden 网页申请授权。"}
 	case errors.Is(err, querysvc.ErrNoDatabase):
-		return &toolInputError{"请指定 database（库名 / schema；Redis 用 db 号）"}
+		return &toolInputError{"请指定 database（库名；Redis 用 db 号）"}
+	case errors.Is(err, querysvc.ErrNoSchema):
+		return &toolInputError{"PostgreSQL 需要指定 schema。请先用 list_schemas 查看该库下的 schema。"}
 	case errors.Is(err, querysvc.ErrNoCollection):
 		return &toolInputError{"请指定 collection"}
 	case errors.Is(err, querysvc.ErrNotReadOnly):

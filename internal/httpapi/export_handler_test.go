@@ -140,7 +140,7 @@ func (emptyResultAdapter) Close() error { return nil }
 func newExportHandler(grants ExportStore) *ExportHandler {
 	return &ExportHandler{
 		Service:  newTestQueryServiceWithEnforcer(&recordingAuditor{}, fakeEnforcer{allow: true}),
-		Factory:  fakeFactory,
+		Factory:  legacyFactory(fakeFactory),
 		Grants:   grants,
 		Enforcer: fakeEnforcer{allow: true},
 	}
@@ -258,9 +258,12 @@ func TestExport_DistinguishesNoGrantFromNoExport(t *testing.T) {
 	// 自己有查询权限，只是差一个勾选。
 	noGrant := &ExportHandler{
 		Service:  newTestQueryServiceWithEnforcer(&recordingAuditor{}, fakeEnforcer{allow: true}),
-		Factory:  fakeFactory,
+		Factory:  legacyFactory(fakeFactory),
 		Grants:   &fakeExportGrants{allowed: map[string]bool{}},
 		Enforcer: fakeEnforcer{allow: false},
+		// 判定对象要按类型拼（PG 五段 / 其它四段），所以拒绝分支必须拿得到
+		// 数据源行。没装 Datasrc 时只给「没批导出」那句，不区分。
+		Datasrc: &memDatasources{items: []model.Datasource{{ID: 3, Type: model.TypeMySQL}}},
 	}
 	w = doExport(t, noGrant, string(model.RoleDeveloper), map[string]any{
 		"datasource_id": 3, "type": "sql", "database": "shop", "sql": "select 1",
@@ -333,6 +336,13 @@ func TestExportQueryText(t *testing.T) {
 // 解析链路：命令行里没有 collection 字段，导出闸门若直接按空集合拆分，
 // 会在查询明明有结果、点导出时报「请先选择集合（collection 字段必填）」。
 //
+// nonMongoAdapter 是「不是 mongo 适配器」的替身：内嵌 nil 接口，QueryMongo 的
+// 类型断言必然失败。它必须自己实现 Close——handler 用完会关连接（迁移 0042
+// 之后每个请求都新建连接池），内嵌的 nil 接口被调用会 panic。
+type nonMongoAdapter struct{ adapter.Adapter }
+
+func (nonMongoAdapter) Close() error { return nil }
+
 // 三条用例分别钉住：
 //  1. 命令行 + 开发者（走闸门）：闸门放行、真的把命令里的集合与操作送进执行；
 //  2. 命令行 + 管理角色（免闸门）：不依赖闸门也把集合送进执行；
@@ -344,13 +354,13 @@ func TestExport_MongoCommandUsesParsedCollection(t *testing.T) {
 	// 非 mongo 适配器替身：QueryMongo 会报「adapter is not a mongo adapter」，
 	// 但请求已一路过闸门走到执行，审计 args 就是解析产物。
 	factory := func(int64) (adapter.Adapter, error) {
-		return struct{ adapter.Adapter }{}, nil
+		return nonMongoAdapter{}, nil
 	}
 	aud := &recordingAuditor{}
 	grants := &fakeExportGrants{allowed: map[string]bool{grantKey(1, "shop"): true}}
 	h := &ExportHandler{
 		Service:  newTestQueryService(aud),
-		Factory:  factory,
+		Factory:  legacyFactory(factory),
 		Grants:   grants,
 		Enforcer: fakeEnforcer{allow: true},
 	}

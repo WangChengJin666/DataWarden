@@ -333,7 +333,7 @@ func TestMCP_QueryMongo_CommandReachesExecution(t *testing.T) {
 		Metadata: &MetadataHandler{Store: ds, Enforcer: allowAllEnforcer{}},
 		Query: &QueryHandler{
 			Service: newTestQueryService(aud),
-			Factory: stubReturningAdapter().factory,
+			Factory: legacyFactory(stubReturningAdapter().factory),
 		},
 	}
 	ctx := context.Background()
@@ -402,7 +402,7 @@ func TestMCP_QueryMongo_PassesCommand(t *testing.T) {
 			Service: newTestQueryService(&recordingAuditor{}),
 			// 能构造成功的适配器替身：只有 command 被忽略、走正常路径时才会用到它，
 			// 此时 QueryMongo 会因类型断言失败报英文错误，便于区分。
-			Factory: stubReturningAdapter().factory,
+			Factory: legacyFactory(stubReturningAdapter().factory),
 		},
 	}
 	ctx := context.Background()
@@ -432,5 +432,5 @@ func stubReturningAdapter() *stubReturningAdapterT { return &stubReturningAdapte
 type stubReturningAdapterT struct{}
 
 func (*stubReturningAdapterT) factory(int64) (adapter.Adapter, error) {
-	return struct{ adapter.Adapter }{}, nil
+	return nonMongoAdapter{}, nil
 }

@@ -382,6 +382,9 @@ func main() {
 		Export: &httpapi.ExportHandler{
 			Service: querySvc,
 			Factory: makeAdapterFactory(ctx, dsStore),
+			// 只在「没批导出」的拒绝分支里用来查数据源类型：拼「有没有查询
+			// 权限」那个判定对象要知道 PG 是五段、其它是四段。
+			Datasrc: dsStore,
 			// 导出闸门读的是 grant_record.can_export（单个数据源一条授权），
 			// 所以 A 源批了导出、B 源没批时，B 源的导出请求会在这里被拒。
 			Grants: grantStore,
@@ -650,28 +653,56 @@ func (c *redisClientCache) get(id int64, db int, ds *model.Datasource, password 
 	return cl, nil
 }
 
-// makeAdapterFactory 按数据源 ID 构造 SQL Adapter。
-// 当前所有数据源共用一组环境变量账号，生产环境应改为按数据源从密钥管理读取。
+// makeAdapterFactory 按数据源 ID 与目标 database 构造 SQL Adapter，并回传数据源行。
+//
+// 回传数据源行不是顺手带的：querysvc 拼鉴权对象要知道数据源类型
+// （PG 五段、其它四段，见 querysvc.SQLAuthzObject），而这里本来就读过这一行。
 func makeAdapterFactory(ctx context.Context, dsStore *store.DatasourceStore) httpapi.AdapterFactory {
-	return func(datasourceID int64) (adapter.Adapter, error) {
+	return func(datasourceID int64, database string) (adapter.Adapter, *model.Datasource, error) {
 		ds, err := dsStore.Get(ctx, datasourceID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if ds == nil {
+			// 读成功却没有行 = 数据源不存在。返回 error 而不是 nil 行：
+			// 否则调用方要靠判空才能发现，漏判就会走到「类型未知」的分支。
+			return nil, nil, fmt.Errorf("datasource %d not found", datasourceID)
 		}
 
 		// 账号密码都是数据源自己的配置，不再有全局回落。
 		// 之前所有库共用 QUERY_DB_USER 一组账号，等于放弃最小权限。
 
-		return adapter.New(adapter.ConnConfig{
+		// PostgreSQL 多库（迁移 0042）：调用方指定的 database 优先，留空则用
+		// 数据源配置的引导库（再空由 adapter 回落 postgres）。
+		//
+		// **只对 PG 生效**：MySQL / MongoDB 的「默认库」是数据源自己的配置，
+		// 查询时由 QueryInDatabase 切库，不该被调用方覆盖——覆盖会让
+		// 「数据源配了默认库」这件事在某些调用点上悄悄失效。
+		dbName := ds.Database
+		if ds.Type == model.TypePostgreSQL && database != "" {
+			// 库白名单是 DBA 主动收窄的口子：配了之后，账号本身能连上的库
+			// 也不许用。这里是**所有** PG 连接的必经之路，闸门放在这里而不是
+			// 散进各个 handler——散落必漏，漏一处就是一个能连工资库的口子。
+			if !ds.AllowsDatabase(database) {
+				return nil, nil, fmt.Errorf("数据源未开放库 %q", database)
+			}
+			dbName = database
+		}
+
+		ad, err := adapter.New(adapter.ConnConfig{
 			Type:       string(ds.Type),
 			Host:       ds.Host,
 			Port:       ds.Port,
-			Database:   ds.Database,
+			Database:   dbName,
 			User:       ds.Username,
 			Password:   ds.Password,
 			AuthSource: ds.AuthSource,
 			Options:    ds.Options,
 		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return ad, ds, nil
 	}
 }
 

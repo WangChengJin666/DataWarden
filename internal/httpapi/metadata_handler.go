@@ -14,6 +14,7 @@ import (
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/authz"
 	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/querysvc"
 	"github.com/opensourceprj/datawarden/internal/redisq"
 )
 
@@ -127,6 +128,90 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	c.JSON(http.StatusOK, body)
 }
 
+// ListSchemas 列出 PostgreSQL 指定 database 下的 schema（迁移 0042 的第二级）。
+//
+// 只有 PG 有这一层：MySQL / MongoDB / Redis 返回空数组而不是报错——调用方
+// （前端下拉、MCP）不必为「这个类型没有 schema」写分支，与 ListTables 对
+// Redis 的处理一致。
+//
+// 与 ListDatabases 一样按授权过滤：schema 名同样是内网信息
+// （pay / hr / billing 足以说明业务），没有该库权限的人不该看到。
+func (h *MetadataHandler) ListSchemas(c *gin.Context) {
+	if h.Factory == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "metadata not configured"})
+		return
+	}
+	id, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	db := strings.TrimSpace(c.Query("db"))
+	if db == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter is required"})
+		return
+	}
+
+	ds, err := h.Store.Get(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
+		return
+	}
+	if ds.Type != model.TypePostgreSQL {
+		c.JSON(http.StatusOK, gin.H{"items": []string{}})
+		return
+	}
+
+	uid, username, _ := currentUser(c)
+	// 库级闸门先过：连 schema 清单都不该给没这个库权限的人。
+	if !h.allowed(uid, ds, db, "*", "*") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this database"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), catalogTimeout)
+	defer cancel()
+
+	names, err := h.schemasFor(ctx, ds, uid, db)
+	if err != nil {
+		auditEvent(c, uid, username, "datasource.schemas", id, map[string]any{
+			"database": db,
+			"error":    err.Error(),
+		})
+		// 与库列表同一口径：失败必须报错，不能降级成空列表——
+		// 「空且 200」必须能确定表达「确实一个 schema 都没有」。
+		c.JSON(http.StatusBadGateway, gin.H{"error": "无法列出 schema：" + err.Error()})
+		return
+	}
+	auditEvent(c, uid, username, "datasource.schemas", id, map[string]any{
+		"database": db,
+		"count":    len(names),
+	})
+	c.JSON(http.StatusOK, gin.H{"items": names})
+}
+
+// requirePGSchema 校验 PostgreSQL 请求带了具体的 schema。
+//
+// 返回 false 时响应已写好，调用方直接 return。其它类型恒为 true：
+// 它们没有 schema 这一层，不该因为缺参数被拒。
+//
+// 拒绝通配字符与 ListDatabases / Schema 对 db 的处理同源：`schema=*` 会让
+// 鉴权对象退化成库级通配，而拿 "*" 去 information_schema 里查表结构
+// 查不到任何东西——语义上「schema 名是通配」不该被接受。
+func requirePGSchema(c *gin.Context, ds *model.Datasource, schema string) bool {
+	if ds.Type != model.TypePostgreSQL {
+		return true
+	}
+	if schema == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "schema query parameter is required for postgresql"})
+		return false
+	}
+	if strings.ContainsAny(schema, "*%") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "schema query parameter must be a concrete schema name"})
+		return false
+	}
+	return true
+}
+
 // redisDatabasesFor 列出 Redis 实例上全部可用的 db 号，以及其中非空的。
 //
 // 候选 = 0..Count-1（实例配置的数量；CONFIG 不可用时由 SELECT 探测得出），
@@ -188,6 +273,8 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter is required"})
 		return
 	}
+	// schema 只有 PG 用（迁移 0042 的第二级）；其它类型传什么都忽略。
+	schema := strings.TrimSpace(c.Query("schema"))
 
 	ds, err := h.Store.Get(c.Request.Context(), id)
 	if err != nil {
@@ -196,6 +283,9 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 	}
 	if ds.Type == model.TypeRedis {
 		c.JSON(http.StatusOK, gin.H{"items": []string{}})
+		return
+	}
+	if !requirePGSchema(c, ds, schema) {
 		return
 	}
 
@@ -207,7 +297,7 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 	// 能走到这里说明 db 通配权限已经通过，ListTables 仍失败只可能是
 	// 故障（连接断了、账号被回收、库被删）。吞成空数组会让用户
 	// 以为「这个库没表」，而实际是连不上。
-	tables, err := h.tablesFor(ctx, ds, uid, db)
+	tables, err := h.tablesFor(ctx, ds, uid, db, schema)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "无法列出表：" + err.Error()})
 		return
@@ -230,6 +320,7 @@ func (h *MetadataHandler) Columns(c *gin.Context) {
 	}
 	db := strings.TrimSpace(c.Query("db"))
 	table := strings.TrimSpace(c.Query("table"))
+	schema := strings.TrimSpace(c.Query("schema"))
 	if db == "" || table == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "db and table query parameters are required"})
 		return
@@ -240,10 +331,13 @@ func (h *MetadataHandler) Columns(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 		return
 	}
+	if !requirePGSchema(c, ds, schema) {
+		return
+	}
 
 	uid, _, _ := currentUser(c)
 	// 字段级也要鉴权：没读过这张表的人不需要知道它的列名
-	if !h.allowed(uid, ds.ID, db, table) {
+	if !h.allowed(uid, ds, db, schema, table) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this table"})
 		return
 	}
@@ -251,7 +345,7 @@ func (h *MetadataHandler) Columns(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), catalogTimeout)
 	defer cancel()
 
-	cols, err := h.columnsFor(ctx, ds, db, table)
+	cols, err := h.columnsFor(ctx, ds, db, schema, table)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -298,10 +392,14 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter must be a concrete database name"})
 		return
 	}
+	schema := strings.TrimSpace(c.Query("schema"))
 
 	ds, err := h.Store.Get(c.Request.Context(), id)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
+		return
+	}
+	if !requirePGSchema(c, ds, schema) {
 		return
 	}
 
@@ -311,7 +409,7 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 
 	// wholeDB：整库（含整数据源）授权。为 false 只可能是「只授了部分表」，
 	// 此时不连库、不列全库表名——那等于泄露用户无权看到的表存在性。
-	wholeDB := h.allowed(uid, ds.ID, db, "*")
+	wholeDB := h.allowed(uid, ds, db, schema, "*")
 	granted, err := h.grantedTables(ctx, uid, ds.ID, db, wholeDB)
 	if err != nil {
 		// 装配缺陷（Store 没实现 GrantScopes）：回 502 而不是静默给空结构，
@@ -324,7 +422,8 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		return
 	}
 
-	ad, err := h.Factory(ds.ID)
+	// PG 必须连到目标 database 才能读到它的表结构（schema 清单与表都是每库一份）。
+	ad, _, err := h.Factory(ds.ID, db)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "无法读取表结构：" + err.Error()})
 		return
@@ -339,11 +438,13 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		return
 	}
 
+	// 表结构按「schema 段」取：PG 是 schema，其它类型是库名。
+	scope := metadataTableScope(ds.Type, db, schema)
 	var tables []adapter.TableColumns
 	if wholeDB {
-		tables, err = sr.ListSchema(ctx, db)
+		tables, err = sr.ListSchema(ctx, scope)
 	} else {
-		tables, err = listGrantedSchema(ctx, sr, db, granted)
+		tables, err = listGrantedSchema(ctx, sr, scope, granted)
 	}
 	if err != nil {
 		// 与库 / 表列表同理：这是故障（连不上、账号被回收），不是「没有表」，
@@ -357,7 +458,7 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 	// scope 里写的表名与实际表名可能只差大小写或引号，判定以 Casbin 为准。
 	out := make([]adapter.TableColumns, 0, len(tables))
 	for _, t := range tables {
-		if h.allowed(uid, ds.ID, db, t.Table) {
+		if h.allowed(uid, ds, db, schema, t.Table) {
 			out = append(out, t)
 		}
 	}
@@ -451,7 +552,23 @@ func listGrantedSchema(ctx context.Context, sr adapter.SchemaReader, db string, 
 //     完全无法判断。之前这里把所有错误都变成空数组，
 //     等于把最需要排查信息的一类故障伪装成「没有数据」。
 func (h *MetadataHandler) databasesFor(ctx context.Context, ds *model.Datasource, uid int64) ([]string, error) {
-	ad, err := h.Factory(ds.ID)
+	// PostgreSQL 配了库白名单（迁移 0042）就**不再连库探测**：白名单是 DBA
+	// 手工维护的清单，比 pg_database 更权威，连上去还可能因为引导库不可达
+	// 而整个下拉失败。授权过滤照做——白名单不代替鉴权。
+	if ds.Type == model.TypePostgreSQL && len(ds.Databases) > 0 {
+		out := make([]string, 0, len(ds.Databases))
+		for _, n := range ds.Databases {
+			if h.allowed(uid, ds, n, "*", "*") {
+				out = append(out, n)
+			}
+		}
+		sort.Strings(out)
+		return out, nil
+	}
+
+	// 探库用引导库连接（第二个参数传空串）：pg_database 是共享目录，
+	// 连上任意一个库都能列出实例上全部库，与查询落在哪个库无关。
+	ad, _, err := h.Factory(ds.ID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -464,12 +581,59 @@ func (h *MetadataHandler) databasesFor(ctx context.Context, ds *model.Datasource
 
 	out := make([]string, 0, len(names))
 	for _, n := range names {
-		if h.allowed(uid, ds.ID, n, "*") {
+		if h.allowed(uid, ds, n, "*", "*") {
 			out = append(out, n)
 		}
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// schemasFor 返回指定 database 下用户可见的 schema（仅 PostgreSQL）。
+//
+// 连接必须落在 db 上：schema 清单是**每个 database 各一份**的，
+// 在 A 库上查不到 B 库的 schema，这不是缺陷。
+func (h *MetadataHandler) schemasFor(ctx context.Context, ds *model.Datasource, uid int64, db string) ([]string, error) {
+	if ds.Type != model.TypePostgreSQL {
+		return []string{}, nil
+	}
+	ad, _, err := h.Factory(ds.ID, db)
+	if err != nil {
+		return nil, err
+	}
+	defer ad.Close()
+
+	lister, ok := ad.(adapter.SchemaLister)
+	if !ok {
+		// 只有 PG 适配器实现 SchemaLister。走到这里说明适配器被换成了别的实现，
+		// 属于装配缺陷：报出来，而不是静默给一个空下拉。
+		return nil, fmt.Errorf("该数据源不支持列出 schema")
+	}
+	names, err := lister.ListSchemas(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if h.allowed(uid, ds, db, n, "*") {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// metadataTableScope 决定「表 / 表结构」这一层按什么过滤。
+//
+// PostgreSQL 多库之后这一层是 schema（迁移 0042）；其它类型仍是库名。
+// 单独抽成函数：ListTables / Schema / columnsFor 三处都要用，各写一遍
+// 迟早只改一处，表现是「PG 的表下拉查不到表」。
+func metadataTableScope(t model.DatasourceType, db, schema string) string {
+	if t == model.TypePostgreSQL {
+		return schema
+	}
+	return db
 }
 
 // tablesFor 返回用户在指定库下可见的表名。
@@ -479,9 +643,9 @@ func (h *MetadataHandler) databasesFor(ctx context.Context, ds *model.Datasource
 // 直接走 listAllTables。曾在此处加过一条 isAllDatabasesScope 分支，
 // 但它永远不可达——不可达的「防护」只会让人误以为这里已经考虑过整源授权，
 // 反而掩盖真正的判定位置（Casbin 策略表）。
-func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, uid int64, db string) ([]string, error) {
+func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, uid int64, db, schema string) ([]string, error) {
 	// 整库通配授权（db:*）：可以直接列全部表
-	if !h.allowed(uid, ds.ID, db, "*") {
+	if !h.allowed(uid, ds, db, schema, "*") {
 		// 只授权了部分表：不能拿 ListTables（那会列出整个库的表名，
 		// 等于泄露用户无权看到的表存在性），改为从授权 scope 里取明确授予的表。
 		//
@@ -508,19 +672,20 @@ func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, u
 		return out, nil
 	}
 
-	return h.listAllTables(ctx, ds, db)
+	return h.listAllTables(ctx, ds, db, schema)
 }
 
-// listAllTables 连库列出指定库下的全部表名。
+// listAllTables 连库列出指定库（PG 是指定 database 下的指定 schema）下的全部表名。
 // 调用前提：调用方已经确认用户对该库（或整个数据源）有读权限。
-func (h *MetadataHandler) listAllTables(ctx context.Context, ds *model.Datasource, db string) ([]string, error) {
-	ad, err := h.Factory(ds.ID)
+func (h *MetadataHandler) listAllTables(ctx context.Context, ds *model.Datasource, db, schema string) ([]string, error) {
+	// PG 必须连到目标 database：表清单是每库一份的。
+	ad, _, err := h.Factory(ds.ID, db)
 	if err != nil {
 		return nil, err
 	}
 	defer ad.Close()
 
-	names, err := ad.ListTables(ctx, db)
+	names, err := ad.ListTables(ctx, metadataTableScope(ds.Type, db, schema))
 	if err != nil {
 		return nil, err
 	}
@@ -529,35 +694,37 @@ func (h *MetadataHandler) listAllTables(ctx context.Context, ds *model.Datasourc
 }
 
 // columnsFor 按类型取字段名。
-func (h *MetadataHandler) columnsFor(ctx context.Context, ds *model.Datasource, db, table string) ([]string, error) {
-	ad, err := h.Factory(ds.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer ad.Close()
-
+//
+// db 是 database（PG 多库之后连接落在它上面），schema 只有 PG 用。
+func (h *MetadataHandler) columnsFor(ctx context.Context, ds *model.Datasource, db, schema, table string) ([]string, error) {
 	switch ds.Type {
-	case model.TypePostgreSQL:
-		return queryColumnNames(ctx, ad, connQuery{
-			// PG 的「库」字段实际是 schema（连到哪个 database 由 DSN 决定，
-			// 查询里写 schema.table）。所以必须按 table_schema 过滤：
-			//
-			// 之前只按 table_name 过滤，两个 schema 下都有 orders 表时会
-			// 把两套列名合并返回——补全列表里出现重复项，更严重的是
-			// 泄露了用户无权访问的另一个 schema 的同名表的列名。
-			SQL: `SELECT column_name FROM information_schema.columns
-			      WHERE table_schema = $1 AND table_name = $2
-			      ORDER BY ordinal_position`,
-			Args: []any{db, table},
-		})
-	case model.TypeMySQL:
+	case model.TypeMongoDB:
+		// MongoDB 自己建连接（采样要走 aggregate），不与下面共用。
+		return mongoFieldNames(ctx, h.Factory, ds.ID, db, table)
+	case model.TypePostgreSQL, model.TypeMySQL:
+		ad, _, err := h.Factory(ds.ID, db)
+		if err != nil {
+			return nil, err
+		}
+		defer ad.Close()
+
+		if ds.Type == model.TypePostgreSQL {
+			return queryColumnNames(ctx, ad, connQuery{
+				// PG 必须按 table_schema 过滤（迁移 0042 之前这里传的是「库」，
+				// 那时它其实就是 schema）。只按 table_name 过滤时，两个 schema
+				// 下都有 orders 会把两套列名合并返回——补全列表里出现重复项，
+				// 更严重的是泄露了用户无权访问的另一个 schema 的同名表的列名。
+				SQL: `SELECT column_name FROM information_schema.columns
+				      WHERE table_schema = $1 AND table_name = $2
+				      ORDER BY ordinal_position`,
+				Args: []any{schema, table},
+			})
+		}
 		return queryColumnNames(ctx, ad, connQuery{
 			SQL: `SELECT column_name FROM information_schema.columns
 			      WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position`,
 			Args: []any{db, table},
 		})
-	case model.TypeMongoDB:
-		return mongoFieldNames(ctx, h.Factory, ds.ID, db, table)
 	default:
 		return []string{}, nil
 	}
@@ -599,7 +766,8 @@ func queryColumnNames(ctx context.Context, ad adapter.Adapter, q connQuery) ([]s
 // 采样条数控制在 20：这是补全，不是数据探查，没必要取更多；
 // 而 $sample 对超大集合也是走随机游标，不会全表扫描。
 func mongoFieldNames(ctx context.Context, factory AdapterFactory, dsID int64, db, coll string) ([]string, error) {
-	ad, err := factory(dsID)
+	// MongoDB 的库随命令传，连接串里的默认库由数据源配置决定：传空串。
+	ad, _, err := factory(dsID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -623,12 +791,17 @@ func mongoFieldNames(ctx context.Context, factory AdapterFactory, dsID int64, db
 	return out, nil
 }
 
-// allowed 判断用户对 db/table 是否有读权限。
-func (h *MetadataHandler) allowed(uid int64, dsID int64, db, table string) bool {
+// allowed 判断用户对 db/schema/table 是否有读权限。
+//
+// 鉴权对象的形状由数据源类型决定（见 querysvc.SQLAuthzObject）：PG 是五段
+// ds:<id>:<db>:<schema>:<表>，其它类型是四段。这里**必须**与 querysvc 用同一条
+// 拼装函数——两边各拼一份，改一处漏一处就会变成「查询能过、元数据说没权限」，
+// 而那种不一致只会表现为补全列表空着，极难定位。
+func (h *MetadataHandler) allowed(uid int64, ds *model.Datasource, db, schema, table string) bool {
 	if h.Enforcer == nil {
 		return true
 	}
-	obj := "ds:" + strconv.FormatInt(dsID, 10) + ":" + db + ":" + table
+	obj := querysvc.SQLAuthzObject(ds.ID, ds.Type, db, schema, table)
 	return h.Enforcer.Enforce(SubjectOf(uid), obj, "read")
 }
 
@@ -720,7 +893,31 @@ func (h *MetadataHandler) databasesForTool(ctx context.Context, uid, datasourceI
 	return names, nil, 0, false, err
 }
 
-func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID int64, database string) ([]string, error) {
+func (h *MetadataHandler) schemasForTool(ctx context.Context, uid, datasourceID int64, database string) ([]string, error) {
+	if h.Factory == nil {
+		return nil, &toolInputError{"元数据服务未配置"}
+	}
+	ds, err := h.datasourceForTool(ctx, uid, datasourceID)
+	if err != nil {
+		return nil, err
+	}
+	// 非 PG 没有 schema 这一层：给空列表而不是报错，模型据此知道直接用库名。
+	if ds.Type != model.TypePostgreSQL {
+		return []string{}, nil
+	}
+	if strings.TrimSpace(database) == "" {
+		return nil, &toolInputError{"请指定 database（PostgreSQL 的库名）"}
+	}
+	// 库级闸门与 /schemas 一致：没这个库权限的人不需要知道它有哪些 schema。
+	if !h.allowed(uid, ds, database, "*", "*") {
+		return nil, &toolInputError{"你对该库没有查询授权"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
+	return h.schemasFor(ctx, ds, uid, database)
+}
+
+func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID int64, database, schema string) ([]string, error) {
 	if h.Factory == nil {
 		return nil, &toolInputError{"元数据服务未配置"}
 	}
@@ -732,12 +929,15 @@ func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID i
 	if ds.Type == model.TypeRedis {
 		return []string{}, nil
 	}
+	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
+		return nil, &toolInputError{"PostgreSQL 需要指定 schema（先用 list_schemas 查看）"}
+	}
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
-	return h.tablesFor(ctx, ds, uid, database)
+	return h.tablesFor(ctx, ds, uid, database, schema)
 }
 
-func (h *MetadataHandler) columnsForTool(ctx context.Context, uid, datasourceID int64, database, table string) ([]string, error) {
+func (h *MetadataHandler) columnsForTool(ctx context.Context, uid, datasourceID int64, database, schema, table string) ([]string, error) {
 	if h.Factory == nil {
 		return nil, &toolInputError{"元数据服务未配置"}
 	}
@@ -745,11 +945,14 @@ func (h *MetadataHandler) columnsForTool(ctx context.Context, uid, datasourceID 
 	if err != nil {
 		return nil, err
 	}
+	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
+		return nil, &toolInputError{"PostgreSQL 需要指定 schema（先用 list_schemas 查看）"}
+	}
 	// 表级鉴权与 /columns 完全一致：没读过这张表的人不需要知道它的列名
-	if !h.allowed(uid, ds.ID, database, table) {
+	if !h.allowed(uid, ds, database, schema, table) {
 		return nil, &toolInputError{"你对这张表没有查询授权"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
-	return h.columnsFor(ctx, ds, database, table)
+	return h.columnsFor(ctx, ds, database, schema, table)
 }

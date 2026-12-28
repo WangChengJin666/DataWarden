@@ -985,6 +985,9 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	// 不能静默改成规范值去连（授权与快照记录的都是原串），也不能拿 "x/3"
 	// 让 ParseDBIndex 取尾段去连。回滚不拦：数据已经改进去了，必须还能撤回。
 	dbErr := checkTicketRedisDB(ds, dsErr, rollback, t.Database)
+	// PostgreSQL 的目标 database 同样要在执行前核一次：存量工单这一列是空的，
+	// 回落引导库等于把语句发到没打算改的库上（见 checkTicketPGDB）。
+	pgErr := checkTicketPGDB(ds, dsErr, rollback, t.DBName)
 	backend := changesvc.Backend{}
 	// closeBackend 初始为 nil 而不是空函数：defer nil() 会 panic，
 	// 而这段代码在「数据源读不到」时也必须能安全走完。
@@ -993,9 +996,12 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	if dbErr != nil {
 		openErr = dbErr
 	}
+	if pgErr != nil {
+		openErr = pgErr
+	}
 	snap := decodeSnapshot(it.Snapshot)
-	if dsErr == nil && dbErr == nil {
-		backend, closeBackend, openErr = (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, t.Database)
+	if dsErr == nil && dbErr == nil && pgErr == nil {
+		backend, closeBackend, openErr = (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, t.Database, t.DBName)
 		notStarted = openErr != nil
 		execErr = openErr
 	}
@@ -1038,7 +1044,7 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	errText := ""
 	if execErr != nil {
 		errText = execErr.Error()
-		if notStarted && dbErr == nil {
+		if notStarted && dbErr == nil && pgErr == nil {
 			// 没连上目标库：一条语句都没发出去，不能笼统地说「执行失败」让人去核实效果。
 			errText = fmt.Sprintf("[没有执行] 没能连上目标库，语句没有发出去。请检查数据源配置与目标库是否存在。\n%s", errText)
 		}

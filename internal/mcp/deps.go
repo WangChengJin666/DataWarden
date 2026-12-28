@@ -30,10 +30,14 @@ type Identity struct {
 type Deps struct {
 	// ListDatasources 返回「这个身份能查的数据源」。
 	ListDatasources func(ctx context.Context, id Identity) ([]model.DatasourceBrief, error)
-	// ListDatabases / ListTables / ListColumns 是元数据。
+	// ListDatabases / ListSchemas / ListTables / ListColumns 是元数据。
+	//
+	// PostgreSQL 多库（迁移 0042）之后多一层：database（ListDatabases）→
+	// schema（ListSchemas）→ table（ListTables）。非 PG 的 ListSchemas 返回空列表。
 	ListDatabases func(ctx context.Context, id Identity, datasourceID int64) (DatabasesResult, error)
-	ListTables    func(ctx context.Context, id Identity, datasourceID int64, database string) ([]string, error)
-	ListColumns   func(ctx context.Context, id Identity, datasourceID int64, database, table string) ([]string, error)
+	ListSchemas   func(ctx context.Context, id Identity, datasourceID int64, database string) ([]string, error)
+	ListTables    func(ctx context.Context, id Identity, datasourceID int64, database, schema string) ([]string, error)
+	ListColumns   func(ctx context.Context, id Identity, datasourceID int64, database, schema, table string) ([]string, error)
 	// QuerySQL / QueryMongo / QueryRedis 是三条查询通道，复用 querysvc。
 	QuerySQL   func(ctx context.Context, id Identity, in SQLQuery) (*QueryOutput, error)
 	QueryMongo func(ctx context.Context, id Identity, in MongoQuery) (*QueryOutput, error)
@@ -56,8 +60,10 @@ type DatabasesResult struct {
 type SQLQuery struct {
 	DatasourceID int64
 	Database     string
-	SQL          string
-	RowLimit     int
+	// Schema 只有 PostgreSQL 用（迁移 0042）。PG 缺了它会被 querysvc 拒绝。
+	Schema   string
+	SQL      string
+	RowLimit int
 }
 
 type MongoQuery struct {
@@ -97,8 +103,11 @@ type QueryOutput struct {
 type CreateTicketInput struct {
 	DatasourceID int64
 	Database     string
-	Description  string
-	Statements   []string
+	// DBName 是 PostgreSQL 的目标 database（迁移 0042）。PG 必填，
+	// 其它类型留空——它们的 Database 已经包含库维度。
+	DBName      string
+	Description string
+	Statements  []string
 }
 
 // TicketResult 是建单结果里模型需要的那几个字段。

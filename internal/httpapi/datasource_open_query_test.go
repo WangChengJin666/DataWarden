@@ -200,9 +200,9 @@ func TestMetadata_ListDatabases_OpenDatasourceIsNotFilteredOut(t *testing.T) {
 			{ID: 1, Name: "pg-open", Type: model.TypePostgreSQL, Database: "shop", OpenQuery: true},
 			{ID: 2, Name: "pg-closed", Type: model.TypePostgreSQL, Database: "shop"},
 		}},
-		Factory: func(int64) (adapter.Adapter, error) {
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
 			return &okAdapter{databases: []string{"shop", "crm"}}, nil
-		},
+		}),
 		Enforcer: e,
 	}
 	r := newMetadataRouter(t, h)

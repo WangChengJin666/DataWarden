@@ -19,7 +19,7 @@ import (
 func redisExportHandler(grants ExportStore, enf ExportDenier, q redisq.Queryer) *ExportHandler {
 	return &ExportHandler{
 		Service:      newTestQueryServiceWithEnforcer(&recordingAuditor{}, fakeEnforcer{allow: true}),
-		Factory:      fakeFactory,
+		Factory:      legacyFactory(fakeFactory),
 		Grants:       grants,
 		Enforcer:     enf,
 		RedisFactory: stubRedisFactory(q),

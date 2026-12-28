@@ -84,6 +84,13 @@ type ExportDenier interface {
 type ExportHandler struct {
 	Service *querysvc.Service
 	Factory AdapterFactory
+	// Datasrc 只在**拒绝**分支里用来查数据源类型：拼「有没有查询权限」那个
+	// 判定对象要知道 PG 是五段、其它是四段（见 querysvc.SQLAuthzObject）。
+	//
+	// 为 nil 时跳过这一层区分、直接给「没批导出」那句：拿不到类型就拼不出
+	// 正确的对象，猜错会把「能查的人」说成「没查询权限」，引出重新申请授权
+	// 这个错误动作。它只影响措辞，不影响放行。
+	Datasrc DatasourceStore
 	// Grants 决定「这个数据源能不能导出」，为 nil 时一律拒绝（fail-closed）。
 	Grants ExportStore
 	// Enforcer 用于区分「没查询权限」与「没导出权限」，可为 nil
@@ -114,8 +121,11 @@ const (
 type exportRequest struct {
 	DatasourceID int64 `json:"datasource_id" binding:"required"`
 	// Type 决定按哪种查询执行：sql / mongo / redis。
-	Type       string `json:"type" binding:"required"`
-	Database   string `json:"database"`
+	Type     string `json:"type" binding:"required"`
+	Database string `json:"database"`
+	// Schema 只有 PostgreSQL 用（迁移 0042 的第二级）；其它类型忽略。
+	// PG 缺了它 querysvc 会拒（ErrNoSchema），因为鉴权对象拼不出五段。
+	Schema     string `json:"schema"`
 	Collection string `json:"collection"`
 	Op         string `json:"op"`
 	SQL        string `json:"sql"`
@@ -223,12 +233,21 @@ func (h *ExportHandler) Export(c *gin.Context) {
 			// 就按"没批导出"提示。反过来直接报"没有查询权限"会有两种
 			// 错误方向——能查的人被告知没权限，或根本不该走的路径给出
 			// 误导性结论。
-			if h.Enforcer != nil && !h.Enforcer.Enforce(
-				SubjectOf(uid), fmt.Sprintf("ds:%d:%s:*", req.DatasourceID, authzDB), "read") {
-				c.JSON(http.StatusForbidden, gin.H{
-					"error": "no permission on this database（该库无查询权限，需先申请数据源授权）",
-				})
-				return
+			//
+			// 判定对象必须与 querysvc 一致（querysvc.SQLAuthzObject）：PG 是五段
+			// ds:<id>:<db>:<schema>:*，其它类型是四段。少一段或多一段都会让判定
+			// 落到错误的策略上，提示方向与事实相反。
+			if h.Enforcer != nil && h.Datasrc != nil {
+				ds, derr := h.Datasrc.Get(c.Request.Context(), req.DatasourceID)
+				if derr == nil && ds != nil && !h.Enforcer.Enforce(
+					SubjectOf(uid),
+					querysvc.SQLAuthzObject(req.DatasourceID, ds.Type, authzDB, req.Schema, "*"),
+					"read") {
+					c.JSON(http.StatusForbidden, gin.H{
+						"error": "no permission on this database（该库无查询权限，需先申请数据源授权）",
+					})
+					return
+				}
 			}
 			c.JSON(http.StatusForbidden, gin.H{
 				"error": "当前授权不包含导出权限，请在「申请授权」页勾选「可导出查询结果」后重新申请",
@@ -253,11 +272,18 @@ func (h *ExportHandler) Export(c *gin.Context) {
 		mongoCol, mongoOp, mongoArgs = col, op, args
 	}
 
-	ad, err := h.Factory(req.DatasourceID)
+	ad, ds, err := h.Factory(req.DatasourceID, req.Database)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if ds == nil {
+		// 工厂成功却没给数据源行 = 装配缺陷。类型决定鉴权对象形状，猜不得。
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "数据源信息缺失"})
+		return
+	}
+	// 工厂每次新建连接池，用完必须关。
+	defer func() { _ = ad.Close() }()
 
 	rowLimit := clampExportRows(req.RowLimit)
 
@@ -275,9 +301,11 @@ func (h *ExportHandler) Export(c *gin.Context) {
 			ActorID:      uid,
 			ActorRole:    roleOf(c),
 			ActorName:    username,
-			DatasourceID: req.DatasourceID,
-			Database:     req.Database,
-			SQL:          req.SQL,
+			DatasourceID:   req.DatasourceID,
+			DatasourceType: ds.Type,
+			Database:       req.Database,
+			Schema:         req.Schema,
+			SQL:            req.SQL,
 			RowLimit:     rowLimit,
 			IP:           c.ClientIP(),
 			UserAgent:    c.Request.UserAgent(),
@@ -306,6 +334,8 @@ func (h *ExportHandler) Export(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this database"})
 		case errors.Is(err, querysvc.ErrNoDatabase):
 			c.JSON(http.StatusBadRequest, gin.H{"error": "请先选择数据库（database 字段必填）"})
+		case errors.Is(err, querysvc.ErrNoSchema):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请先选择 schema（schema 字段必填）"})
 		case errors.Is(err, querysvc.ErrNoCollection):
 			c.JSON(http.StatusBadRequest, gin.H{"error": "请先选择集合"})
 		case errors.Is(err, querysvc.ErrNotReadOnly):
@@ -318,6 +348,7 @@ func (h *ExportHandler) Export(c *gin.Context) {
 
 	writeExport(c, req, res.Columns, res.Rows, res.Truncated, action, rowLimit, map[string]any{
 		"database":   req.Database,
+		"schema":     req.Schema,
 		"collection": req.Collection,
 	})
 }

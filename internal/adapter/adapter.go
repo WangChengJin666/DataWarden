@@ -117,7 +117,18 @@ func scanSchemaRows(rows *sql.Rows) ([]TableColumns, error) {
 // 注意：Adapter 不做权限判断，权限永远在 querysvc 层。
 type Adapter interface {
 	Ping(ctx context.Context) error
+	// ListDatabases 列出可访问的 **database**（各类型语义已对齐）。
+	//
+	// 迁移 0042 之前 PG 这里返回的是 schema——那是为了绕开「一条连接只绑一个
+	// database」的限制做的妥协，代价是 PG 的「库」与 MySQL 的「库」名同实异，
+	// 元数据、鉴权对象、审计文案全都得分叉。现在 PG 也返回真正的 database，
+	// schema 走 SchemaLister。
+	//
+	// 适配器连着哪个 database 由构造时决定（ConnConfig.Database），本方法
+	// 不接受参数——PG 的 pg_database 是共享目录，连上任意库都能列全实例。
 	ListDatabases(ctx context.Context) ([]string, error)
+	// ListTables 列出指定库下的表。db 的语义各类型不同：MySQL 是 database，
+	// PostgreSQL 是 **schema**（表在哪个 database 由适配器连的库决定）。
 	ListTables(ctx context.Context, db string) ([]string, error)
 	Query(ctx context.Context, sql string, rowLimit int) (*QueryResult, error)
 	// QueryWithArgs 执行带参数的只读查询。
@@ -143,6 +154,30 @@ type Adapter interface {
 // 都得实现一个对 PG / Mongo 毫无意义的方法。
 type DatabaseQuerier interface {
 	QueryInDatabase(ctx context.Context, db, sql string, rowLimit int) (*QueryResult, error)
+}
+
+// SchemaLister 是「能列出当前 database 下的 schema」的可选能力，只有 PostgreSQL
+// 实现（迁移 0042 之后）。
+//
+// ## 为什么需要它
+//
+// PG 的层级是 instance → database → schema → table，而 MySQL 只有
+// instance → database → table。多库改造把 ListDatabases 的语义在 PG 上
+// 从 schema 改回了真正的 database（与 MySQL 对齐），于是 schema 这一层
+// 需要一个单独的入口。
+//
+// ## 为什么用可选接口而不是加进 Adapter
+//
+// MySQL / MongoDB / Redis 没有 schema 这一层，加进 Adapter 会逼它们各实现
+// 一个恒空的假方法——而假方法会让「忘了处理 PG 分支」的错误变成静默通过。
+//
+// ## 调用前提
+//
+// schema 清单是**每个 database 各一份**的，调用方必须先拿到「连到目标
+// database 的适配器」（AdapterFactory 第二个参数传目标库）再调它。
+// 在 A 库上查不到 B 库的 schema，这不是缺陷。
+type SchemaLister interface {
+	ListSchemas(ctx context.Context) ([]string, error)
 }
 
 // readOnlyKeywords 是允许的语句起始关键字白名单。

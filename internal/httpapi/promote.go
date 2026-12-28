@@ -21,6 +21,10 @@ type PromoteRequest struct {
 	// 允许改是因为测试与生产的库名不一定一致（shop_test / shop），
 	// 但不填时预填原值能省掉大部分输入。
 	TargetDatabase string `json:"target_database"`
+	// TargetDBName 是 PostgreSQL 的目标 **database**（迁移 0042）。
+	// 为空时继承原单的 db_name；原单是存量单（该列为空）时必须显式填写，
+	// 否则无从知道该把语句发到哪个库。
+	TargetDBName string `json:"target_db_name"`
 }
 
 // promoteOutcome 是 promoteTicket 的完整结果，内含审计与通知要的字段。
@@ -333,10 +337,25 @@ func (h *ChangeTicketHandler) promoteTicket(ctx context.Context, actor Actor, so
 		return nil, &inputError{msg: "请填写目标库"}
 	}
 
+	// PostgreSQL 多库（迁移 0042）：目标 database 单独一个字段，不填就继承原单
+	// （测试与生产的库名通常同名）。存量单没有可继承的值，必须让操作人显式指定：
+	// 猜一个库等于把语句发到没打算改的库上。
+	dbName := ""
+	if dstDS.Type == model.TypePostgreSQL {
+		dbName = strings.TrimSpace(req.TargetDBName)
+		if dbName == "" {
+			dbName = strings.TrimSpace(src.DBName)
+		}
+		if dbName == "" {
+			return nil, &inputError{msg: "请填写目标 database（PostgreSQL 工单必须指定目标库）"}
+		}
+	}
+
 	desc := promoteDescription(src, srcDS, actor)
 	res, err := h.createTicket(ctx, actor, CreateTicketInput{
 		DatasourceID: req.TargetDatasourceID,
 		Database:     database,
+		DBName:       dbName,
 		Description:  desc,
 		Statements:   statementsOf(src),
 		PromotedFrom: &PromotedFrom{

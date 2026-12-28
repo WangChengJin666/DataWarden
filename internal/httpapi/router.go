@@ -210,6 +210,9 @@ func NewRouter(d Deps) *gin.Engine {
 		// 不限制为 DBA——开发者本来就要选库选表，返回内容已按授权过滤。
 		if d.Metadata != nil {
 			authed.GET("/datasources/:id/databases", d.Metadata.ListDatabases)
+			// PostgreSQL 的第二级：database 之下是 schema（迁移 0042）。
+			// 其它类型返回空数组，前端不必为「没有这一层」写分支。
+			authed.GET("/datasources/:id/schemas", d.Metadata.ListSchemas)
 			authed.GET("/datasources/:id/tables", d.Metadata.ListTables)
 			authed.GET("/datasources/:id/columns", d.Metadata.Columns)
 			// 整库表结构：SQL 编辑器解析出别名后要据此提示 `别名.` 的字段。
