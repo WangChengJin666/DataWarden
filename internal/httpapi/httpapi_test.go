@@ -287,9 +287,13 @@ func TestCreateDatasource_DatabaseRequiredByType(t *testing.T) {
 		why      string
 	}{
 		{
-			name: "PostgreSQL 缺库名", typ: "postgresql", database: "",
-			wantCode: http.StatusBadRequest,
-			why:      "库名是 DSN 的 dbname，留空会连到与用户名同名的库",
+			// 迁移 0042 之后 PG 的库名降级为**引导库**：留空时 adapter 用
+			// postgres，只用于测试连接与探库（pg_database 是共享目录，连上
+			// 任意一个库就能列出实例上全部库）。查询用哪个库由请求携带，
+			// 所以这里不再必填——原来的必填逼着 DBA 为每个库建一条数据源。
+			name: "PostgreSQL 允许空库名（引导库）", typ: "postgresql", database: "",
+			wantCode: http.StatusCreated,
+			why:      "PG 的库名是引导库，可空；查询用哪个 database 由请求携带",
 		},
 		{
 			name: "MongoDB 缺默认库", typ: "mongodb", database: "",
@@ -873,10 +877,16 @@ func TestUpdateDatasource_UndecryptableReportsPayloadErrorFirst(t *testing.T) {
 	r := buildRouterWithStore(t, ds, "dba")
 
 	tok := loginAndGetToken(t, r, "alice", "correct")
-	// 库名留空 → validateDatasource 必须先拦
+	// payload 非法 → validateDatasource 必须先拦。
+	//
+	// 用的不再是「库名留空」：迁移 0042 之后 PG 的库名是引导库、可空，
+	// 它已经不再是 payload 非法了。换成白名单里带通配符——那才是
+	// 现在仍然会被 400 拦下的输入（写了 * 之后任何真实库名都不匹配，
+	// 等于把整条数据源锁死）。
 	body, _ := json.Marshal(map[string]any{
 		"name": "shop", "type": "postgresql", "host": "h", "port": 5432,
 		"database": "", "username": "readonly",
+		"databases": []string{"*"},
 	})
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/datasources/1", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

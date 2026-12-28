@@ -42,6 +42,7 @@ import {
   listDatabases,
   listDatabasesWithMeta,
   listMyDatasources,
+  listSchemas,
   listTables,
   saveBlob,
 } from '@/api/client'
@@ -532,6 +533,14 @@ export default function QueryPage() {
   const [dbLoading, setDbLoading] = useState(false)
   // 元数据接口的真故障信息（502）。空串表示正常或「确实没有数据」。
   const [dbError, setDbError] = useState('')
+  // PostgreSQL 的 schema（迁移 0042）：PG 是 database → schema → table 三层，
+  // 选完库还要选 schema 才能查。后端缺 schema 一律拒绝（ErrNoSchema），
+  // **不猜默认值**——猜错就是把另一个 schema 的表当成这个 schema 的。
+  const [pgSchema, setPgSchema] = useState('')
+  const [schemaOptions, setSchemaOptions] = useState<string[]>([])
+  const [schemaLoading, setSchemaLoading] = useState(false)
+  // 列 schema 的真故障信息（502）。空串表示正常或「确实没有 schema」。
+  const [schemaError, setSchemaError] = useState('')
   const [tableOptions, setTableOptions] = useState<string[]>([])
   const [tableLoading, setTableLoading] = useState(false)
   const [tableError, setTableError] = useState('')
@@ -544,6 +553,8 @@ export default function QueryPage() {
   const dbReqSeq = useRef(0)
   // schema 请求序号，同样用于丢弃过期响应（切库时前一个库的响应可能后到）
   const schemaReqSeq = useRef(0)
+  // PG schema 列表请求序号：快速切库时旧库的 schema 列表可能后到
+  const pgSchemaReqSeq = useRef(0)
 
   // 编辑器实例与「随状态变化需要重新配置」的 compartment。
   // 补全要用到最新的 schema，而 EditorView 是长期的——用 Compartment 热替换，
@@ -567,6 +578,8 @@ export default function QueryPage() {
   const isRedis = current?.type === 'redis'
   const isMongo = current?.type === 'mongodb'
   const isSQL = !isRedis && !isMongo
+  // PostgreSQL 多库（迁移 0042）：只有它有 schema 这一层
+  const isPG = current?.type === 'postgresql' 
 
   // 表清单按关键字过滤（纯前端，不动后端请求）
   const filteredTables = useMemo(() => {
@@ -590,6 +603,9 @@ export default function QueryPage() {
     {
       datasourceId: datasourceId || undefined,
       database,
+      // PG 不传 schema 时后端不做连库校验（probed=false），面板会如实降级，
+      // 而不是拿另一个 schema 的结论冒充。
+      schema: isPG ? pgSchema : undefined,
       kind: current?.type,
       mode: 'query',
     },
@@ -649,6 +665,12 @@ export default function QueryPage() {
     setSql('')
     setTableOptions([])
     setTableKeyword('')
+    // PG 的 schema 也必须清：上一个数据源的 schema 名在新数据源里多半不存在，
+    // 留着会让用户以为「已经选好了」而直接执行
+    setPgSchema('')
+    setSchemaOptions([])
+    setSchemaError('')
+    pgSchemaReqSeq.current += 1
     // 整库表结构也要清：留着上一个数据源的 schema 会让编辑器提示
     // 一堆根本不在当前库里的表，比没有提示更误导
     setSchemaMap({})
@@ -702,9 +724,14 @@ export default function QueryPage() {
       if (picked) {
         setDatabase(picked)
         // 预填默认库时也要拉表结构与表清单：这条路径不经过 onDatabaseChange，
-        // 少了这一步首次打开页面时表清单为空、编辑器也没有字段提示
-        void loadTables(ds.id, picked)
-        void loadSchema(ds.id, picked)
+        // 少了这一步首次打开页面时表清单为空、编辑器也没有字段提示。
+        // PG 多一层：先拉 schema 列表，由它决定选哪个 schema 后再拉表。
+        if (ds.type === 'postgresql') {
+          void loadSchemas(ds.id, picked)
+        } else {
+          void loadTables(ds.id, picked)
+          void loadSchema(ds.id, picked)
+        }
       }
     } catch (e) {
       if (seq !== dbReqSeq.current) return
@@ -744,15 +771,17 @@ export default function QueryPage() {
   // 把新库的集合列表/表清单覆盖掉（与 loadDatabases 的 dbReqSeq 同一手法）。
   const tableReqSeq = useRef(0)
   const loadTables = useCallback(
-    async (id: number, db: string) => {
+    async (id: number, db: string, schema?: string) => {
       const seq = ++tableReqSeq.current
-      if (!id || !db || isRedis) {
+      // PG 没选 schema 时**不发请求**：后端会 400，而「这个库没表」与
+      // 「还没选 schema」在界面上必须能分开。
+      if (!id || !db || isRedis || (isPG && !schema)) {
         setTableOptions([])
         return
       }
       setTableLoading(true)
       try {
-        const list = await listTables(id, db)
+        const list = await listTables(id, db, schema)
         if (seq !== tableReqSeq.current) return
         setTableOptions(list)
         setTableError('')
@@ -765,7 +794,7 @@ export default function QueryPage() {
         if (seq === tableReqSeq.current) setTableLoading(false)
       }
     },
-    [isRedis],
+    [isRedis, isPG],
   )
 
   // 库变了就重拉表清单与表结构
@@ -774,10 +803,26 @@ export default function QueryPage() {
     setTableKeyword('')
     // 立刻清空而不是等新 schema 回来：过渡期里旧库的表名会误导补全
     setSchemaMap({})
-    if (datasourceId) {
-      void loadTables(datasourceId, db)
-      void loadSchema(datasourceId, db)
+    if (!datasourceId) return
+    if (isPG) {
+      // 换库就要换 schema：旧 schema 名在新库里多半不存在
+      setPgSchema('')
+      setTableOptions([])
+      void loadSchemas(datasourceId, db)
+      return
     }
+    void loadTables(datasourceId, db)
+    void loadSchema(datasourceId, db)
+  }
+
+  // schema 变了就重拉表清单与表结构（PG 专用）
+  const onSchemaChange = (schema: string) => {
+    setPgSchema(schema)
+    setTableKeyword('')
+    setSchemaMap({})
+    if (!datasourceId || !database) return
+    void loadTables(datasourceId, database, schema)
+    void loadSchema(datasourceId, database, schema)
   }
 
   /**
@@ -788,10 +833,10 @@ export default function QueryPage() {
    * 用序号丢弃过期响应——快速切库时前一个库的响应可能后到，
    * 覆盖掉新库的结构会给出「看起来对但字段全错」的提示，比不提示糟得多。
    */
-  const loadSchema = useCallback(async (id: number, db: string) => {
+  const loadSchema = useCallback(async (id: number, db: string, schema?: string) => {
     const seq = ++schemaReqSeq.current
     try {
-      const items = await getSchema(id, db)
+      const items = await getSchema(id, db, { schema })
       if (seq !== schemaReqSeq.current) return
       setSchemaMap(buildSchemaMap(items, db))
     } catch {
@@ -799,6 +844,45 @@ export default function QueryPage() {
       setSchemaMap({})
     }
   }, [])
+
+  /**
+   * 拉取 PostgreSQL 某个 database 下的 schema 列表。
+   *
+   * 与库列表同一口径：真故障（502）必须报错并标红输入框，不能降级成
+   * 「没有 schema」——那会把排查方向引向「是不是没权限」。
+   * 用序号丢弃过期响应（与 loadDatabases 的 dbReqSeq 同一手法）。
+   *
+   * 默认选中 public：绝大多数库的业务表都在那儿；没有 public 时只在
+   * 唯一候选时自动选中——自动猜一个错的 schema 比让用户自己选更糟。
+   */
+  const loadSchemas = useCallback(async (id: number, db: string) => {
+    const seq = ++pgSchemaReqSeq.current
+    setSchemaLoading(true)
+    try {
+      const list = await listSchemas(id, db)
+      if (seq !== pgSchemaReqSeq.current) return
+      setSchemaOptions(list)
+      setSchemaError('')
+      const picked = list.includes('public') ? 'public' : list.length === 1 ? list[0] : ''
+      setPgSchema(picked)
+      if (picked) {
+        void loadTables(id, db, picked)
+        void loadSchema(id, db, picked)
+      } else {
+        setTableOptions([])
+        setSchemaMap({})
+      }
+    } catch (e) {
+      if (seq !== pgSchemaReqSeq.current) return
+      setSchemaOptions([])
+      setSchemaError((e as Error).message)
+      setPgSchema('')
+      setTableOptions([])
+      setSchemaMap({})
+    } finally {
+      if (seq === pgSchemaReqSeq.current) setSchemaLoading(false)
+    }
+  }, [loadTables, loadSchema])
 
   /**
    * 取「这次要执行 / 导出 / 校验」的那段 SQL。
@@ -874,6 +958,10 @@ export default function QueryPage() {
     } else if (isSQL) {
       if (!database.trim()) {
         message.warning('请选择库')
+        return
+      }
+      if (isPG && !pgSchema.trim()) {
+        message.warning('请先选择 schema（PostgreSQL 必填）')
         return
       }
       // 不再要求选表：授权粒度是「数据源 + 库」，有该库的权限就能查库里
@@ -972,6 +1060,8 @@ export default function QueryPage() {
           await executeSQL({
             datasource_id: datasourceId,
             database: database.trim(),
+            // PG 必填：后端缺 schema 一律 400，不猜默认值
+            schema: isPG ? pgSchema.trim() : undefined,
             // 不再提交 tables：表清单只是展示与复制用，本身不参与鉴权，
             // 而编辑器补全也不再依赖它。审计里的 tables 保持缺省，
             // 「这次查了哪些表」以 SQL 本身为准（已随审计一起落库）。
@@ -1101,6 +1191,10 @@ export default function QueryPage() {
         message.warning('请选择库')
         return
       }
+      if (isPG && !pgSchema.trim()) {
+        message.warning('请先选择 schema（PostgreSQL 必填）')
+        return
+      }
       if (!effectiveSql.trim()) {
         message.warning('请输入 SQL')
         return
@@ -1109,6 +1203,7 @@ export default function QueryPage() {
         datasource_id: datasourceId,
         type: 'sql',
         database: database.trim(),
+        schema: isPG ? pgSchema.trim() : undefined,
         sql: effectiveSql,
         row_limit: rowLimit,
         filename: `${current?.name ?? 'query'}_${database.trim()}`,
@@ -1523,6 +1618,45 @@ export default function QueryPage() {
                 />
               </AutoComplete>
 
+              {isPG ? (
+                // PG 的第三层：选完库还要选 schema。后端缺 schema 一律拒绝，
+                // 这里用 AutoComplete（可选可填）而不是纯 Select：账号可能
+                // 有权限但连不上（探库失败）时，用户仍能手填已知的 schema 名。
+                <AutoComplete
+                  style={{ width: 160 }}
+                  placeholder="选择 schema"
+                  value={pgSchema}
+                  onChange={setPgSchema}
+                  onSelect={onSchemaChange}
+                  options={schemaOptions.map((x) => ({ value: x, label: x }))}
+                  filterOption={(input, opt) => matchNameOption(input, opt?.value)}
+                  notFoundContent={
+                    schemaLoading ? (
+                      <Spin size="small" />
+                    ) : schemaError ? (
+                      '无法列出 schema，可直接输入'
+                    ) : schemaOptions.length > 0 ? (
+                      '没有匹配的 schema，可直接输入完整名'
+                    ) : (
+                      '没有可见的 schema，可直接输入'
+                    )
+                  }
+                  allowClear
+                >
+                  <Input
+                    status={schemaError ? 'error' : undefined}
+                    suffix={
+                      <ReloadOutlined
+                        style={{ color: '#999', cursor: 'pointer' }}
+                        onClick={() => {
+                          if (current && database) void loadSchemas(current.id, database)
+                        }}
+                      />
+                    }
+                  />
+                </AutoComplete>
+              ) : null}
+
               {isSQL ? (
                 // 表清单只是一个「有哪些表」的速查表：只读展示 + 一键复制表名。
                 //
@@ -1534,7 +1668,7 @@ export default function QueryPage() {
                   placement="bottomLeft"
                   onOpenChange={(open) => {
                     if (open && datasourceId && database) {
-                      void loadTables(datasourceId, database)
+                      void loadTables(datasourceId, database, isPG ? pgSchema : undefined)
                     }
                   }}
                   title={
@@ -1564,9 +1698,11 @@ export default function QueryPage() {
                           <Text type="secondary" style={{ fontSize: 12 }}>
                             {tableError
                               ? `无法列出表：${tableError}`
-                              : database
-                                ? '这个库里没有可见的表'
-                                : '先选择库'}
+                              : !database
+                                ? '先选择库'
+                                : isPG && !pgSchema
+                                  ? '先选择 schema'
+                                  : '这个库里没有可见的表'}
                           </Text>
                         ) : (
                           filteredTables.map((t) => (

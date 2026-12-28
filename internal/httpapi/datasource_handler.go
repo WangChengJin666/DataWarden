@@ -125,6 +125,17 @@ type datasourceReq struct {
 	// EnvID 是环境标签。新建时前端强制选，但服务端允许缺省——
 	// 缺省时由迁移里那条「env_id IS NULL 就回填未分类」保证不会出现没有环境的数据源。
 	EnvID *int64 `json:"env_id"`
+	// Databases 是 PostgreSQL 的库白名单（迁移 0042）。指针用来区分
+	// 「没传」与「传了空数组」：
+	//
+	//   - Create：两者等价，都是「留空 = 自动发现该账号可 CONNECT 的全部库」。
+	//   - Update：**缺省即不改**。Update 是全量覆盖，store 直接写 db_whitelist 列，
+	//     把没传当成空数组会让旧版前端 / 脚本 / curl 的一次 PUT（哪怕只改描述）
+	//     静默清空白名单——DBA 配好的收窄范围无痕消失，变成「自动发现全部库」。
+	//     与 open_query / env_id 同一口径。
+	//
+	// 显式传空数组是「清空白名单」，语义不同，必须能表达。
+	Databases *[]string `json:"databases"`
 }
 
 // validTypes 限制可登记的数据源类型，避免脏数据进入 Adapter 构造。
@@ -154,6 +165,9 @@ func (r datasourceReq) toModel() *model.Datasource {
 		Host:         r.Host,
 		Port:         r.Port,
 		Database:     database,
+		// 白名单只对 PostgreSQL 有意义：其它类型留空，
+		// 免得库里留一份「看起来在生效、其实没人读」的配置。
+		Databases:    normalizeDatabases(r.Databases, model.DatasourceType(r.Type)),
 		Username:     r.Username,
 		Password:     r.Password,
 		AuthSource:   r.AuthSource,
@@ -167,6 +181,36 @@ func (r datasourceReq) toModel() *model.Datasource {
 	}
 }
 
+// normalizeDatabases 归一 PostgreSQL 的库白名单：trim、丢空串、去重。
+//
+// 只在 PG 上保留：其它类型一律 nil（库里存空数组）。
+// 非 PG 传了白名单也不报错——那只是前端把上一个类型留下的表单值带了过来，
+// 为它回 400 会让「先填 PG 再切 MySQL」的人在保存时被一句无关的提示拦住。
+func normalizeDatabases(in *[]string, typ model.DatasourceType) []string {
+	if in == nil || typ != model.TypePostgreSQL {
+		return nil
+	}
+	out := make([]string, 0, len(*in))
+	seen := make(map[string]struct{}, len(*in))
+	for _, raw := range *in {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		// 空数组与 nil 对 store 是同一件事（orEmptyStrings），统一成 nil
+		// 让「留空 = 自动发现」只有一种内部形态。
+		return nil
+	}
+	return out
+}
+
 // validateDatasource 按数据源类型校验必填项，返回空串表示通过。
 //
 // 为什么不能只靠前端表单校验：表单是唯一的守卫时，任何绕过前端的调用
@@ -174,15 +218,21 @@ func (r datasourceReq) toModel() *model.Datasource {
 // 而错误要到「用户点查询」时才暴露，且报的是驱动层的含糊错误。
 //
 // 各类型的必填项不同（见 README「各类型对连接字段的要求」）：
-//   - PostgreSQL：库名必填，它是 DSN 的 dbname
+//   - PostgreSQL：库名**可空**（迁移 0042 降级为引导库，留空时 adapter 用
+//     postgres；它只用于测试连接与探库，查询用哪个库由请求携带）
 //   - MongoDB：默认库必填，否则不知道要查哪个库
 //   - MySQL：库名可空（连接但不选库，查询时写 db.table）
 //   - Redis：不绑定 db（database 存空），db 号在查询 / 导出 / 工单时由用户选择
 func validateDatasource(ds *model.Datasource) string {
 	switch ds.Type {
 	case model.TypePostgreSQL:
-		if strings.TrimSpace(ds.Database) == "" {
-			return "PostgreSQL 必须填写库名：它是连接串的 dbname，留空无法建立连接"
+		// 白名单里的库名必须是**字面量**：通配符没有意义（白名单是精确匹配），
+		// 而留着它会让人以为「配了 * 就等于自动发现」——恰好相反，
+		// 自动发现是**留空**，写了 * 之后任何真实库名都不匹配，等于全部拒绝。
+		for _, name := range ds.Databases {
+			if strings.ContainsAny(name, "*%") {
+				return "库白名单必须是具体的库名，不能含通配符；留空表示自动发现可访问的库"
+			}
 		}
 	case model.TypeMongoDB:
 		if strings.TrimSpace(ds.Database) == "" {
@@ -279,6 +329,7 @@ func (h *DatasourceHandler) Create(c *gin.Context) {
 		"apply_enabled": ds.ApplyEnabled,
 		"open_query":    ds.OpenQuery,
 		"env_id":        ds.EnvID,
+		"databases":     ds.Databases,
 	})
 	h.notifyChanged(c)
 	c.JSON(http.StatusCreated, gin.H{"id": id})
@@ -328,6 +379,11 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 	ds.ID = id
 	if req.OpenQuery == nil {
 		ds.OpenQuery = old.OpenQuery
+	}
+	// 白名单同理缺省即不改（store 是全量覆盖 db_whitelist）。
+	// 显式传空数组仍然表示「清空白名单」，只有「根本没传」才保留原值。
+	if req.Databases == nil {
+		ds.Databases = old.Databases
 	}
 
 	// 与 Create 同一套校验。注意 Password 留空表示"不修改"，
@@ -379,6 +435,11 @@ func (h *DatasourceHandler) Update(c *gin.Context) {
 		"open_query":        ds.OpenQuery,
 		"open_query_before": old.OpenQuery,
 		"env_id":            ds.EnvID,
+		// 白名单决定「开发者能看到哪些库」：从有值改成留空等于把收窄范围
+		// 放开成「自动发现全部库」，这种变更必须留痕（与 open_query_before
+		// 同一理由：只记新值的话事后分不清「本来就是留空」）。
+		"databases":        ds.Databases,
+		"databases_before": old.Databases,
 	})
 	h.notifyChanged(c)
 	c.JSON(http.StatusOK, gin.H{"id": id})

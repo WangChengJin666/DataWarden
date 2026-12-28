@@ -421,6 +421,9 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
   const [sources, setSources] = useState<DatasourceBrief[]>([])
   const [targetDS, setTargetDS] = useState<number | undefined>(undefined)
   const [database, setDatabase] = useState('')
+  // PostgreSQL 的目标 database（迁移 0042）。留空 = 继承原单的 db_name；
+  // 原单是存量单（没有 db_name）时后端会 409 要求填写。
+  const [targetDBName, setTargetDBName] = useState('')
   const [loadingSources, setLoadingSources] = useState(false)
   // sourcesFailed 区分「确实看不到这个数据源」与「列表根本没取到」：
   // 两者的处置完全不同（找 DBA / 刷新重试），不能共用一句提示。
@@ -472,6 +475,7 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
       // 而用户以为看到的是原单的库名——点下去就改了目标库。
       setTargetDS(undefined)
       setDatabase('')
+      setTargetDBName('')
       // 关闭时也要作废在飞的请求。不做的话「打开 A → 关掉 → A 的响应到达」
       // 这条链路上 seq 没变过，A 的数据（包括 sourcesFailed）会照写进来；
       // 紧接着打开 B 时，B 的弹窗在它自己的请求回来之前会先显示 A 的状态。
@@ -483,6 +487,8 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
     }
     setTargetDS(undefined)
     setDatabase(promoteTarget.database)
+    // PG 的目标 database 默认继承原单；留空提交即「继承」
+    setTargetDBName(promoteTarget.db_name ?? '')
     reload()
     // promoteTarget.database 只用于初始化输入框，不随每次渲染重跑
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -569,6 +575,10 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
     void ops.doPromote({
       target_datasource_id: targetDS,
       target_database: database.trim() || undefined,
+      // 只有 PostgreSQL 需要：其它类型带这个字段没有意义
+      ...(srcDS?.type === 'postgresql'
+        ? { target_db_name: targetDBName.trim() || undefined }
+        : {}),
     })
   }
 
@@ -674,7 +684,7 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
               />
             ) : null}
             <Form.Item
-              label="目标库"
+              label={srcDS?.type === 'postgresql' ? '目标 schema' : '目标库'}
               extra="默认继承原单的库名；测试与生产库名不同时在这里改。"
             >
               <Input
@@ -683,10 +693,30 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
                 placeholder="例如 shop"
               />
             </Form.Item>
+            {srcDS?.type === 'postgresql' ? (
+              // PG 多一层：一条连接只绑定一个 database，流转后的新单必须知道
+              // 自己落在哪个库上。留空继承原单；原单是迁移 0042 之前的存量单
+              // （没有 db_name）时后端会 409 要求填写——它不会替人猜一个库。
+              <Form.Item
+                label="目标 database"
+                extra="PostgreSQL 实例下的库名。留空则沿用原单的目标 database。"
+              >
+                <Input
+                  value={targetDBName}
+                  onChange={(e) => setTargetDBName(e.target.value)}
+                  placeholder="例如 shop"
+                />
+              </Form.Item>
+            ) : null}
           </Form>
           {picked && !typeMismatch ? (
             <Text type="secondary">
               将创建：{picked.env_name || '未设置环境'} · {picked.name} /{' '}
+              {picked.type === 'postgresql' ? (
+                <>
+                  <Text code>{targetDBName.trim() || '（沿用原单）'}</Text> /{' '}
+                </>
+              ) : null}
               <Text code>{database.trim() || '（未填）'}</Text>
             </Text>
           ) : null}

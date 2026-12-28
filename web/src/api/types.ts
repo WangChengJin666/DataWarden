@@ -17,7 +17,21 @@ export interface Datasource {
   type: DatasourceType
   host: string
   port: number
+  /**
+   * 默认库。语义按类型不同：
+   *   - PostgreSQL：**引导库**（可空）。只用于测试连接与探库，查询用哪个
+   *     database 由请求携带（见 databases 白名单与 db_name）。
+   *   - MySQL / MongoDB：默认库。
+   *   - Redis：不绑定 db，恒为空串。
+   */
   database: string
+  /**
+   * PostgreSQL 的**库白名单**（迁移 0042）。
+   *
+   * 留空 = 自动发现实例上该账号可 CONNECT 的全部库；非空 = 只允许这些库，
+   * 不再连库探测。其它类型恒为空数组。
+   */
+  databases?: string[]
   /** 连接目标库使用的账号 */
   username: string
   /** 仅 MongoDB：账号所在的认证库（authSource）。留空回落 admin。 */
@@ -101,6 +115,12 @@ export interface DatasourceInput {
   host: string
   port: number
   database: string
+  /**
+   * PostgreSQL 的库白名单。留空 = 自动发现该账号可 CONNECT 的全部库；
+   * 非空 = 只允许这些库。**缺省即不改**（后端按「没传就不动」处理，
+   * 旧版前端 / curl 的一次 PUT 不会静默清空白名单）。
+   */
+  databases?: string[]
   username: string
   /**
    * 新建时必填；编辑时留空表示不修改密码。
@@ -296,6 +316,14 @@ export interface ChangeTicket {
   env_name?: string
   /** 目标库。MySQL 是库名；PostgreSQL 是 schema；MongoDB 是库名；Redis 是 db 号。 */
   database: string
+  /**
+   * PostgreSQL 的目标 database（迁移 0042）。
+   *
+   * PG 一条连接只绑定一个 database，所以工单必须记下它。**存量工单为空**：
+   * 后端执行时按「没有执行」拒绝并提示重新提交，绝不回落引导库。
+   * 其它类型为空。
+   */
+  db_name?: string
   /** 申请人填写的变更说明（为什么改、改什么、影响范围）。早先拆成标题 + 原因两栏。 */
   description: string
   /**

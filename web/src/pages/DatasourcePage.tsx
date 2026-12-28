@@ -130,15 +130,18 @@ const databasePolicy: Record<
   { required: boolean; label: string; placeholder: string; hint: string }
 > = {
   postgresql: {
-    required: true,
-    // 这个字段是**连接用的 database 名**（DSN 的 dbname），
-    // 不是查询页里选的那个「模式（schema）」。两者在 PG 下是不同概念，
-    // 但共用了一个输入框——label 必须说清是哪一种，
-    // 否则用户会照查询页看到的下拉（public 等 schema）来填，
-    // 存进库后 DSN 变成 dbname=public，直接连不上。
-    label: '数据库名（必填，连接用）',
-    placeholder: '例如 postgres 或业务库名',
-    hint: '这是连接时用的 database 名；查询页里选的「模式」是 schema，两者不同',
+    required: false,
+    // 这个字段是**引导库**（DSN 的 dbname），迁移 0042 之后可空：
+    // 留空时后端用 postgres。它只用于测试连接与探库——pg_database 是
+    // 共享目录，连上任意一个库就能列出实例上全部库——**不参与查询语义**，
+    // 查询用哪个 database 由请求携带（见下面的「库白名单」）。
+    //
+    // 不是查询页里选的那个「模式（schema）」：两者在 PG 下是不同概念，
+    // label 必须说清是哪一种，否则用户会照查询页看到的下拉（public 等
+    // schema）来填，存进库后 DSN 变成 dbname=public，直接连不上。
+    label: '引导库（可选，仅测试连接用）',
+    placeholder: '留空即用 postgres',
+    hint: '只用于测试连接与列出实例上的库；查询用哪个库由用户在查询页选择，两者不同',
   },
   mysql: {
     required: false,
@@ -292,6 +295,8 @@ export default function DatasourcePage() {
       // 用户点了按钮却没有任何反馈，很难理解是哪里没填。
       type: 'postgresql',
       port: 5432,
+      // 库白名单默认留空 = 自动发现该账号可 CONNECT 的全部库
+      databases: [],
       // 认证库留空表示用默认的 admin（与 mongosh 一致）
       auth_source: '',
       options: {},
@@ -317,6 +322,9 @@ export default function DatasourcePage() {
       host: record.host,
       port: record.port,
       database: record.database,
+      // 白名单必须带回表单：Update 是全量覆盖，不带就等于显式清空
+      //（后端只在「根本没传这个字段」时才保留原值）
+      databases: record.databases ?? [],
       username: record.username,
       // 认证库要一起带进表单，否则编辑时会被空值覆盖掉。
       auth_source: record.auth_source ?? '',
@@ -344,6 +352,11 @@ export default function DatasourcePage() {
         // Redis 不绑定 db：编辑老数据时表单里可能还带着之前的 db 号，不提交。
         // 后端同样会清空，这里只是不让请求体里出现一个已经没有意义的值。
         database: values.type === 'redis' ? '' : values.database,
+        // 白名单只对 PostgreSQL 有意义：其它类型直接不带这个字段，
+        // 后端会归一成空（不报错——那只是上一个类型留下的表单值）。
+        ...(values.type === 'postgresql'
+          ? { databases: (values.databases as string[] | undefined) ?? [] }
+          : {}),
         // 空的高级参数不提交：后端会按「未设置」处理，避免存一堆空字符串
         options: cleanOptions(values.options) ?? {},
       }
@@ -745,6 +758,9 @@ export default function DatasourcePage() {
                   //   auth_source —— 只有 MongoDB 用。
                   // 之前只清了 username 和 auth_source，database 一直没清。
                   form.setFieldValue('database', '')
+                  // 白名单同理：只有 PostgreSQL 有这一层，切走时残留的值
+                  // 会在切回来时「复活」，用户看不出它是被清过还是一直都在。
+                  form.setFieldValue('databases', [])
                   form.setFieldValue('auth_source', '')
                   // 高级参数不能整体清空。
                   //
@@ -861,6 +877,23 @@ export default function DatasourcePage() {
               db。测试连接会连 db 0 验证网络与密码。
             </Text>
           )}
+
+          {currentType === 'postgresql' ? (
+            <Form.Item
+              name="databases"
+              label="库白名单（可选）"
+              extra="留空 = 自动发现该账号可 CONNECT 的全部库；填了就只允许这些库。多个库名回车分隔。"
+            >
+              <Select
+                mode="tags"
+                placeholder="留空即自动发现全部可访问的库"
+                tokenSeparators={[',', ' ']}
+                // 允许自由输入：账号可能对某个库有权限但探库失败，
+                // 这时手填比「下拉里没有就配不了」有用。
+                notFoundContent={null}
+              />
+            </Form.Item>
+          ) : null}
 
           <Space size="middle" style={{ display: 'flex', alignItems: 'flex-start' }}>
             <Form.Item

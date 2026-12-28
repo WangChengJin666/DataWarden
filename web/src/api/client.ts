@@ -656,11 +656,35 @@ export async function listDatabasesWithMeta(datasourceId: number): Promise<{
   }
 }
 
-/** 列出指定库下当前用户可见的表 / 集合。 */
-export async function listTables(datasourceId: number, db: string): Promise<string[]> {
+/**
+ * 列出 PostgreSQL 某个 database 下的 schema。
+ *
+ * PG 是 database → schema → table 三层，其它类型没有这一层（返回空数组）。
+ * 失败必须报错而不是当成「没有 schema」：后端对失败回 502，
+ * 「空且 200」只表达「确实一个 schema 都没有」。
+ */
+export async function listSchemas(datasourceId: number, db: string): Promise<string[]> {
+  const { data } = await http.get<{ items: string[] }>(
+    `/datasources/${datasourceId}/schemas`,
+    { params: { db } },
+  )
+  return data.items ?? []
+}
+
+/**
+ * 列出指定库下当前用户可见的表 / 集合。
+ *
+ * schema 只有 PostgreSQL 用（该层级的第三级），且**必填**——后端缺了会 400，
+ * 不会猜一个默认值（猜错就是把另一个 schema 的表当成这个 schema 的）。
+ */
+export async function listTables(
+  datasourceId: number,
+  db: string,
+  schema?: string,
+): Promise<string[]> {
   const { data } = await http.get<{ items: string[] }>(
     `/datasources/${datasourceId}/tables`,
-    { params: { db } },
+    { params: { db, ...(schema ? { schema } : {}) } },
   )
   return data.items ?? []
 }
@@ -670,10 +694,11 @@ export async function listColumns(
   datasourceId: number,
   db: string,
   table: string,
+  schema?: string,
 ): Promise<string[]> {
   const { data } = await http.get<{ items: string[] }>(
     `/datasources/${datasourceId}/columns`,
-    { params: { db, table } },
+    { params: { db, table, ...(schema ? { schema } : {}) } },
   )
   return data.items ?? []
 }
@@ -697,11 +722,14 @@ export async function listColumns(
 export async function getSchema(
   datasourceId: number,
   db: string,
-  opts: { skipAuthRedirect?: boolean } = {},
+  opts: { skipAuthRedirect?: boolean; schema?: string } = {},
 ): Promise<TableColumns[]> {
   const { data } = await http.get<{ items: TableColumns[] }>(
     `/datasources/${datasourceId}/schema`,
-    { params: { db }, ...(opts.skipAuthRedirect ? { skipAuthRedirect: true } : {}) },
+    {
+      params: { db, ...(opts.schema ? { schema: opts.schema } : {}) },
+      ...(opts.skipAuthRedirect ? { skipAuthRedirect: true } : {}),
+    },
   )
   return data.items ?? []
 }
@@ -711,6 +739,8 @@ export async function getSchema(
 export async function executeSQL(payload: {
   datasource_id: number
   database: string
+  /** PostgreSQL 必填：schema 名。后端缺了会 400，不会猜默认值。 */
+  schema?: string
   /** 选填，仅写入审计明细便于追溯；鉴权按库判定，不参与放行 */
   tables?: string[]
   sql: string
@@ -744,6 +774,8 @@ export async function exportQuery(payload: {
   /** 三种数据源共用一个导出接口，后端按 type 分派 */
   type: 'sql' | 'mongo' | 'redis'
   database?: string
+  /** PostgreSQL 必填：schema 名（与 executeSQL 同一口径）。 */
+  schema?: string
   collection?: string
   /** Mongo 原生命令，与 collection/filter 二选一 */
   command?: string
@@ -1071,6 +1103,13 @@ export const CHANGE_LIST_LIMIT = 200
 export async function createChangeTicket(payload: {
   datasource_id: number
   database: string
+  /**
+   * PostgreSQL 必填：目标 database 名（迁移 0042）。
+   *
+   * 与 database 的区别：PG 的 database 是**实例下的库**，而 database 字段在
+   * PG 上填的是 schema。其它类型不传。
+   */
+  db_name?: string
   /** 变更说明：为什么改、改什么、影响范围，一段话写完。 */
   description: string
   /** 只提交变更语句：回滚语句由平台生成，接口不再接收。 */
@@ -1340,7 +1379,16 @@ export interface PromoteTicketResult {
  */
 export async function promoteChangeTicket(
   id: number,
-  payload: { target_datasource_id: number; target_database?: string },
+  payload: {
+    target_datasource_id: number
+    target_database?: string
+    /**
+     * PostgreSQL 的目标 database。留空则继承原单的 db_name；
+     * 原单是迁移 0042 之前的存量单（没有 db_name）时，后端回 409 要求填写——
+     * 它不会替人猜一个库，那会把语句发到没打算改的库上。
+     */
+    target_db_name?: string
+  },
 ): Promise<PromoteTicketResult> {
   const { data } = await http.post<PromoteTicketResult>(`/change-tickets/${id}/promote`, payload)
   return data
@@ -1359,6 +1407,8 @@ export async function promoteChangeTicket(
 export async function validateSql(payload: {
   datasource_id?: number
   database?: string
+  /** PostgreSQL 用的 schema 名。不传时后端只做本地形态检查，不连库。 */
+  schema?: string
   statements: string[]
   mode: 'query' | 'change'
 }): Promise<SqlValidateResult> {

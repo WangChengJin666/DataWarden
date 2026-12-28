@@ -25,6 +25,11 @@ export interface ValidateTarget {
   /** 数据源 ID，0 或不传表示只做本地检查 */
   datasourceId?: number
   database?: string
+  /**
+   * PostgreSQL 的 schema 名。不传时后端不做连库校验（probed=false），
+   * 面板会降级成「未选择 schema，数据库校验未执行」。
+   */
+  schema?: string
   /** 数据源类型：决定是否走 SQL 校验（Redis / Mongo 不适用） */
   kind?: DatasourceType
   mode: 'query' | 'change'
@@ -159,6 +164,7 @@ export function useSqlValidation(
       const res = await validateSql({
         datasource_id: target.datasourceId,
         database: target.database,
+        schema: target.schema,
         statements: payload,
         mode: target.mode,
       })
@@ -185,7 +191,7 @@ export function useSqlValidation(
     } finally {
       if (seq === seqRef.current) setChecking(false)
     }
-  }, [stableStatements, target.datasourceId, target.database, target.mode])
+  }, [stableStatements, target.datasourceId, target.database, target.schema, target.mode])
 
   useEffect(() => {
     if (!enabled || target.kind === 'redis' || target.kind === 'mongodb') {

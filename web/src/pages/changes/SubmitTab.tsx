@@ -5,7 +5,7 @@ import { Compartment } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { MySQL, PostgreSQL, sql, type SQLDialect as CmSQLDialect } from '@codemirror/lang-sql'
 import CodeMirror from '@uiw/react-codemirror'
-import { createChangeTicket, getSchema, listDatabasesWithMeta, listMyDatasources } from '@/api/client'
+import { createChangeTicket, getSchema, listDatabasesWithMeta, listMyDatasources, listSchemas } from '@/api/client'
 import type { DatasourceBrief, DatasourceType } from '@/api/types'
 import { splitStatements } from '@/sql/parse'
 import type { SqlDialect } from '@/sql/parse'
@@ -72,6 +72,9 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   const [form] = Form.useForm()
   const [datasources, setDatasources] = useState<DatasourceBrief[]>([])
   const [dbOptions, setDbOptions] = useState<{ value: string; label: string }[]>([])
+  // PostgreSQL 的 schema 候选：PG 的目标要两个维度——database（db_name）与
+  // schema（表单的 database 字段，迁移 0042 之后两者在 PG 上是不同层）。
+  const [pgSchemaOptions, setPgSchemaOptions] = useState<{ value: string; label: string }[]>([])
   const [submitting, setSubmitting] = useState(false)
   // submitLock 是**同步**门闩，配合 submitting 一起用。
   // setSubmitting 要等下一次渲染才生效，挡不住同一帧里的第二次点击；
@@ -93,7 +96,10 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   // 只有切到 Redis 时才会执行 → 与上一次渲染的 hook 数量不一致，React 直接抛
   // "Rendered more hooks than during the previous render"。
   const database: string | undefined = Form.useWatch('database', form)
+  // PostgreSQL 专用：目标 database（实例下的库）。PG 的 database 字段填的是 schema。
+  const dbName: string | undefined = Form.useWatch('db_name', form)
   const dsType = datasources.find((d) => d.id === datasourceId)?.type as DatasourceType | undefined
+  const isPG = dsType === 'postgresql' 
   // Redis / MongoDB 的「语句」不是 SQL：不拆分、不做 SQL 词法校验，由后端按命令白名单校验。
   const isSQL = splittableSql(dsType)
   const dialect: SqlDialect | undefined = isSQL ? (dsType as SqlDialect) : undefined
@@ -157,7 +163,10 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   // 交给 SQL 解析器只会得到一串不相关的报错。
   const remote = useSqlValidation(stmts, {
     datasourceId,
-    database: database?.trim(),
+    // PG：连库校验必须连到**目标 database**，并带上 schema；
+    // 缺 schema 时后端只做本地形态检查（probed=false），面板会如实降级。
+    database: isPG ? dbName?.trim() : database?.trim(),
+    schema: isPG ? database?.trim() : undefined,
     kind: dsType,
     mode: 'change',
   })
@@ -198,7 +207,12 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     const pool = listOverride ?? datasources
     const isRedis = pool.find((d) => d.id === id)?.type === 'redis'
     // keepDatabase：从查询页跳进来时 db 已经带好了，不能在这里重置成 0
-    if (!keepDatabase) form.setFieldValue('database', isRedis ? '0' : undefined)
+    if (!keepDatabase) {
+      form.setFieldValue('database', isRedis ? '0' : undefined)
+      // 换数据源时 PG 的两个维度都要清：旧 database 下的 schema 名单对新数据源无意义
+      form.setFieldValue('db_name', undefined)
+      setPgSchemaOptions([])
+    }
     try {
       const { items, nonEmpty } = await listDatabasesWithMeta(id)
       // Redis 的候选是探测出的 db 号（按授权过滤），非空的标一下；
@@ -213,6 +227,25 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
     } catch {
       // 列表拉不到不影响手填：目标库 / db 号允许直接输入
       setDbOptions([])
+    }
+  }
+
+  /**
+   * 拉 PostgreSQL 某个 database 下的 schema 候选。
+   *
+   * 拉不到不报错：申请人往往还没有该数据源的授权，候选为空是常态，手填即可
+   * （与库候选同一降级方向）。
+   */
+  const loadPgSchemas = async (id: number, db: string) => {
+    if (!id || !db) {
+      setPgSchemaOptions([])
+      return
+    }
+    try {
+      const items = await listSchemas(id, db)
+      setPgSchemaOptions(items.map((x) => ({ value: x, label: x })))
+    } catch {
+      setPgSchemaOptions([])
     }
   }
 
@@ -306,6 +339,9 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       await createChangeTicket({
         datasource_id: values.datasource_id as number,
         database: (values.database as string).trim(),
+        // PG 必填：目标 database（迁移 0042）。后端缺了会 400
+        //「PostgreSQL 工单必须指定目标 database」，不会回落引导库。
+        ...(isPG ? { db_name: ((values.db_name as string) ?? '').trim() } : {}),
         description: (values.description as string).trim(),
         statements: stmts.map((s) => ({ sql_text: s })),
         // 用 toISOString（UTC 的 RFC3339）：后端按绝对时刻解析，
@@ -344,10 +380,10 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
    * 403（还没有这个库的授权）也只是「没有提示」，所以请求带 skipAuthRedirect，
    * 否则拦截器会清会话跳登录——申请人申请中就会反复被踢出去。
    */
-  const loadSchema = async (id: number, db: string) => {
+  const loadSchema = async (id: number, db: string, schema?: string) => {
     const seq = ++schemaReqSeq.current
     try {
-      const items = await getSchema(id, db, { skipAuthRedirect: true })
+      const items = await getSchema(id, db, { skipAuthRedirect: true, schema })
       if (seq !== schemaReqSeq.current) return
       setSchemaMap(buildSchemaMap(items, db))
       setSchemaState(items.length > 0 ? 'ready' : 'empty')
@@ -373,7 +409,8 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   const schemaOwner = useRef<string>('')
   useEffect(() => {
     const db = database?.trim() ?? ''
-    if (!isSQL || !datasourceId || !db) {
+    // PG 多一层：schema（表单的 database 字段）没选时也不拉表结构
+    if (!isSQL || !datasourceId || !db || (isPG && !dbName?.trim())) {
       // 序号自增让在途请求的结果被丢弃（否则切回来时会被旧响应覆盖）
       schemaReqSeq.current += 1
       if (schemaOwner.current !== '') {
@@ -383,17 +420,22 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       setSchemaState('idle')
       return
     }
-    const owner = `${datasourceId}:${db}`
+    const owner = `${datasourceId}:${dbName?.trim() ?? ''}:${db}`
     // 库变了：旧库的表名会给出错误提示，先清掉
     if (schemaOwner.current !== owner) {
       schemaOwner.current = owner
       setSchemaMap({})
     }
-    const id = window.setTimeout(() => void loadSchema(datasourceId, db), SCHEMA_DEBOUNCE_MS)
+    // PG：连到目标 database、按 schema 取表；其它类型 db 就是库，schema 留空
+    const targetDb = isPG ? (dbName?.trim() ?? '') : db
+    const id = window.setTimeout(
+      () => void loadSchema(datasourceId, targetDb, isPG ? db : undefined),
+      SCHEMA_DEBOUNCE_MS,
+    )
     return () => window.clearTimeout(id)
     // loadSchema 是每次渲染重建的普通函数，依赖里只放真正决定请求的参数
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isSQL, datasourceId, database])
+  }, [isSQL, isPG, datasourceId, database, dbName])
 
   // 方言变化（改选 MySQL / PostgreSQL 数据源）时热替换语言支持。
   // 放在这里而不是扩展数组里：扩展只构造一次，直接写进数组就永远停在首帧的方言上。
@@ -460,8 +502,38 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
             onChange={(v) => void loadDatabases(v)}
           />
         </Form.Item>
+        {isPG ? (
+          // PostgreSQL：先选实例下的 database，再选它下面的 schema。
+          // 两个维度缺一不可——后端建单时缺 db_name 直接 400（绝不回落引导库，
+          // 那会把语句发到建单时根本没打算改的库上）。
+          <Form.Item
+            label="目标 database"
+            name="db_name"
+            extra="PostgreSQL 实例下的库名；schema 在右边选。"
+            rules={[{ required: true, whitespace: true, message: '请选择或填写目标 database' }]}
+            style={{ width: 240 }}
+          >
+            <AutoComplete
+              placeholder="输入关键词筛选，或直接输入库名"
+              options={dbOptions}
+              allowClear
+              filterOption={(input, opt) => {
+                const q = input.trim()
+                if (q === '') return true
+                return String(opt?.value ?? '').toLowerCase().includes(q.toLowerCase())
+              }}
+              notFoundContent="没有匹配的库，直接输入完整库名即可"
+              onChange={(v: string) => {
+                // 换 database 就换 schema 候选：旧库下的 schema 名在新库里多半不存在
+                form.setFieldValue('database', undefined)
+                void loadPgSchemas(datasourceId as number, v)
+              }}
+            />
+          </Form.Item>
+        ) : null}
+
         <Form.Item
-          label={dsType === 'redis' ? '目标 db 号' : '目标库'}
+          label={dsType === 'redis' ? '目标 db 号' : isPG ? '目标 schema' : '目标库'}
           name="database"
           extra={dsType ? TARGET_HINT[dsType] : '先选择数据源，这里会提示该填什么。'}
           rules={
@@ -476,8 +548,14 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
           style={{ width: 280 }}
         >
           <AutoComplete
-            placeholder={dsType === 'redis' ? 'db 号，例如 0；可从列表选' : '输入关键词筛选，或直接输入库名'}
-            options={dbOptions}
+            placeholder={
+              dsType === 'redis'
+                ? 'db 号，例如 0；可从列表选'
+                : isPG
+                  ? 'schema，如 public；可从列表选'
+                  : '输入关键词筛选，或直接输入库名'
+            }
+            options={isPG ? pgSchemaOptions : dbOptions}
             // 输入框里的内容既是搜索词也是最终提交的值：打完字按回车 / 点一下别处即落定。
             // 候选多（几万个库）时筛不出来就手输全名。Redis 的 db 号候选由后端探测
             // （CONFIG 给出的 0..N-1，最好还给非空的标「有数据」），此处只负责筛选。

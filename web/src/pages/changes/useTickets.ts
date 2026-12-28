@@ -237,7 +237,18 @@ export function useTickets(opts: { withAll?: boolean } = {}) {
    * 具体分支顺序（`duplicate` 必须最先判）写在下面的 doPromote 函数体里，
    * 因为那是实现细节，改的时候只该看一处。
    */
-  const doPromote = async (payload: { target_datasource_id: number; target_database?: string }) => {
+  const doPromote = async (payload: {
+    target_datasource_id: number
+    target_database?: string
+    /**
+     * PostgreSQL 的目标 database（迁移 0042）。留空则继承原单的 db_name。
+     *
+     * 类型上必须显式声明：调用点是用条件展开塞进来的，TS 的多余属性检查
+     * 对带展开的对象字面量不生效——漏了这个字段不会有编译错，只会在
+     * 有人给 doPromote 换签名时把 target_db_name 悄悄丢掉。
+     */
+    target_db_name?: string
+  }) => {
     if (!promoteTarget) return
     const src = promoteTarget
     setBusy(true)
