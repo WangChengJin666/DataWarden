@@ -459,7 +459,7 @@ to login on any 403, which would misreport "this identity does not need this ope
 
 | Type | Account | Password | Database / db number | Auth database |
 |---|---|---|---|---|
-| PostgreSQL | Required | Required | **Required** (part of the connection string) | — |
+| PostgreSQL | Required | Required | Optional (**bootstrap database**, empty falls back to `postgres`; the queried database comes from the request) | — |
 | MySQL | Required | Required | Optional (empty means connect without selecting a database) | — |
 | MongoDB | Required | Required | **Required** | Empty = `admin` (same as mongosh) |
 | Redis | Optional (ACL accounts supported) | Depends on the instance | **Not bound to a db**; pick the db number at query / ticket time | — |
@@ -467,6 +467,22 @@ to login on any 403, which would misreport "this identity does not need this ope
 **Advanced connection parameters** pass through a whitelist: MongoDB supports `replicaSet` /
 `directConnection` / `tls*` / `readPreference` / `authMechanism` / `appName`; PostgreSQL supports
 `sslmode`; MySQL supports `tls`. Unknown keys raise an error instead of being silently ignored.
+⚠ PostgreSQL **no longer supports `connect_db`**: it used to override which database a query
+actually landed on, making the authorization object and the execution target disagree. Use the
+database whitelist instead (see below).
+
+**PostgreSQL multi-database and the database whitelist**: a PG connection binds to exactly one
+database, while an account often has access to several. A datasource can carry a **database
+whitelist** (`databases`):
+
+- **Empty = auto-discover** every database the account can `CONNECT` to;
+- **Non-empty = only these databases**, and metadata no longer probes the instance.
+
+Queries / metadata / export / statement validation / change tickets all carry the target database
+**in the request**; the whitelist gate is enforced in the connection factory. The authorization
+object is five segments for PG (`ds:<id>:<db>:<schema>:<table>`) and four for other types;
+whole-datasource grants `ds:<id>:*:*` still match five-segment objects, so **existing grants need
+no migration**.
 
 ### Redis queries
 
@@ -502,8 +518,20 @@ once).
 }
 ```
 
-Eight tools are exposed: `list_datasources`, `list_databases`, `list_tables`, `describe_table`,
-`query_sql`, `query_mongo`, `query_redis`, `submit_change_ticket`.
+Thirteen tools are exposed:
+
+- Metadata: `list_datasources`, `list_databases`, `list_schemas` (PostgreSQL only),
+  `list_tables`, `describe_table`
+- Query: `query_sql`, `query_mongo`, `query_redis`
+- Change: `submit_change_ticket`
+- Grant requests: `list_applyable_datasources`, `request_grant`, `list_grant_requests`,
+  `cancel_grant_request` (only your own pending requests; approval and revocation still
+  happen on the web UI by a DBA)
+
+PostgreSQL has three levels (database → schema → table): call `list_schemas` after
+`list_databases`; `list_tables` / `describe_table` / `query_sql` / `submit_change_ticket`
+all require `schema` (a missing schema is rejected, never defaulted). `submit_change_ticket`
+additionally requires `db_name` (the target database).
 
 `query_mongo` accepts either the structured form (`collection` + `filter`) or a raw mongosh
 command via `command` (e.g. `db.users.find({}).sort({"_id":-1}).limit(10)`; chaining supports

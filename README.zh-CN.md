@@ -413,7 +413,7 @@ Redis key 候选、提交变更工单、结果导出一并放行。
 
 | 类型 | 账号 | 密码 | 库名 / db 号 | 认证库 |
 |---|---|---|---|---|
-| PostgreSQL | 必填 | 必填 | **必填**（库名是连接串的一部分） | — |
+| PostgreSQL | 必填 | 必填 | 可选（**引导库**，留空回落 `postgres`；查询用哪个库由请求携带） | — |
 | MySQL | 必填 | 必填 | 可选（留空表示连接但不选库） | — |
 | MongoDB | 必填 | 必填 | **必填** | 留空 = `admin`（与 mongosh 一致） |
 | Redis | 可选（支持 ACL 账号） | 视实例而定 | **不绑定 db**，查询 / 工单时选 db 号 | — |
@@ -421,6 +421,18 @@ Redis key 候选、提交变更工单、结果导出一并放行。
 **高级连接参数**以白名单透传：MongoDB 支持 `replicaSet` / `directConnection` / `tls*` /
 `readPreference` / `authMechanism` / `appName`；PostgreSQL 支持 `sslmode`；MySQL 支持 `tls`。
 未知键直接报错而不是静默忽略。
+⚠ PostgreSQL **不再支持 `connect_db`**：它曾能覆盖查询实际落在哪个库，使鉴权对象与执行目标
+不一致。请改用「库白名单」（见下）。
+
+**PostgreSQL 多库与库白名单**：一条 PG 连接只能绑定一个 database，而账号往往对多个库有权限。
+数据源上可配置**库白名单**（`databases`）：
+
+- **留空 = 自动发现**实例上该账号可 `CONNECT` 的全部库；
+- **非空 = 只允许这些库**，且元数据不再连库探测（直接用白名单）。精确匹配，通配符 `*` / `%` 会被拒。
+
+查询 / 元数据 / 导出 / 语句校验 / 工单都在**请求里携带目标 database**，白名单闸门收口在连接工厂。
+鉴权对象 PG 为五段 `ds:<id>:<db>:<schema>:<表>`（其它类型四段）；整源授权 `ds:<id>:*:*`
+对五段对象照样命中，**存量授权无需迁移**。
 
 ### Redis 查询
 
@@ -453,8 +465,18 @@ db 号在查询 / 导出 / 工单时选择，连接按「数据源 + db」缓存
 }
 ```
 
-暴露 8 个工具：`list_datasources`、`list_databases`、`list_tables`、`describe_table`、
-`query_sql`、`query_mongo`、`query_redis`、`submit_change_ticket`。
+暴露 13 个工具：
+
+- 元数据：`list_datasources`、`list_databases`、`list_schemas`（仅 PostgreSQL）、
+  `list_tables`、`describe_table`
+- 查询：`query_sql`、`query_mongo`、`query_redis`
+- 变更：`submit_change_ticket`
+- 授权申请：`list_applyable_datasources`、`request_grant`、`list_grant_requests`、
+  `cancel_grant_request`（只能撤销自己的待审单；审批与吊销仍由 DBA 在网页上完成）
+
+PostgreSQL 是 database → schema → table 三层：`list_databases` 之后要先 `list_schemas`，
+`list_tables` / `describe_table` / `query_sql` / `submit_change_ticket` 都要带上 `schema`
+（PG 缺 schema 一律拒绝，不猜默认值）；`submit_change_ticket` 另需 `db_name`（目标 database）。
 
 `query_mongo` 支持两种写法二选一：结构化 `collection` + `filter`，或 mongosh 原生命令
 `command`（如 `db.users.find({}).sort({"_id":-1}).limit(10)`；链式支持 `.sort(...)` /

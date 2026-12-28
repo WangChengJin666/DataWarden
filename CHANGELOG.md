@@ -8,6 +8,90 @@
 
 ---
 
+## [v0.10.0] - 2026-12-28
+
+> PostgreSQL 数据源支持**多库**与 database → schema → table 两级元数据；MCP 开放授权申请。
+> 含迁移 `0042`。**无新增环境变量。**
+
+### 新增
+
+- **PostgreSQL 数据源支持多库**。原先添加 PG 数据源必须写死一个库，账号对其它库有权限也无法使用
+  （一条 PG 连接只能绑定一个 database）。现在数据源可配置**库白名单**（`databases`）：
+  - **留空 = 自动发现**实例上该账号可 `CONNECT` 的全部库（`pg_database` 是共享目录、不按权限过滤，
+    平台自己加 `has_database_privilege(datname,'CONNECT')`）；
+  - **非空 = 只允许这些库**，且元数据不再连库探测。精确匹配，通配符 `*` / `%` 会被拒。
+
+  查询 / 元数据 / 导出 / 语句校验 / 工单都在**请求里携带目标 database**，白名单闸门收口在连接工厂
+  （所有 PG 连接的必经之路），不散进各 handler。
+- **PG 元数据补齐为 database → schema → table 三层**：新增 `GET /datasources/:id/schemas`，
+  `tables` / `columns` / `schema` 支持 `schema` 参数（PG 必填，缺了回 400，不猜默认值）。
+- **MCP 新增 4 个授权申请工具**（工具总数 9 → 13，`serverVersion` 0.5.0）：
+  `list_applyable_datasources`、`request_grant`、`list_grant_requests`、`cancel_grant_request`。
+  模型在 `query_*` 上撞到「没有查询授权」后可以直接申请，不必让用户回网页再重述一遍需求。
+  边界刻意只到「撤销自己的待审单」——**审批与吊销仍只能由 DBA 在网页上完成**。
+  校验与网页同一套、同一顺序，共用同一组 store 接口。
+- **MCP 新增 `list_schemas`**；`list_tables` / `describe_table` / `query_sql` 入参加 `schema`；
+  `submit_change_ticket` 入参加 `db_name`。
+- **工单新增 `db_name` 字段**（PG 的目标 database），建单必填并过白名单；流转可指定 `target_db_name`，
+  留空继承原单。
+- 前端：查询页 PG 加 schema 下拉（表清单 / 补全 / 执行 / 导出 / 校验全部带 schema）；
+  数据源表单加「库白名单」；提交工单页与流转弹窗加「目标 database」。
+
+### 变更
+
+- **PG 数据源的库名由必填改为可选的「引导库」**（留空回落 `postgres`）：它只用于测试连接与探库，
+  不参与查询语义。连带 `POST /datasources/test` 不再因库名为空而拒绝——保存、查询、测试连接
+  现在是同一口径。
+- **鉴权对象 PG 为五段 `ds:<id>:<db>:<schema>:<表>`，其它类型仍为四段**。casbin `keyMatch`
+  取策略侧第一个 `*` 之前的部分作前缀，整源授权 `ds:<id>:*:*`（前缀 `ds:<id>:`）对五段对象
+  照样命中，**存量授权零迁移**。
+- **查询被拒的状态码统一 409**（原 querysvc 分支为 403）：403 在本项目里专指身份过期，
+  前端拦截器会对它清会话跳登录。
+- **PG 语句校验落在目标 schema 上**：用参数化 `set_config('search_path', $1, false)` 设置
+  （保留 `public`，避免反向误判），探测前查 `pg_namespace` + `has_schema_privilege`，
+  schema 不可用时降级为「没验成」而不是报成语句错；批量走一次连接（`SchemaBatchProber`）。
+- **查询 / 导出 / MCP 三个 handler 补上 adapter 的 `Close()`**（原先建了连接池从不关闭；
+  多库后每请求可能连不同库，泄漏被放大）。
+- `datasourceReq.databases` 为 `*[]string`：**缺省即不改**（Update 是全量覆盖 `db_whitelist`，
+  不处理的话旧版前端 / curl 的一次 PUT 会静默清空白名单），显式传空数组才是「清空 = 自动发现」。
+
+### 安全
+
+- **堵住库白名单探测口**：原先「先建连后鉴权」，工厂按请求里的 database 连库、白名单闸门就在工厂里，
+  白名单外回「未开放库」、白名单内回「no permission」，两条不同响应即可枚举库名
+  （而 `list_databases` 是刻意按授权过滤的）。现在建连前先做库级预检：统一 409 文案、
+  读失败单独 500、拒绝也写 `query.denied` 审计（`detail.stage=precheck`）。MCP 侧同口径。
+- **PG 不再支持 `connect_db` 高级参数**：它曾能覆盖查询实际落在哪个库，使鉴权对象与执行目标
+  不一致、白名单形同虚设。配置侧直接拒绝，提示改用库白名单。
+- **收窄白名单后已执行的工单仍可回滚**（回滚走不校验白名单的工厂）：工单里记录的目标库是
+  既成事实，拦住等于让已改数据无法撤回。
+- **MCP 内部故障不再把 store / pgx 原文回给模型**（`redactNativeError` 遮不住
+  `relation "grant_request"` 这类无点号标识），原文只进日志。
+- 「数据源不存在 / 无权限 / 不开放申请」合并成同一句，避免构成存在性探针。
+
+### 升级注意
+
+- **迁移 `0042`**：`datasource` 加 `db_whitelist TEXT[] NOT NULL DEFAULT '{}'`（空数组 = 自动发现，
+  存量数据源无需改动即保持原行为）、`change_ticket` 加 `db_name TEXT NOT NULL DEFAULT ''`。
+  只加列、不改已有列，**无历史数据回填**。迁移幂等、可重跑。
+- **存量 PG 工单（`db_name` 为空）执行会被拒绝**——语句没有发出去，需重新提交并选择目标库。
+  这是刻意的：回落到引导库等于把语句发到没打算改的库上。**回滚不拦**（存量单当初就在数据源
+  配置的库上执行，回滚落回同一个库恰好正确）。
+- **存量 PG 工单的流转会回 409**（原单没有 `db_name` 可继承），需在流转弹窗填写目标库。
+- **无新增环境变量**。
+- 未改动既有 API 的结构：请求体新增的 `schema` / `db_name` / `databases` 均为可选字段，
+  旧版前端与 curl 照常工作（PG 查询会因缺 schema 被拒，这是有意的）。
+
+### 修复
+
+- 数据源 CRUD 此前没有 `databases` 字段，库白名单无法经 API 配置（永远为空 = 自动发现）。
+- 前端 `validateFields` 名单遗漏 `db_name`（rc-field-form 只 resolve 名单内字段），PG 工单 100% 提交失败。
+- 前端 `listSchemas` 缺 `skipAuthRedirect`，403 会把申请人踢下线。
+- 前端切库 / 切 schema / 切数据源未作废在飞请求，可能拿「新库 + 旧 schema」执行、导出、校验；
+  作废后未复位 loading 会导致下拉永久转圈。
+
+---
+
 ## [v0.9.2] - 2026-12-22
 
 > ⚠️ **本版本含破坏性变更**（新增必填环境变量、新增迁移、详情接口不再回显密码），
