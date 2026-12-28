@@ -198,9 +198,25 @@ type Datasource struct {
 	ID       int64          `json:"id"`
 	Name     string         `json:"name"`
 	Type     DatasourceType `json:"type"`
-	Host     string         `json:"host"`
-	Port     int            `json:"port"`
-	Database string         `json:"database"`
+	Host string `json:"host"`
+	Port int    `json:"port"`
+	// Database 的语义按数据源类型而不同：
+	//   - PostgreSQL：**引导库**，可空（留空时 adapter 用 postgres）。只用于
+	//     测试连接与探库——pg_database 是共享目录，连上任意一个库就能列出实例
+	//     上全部库——**不参与查询语义**，查询用哪个 database 由请求携带。
+	//   - MySQL：默认库，可空。留空即「连接但不选库」，语句里写 db.table。
+	//   - MongoDB：默认库，必填。
+	//   - Redis：不绑定 db，一律存空串，db 号在查询 / 导出 / 工单时指定。
+	Database string `json:"database"`
+
+	// Databases 是 PostgreSQL 的**库白名单**（迁移 0042）。
+	//
+	// 留空 = 自动发现实例上该账号可 CONNECT 的全部库
+	//（pg_database + has_database_privilege(..., 'CONNECT')）；
+	// 非空 = 只允许这些库，不再连库探测。
+	//
+	// 其它数据源类型忽略此字段（恒为空）。
+	Databases []string `json:"databases"`
 
 	// EnvID 是环境标签的 id。迁移后不应为 nil（存量回填到「未分类」），
 	// 允许 nil 只是为了兼容手工改库的行与测试替身——判定逻辑**不能**依赖它非空。
@@ -534,6 +550,16 @@ type ChangeTicket struct {
 	// Database 是目标库。MySQL 用它在专用连接上 USE；PostgreSQL 的这个值
 	// 是 schema，只用于鉴权，SQL 里的表名需要自己带 schema 前缀。
 	Database string `json:"database"`
+	// DBName 是 PostgreSQL 的目标 database（迁移 0042）。
+	//
+	// PG 一条连接只绑定一个 database，所以工单必须记下它：审批通过后由平台
+	// 自动执行，执行时才知道该连哪个库。**存量工单此列为空**，执行时按
+	// 「没有执行」拒绝并提示重新提交——绝不回落引导库，那会把语句落在
+	// 建单时根本没打算改的库上。
+	//
+	// 其它数据源类型为空：MySQL / MongoDB 的 Database 已经包含库维度，
+	// Redis 的 Database 是 db 号。
+	DBName string `json:"db_name"`
 	// Description 是变更说明：申请人写的「为什么改、改什么、影响范围」。
 	// 早先拆成 title / reason 两栏，提交页合并成一栏后由它承载。
 	Description   string             `json:"description"`

@@ -92,12 +92,12 @@ func (s *DatasourceStore) Create(ctx context.Context, ds *model.Datasource) (int
 	err = s.pool.QueryRow(ctx,
 		`INSERT INTO datasource
 		   (name, type, host, port, db_name, username, password, password_enc, auth_source, options,
-		    apply_enabled, max_apply_days, apply_scopes, description, env_id, open_query)
-		 VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
+		    apply_enabled, max_apply_days, apply_scopes, description, env_id, open_query, db_whitelist)
+		 VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id`,
 		ds.Name, string(ds.Type), ds.Host, ds.Port, ds.Database,
 		ds.Username, encPassword, ds.AuthSource, orEmptyOptions(ds.Options),
 		ds.ApplyEnabled, orDefaultInt(ds.MaxApplyDays, 7), scopes, ds.Description,
-		ds.EnvID, ds.OpenQuery,
+		ds.EnvID, ds.OpenQuery, orEmptyStrings(ds.Databases),
 	).Scan(&id)
 	if err != nil {
 		// 两类冲突都要翻译：重名是用户输入问题；env_id 指向不存在的环境
@@ -150,12 +150,14 @@ func (s *DatasourceStore) Update(ctx context.Context, ds *model.Datasource) erro
 		   apply_enabled = $8, max_apply_days = $9, apply_scopes = $10,
 		   description = $11, auth_source = $12, options = $13,
 		   env_id = COALESCE($14, env_id),
-		   open_query = $15
-		 WHERE id = $16`,
+		   open_query = $15,
+		   db_whitelist = $16
+		 WHERE id = $17`,
 		ds.Name, string(ds.Type), ds.Host, ds.Port, ds.Database,
 		ds.Username, encPassword,
 		ds.ApplyEnabled, orDefaultInt(ds.MaxApplyDays, 7), scopes, ds.Description,
-		ds.AuthSource, orEmptyOptions(ds.Options), ds.EnvID, ds.OpenQuery, ds.ID)
+		ds.AuthSource, orEmptyOptions(ds.Options), ds.EnvID, ds.OpenQuery,
+		orEmptyStrings(ds.Databases), ds.ID)
 	if err != nil {
 		// 与 Create 同口径：重名与「环境不在了」都是用户能改的输入问题。
 		// Update 撞外键的路径更真实——编辑弹窗打开后环境被别人删掉，
@@ -209,7 +211,7 @@ const datasourceSelect = `
 	       d.password_enc,
 	       d.auth_source, d.options, d.created_at, d.apply_enabled, d.max_apply_days,
 	       d.apply_scopes, d.description, d.env_id, COALESCE(e.name, ''),
-	       d.open_query
+	       d.open_query, d.db_whitelist
 	FROM datasource d
 	LEFT JOIN datasource_env e ON e.id = d.env_id`
 
@@ -248,7 +250,7 @@ func (s *DatasourceStore) scanDatasourceWith(row interface {
 	err := row.Scan(&d.ID, &d.Name, &typ, &d.Host, &d.Port, &d.Database,
 		&d.Username, &plainLegacy, &enc, &d.AuthSource, &optsRaw,
 		&d.CreatedAt, &d.ApplyEnabled, &d.MaxApplyDays, &scopes, &d.Description,
-		&d.EnvID, &d.EnvName, &d.OpenQuery)
+		&d.EnvID, &d.EnvName, &d.OpenQuery, &d.Databases)
 	if err != nil {
 		return nil, err
 	}
@@ -303,6 +305,17 @@ func parseOptions(raw []byte) map[string]string {
 		return map[string]string{}
 	}
 	return out
+}
+
+// orEmptyStrings 保证传给 TEXT[] 列的是空数组而不是 NULL。
+//
+// db_whitelist 上有 NOT NULL：pgx 把 nil 切片写成 SQL NULL，会直接撞约束。
+// 语义上 nil 与空切片都是「留空 = 自动发现」，所以归一成空数组。
+func orEmptyStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
 }
 
 // orEmptyOptions 保证传给数据库的是合法 JSON 对象，不是 nil。
