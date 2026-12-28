@@ -883,6 +883,18 @@ export default function DatasourcePage() {
               name="databases"
               label="库白名单（可选）"
               extra="留空 = 自动发现该账号可 CONNECT 的全部库；填了就只允许这些库。多个库名回车分隔。"
+              rules={[
+                {
+                  // 后端对通配符回 400（精确匹配下写了 * 等于把整条数据源锁死），
+                  // 这里先在表单上标红，别让人填完保存才吃一句报错。
+                  validator: async (_, value: string[] | undefined) => {
+                    if (!value) return
+                    if (value.some((v) => /[*%]/.test(v))) {
+                      throw new Error('必须是具体的库名，不能含通配符；留空表示自动发现')
+                    }
+                  },
+                },
+              ]}
             >
               <Select
                 mode="tags"

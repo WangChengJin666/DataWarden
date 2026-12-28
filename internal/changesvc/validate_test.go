@@ -18,9 +18,9 @@ import (
 // 其他方法谁调了都会拿到无意义的值——被别处偷偷依赖时就会暴露出来。
 type probeAdapter struct{}
 
-func (probeAdapter) Ping(context.Context) error                                 { return nil }
-func (probeAdapter) ListDatabases(context.Context) ([]string, error)            { return nil, nil }
-func (probeAdapter) ListTables(context.Context, string) ([]string, error)       { return nil, nil }
+func (probeAdapter) Ping(context.Context) error                           { return nil }
+func (probeAdapter) ListDatabases(context.Context) ([]string, error)      { return nil, nil }
+func (probeAdapter) ListTables(context.Context, string) ([]string, error) { return nil, nil }
 func (probeAdapter) Query(context.Context, string, int) (*adapter.QueryResult, error) {
 	return nil, nil
 }
@@ -199,5 +199,64 @@ func TestValidateStatements_NilAdapterSkipsProbe(t *testing.T) {
 	}
 	if res.Probed {
 		t.Error("ad 为 nil 时不应声称做过连库校验")
+	}
+}
+
+// schemaProbeStub 实现 SchemaSyntaxProber：记录收到的 schema，证明
+// ValidateStatements 在给了 opts.Schema 时确实走了带 schema 的那条路。
+//
+// 变异哨兵：把 validate.go 里的 `adapter.ProbeScriptInSchema` 改回
+// `adapter.ProbeScript`（或把 `ssp != nil && schema != ""` 判掉）→ 这条用例会红。
+type schemaProbeStub struct {
+	probeAdapter
+	gotSchemas []string
+	gotStmts   []string
+}
+
+func (s *schemaProbeStub) ProbeSyntax(_ context.Context, _, sqlText string) error {
+	s.gotStmts = append(s.gotStmts, sqlText)
+	return nil
+}
+
+func (s *schemaProbeStub) ProbeSyntaxInSchema(_ context.Context, schema, sqlText string) error {
+	s.gotSchemas = append(s.gotSchemas, schema)
+	s.gotStmts = append(s.gotStmts, sqlText)
+	return nil
+}
+
+// TestValidateStatements_UsesSchemaProber 守住「PG 校验要落在目标 schema 上」。
+//
+// 不带 schema 的话，PREPARE 在连接的默认 search_path（通常只有 public）上
+// 解析裸表名：用户在非 public schema 上写的合法语句会被判成「数据库拒绝了
+// 这条语句」，直接挡住提交 / 执行。
+func TestValidateStatements_UsesSchemaProber(t *testing.T) {
+	st := &schemaProbeStub{}
+	res := ValidateStatements(context.Background(), st, "shop", ValidateOptions{
+		Statements: []string{"SELECT id FROM orders"},
+		Kind:       model.TypePostgreSQL,
+		Dialect:    DialectGeneric,
+		Mode:       ValidateQuery,
+		Schema:     "audit",
+	})
+	if res.HasError() {
+		t.Fatalf("不应报错：%+v", res)
+	}
+	if len(st.gotSchemas) != 1 || st.gotSchemas[0] != "audit" {
+		t.Fatalf("应当按目标 schema 探测，实际 schema = %v", st.gotSchemas)
+	}
+	if len(st.gotStmts) != 1 || st.gotStmts[0] != "SELECT id FROM orders" {
+		t.Errorf("语句应原样送检：%v", st.gotStmts)
+	}
+
+	// 没给 schema 时回落普通探测（保持既有行为）
+	st2 := &schemaProbeStub{}
+	ValidateStatements(context.Background(), st2, "shop", ValidateOptions{
+		Statements: []string{"SELECT id FROM orders"},
+		Kind:       model.TypePostgreSQL,
+		Dialect:    DialectGeneric,
+		Mode:       ValidateQuery,
+	})
+	if len(st2.gotSchemas) != 0 || len(st2.gotStmts) != 1 {
+		t.Errorf("无 schema 时应走普通探测：schemas=%v stmts=%v", st2.gotSchemas, st2.gotStmts)
 	}
 }

@@ -192,6 +192,10 @@ func (h *SQLValidateHandler) Validate(c *gin.Context) {
 			}
 		}
 	}
+	// opts.Schema 只对 PG 有意义：探测前把 search_path 切到目标 schema，
+	// 否则非 public schema 的裸表名语句会被判成「数据库拒绝了这条语句」，
+	// 把一条真实执行没问题的语句挡在提交之前。
+	opts.Schema = strings.TrimSpace(req.Schema)
 	res := changesvc.ValidateStatements(c.Request.Context(), ad, strings.TrimSpace(req.Database), opts)
 	if probeNote != "" && !res.Probed {
 		// 工厂失败的说明比「未选择数据源」更具体，优先展示。

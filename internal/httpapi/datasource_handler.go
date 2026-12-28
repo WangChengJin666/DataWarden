@@ -226,6 +226,12 @@ func normalizeDatabases(in *[]string, typ model.DatasourceType) []string {
 func validateDatasource(ds *model.Datasource) string {
 	switch ds.Type {
 	case model.TypePostgreSQL:
+		// connect_db 在多库之后不再生效（newPostgres 只在调用方没指定库时才看它）。
+		// 留着它比删掉更糟：配置看起来在生效、实际被静默忽略，
+		// 而 DBA 以为「语句会落在 connect_db 指定的库上」——那正是改错库的事故。
+		if _, ok := ds.Options["connect_db"]; ok {
+			return "PostgreSQL 不再支持 connect_db 高级参数：查询落在哪个库由请求携带并经库白名单校验，请改用「库白名单」"
+		}
 		// 白名单里的库名必须是**字面量**：通配符没有意义（白名单是精确匹配），
 		// 而留着它会让人以为「配了 * 就等于自动发现」——恰好相反，
 		// 自动发现是**留空**，写了 * 之后任何真实库名都不匹配，等于全部拒绝。

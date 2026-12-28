@@ -33,6 +33,13 @@ type mcpGrantStore struct {
 	listErr    error
 
 	nextID int64
+
+	// 记录每次调用收到的 userID：这两个方法**按用户收窄**是越权防线本身，
+	// 替身把它们丢掉的话，「把 id.UserID 改成 0 或常量」这类缺陷不会有任何
+	// 用例变红（实测：本文件原先三个方法都写成 `_`，OnlyMine 那条用例是空转）。
+	lastListUserID    int64
+	lastAppliedUserID int64
+	lastCancelUserID  int64
 }
 
 func (m *mcpGrantStore) Create(_ context.Context, r *model.GrantRequest) (int64, error) {
@@ -60,14 +67,16 @@ func (m *mcpGrantStore) ListByStatus(_ context.Context, _ string, _ int) ([]mode
 	return nil, nil
 }
 
-func (m *mcpGrantStore) ListByUser(_ context.Context, _ int64, _ int) ([]model.GrantRequest, error) {
+func (m *mcpGrantStore) ListByUser(_ context.Context, userID int64, _ int) ([]model.GrantRequest, error) {
+	m.lastListUserID = userID
 	if m.listErr != nil {
 		return nil, m.listErr
 	}
 	return m.listByUser, nil
 }
 
-func (m *mcpGrantStore) AppliedDatasourceIDs(_ context.Context, _ int64) (map[int64]bool, error) {
+func (m *mcpGrantStore) AppliedDatasourceIDs(_ context.Context, userID int64) (map[int64]bool, error) {
+	m.lastAppliedUserID = userID
 	if m.appliedErr != nil {
 		return nil, m.appliedErr
 	}
@@ -83,7 +92,10 @@ func (m *mcpGrantStore) Approve(_ context.Context, _, _ int64, _ string) (*model
 
 func (m *mcpGrantStore) Reject(_ context.Context, _, _ int64, _ string) error { return nil }
 
-func (m *mcpGrantStore) Cancel(_ context.Context, _, _ int64) error { return m.cancelErr }
+func (m *mcpGrantStore) Cancel(_ context.Context, _ int64, userID int64) error {
+	m.lastCancelUserID = userID
+	return m.cancelErr
+}
 
 // actionable 判断一条错误是否「模型改参数就能解决」。
 func actionable(err error) bool {
@@ -226,10 +238,13 @@ func TestMCP_RequestGrant_Rejections(t *testing.T) {
 			wantText: "该数据源已开启免申请查询，无需提交授权申请，可以直接查询",
 		},
 		{
+			// 与「不存在」**同一句**：分档会让模型按 id 枚举出
+			// 「apply_enabled=false 的数据源存在」（其余 MCP 工具靠
+			// ensureVisible 堵的就是这个口子）。
 			name:     "不开放申请",
 			mutate:   func(_ *mcpGrantStore, ds *applyableStub) { ds.items[0].ApplyEnabled = false },
 			in:       appmcp.GrantRequestInput{DatasourceID: 1, Days: 3, Reason: "r"},
-			wantText: "该数据源当前不开放授权申请",
+			wantText: "该数据源不存在或未开放授权申请",
 		},
 		{
 			name:     "天数为 0",
@@ -255,7 +270,7 @@ func TestMCP_RequestGrant_Rejections(t *testing.T) {
 		{
 			name:     "数据源不存在",
 			in:       appmcp.GrantRequestInput{DatasourceID: 999, Days: 3, Reason: "r"},
-			wantText: "数据源不存在",
+			wantText: "该数据源不存在或未开放授权申请",
 		},
 		{
 			name:     "读数据源失败",
@@ -281,11 +296,13 @@ func TestMCP_RequestGrant_Rejections(t *testing.T) {
 				t.Fatal("应当被拒绝，实际成功")
 			}
 			if c.internal {
-				// 只断言「不是用户可解决的问题」：原文是否脱敏由 mcp 包的
-				// failureOf + redactNativeError 负责（那里有专门的用例），
-				// 这里再判一遍等于把两层的职责混在一起。
 				if actionable(err) {
 					t.Errorf("平台库故障被当成了用户可解决的问题: %v", err)
+				}
+				// 原文只进日志：redactNativeError 遮不住 `relation "grant_request"`
+				// 这类无点号标识，回给模型等于把内部结构写进对话记录。
+				if strings.Contains(err.Error(), "connection reset") {
+					t.Errorf("内部错误原文漏给模型: %v", err)
 				}
 			} else {
 				if err.Error() != c.wantText {
@@ -319,6 +336,9 @@ func TestMCP_RequestGrant_AppliedLookupFailureStillCreates(t *testing.T) {
 	if len(st.got) != 1 {
 		t.Errorf("应当落库 1 条，实际 %d 条", len(st.got))
 	}
+	if st.lastAppliedUserID != 42 {
+		t.Errorf("AppliedDatasourceIDs 收到的 userID = %d, want 42", st.lastAppliedUserID)
+	}
 }
 
 // TestMCP_ListApplyable 断言列表的三个信息：applied 标记、open_query、max_apply_days。
@@ -329,7 +349,11 @@ func TestMCP_ListApplyable(t *testing.T) {
 	st := &mcpGrantStore{applied: map[int64]bool{2: true}}
 	ds := &applyableStub{items: []model.Datasource{
 		{ID: 1, Name: "订单库", Type: model.TypeMySQL, ApplyEnabled: true, MaxApplyDays: 7,
-			Host: "10.1.2.3", Port: 3306, Username: "dw_ro"},
+			Host: "10.1.2.3", Port: 3306, Username: "dw_ro",
+			// Description 里故意带上 host：MCP 的返回结构编译期就不含
+			// Host/Port/Username，但 Description 是唯一可能被塞进连接信息的出口，
+			// stub 不带值的话下面那条断言恒真。
+			Description: "只读账号 dw_ro@10.1.2.3:3306"},
 		{ID: 2, Name: "用户库", Type: model.TypePostgreSQL, ApplyEnabled: true, MaxApplyDays: 3,
 			OpenQuery: true},
 	}}
@@ -347,10 +371,12 @@ func TestMCP_ListApplyable(t *testing.T) {
 	if !items[1].Applied || !items[1].OpenQuery || items[1].MaxApplyDays != 3 {
 		t.Errorf("items[1] = %+v, want applied=true open=true max=3", items[1])
 	}
-	// 返回结构里没有 host / port / username 字段（编译期保证），
-	// 这里守的是「别把它们塞进 Description 之类的出口字段」。
-	if strings.Contains(items[0].Description, "10.1.2.3") {
-		t.Errorf("连接信息漏进了返回内容: %+v", items[0])
+	// Description 原样带出，与网页申请页同口径——它是管理员写的自由文本，
+	// 平台**不做清洗**（网页同样原样返回给所有登录用户，所以这里不是新增泄露面）。
+	// 真正要守的是 host / port / username / password **不作为结构字段出现**，
+	// 那由 appmcp.ApplyableDatasource 的字段集在编译期保证。
+	if items[0].Description != "只读账号 dw_ro@10.1.2.3:3306" {
+		t.Errorf("Description = %q, want 原样带出（与网页同口径）", items[0].Description)
 	}
 
 	// 管理角色：列表也要拒，否则模型会照着清单去申请、然后在提交时被同一句拒。
@@ -376,6 +402,11 @@ func TestMCP_CancelGrantRequest(t *testing.T) {
 		if err := d.cancelGrantRequest(context.Background(), devIdentity(), 7); err != nil {
 			t.Fatalf("cancelGrantRequest: %v", err)
 		}
+		// 撤销按 user_id 收窄是 store 的 WHERE 条件，替身必须让它可观测：
+		// 传错 userID 等于「谁都能撤别人的单」。
+		if st.lastCancelUserID != 42 {
+			t.Errorf("Cancel 收到的 userID = %d, want 42", st.lastCancelUserID)
+		}
 		evs := audit.byAction("grant.cancel")
 		if len(evs) != 1 {
 			t.Fatalf("grant.cancel 审计 = %d 条, want 1", len(evs))
@@ -400,11 +431,21 @@ func TestMCP_CancelGrantRequest(t *testing.T) {
 		}
 		d := grantDeps(st, nil, nil)
 		err := d.cancelGrantRequest(context.Background(), devIdentity(), 7)
-		if err == nil || err.Error() != "只能撤销你自己提交的申请单" {
-			t.Fatalf("err = %v, want 只能撤销你自己提交的申请单", err)
+		if err == nil {
+			t.Fatal("应当报错")
 		}
-		if !actionable(err) {
-			t.Error("归因出来的业务拒绝必须实现 UserActionable")
+		// 与「不存在」「平台故障」**同一句**：grant_request.id 自增，
+		// 分档会变成存在性预言机（模型能枚举出「这个 id 的单子存在且属于别人」）。
+		if !strings.HasPrefix(err.Error(), "无法撤销该申请单") {
+			t.Errorf("err = %v, want 以「无法撤销该申请单」开头", err)
+		}
+		// 文案必须给出下一步，否则模型会换个单号再试一次。
+		if !strings.Contains(err.Error(), "list_grant_requests") {
+			t.Errorf("文案必须引导模型先核对单号与状态: %v", err)
+		}
+		// 不能带 store 原文：英文 + 内部 id 格式，redactNativeError 遮不住。
+		if strings.Contains(err.Error(), "not owned by user") {
+			t.Errorf("store 原文漏给模型: %v", err)
 		}
 	})
 
@@ -437,6 +478,9 @@ func TestMCP_CancelGrantRequest(t *testing.T) {
 		if actionable(err) {
 			t.Errorf("平台故障被当成了用户可解决的问题: %v", err)
 		}
+		if strings.Contains(err.Error(), "connection reset") {
+			t.Errorf("内部错误原文漏给模型: %v", err)
+		}
 		if len(audit.byAction("grant.cancel")) != 0 {
 			t.Error("撤销失败不该写 grant.cancel 审计")
 		}
@@ -466,6 +510,11 @@ func TestMCP_ListGrantRequests_OnlyMine(t *testing.T) {
 	}
 	if got.CreatedAt.IsZero() {
 		t.Error("created_at 没带出来")
+	}
+	// 「只列自己的」是越权防线本身：必须断言真的按调用人 id 查，
+	// 只断言返回内容的话，把 id.UserID 换成常量也照样绿。
+	if st.lastListUserID != 42 {
+		t.Errorf("ListByUser 收到的 userID = %d, want 42（身份必须来自令牌）", st.lastListUserID)
 	}
 
 	st.listErr = errors.New("connection reset")
@@ -540,3 +589,194 @@ var (
 	_ EventRecorder             = (*memAuditRecorder)(nil)
 	_ querysvc.Auditor          = (*memAuditRecorder)(nil)
 )
+
+// TestMCP_GrantTools_InternalErrorsHideDetail 守住「内部故障不回原文」。
+//
+// mcp 包的 redactNativeError 只遮 host:port / 裸 IP / 带点号的限定名 / 凭据，
+// 遮不住 `relation "grant_request"`、`constraint "grant_request_pkey"` 这类
+// 无点号标识；truncate 也只是截断。而网页同路径只回 "internal error"。
+// 原文必须只进日志——模型会把上下文写进对话记录。
+//
+// 变异哨兵：把四处 errors.New(...) 改回 fmt.Errorf("...: %w", err) → 这条红。
+func TestMCP_GrantTools_InternalErrorsHideDetail(t *testing.T) {
+	const secret = `query failed: relation "grant_request" does not exist (constraint "grant_request_pkey")`
+	cases := []struct {
+		name string
+		run  func(d *MCPDeps) error
+	}{
+		{
+			name: "list_applyable_datasources",
+			run: func(d *MCPDeps) error {
+				_, err := d.listApplyable(context.Background(), devIdentity())
+				return err
+			},
+		},
+		{
+			name: "request_grant 读数据源",
+			run: func(d *MCPDeps) error {
+				_, err := d.requestGrant(context.Background(), devIdentity(), appmcp.GrantRequestInput{
+					DatasourceID: 1, Days: 3, Reason: "r",
+				})
+				return err
+			},
+		},
+		{
+			name: "request_grant 落库",
+			run: func(d *MCPDeps) error {
+				_, err := d.requestGrant(context.Background(), devIdentity(), appmcp.GrantRequestInput{
+					DatasourceID: 1, Days: 3, Reason: "r",
+				})
+				return err
+			},
+		},
+		{
+			name: "list_grant_requests",
+			run: func(d *MCPDeps) error {
+				_, err := d.listGrantRequests(context.Background(), devIdentity())
+				return err
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st := &mcpGrantStore{}
+			ds := &applyableStub{
+				items:   []model.Datasource{{ID: 1, Name: "订单库", Type: model.TypeMySQL, ApplyEnabled: true, MaxApplyDays: 7}},
+				getErr:  errors.New(secret),
+				listErr: errors.New(secret),
+			}
+			switch c.name {
+			case "list_applyable_datasources":
+				ds.getErr = nil
+				ds.listErr = errors.New(secret)
+			case "request_grant 落库":
+				ds.getErr = nil
+				st.createErr = errors.New(secret)
+			case "list_grant_requests":
+				ds.getErr = nil
+				ds.listErr = nil
+				st.listErr = errors.New(secret)
+			}
+			d := grantDeps(st, ds, nil)
+			err := c.run(d)
+			if err == nil {
+				t.Fatal("应当报错")
+			}
+			if actionable(err) {
+				t.Errorf("内部故障被当成了用户可解决的问题: %v", err)
+			}
+			if strings.Contains(err.Error(), "grant_request") || strings.Contains(err.Error(), "constraint") {
+				t.Errorf("内部错误原文漏给模型: %v", err)
+			}
+		})
+	}
+}
+
+// TestMCP_QuerySQL_PrecheckBeforeConnect 守住 MCP 侧的库级 + 白名单预检。
+//
+// 与 query_handler.precheckSQL 同一理由：工厂按请求里的 database 连库，
+// 白名单闸门就在工厂里。有**部分授权**的调用方（ensureVisible 放行）若不先判库级，
+// 就能靠两条不同的响应试出库名是否在白名单里：
+// 白名单外「无法连接该数据源」、白名单内 querysvc 的无权限文案。
+// 而 list_databases 是刻意按授权过滤掉这些库名的。
+func TestMCP_QuerySQL_PrecheckBeforeConnect(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{{
+		ID: 1, Name: "pg", Type: model.TypePostgreSQL,
+		Databases: []string{"shop"}, // 白名单：salary 不在其中
+	}}}
+	// Store 必须实现 scopeLister（grantStorer）：datasourceForTool 在 Enforcer
+	// 拒绝时会去查 GrantScopes，用裸 memDatasources 会先撞「元数据服务未配置」。
+	newDeps := func(enf querysvcEnforcer) (*MCPDeps, *reviewCountingFactory) {
+		f := &reviewCountingFactory{ad: &okAdapter{}, ds: &model.Datasource{ID: 1, Type: model.TypePostgreSQL}}
+		return &MCPDeps{
+			Metadata: &MetadataHandler{
+				Store:    &grantStorer{memDatasources: ds, scopes: []string{}},
+				Enforcer: enf,
+			},
+			// Service 必须带 Enforcer：预检放行后还要过 querysvc 自己的鉴权
+			Query: &QueryHandler{Service: &querysvc.Service{Enforcer: enf}, Factory: f.make},
+		}, f
+	}
+	id := devIdentity()
+
+	// 1) 白名单外的库 → 统一文案，且**不建连**
+	d, f := newDeps(allowAll{})
+	_, err := d.querySQL(context.Background(), id, appmcp.SQLQuery{
+		DatasourceID: 1, Database: "salary", Schema: "public", SQL: "SELECT 1",
+	})
+	if err == nil || err.Error() != "数据源不存在或无权限" {
+		t.Fatalf("白名单外的库应回统一文案，实际 %v", err)
+	}
+	if f.calls != 0 {
+		t.Errorf("白名单外的库不该建连，工厂被调用 %d 次", f.calls)
+	}
+
+	// 2) 无库权限 → **同一句**（不能靠文案区分白名单内外）
+	d2, f2 := newDeps(denyAll{})
+	_, err2 := d2.querySQL(context.Background(), id, appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", Schema: "public", SQL: "SELECT 1",
+	})
+	if err2 == nil || err2.Error() != "数据源不存在或无权限" {
+		t.Fatalf("无库权限应回同一句，实际 %v", err2)
+	}
+	if f2.calls != 0 {
+		t.Errorf("无库权限时不该建连，工厂被调用 %d 次", f2.calls)
+	}
+
+	// 3) PG 缺 schema + 无权限 → 仍是同一句（不能靠 400 探出「存在且是 PG」）
+	d3, f3 := newDeps(denyAll{})
+	_, err3 := d3.querySQL(context.Background(), id, appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", SQL: "SELECT 1",
+	})
+	if err3 == nil || err3.Error() != "数据源不存在或无权限" {
+		t.Fatalf("无权限 + 缺 schema 应回同一句，实际 %v", err3)
+	}
+	if f3.calls != 0 {
+		t.Errorf("不该建连，工厂被调用 %d 次", f3.calls)
+	}
+
+	// 3b) **有部分授权**（ensureVisible 放行）但该库无权限 → 仍是同一句。
+	//
+	//     这条才是库级预检真正生效的场景：denyAll 那几条会被 ensureVisible
+	//     提前拦下，删掉库级判定它们照样绿（实测过），所以必须有一条
+	//     「数据源可见、但这个库没授权」的用例钉住它。
+	partial := &MCPDeps{
+		Metadata: &MetadataHandler{
+			// 有 other 库的授权 → datasourceForTool 放行
+			Store:    &grantStorer{memDatasources: ds, scopes: []string{"other:*"}},
+			Enforcer: partialAuthz{allowObj: "ds:1:other:*"},
+		},
+		Query: &QueryHandler{Service: &querysvc.Service{}, Factory: (&reviewCountingFactory{
+			ad: &okAdapter{}, ds: &model.Datasource{ID: 1, Type: model.TypePostgreSQL},
+		}).make},
+	}
+	fPartial := &reviewCountingFactory{ad: &okAdapter{}, ds: &model.Datasource{ID: 1, Type: model.TypePostgreSQL}}
+	partial.Query = &QueryHandler{Service: &querysvc.Service{}, Factory: fPartial.make}
+	_, errP := partial.querySQL(context.Background(), id, appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", Schema: "public", SQL: "SELECT 1",
+	})
+	if errP == nil || errP.Error() != "数据源不存在或无权限" {
+		t.Fatalf("有部分授权但该库无权限应回统一文案，实际 %v", errP)
+	}
+	if fPartial.calls != 0 {
+		t.Errorf("库级无权限时不该建连，工厂被调用 %d 次", fPartial.calls)
+	}
+	// 同样场景 + 缺 schema：也必须是同一句（不能靠 400 探出类型）
+	fPartial2 := &reviewCountingFactory{ad: &okAdapter{}, ds: &model.Datasource{ID: 1, Type: model.TypePostgreSQL}}
+	partial.Query = &QueryHandler{Service: &querysvc.Service{}, Factory: fPartial2.make}
+	_, errP2 := partial.querySQL(context.Background(), id, appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", SQL: "SELECT 1",
+	})
+	if errP2 == nil || errP2.Error() != "数据源不存在或无权限" {
+		t.Fatalf("有部分授权 + 缺 schema + 该库无权限应回同一句，实际 %v", errP2)
+	}
+
+	// 4) 有权限 + 白名单内 + 带 schema → 放行到工厂
+	d4, f4 := newDeps(allowAll{})
+	_, _ = d4.querySQL(context.Background(), id, appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", Schema: "public", SQL: "SELECT 1",
+	})
+	if f4.calls != 1 {
+		t.Errorf("有权限且在白名单内应放行到工厂，calls = %d", f4.calls)
+	}
+}

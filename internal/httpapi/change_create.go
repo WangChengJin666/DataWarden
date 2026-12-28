@@ -264,7 +264,7 @@ func (h *ChangeTicketHandler) createTicket(ctx context.Context, actor Actor, in 
 	}
 
 	// 打开一次变更连接：写权限探测、前置状态采集、自动回滚生成都在它上面做。
-	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, database, dbName)
+	backend, closeBackend, err := (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, database, dbName, false)
 	if err != nil {
 		// 「后端没装配」也是部署缺陷，不能包成 inputError：
 		// 否则网页回 400「无法连接数据源：变更执行未配置」，把配置问题说成用户的问题。

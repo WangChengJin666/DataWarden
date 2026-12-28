@@ -30,6 +30,9 @@ type ValidateOptions struct {
 	Dialect Dialect
 	// Mode 决定「只读 / 写」的语义。
 	Mode ValidateMode
+	// Schema 是 PostgreSQL 的 schema：连库探测时要把 search_path 切到它，
+	// 否则非 public schema 的裸表名语句会被误判成语句错。其它类型忽略。
+	Schema string
 }
 
 // ValidateMode 是校验的用途：查询页只收只读语句，工单页只收写语句。
@@ -133,7 +136,7 @@ func ValidateStatements(ctx context.Context, ad adapter.Adapter, db string, opts
 		return res
 	}
 
-	idx, err := adapter.ProbeScript(ctx, ad, db, opts.Statements)
+	idx, err := adapter.ProbeScriptInSchema(ctx, ad, db, opts.Schema, opts.Statements)
 	if err != nil {
 		if errors.Is(err, adapter.ErrSyntaxProbeUnsupported) {
 			res.ProbedReason = "该类型的数据源不支持语法预校验，只做了基础检查"

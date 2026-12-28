@@ -77,13 +77,11 @@ func Probe(ctx context.Context, cfg ProbeConfig) (*ProbeResult, error) {
 		}, nil
 
 	case "mysql", "postgresql", "mongodb":
-		// PostgreSQL 的库名是连接串的一部分，留空会连到与用户名同名的库并失败，
-		// 与其抛出难懂的 "database does not exist"，不如提前给出准确提示。
-		// MySQL 允许不选库（DSN 末尾为空），所以不作这个要求。
-		// MongoDB 必须知道默认库才能确定连哪个库，同样必填。
-		if cfg.Type == "postgresql" && cfg.Database == "" {
-			return nil, fmt.Errorf("PostgreSQL 必须填写库名，否则无法建立连接")
-		}
+		// PostgreSQL 的库名**不再必填**（迁移 0042）：它已降级为引导库，
+		// 留空时 newPostgres 回落到 postgres。测试连接必须与保存 / 查询同一口径
+		// ——否则会出现「保存能成功、查询能跑，唯独测试连接说不可能」的两套事实，
+		// DBA 在保存前根本没法验证连通性。
+		// MySQL 允许不选库（DSN 末尾为空），MongoDB 必须知道默认库才能确定连哪个库。
 		if cfg.Type == "mongodb" && cfg.Database == "" {
 			return nil, fmt.Errorf("MongoDB 必须填写默认库，否则无法确定要查哪个库")
 		}

@@ -662,11 +662,21 @@ export async function listDatabasesWithMeta(datasourceId: number): Promise<{
  * PG 是 database → schema → table 三层，其它类型没有这一层（返回空数组）。
  * 失败必须报错而不是当成「没有 schema」：后端对失败回 502，
  * 「空且 200」只表达「确实一个 schema 都没有」。
+ *
+ * `skipAuthRedirect` 与 getSchema 同理且**必须传**：后端对「没有该库权限」回 403，
+ * 而全局拦截器对任何 403 都 clearSession() + 跳登录——提交工单页的申请人
+ * 往往还没有授权（正在申请中），查询页的库名又允许手填（填错就是 403）。
+ * 不豁免的话，选完数据源一打字就被踢下线，表单内容全丢。
+ * 会话本身没问题，403 在这里只是「列不出候选」，由调用方降级成手填。
  */
-export async function listSchemas(datasourceId: number, db: string): Promise<string[]> {
+export async function listSchemas(
+  datasourceId: number,
+  db: string,
+  opts: { skipAuthRedirect?: boolean } = {},
+): Promise<string[]> {
   const { data } = await http.get<{ items: string[] }>(
     `/datasources/${datasourceId}/schemas`,
-    { params: { db } },
+    { params: { db }, ...(opts.skipAuthRedirect ? { skipAuthRedirect: true } : {}) },
   )
   return data.items ?? []
 }

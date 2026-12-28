@@ -51,9 +51,18 @@ func newPostgres(cfg ConnConfig) (*pgAdapter, error) {
 	// 参数：后者一旦某个调用点漏传，就会静默地连到引导库上执行用户的语句——
 	// 那正是「改错库」的生产事故，而且没有任何编译期信号。走工厂参数的话，
 	// 签名一变，编译器会把全部调用点逐个指出来。
-	connectDB := cfg.Options["connect_db"]
+	//
+	// **connect_db 只在调用方没有指定 database 时才生效**（优先级反过来）。
+	//
+	// 多库之后调用方指定的 database 是鉴权对象的一部分
+	// （ds:<id>:<db>:<schema>:<表>），库白名单闸门也按它判。若 connect_db
+	// 仍然优先，语句会落在另一个库上——鉴权对象与执行目标不一致，
+	// 白名单形同虚设，而界面上完全看不出来。
+	// （数据源层面也会拒绝 PG 配 connect_db，见 httpapi.validateDatasource；
+	// 这里是第二道防线，防止手工改库 / 旧数据绕过。）
+	connectDB := cfg.Database
 	if connectDB == "" {
-		connectDB = cfg.Database
+		connectDB = cfg.Options["connect_db"]
 	}
 	if connectDB == "" {
 		connectDB = pgBootstrapDB

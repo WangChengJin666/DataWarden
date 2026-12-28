@@ -86,6 +86,11 @@ type ChangeTicketHandler struct {
 	Tickets ChangeTicketStore
 	Datasrc DatasourceStore
 	Factory AdapterFactory
+	// RollbackFactory 是**回滚专用**的连接工厂：不校验 PG 库白名单。
+	//
+	// 白名单被收窄之后，已执行的工单仍然必须能回滚——回滚的目标库是工单里
+	// 已经记死的既成事实。nil 时回落 Factory（保持既有行为）。
+	RollbackFactory AdapterFactory
 	// RedisFactory 构造 Redis 连接（变更链路复用查询的客户端）。
 	RedisFactory RedisTargetFactory
 	Service      *changesvc.Service

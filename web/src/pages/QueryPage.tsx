@@ -605,7 +605,9 @@ export default function QueryPage() {
       database,
       // PG 不传 schema 时后端不做连库校验（probed=false），面板会如实降级，
       // 而不是拿另一个 schema 的结论冒充。
-      schema: isPG ? pgSchema : undefined,
+      // 必须与执行 / 导出用同一个 trim 后的值：手填带首尾空格时，
+      // 「校验过的」与「实际执行的」不是同一个 schema 名。
+      schema: isPG ? pgSchema.trim() : undefined,
       kind: current?.type,
       mode: 'query',
     },
@@ -671,6 +673,15 @@ export default function QueryPage() {
     setSchemaOptions([])
     setSchemaError('')
     pgSchemaReqSeq.current += 1
+    // 表清单请求也要作废：只自增 schema / pgSchema 两个序号的话，
+    // 切到「多库且无默认库」的数据源时（loadDatabases 不会发新的 loadTables），
+    // 上一个数据源在飞的表清单响应会写进新数据源的下拉里。
+    tableReqSeq.current += 1
+    // 作废之后**必须复位 loading**：序号被外部推进后，在飞请求的 finally 里
+    // `seq === xxxReqSeq.current` 不成立，loading 就再也没人关——下拉与按钮
+    // 永久转圈，而不会有任何新请求去复位它。
+    setTableLoading(false)
+    setSchemaLoading(false)
     // 整库表结构也要清：留着上一个数据源的 schema 会让编辑器提示
     // 一堆根本不在当前库里的表，比没有提示更误导
     setSchemaMap({})
@@ -775,8 +786,11 @@ export default function QueryPage() {
       const seq = ++tableReqSeq.current
       // PG 没选 schema 时**不发请求**：后端会 400，而「这个库没表」与
       // 「还没选 schema」在界面上必须能分开。
+      // 早退也必须复位 loading：否则「上一轮还在转圈 → 这一轮早退」会永久转圈。
       if (!id || !db || isRedis || (isPG && !schema)) {
         setTableOptions([])
+        setTableLoading(false)
+        setTableError('')
         return
       }
       setTableLoading(true)
@@ -797,12 +811,81 @@ export default function QueryPage() {
     [isRedis, isPG],
   )
 
+  /**
+   * 库名的**输入**（打字，没从下拉选中）：只清空与作废在飞请求，不重拉。
+   *
+   * 之前 onChange 只改 state，于是：
+   *   - 表清单与整库表结构仍停在旧库上，补全给出「看起来对但字段全错」的提示；
+   *   - PG 下更糟：库名变了而 schema 还是旧的，执行 / 导出 / 校验会拿
+   *     「新库 + 旧 schema」发出去——那是在一个没人打算查的组合上跑语句。
+   *
+   * 这里刻意**不重拉**：逐字符发请求既慢又会把中间态的报错闪给用户看。
+   * 选中候选时由 onDatabaseChange 负责重拉。
+   */
+  const onDatabaseInput = (db: string) => {
+    setDatabase(db)
+    setTableOptions([])
+    setTableKeyword('')
+    setSchemaMap({})
+    // 上一个库的错误红条指向的是旧库：改了库名还挂着会把人引向错误的排查方向
+    setTableError('')
+    tableReqSeq.current += 1
+    schemaReqSeq.current += 1
+    // 作废后必须复位 loading（见切数据源 effect 里的同一段注释）
+    setTableLoading(false)
+    if (isPG) {
+      // 库变了，schema 必须重选：留着旧 schema 等于把两个库的维度混用
+      setPgSchema('')
+      setSchemaOptions([])
+      setSchemaError('')
+      pgSchemaReqSeq.current += 1
+      setSchemaLoading(false)
+    }
+  }
+
+  /** schema 的输入（打字）：同样只清空与作废，不重拉。 */
+  const onSchemaInput = (schema: string) => {
+    setPgSchema(schema)
+    setTableOptions([])
+    setTableKeyword('')
+    setSchemaMap({})
+    setTableError('')
+    tableReqSeq.current += 1
+    schemaReqSeq.current += 1
+    setTableLoading(false)
+  }
+
+  /**
+   * 库名 / schema 输入框失焦时的兜底补拉。
+   *
+   * 为什么需要：手填库名（候选里没有、探库失败、无授权）时只有 onChange 会触发，
+   * 而它刻意不重拉——于是 schemaMap 被清空后**没有任何入口**能把它填回来，
+   * 编辑器的 `别名.` 字段补全从此永久失效（表清单还能靠 popover 重拉）。
+   * 失焦是一次明确的「我填完了」，在这里补一次请求最自然。
+   */
+  const onTargetBlur = () => {
+    if (!datasourceId || !database.trim()) return
+    if (isPG) {
+      if (!pgSchema.trim()) return
+      void loadTables(datasourceId, database, pgSchema)
+      void loadSchema(datasourceId, database, pgSchema)
+      return
+    }
+    void loadTables(datasourceId, database)
+    void loadSchema(datasourceId, database)
+  }
+
   // 库变了就重拉表清单与表结构
   const onDatabaseChange = (db: string) => {
     setDatabase(db)
     setTableKeyword('')
     // 立刻清空而不是等新 schema 回来：过渡期里旧库的表名会误导补全
     setSchemaMap({})
+    // 作废在飞请求：PG 切到「没有 public 且 schema 多于一个」的库时
+    // picked 为空、下面不会发新的 loadTables / loadSchema，旧库的响应
+    // 会原样落到新库上。
+    tableReqSeq.current += 1
+    schemaReqSeq.current += 1
     if (!datasourceId) return
     if (isPG) {
       // 换库就要换 schema：旧 schema 名在新库里多半不存在
@@ -820,6 +903,8 @@ export default function QueryPage() {
     setPgSchema(schema)
     setTableKeyword('')
     setSchemaMap({})
+    tableReqSeq.current += 1
+    schemaReqSeq.current += 1
     if (!datasourceId || !database) return
     void loadTables(datasourceId, database, schema)
     void loadSchema(datasourceId, database, schema)
@@ -859,7 +944,7 @@ export default function QueryPage() {
     const seq = ++pgSchemaReqSeq.current
     setSchemaLoading(true)
     try {
-      const list = await listSchemas(id, db)
+      const list = await listSchemas(id, db, { skipAuthRedirect: true })
       if (seq !== pgSchemaReqSeq.current) return
       setSchemaOptions(list)
       setSchemaError('')
@@ -1574,8 +1659,11 @@ export default function QueryPage() {
                 style={{ width: 200 }}
                 placeholder={isMongo ? '选择库，如 test' : '选择库'}
                 value={database}
-                onChange={setDatabase}
+                onChange={onDatabaseInput}
                 onSelect={onDatabaseChange}
+                // 失焦兜底：手填库名时只有 onChange（不重拉），不补这一下的话
+                // schemaMap 被清空后编辑器补全永远回不来。
+                onBlur={onTargetBlur}
                 options={dbOptions.map((d) => ({ value: d, label: d }))}
                 /* 必须显式给 filterOption：AutoComplete 底层是 combobox 模式的
                    rc-select，而 rc-select 在 combobox 下未指定 filterOption 时
@@ -1626,8 +1714,9 @@ export default function QueryPage() {
                   style={{ width: 160 }}
                   placeholder="选择 schema"
                   value={pgSchema}
-                  onChange={setPgSchema}
+                  onChange={onSchemaInput}
                   onSelect={onSchemaChange}
+                  onBlur={onTargetBlur}
                   options={schemaOptions.map((x) => ({ value: x, label: x }))}
                   filterOption={(input, opt) => matchNameOption(input, opt?.value)}
                   notFoundContent={

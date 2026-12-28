@@ -104,6 +104,20 @@ func ProbeSyntax(ctx context.Context, ad Adapter, db, sqlText string) error {
 // 又会在目标库上瞬间占住 100 条连接（早期版本没有上限，更糟）。
 // 这里把池的创建提到循环外，所有语句共用一条池（MaxOpenConns=1 串行）。
 func ProbeScript(ctx context.Context, ad Adapter, db string, stmts []string) (index int, err error) {
+	return ProbeScriptInSchema(ctx, ad, db, "", stmts)
+}
+
+// ProbeScriptInSchema 与 ProbeScript 相同，但额外声明语句解析时要落在哪个
+// PostgreSQL schema 上。
+//
+// 为什么需要：PG 的 PREPARE 在**连接的 search_path** 上解析裸表名，而
+// 校验用的连接默认 search_path 只有 public。用户在非 public 的 schema 上
+// 写裸表名（工单页的 PG 提示一直说「表名请自行带上前缀」，但裸表名配合
+// search_path 是合法写法）时，校验会报「数据库拒绝了这条语句」——
+// 把一条真实执行没问题的语句判死，直接挡住提交。
+//
+// schema 为空时行为与 ProbeScript 完全一致（其它类型不实现该能力，自动回落）。
+func ProbeScriptInSchema(ctx context.Context, ad Adapter, db, schema string, stmts []string) (index int, err error) {
 	// 总预算：单条 3 秒 × 100 条 = 5 分钟，一次校验请求不该挂那么久。
 	// 用完预算后剩下的语句不再探测，整批降级为「没验成」——
 	// 已探到的那部分结论仍然有意义（这里遇到第一条失败就返回）。
@@ -148,11 +162,21 @@ func ProbeScript(ctx context.Context, ad Adapter, db string, stmts []string) (in
 		return -1, nil
 	}
 	// 其余实现（PG）本来就复用 adapter 自带的池，逐条调用即可。
+	//
+	// 实现 SchemaSyntaxProber 且给了 schema 时走它：PG 需要先把 search_path
+	// 切到目标 schema，否则裸表名会在 public 上解析并被误判成语句错。
+	ssp, _ := ad.(SchemaSyntaxProber)
 	for i, stmt := range stmts {
 		if err := ctx.Err(); err != nil {
 			return -1, fmt.Errorf("%w: 一次校验的探测时间用尽（已检查前 %d 条）", ErrProbeTimeout, i)
 		}
-		if perr := ProbeSyntax(ctx, ad, db, stmt); perr != nil {
+		var perr error
+		if ssp != nil && schema != "" {
+			perr = ssp.ProbeSyntaxInSchema(ctx, schema, stmt)
+		} else {
+			perr = ProbeSyntax(ctx, ad, db, stmt)
+		}
+		if perr != nil {
 			if errors.Is(perr, ErrSyntaxProbeUnsupported) {
 				return -1, perr
 			}
@@ -160,6 +184,23 @@ func ProbeScript(ctx context.Context, ad Adapter, db string, stmts []string) (in
 		}
 	}
 	return -1, nil
+}
+
+// SchemaSyntaxProber 是「能在指定 schema 上解析语句」的可选能力，只有 PostgreSQL 实现。
+//
+// 用可选接口而不是改 SyntaxProber 的签名：MySQL 的 db 参数已经是库维度、
+// 没有 schema 这一层，改签名会让所有实现与调用点一起动，而收益只在 PG 上。
+type SchemaSyntaxProber interface {
+	// ProbeSyntaxInSchema 在指定 schema 上让目标库解析 sqlText。
+	ProbeSyntaxInSchema(ctx context.Context, schema, sqlText string) error
+}
+
+// quotePGIdent 把标识符按 PostgreSQL 规则引用（双引号 + 内部双引号加倍）。
+//
+// **必须是这个函数**：schema 名来自用户输入，直接拼进 `SET search_path TO ...`
+// 就是一条注入通道（`public; DROP TABLE x` 之类）。
+func quotePGIdent(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // batchSyntaxProber 是「一次建池、多条语句复用」的可选能力。
@@ -308,7 +349,13 @@ func probeFailure(ctx context.Context, err error) error {
 // probeTimeout 才是对的；用户关页面时让它尽快结束并归还连接，比
 // 「继续占用一条连接把没人在意的检查跑完」更合适。取消会被
 // probeFailure 翻译成 ErrProbeTimeout，不会被误报成语句错。
-func (a *pgAdapter) ProbeSyntax(ctx context.Context, _, sqlText string) error {
+func (a *pgAdapter) ProbeSyntax(ctx context.Context, _ string, sqlText string) error {
+	return a.ProbeSyntaxInSchema(ctx, "", sqlText)
+}
+
+// ProbeSyntaxInSchema 在指定 schema 上探测；schema 为空时不改 search_path
+// （与历史行为完全一致）。
+func (a *pgAdapter) ProbeSyntaxInSchema(ctx context.Context, schema, sqlText string) error {
 	// 探测手段本身不支持的语句类型：放过（理由见 pgPrepareable）。
 	if !pgPrepareable(sqlText) {
 		return nil
@@ -330,6 +377,45 @@ func (a *pgAdapter) ProbeSyntax(ctx context.Context, _, sqlText string) error {
 	}
 	defer conn.Close()
 
+	// 先把 search_path 切到目标 schema：PREPARE 在 search_path 上解析裸表名，
+	// 不切的话非 public schema 的裸表名语句会被判成语句错（挡住提交）。
+	//
+	// 三条讲究：
+	//  1. **参数化**（set_config 的第二个参数是绑定参数，不是拼进 SQL）：
+	//     schema 来自用户输入，拼进 `SET search_path TO ...` 就是注入通道。
+	//  2. **保留 public**：`SET search_path TO "audit"` 会把 public 整个换掉，
+	//     用户在非 public schema 上却写了 public 下的裸表名时，校验从「通过」
+	//     变成「数据库拒绝了这条语句」——修好一半、反手引入新的误判。
+	//  3. **探测前先确认 schema 可用**：PG 允许 search_path 里有不存在的 schema
+	//     （SET 不报错），真正的失败会在后面的 PREPARE 上以 42P01 / 42501 冒出来，
+	//     于是「schema 不存在 / 无 USAGE」被当成**用户的语句写错了**。那不是
+	//     语句错，必须降级成「这次没验成」（ErrTargetDatabase）。
+	if schema != "" {
+		if err := ensureSchemaUsable(ctx, conn, schema); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			"SELECT set_config('search_path', $1, false)", quotePGIdent(schema)+", public"); err != nil {
+			return probeFailure(ctx, err)
+		}
+		// 连接归还池之前把会话变量复位：同一条连接被复用时（同一 adapter 内
+		// 「先探测后执行」），上一次的 search_path 会漏进后面的语句。
+		// 与上面 DEALLOCATE 的防护同一理由；失败忽略（连接可能已断）。
+		//
+		// **必须带超时**：这个 defer 排在 `defer conn.Close()` 之前（LIFO 先执行），
+		// 目标库此刻若卡死（网络黑洞 / 等锁），无超时的 RESET 会无限期阻塞，
+		// 连接还不了池、请求挂死。用 Background 是因为请求 ctx 可能已取消，
+		// 但必须自己套一个短上限。
+		//
+		// ⚠ **没有变异哨兵**：它需要一条真 PG 连接才能观察到（本仓无 PG 集成覆盖
+		// 这条路径）。改动时请人工验证，不要指望测试会红。
+		defer func() {
+			rctx, rcancel := context.WithTimeout(context.Background(), resetSearchPathTimeout)
+			defer rcancel()
+			_, _ = conn.ExecContext(rctx, "RESET search_path")
+		}()
+	}
+
 	// 固定名字 + 先 DEALLOCATE：连接归还池后会被复用，上一次如果 DEALLOCATE
 	// 失败（比如被 ctx 取消），残留的 prepared statement 会让这一次的 PREPARE
 	// 直接报 42P05「already exists」，把用户一条正确的语句判成错。
@@ -343,6 +429,33 @@ func (a *pgAdapter) ProbeSyntax(ctx context.Context, _, sqlText string) error {
 	_, _ = conn.ExecContext(ctx, "DEALLOCATE "+probeStmtName)
 	return nil
 }
+
+// ensureSchemaUsable 确认目标 schema 存在且当前账号有 USAGE。
+//
+// 查不到 / 无权限时返回 ErrTargetDatabase（调用方降级为「没验成」），
+// **不能**当成语句错：schema 不可用与用户写错语句是两件事，把前者报成后者
+// 会让用户去改一条本来正确的语句，而且改多少遍都不会过。
+func ensureSchemaUsable(ctx context.Context, conn *sql.Conn, schema string) error {
+	var usable bool
+	err := conn.QueryRowContext(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM pg_namespace
+		   WHERE nspname = $1 AND has_schema_privilege(nspname, 'USAGE')
+		 )`, schema).Scan(&usable)
+	if err != nil {
+		// 查询本身失败（连接断、权限模型不可用）：同样按「没验成」处理。
+		return fmt.Errorf("%w: 无法确认 schema %q 是否可用: %v", ErrTargetDatabase, schema, err)
+	}
+	if !usable {
+		return fmt.Errorf("%w: schema %q 不存在或当前账号没有 USAGE 权限", ErrTargetDatabase, schema)
+	}
+	return nil
+}
+
+// resetSearchPathTimeout 是探测结束后复位 search_path 的上限。
+//
+// 只用于「善后」：复位失败本来就不影响结论，但不能因此把连接占住不放。
+const resetSearchPathTimeout = 2 * time.Second
 
 // probeStmtName 是连库校验用的 prepared statement 名字。
 // 连接是专用的，固定名字不会与用户语句冲突。

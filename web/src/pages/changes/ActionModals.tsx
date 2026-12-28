@@ -699,7 +699,13 @@ export function PromoteModal({ ops }: { ops: TicketOps }) {
               // （没有 db_name）时后端会 409 要求填写——它不会替人猜一个库。
               <Form.Item
                 label="目标 database"
-                extra="PostgreSQL 实例下的库名。留空则沿用原单的目标 database。"
+                extra={
+                  promoteTarget.db_name
+                    ? 'PostgreSQL 实例下的库名。留空则沿用原单的目标 database。'
+                    : // 存量单（迁移 0042 之前）没有 db_name：留空会被后端 409 拒绝，
+                      // 界面必须先说清楚，别让人填完才吃报错。
+                      '原单没有记录目标 database（迁移 0042 之前提交的存量工单），必须在这里填写。'
+                }
               >
                 <Input
                   value={targetDBName}

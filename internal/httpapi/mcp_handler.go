@@ -214,6 +214,43 @@ func (d *MCPDeps) ensureVisible(ctx context.Context, uid, datasourceID int64) er
 	return err
 }
 
+// ensureLibraryVisible 在**建连之前**判「这个身份能不能碰这个库」。
+//
+// 与 query_handler.precheckSQL 同一理由：工厂按请求里的 database 连库，
+// 白名单闸门就在工厂里，不先判的话，有部分授权的调用方能靠两条不同的响应
+// 试出库名是否在白名单里（白名单外「无法连接该数据源」，白名单内 querysvc 的
+// 无权限文案）——而 list_databases 是刻意按授权过滤掉这些库名的。
+//
+// 与 ensureVisible 的分工：ensureVisible 判「这个数据源存不存在 / 你看不看得见」
+// （数据源级），这里判「这个库你能不能碰」（库级 + 白名单）。
+//
+// 文案刻意统一成一句：分档就是探测机。
+func (d *MCPDeps) ensureLibraryVisible(ctx context.Context, uid, datasourceID int64, database, schema string) error {
+	if d.Metadata == nil || d.Metadata.Store == nil || d.Metadata.Enforcer == nil {
+		return nil
+	}
+	// GetForEdit：只需要类型与白名单，与密码无关（工厂仍用严格的 Get）。
+	ds, err := d.Metadata.Store.GetForEdit(ctx, datasourceID)
+	if err != nil || ds == nil {
+		return &toolInputError{"数据源不存在或无权限"}
+	}
+	// 白名单：整源授权的调用方也受它约束（配了白名单之后，账号能连上的库也不许用）。
+	if !ds.AllowsDatabase(database) {
+		return &toolInputError{"数据源不存在或无权限"}
+	}
+	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
+		// 缺 schema 先按「schema 段通配」判权限，避免靠不同文案探出类型与存在性
+		if !d.Metadata.allowed(uid, ds, database, "*", "*") {
+			return &toolInputError{"数据源不存在或无权限"}
+		}
+		return &toolInputError{"PostgreSQL 需要指定 schema。请先用 list_schemas 查看该库下的 schema。"}
+	}
+	if !d.Metadata.allowed(uid, ds, database, schema, "*") {
+		return &toolInputError{"数据源不存在或无权限"}
+	}
+	return nil
+}
+
 // handlerFor 取一个连到目标 database 的连接，并回传数据源行。
 //
 // 回传数据源行是必须的：querysvc 拼鉴权对象要知道类型（PG 五段、其它四段）。
@@ -234,6 +271,10 @@ func (d *MCPDeps) handlerFor(datasourceID int64, database string) (adapter.Adapt
 
 func (d *MCPDeps) querySQL(ctx context.Context, id appmcp.Identity, in appmcp.SQLQuery) (*appmcp.QueryOutput, error) {
 	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
+		return nil, err
+	}
+	// 库级 + 白名单预检必须在建连之前（见 ensureLibraryVisible）。
+	if err := d.ensureLibraryVisible(ctx, id.UserID, in.DatasourceID, in.Database, in.Schema); err != nil {
 		return nil, err
 	}
 	ad, ds, err := d.handlerFor(in.DatasourceID, in.Database)
@@ -462,6 +503,18 @@ func (d *MCPDeps) writeTicketAudit(ctx context.Context, id appmcp.Identity, res 
 // 顺序本身是语义：open_query 必须排在 apply_enabled 之前，否则
 // 「这个源免申请」会被误报成「这个源不开放申请」（见 GrantRequestHandler.Create）。
 
+// grantUnavailableMsg 是「这个数据源不能申请」的统一说法。
+//
+// 刻意把「不存在」与「不开放申请」**合并成同一句**：其余 MCP 工具统一走
+// ensureVisible，对「不存在」与「无权限」给同一句「数据源不存在或无权限」，
+// 为的是堵住「按整数 id 枚举数据源」的口子。授权申请这条路径一旦分档
+// （不存在 / 不开放 / 可申请），模型就能据此探出「apply_enabled=false 的
+// 数据源存在」——而 list_applyable_datasources 只暴露开放申请的那些。
+//
+// 合并之后仍然可行动：模型的下一步是「换数据源或让用户找 DBA」，
+// 两种情况下的处置完全一样，不需要区分。
+const grantUnavailableMsg = "该数据源不存在或未开放授权申请"
+
 // grantNotConfigured 是四个授权工具共用的装配缺失提示。
 //
 // 用 toolInputError 而不是普通 error：模型读到「服务未配置」才知道要改用网页，
@@ -486,9 +539,12 @@ func (d *MCPDeps) listApplyable(ctx context.Context, id appmcp.Identity) ([]appm
 	}
 	items, err := d.Applyable.ListApplyable(ctx)
 	if err != nil {
-		// 原文可能带库名 / 密钥指纹，只进日志（与网页 ListApplyable 一致）。
+		// 原文可能带库名 / 密钥指纹，**只进日志**（与网页 ListApplyable 一致）。
+		// 这里不能把它包进 error 返回：mcp 包的 redactNativeError 只遮
+		// host:port / 裸 IP / 带点号的限定名 / 凭据，遮不住
+		// `relation "grant_request"` 这类无点号标识，模型会读到内部结构。
 		log.Printf("mcp list_applyable_datasources: %v", err)
-		return nil, fmt.Errorf("list applyable datasources: %w", err)
+		return nil, errors.New("查询可申请数据源失败")
 	}
 	// 查「已申请」集合失败不整体报错：此时最多是 applied 标记缺失，
 	// 真去申请会在 requestGrant 被挡回来——与网页 ListApplyable 同一降级方向。
@@ -530,16 +586,18 @@ func (d *MCPDeps) requestGrant(ctx context.Context, id appmcp.Identity, in appmc
 		// 读失败 ≠ 不存在（与网页 Create / promote / createTicket 同一处修正）：
 		// 把平台库瞬断报成「数据源不存在」会让人去核对数据源名甚至找管理员重建。
 		if !isDatasourceMissing(err) {
+			// 原文只进日志（同上：redactNativeError 遮不住内部标识）。
 			log.Printf("mcp request_grant: read datasource %d: %v", in.DatasourceID, err)
-			return nil, fmt.Errorf("read datasource: %w", err)
+			return nil, errors.New("读取数据源失败")
 		}
-		return nil, &toolInputError{"数据源不存在"}
+		// 不存在：与「不开放申请」**合并成同一句**（见 grantUnavailableMsg）。
+		return nil, &toolInputError{grantUnavailableMsg}
 	}
 	if ds.OpenQuery {
 		return nil, &toolInputError{"该数据源已开启免申请查询，无需提交授权申请，可以直接查询"}
 	}
 	if !ds.ApplyEnabled {
-		return nil, &toolInputError{"该数据源当前不开放授权申请"}
+		return nil, &toolInputError{grantUnavailableMsg}
 	}
 	if in.Days <= 0 || in.Days > ds.MaxApplyDays {
 		return nil, &toolInputError{"days 必须在 1 到 " + itoaInt(ds.MaxApplyDays) + " 之间"}
@@ -563,7 +621,8 @@ func (d *MCPDeps) requestGrant(ctx context.Context, id appmcp.Identity, in appmc
 		CanExport: in.CanExport,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create grant request: %w", err)
+		log.Printf("mcp request_grant: create for user %d: %v", id.UserID, err)
+		return nil, errors.New("提交申请失败")
 	}
 
 	// 落库之后才是通知：失败只写日志，绝不让工具报错——
@@ -598,7 +657,8 @@ func (d *MCPDeps) listGrantRequests(ctx context.Context, id appmcp.Identity) ([]
 	}
 	items, err := d.GrantRequests.ListByUser(ctx, id.UserID, 50)
 	if err != nil {
-		return nil, fmt.Errorf("list grant requests: %w", err)
+		log.Printf("mcp list_grant_requests: %v", err)
+		return nil, errors.New("查询申请单失败")
 	}
 	out := make([]appmcp.GrantRequestItem, 0, len(items))
 	for _, r := range items {
@@ -620,19 +680,24 @@ func (d *MCPDeps) cancelGrantRequest(ctx context.Context, id appmcp.Identity, re
 		return d.grantNotConfigured()
 	}
 	if err := d.GrantRequests.Cancel(ctx, requestID, id.UserID); err != nil {
-		// Cancel 的失败原因有四种（不存在 / 不是你的 / 已非待审 / 平台故障），
-		// 全塞进一句「无法撤销」模型无从下手；但也不能把 store 原文直接给出去
-		// ——那是英文且带内部 id 格式。所以失败时再查一次做归因：
-		// 查得到就给出用户能行动的原因，查不到就按内部故障脱敏。
-		if r, gerr := d.GrantRequests.Get(ctx, requestID); gerr == nil && r != nil {
-			if r.UserID != id.UserID {
-				return &toolInputError{"只能撤销你自己提交的申请单"}
-			}
+		// 原文只进日志：store 的英文错误带内部 id 格式，而 redactNativeError
+		// 遮不住它，模型会读到 `grant request 999 is not pending or not owned by user`。
+		log.Printf("mcp cancel_grant_request: cancel %d for user %d: %v", requestID, id.UserID, err)
+		// 只在「查得到、且确实属于调用人」时给出可行动的状态文案。
+		//
+		// 不存在 / 属于别人 / 平台故障一律同一句：grant_request.id 自增，
+		// 分档会变成**存在性预言机**——模型据此能枚举出「这个 id 的单子存在
+		// 且属于别人」。而且「查不到」既可能是真不存在、也可能是平台库瞬断，
+		// 把它说成「不存在」是在谎报（会把人引去核对单号）。
+		if r, gerr := d.GrantRequests.Get(ctx, requestID); gerr == nil && r != nil && r.UserID == id.UserID {
 			if r.Status != model.RequestPending {
 				return &toolInputError{"只有待审批的申请单可以撤销（当前状态：" + string(r.Status) + "）"}
 			}
 		}
-		return fmt.Errorf("cancel grant request: %w", err)
+		// 文案要给出下一步：模型拿到一句「无法撤销」很可能换个单号再试一次，
+		// 而正确做法是先用 list_grant_requests 核对单号与状态。
+		return errors.New("无法撤销该申请单：它可能不存在、不属于你，或暂时无法确认。" +
+			"请先用 list_grant_requests 核对自己的申请单号与状态")
 	}
 
 	// 撤销已经生效，审计失败不能反过来让工具报错（模型会重试撤销）。

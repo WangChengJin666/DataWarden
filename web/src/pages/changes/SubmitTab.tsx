@@ -75,6 +75,17 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   // PostgreSQL 的 schema 候选：PG 的目标要两个维度——database（db_name）与
   // schema（表单的 database 字段，迁移 0042 之后两者在 PG 上是不同层）。
   const [pgSchemaOptions, setPgSchemaOptions] = useState<{ value: string; label: string }[]>([])
+  // PG schema 候选请求的序号与防抖定时器（见 loadPgSchemas）
+  const pgSchemaReqSeq = useRef(0)
+  const pgSchemaTimer = useRef<number | undefined>(undefined)
+  // 卸载时清掉排队的定时器：提交成功后本组件会被卸载，
+  // 留着它会在卸载后发一次 /schemas 并 setState（无效开销）。
+  useEffect(
+    () => () => {
+      window.clearTimeout(pgSchemaTimer.current)
+    },
+    [],
+  )
   const [submitting, setSubmitting] = useState(false)
   // submitLock 是**同步**门闩，配合 submitting 一起用。
   // setSubmitting 要等下一次渲染才生效，挡不住同一帧里的第二次点击；
@@ -212,6 +223,12 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       // 换数据源时 PG 的两个维度都要清：旧 database 下的 schema 名单对新数据源无意义
       form.setFieldValue('db_name', undefined)
       setPgSchemaOptions([])
+      // 换数据源必须作废**已排队的防抖定时器**与在飞请求：
+      // 定时器是用「旧数据源 id + 旧库名」排的，不作废的话它照常触发，
+      // 把 A 的 schema 候选写进 B 的下拉（防抖把「在飞请求」变成了「已排队的定时器」，
+      // 作废面比原来更大）。
+      pgSchemaReqSeq.current += 1
+      window.clearTimeout(pgSchemaTimer.current)
     }
     try {
       const { items, nonEmpty } = await listDatabasesWithMeta(id)
@@ -236,17 +253,30 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
    * 拉不到不报错：申请人往往还没有该数据源的授权，候选为空是常态，手填即可
    * （与库候选同一降级方向）。
    */
-  const loadPgSchemas = async (id: number, db: string) => {
+  const loadPgSchemas = (id: number, db: string) => {
+    // 序号：db_name 是逐字符变化的受控输入，旧库的响应可能后到并覆盖新库候选
+    //（与 loadSchema 的 schemaReqSeq 同一手法）。
+    const seq = ++pgSchemaReqSeq.current
+    window.clearTimeout(pgSchemaTimer.current)
     if (!id || !db) {
       setPgSchemaOptions([])
       return
     }
-    try {
-      const items = await listSchemas(id, db)
-      setPgSchemaOptions(items.map((x) => ({ value: x, label: x })))
-    } catch {
-      setPgSchemaOptions([])
-    }
+    // 防抖：每敲一个字符发一次 /schemas 既慢又会把中间态的报错闪给用户看。
+    pgSchemaTimer.current = window.setTimeout(() => {
+      void (async () => {
+        try {
+          // skipAuthRedirect：申请人往往还没有该数据源的授权，后端回 403；
+          // 不豁免的话全局拦截器会 clearSession() 跳登录，表单内容全丢。
+          const items = await listSchemas(id, db, { skipAuthRedirect: true })
+          if (seq !== pgSchemaReqSeq.current) return
+          setPgSchemaOptions(items.map((x) => ({ value: x, label: x })))
+        } catch {
+          if (seq !== pgSchemaReqSeq.current) return
+          setPgSchemaOptions([])
+        }
+      })()
+    }, SCHEMA_DEBOUNCE_MS)
   }
 
   const submit = async () => {
@@ -316,10 +346,16 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
       // preserve 行为 —— 依赖它等于让「能不能提交」取决于库的实现细节。
       // 不列进来反而更准：立即模式下本来就没有这个字段可校验，值也已由
       // 单选 onChange 清空，提交时自然是 undefined。
+      //
+      // db_name 必须在这个名单里：rc-field-form 的 validateFields 只 resolve
+      // 名单内的字段，没列进来的字段在返回值里**恒为 undefined**——
+      // 于是 PG 工单会带着 db_name="" 提交，被后端 400 挡回（100% 失败），
+      // 而界面上那个必填红框也永远不会出现。非 PG 时该字段没渲染、无规则，
+      // 列进来不影响。
       .validateFields(
         scheduleMode === 'later'
-          ? ['datasource_id', 'database', 'description', 'scheduled_at']
-          : ['datasource_id', 'database', 'description'],
+          ? ['datasource_id', 'db_name', 'database', 'description', 'scheduled_at']
+          : ['datasource_id', 'db_name', 'database', 'description'],
       )
       .then(
         (v) => v,

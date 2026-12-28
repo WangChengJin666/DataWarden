@@ -33,6 +33,8 @@ var ErrChangeBackendNotConfigured = errors.New("变更执行未配置")
 type ChangeBackend struct {
 	// SQL 按数据源 ID 构造适配器（每次新建，调用方负责 Close）。
 	SQL AdapterFactory
+	// SQLRollback 是回滚专用的工厂（不校验 PG 库白名单）。nil 时回落 SQL。
+	SQLRollback AdapterFactory
 	// Redis 按数据源 ID + db 号构造 Redis 目标（客户端复用，**不要 Close**）。
 	Redis RedisTargetFactory
 }
@@ -48,8 +50,14 @@ type ChangeBackend struct {
 //
 // 返回的 close 只会关闭本次新建的连接；复用型客户端（Redis）不动它。
 // 调用方必须 defer close()。
-func (f *ChangeBackend) Open(ds *model.Datasource, database, dbName string) (changesvc.Backend, func(), error) {
+func (f *ChangeBackend) Open(ds *model.Datasource, database, dbName string, rollback bool) (changesvc.Backend, func(), error) {
 	var b changesvc.Backend
+	// 回滚走不校验白名单的工厂（若装配了）：白名单被收窄后，
+	// 已执行的工单仍然必须能撤回。
+	sqlFactory := f.SQL
+	if rollback && f.SQLRollback != nil {
+		sqlFactory = f.SQLRollback
+	}
 	switch ds.Type {
 	case model.TypeRedis:
 		if f.Redis == nil {
@@ -82,10 +90,10 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database, dbName string) (cha
 		return b, func() {}, nil
 
 	case model.TypeMongoDB:
-		if f.SQL == nil {
+		if sqlFactory == nil {
 			return b, nil, ErrChangeBackendNotConfigured
 		}
-		ad, _, err := f.SQL(ds.ID, "")
+		ad, _, err := sqlFactory(ds.ID, "")
 		if err != nil {
 			return b, nil, err
 		}
@@ -93,7 +101,7 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database, dbName string) (cha
 		return b, func() { _ = ad.Close() }, nil
 
 	default:
-		if f.SQL == nil {
+		if sqlFactory == nil {
 			return b, nil, ErrChangeBackendNotConfigured
 		}
 		// 只有 PG 需要按 dbName 连库：MySQL 的库由执行器 USE 切换，
@@ -102,7 +110,7 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database, dbName string) (cha
 		if ds.Type == model.TypePostgreSQL {
 			connectDB = dbName
 		}
-		ad, _, err := f.SQL(ds.ID, connectDB)
+		ad, _, err := sqlFactory(ds.ID, connectDB)
 		if err != nil {
 			return b, nil, err
 		}

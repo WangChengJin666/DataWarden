@@ -1001,7 +1001,9 @@ func (h *ChangeTicketHandler) runItem(c *gin.Context, uid int64, username string
 	}
 	snap := decodeSnapshot(it.Snapshot)
 	if dsErr == nil && dbErr == nil && pgErr == nil {
-		backend, closeBackend, openErr = (&ChangeBackend{SQL: h.Factory, Redis: h.RedisFactory}).Open(ds, t.Database, t.DBName)
+		backend, closeBackend, openErr = (&ChangeBackend{
+			SQL: h.Factory, SQLRollback: h.RollbackFactory, Redis: h.RedisFactory,
+		}).Open(ds, t.Database, t.DBName, rollback)
 		notStarted = openErr != nil
 		execErr = openErr
 	}

@@ -146,8 +146,7 @@ func (h *MetadataHandler) ListSchemas(c *gin.Context) {
 		return
 	}
 	db := strings.TrimSpace(c.Query("db"))
-	if db == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter is required"})
+	if !requireConcreteDB(c, db) {
 		return
 	}
 
@@ -187,6 +186,27 @@ func (h *MetadataHandler) ListSchemas(c *gin.Context) {
 		"count":    len(names),
 	})
 	c.JSON(http.StatusOK, gin.H{"items": names})
+}
+
+// requireConcreteDB 校验 db 查询参数是一个具体的库名。
+//
+// 通配字符不是合法的库名：`?db=*` 会让 allowed(uid, ds, "*", "*") 命中整源授权，
+// 进而拿 "*" 去连库 / 查 information_schema——查不到任何东西，但语义上
+// 「库名是通配」是不该被接受的外部输入，而且会白白建一次连接。
+//
+// 抽成公共函数是因为 /schemas、/tables、/columns、/schema 四处都要判：
+// 早先只有 /schema 判了，另外三处会把 `?db=*` 一路带到工厂，
+// 表现成 502「无法列出…」而不是 400。
+func requireConcreteDB(c *gin.Context, db string) bool {
+	if db == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter is required"})
+		return false
+	}
+	if strings.ContainsAny(db, "*%") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter must be a concrete database name"})
+		return false
+	}
+	return true
 }
 
 // requirePGSchema 校验 PostgreSQL 请求带了具体的 schema。
@@ -269,8 +289,7 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 		return
 	}
 	db := strings.TrimSpace(c.Query("db"))
-	if db == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter is required"})
+	if !requireConcreteDB(c, db) {
 		return
 	}
 	// schema 只有 PG 用（迁移 0042 的第二级）；其它类型传什么都忽略。
@@ -323,6 +342,10 @@ func (h *MetadataHandler) Columns(c *gin.Context) {
 	schema := strings.TrimSpace(c.Query("schema"))
 	if db == "" || table == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "db and table query parameters are required"})
+		return
+	}
+	// db 必须是具体库名（通配符会让鉴权退化成整源通配，并拿 "*" 去查元数据）。
+	if !requireConcreteDB(c, db) {
 		return
 	}
 
@@ -381,15 +404,9 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		return
 	}
 	db := strings.TrimSpace(c.Query("db"))
-	// 通配字符不是合法的库名：`?db=*` 会让 allowed(uid, dsID, "*", "*") 命中整源授权，
-	// 进而拿 "*" 去 information_schema 里查表结构（查不到任何东西，但语义上
-	// 「库名是通配」是不该被接受的外部输入）。
-	if db == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter is required"})
-		return
-	}
-	if strings.ContainsAny(db, "*%") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "db query parameter must be a concrete database name"})
+	// 与 /schemas、/tables、/columns 共用同一份校验：四处各写一遍的话，
+	// 将来改口径必然漏一处（早先就是只有这里判了通配符）。
+	if !requireConcreteDB(c, db) {
 		return
 	}
 	schema := strings.TrimSpace(c.Query("schema"))

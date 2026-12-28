@@ -163,6 +163,9 @@ type CallEvent struct {
 // 刻意不带 Host / Port / Username：申请页对所有登录用户开放，但那些字段
 // 是连接凭据，模型拿它们没有任何用处，只会让它们进入对话记录。
 // MaxApplyDays 必须给：模型要靠它填一个不会被拒的 days。
+//
+// Description 是**管理员写的自由文本**，平台原样带出（与网页申请页同口径）、
+// 不做清洗：它可能含连接信息，填写时不要写凭据。
 type ApplyableDatasource struct {
 	ID           int64
 	Name         string

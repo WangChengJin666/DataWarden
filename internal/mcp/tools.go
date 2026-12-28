@@ -486,14 +486,18 @@ func (s *Server) requestGrant(ctx context.Context, _ *sdkmcp.CallToolRequest, in
 			Reason:       in.Reason,
 			CanExport:    in.CanExport,
 		})
-		return e
+		if e != nil {
+			return e
+		}
+		// nil 检查必须在 invoke **之内**：放在外面的话 mcp.call 已经记下
+		// ok=true，模型却收到一条失败结果——审计与实际结果对不上。
+		if res == nil {
+			return toolErr("内部错误：申请没有返回结果")
+		}
+		return nil
 	})
 	if err != nil {
 		return failureOf(err), requestGrantOut{}, err
-	}
-	if res == nil {
-		e := toolErr("内部错误：申请没有返回结果")
-		return failureOf(e), requestGrantOut{}, e
 	}
 	note := "申请已提交，等待 DBA 审批。审批通过后你才能查询该数据源；" +
 		"在通过之前不要声称已经拿到权限，也不要反复重新提交（重复申请会被拒绝）。"

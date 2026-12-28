@@ -8,6 +8,8 @@ import (
 	"github.com/opensourceprj/datawarden/internal/adapter"
 	"github.com/opensourceprj/datawarden/internal/model"
 	"github.com/opensourceprj/datawarden/internal/querysvc"
+	"strings"
+	"log"
 )
 
 // AdapterFactory 按数据源 ID 与目标 database 构造 Adapter。
@@ -32,6 +34,104 @@ type AdapterFactory func(datasourceID int64, database string) (adapter.Adapter, 
 type QueryHandler struct {
 	Service *querysvc.Service
 	Factory AdapterFactory
+	// Datasrc / Enforcer 只用于**建连之前**的库级预检（见 precheckSQL）。
+	//
+	// 为什么需要：工厂按请求里的 database 连库，而白名单闸门就在工厂里。
+	// 不预检的话，零授权用户能靠两条不同的报错逐个试库名——
+	// 「数据源未开放库 X」（不在白名单）vs「no permission」（在白名单）——
+	// 把 /datasources/:id/databases 刻意按授权过滤掉的库名泄露出去。
+	//
+	// 两者任一为 nil 时跳过预检（保持既有行为，测试夹具常不装）。
+	Datasrc  DatasourceStore
+	Enforcer querysvc.Enforcer
+}
+
+// precheckSQL 在建连之前判「这个人能不能碰这个库」。
+//
+// 返回 false 时响应已写好（并已写审计），调用方直接 return。
+//
+// ## 为什么状态码是 409 而不是 403
+//
+// 403 在本项目里专指「你的身份过期了」：web/src/api/client.ts 的全局拦截器对
+// 任何未标 skipAuthRedirect 的 403 都 clearSession() + 跳登录。业务性拒绝
+// 一律用 409（见 AGENTS.md）。预检是纯业务拒绝，用 403 会把「这个库没授权」
+// 变成「被踢下线」，用户重新登录后点查询还是同样结果——死循环。
+//
+// ## 为什么「读不到数据源」与「没有权限」合并成同一句
+//
+// datasource_id 是可枚举的整数，分档就等于给出一个存在性探针（与 MCP 侧
+// datasourceForTool 同口径）。
+//
+// 但**读失败必须单独 500**：平台库瞬断不是「你没权限」，把它说成 409 会让
+// 用户去核对数据源名甚至找管理员重建，而真相只是数据库连不上。
+func (h *QueryHandler) precheckSQL(c *gin.Context, uid int64, username string, dsID int64, database, schema string) bool {
+	if h.Datasrc == nil || h.Enforcer == nil {
+		return true
+	}
+	// GetForEdit 而不是 Get：预检只需要类型与 id，与密码无关。
+	// 换错主密钥不该让所有人的查询都变成「无权限」（工厂仍用严格的 Get，
+	// 密码解不开照旧在工厂报错，不构成绕过）。
+	ds, err := h.Datasrc.GetForEdit(c.Request.Context(), dsID)
+	if err != nil {
+		// 只有「这行真的不存在」才并进 409 那一句；其它错误（平台库瞬断、
+		// 连接池抖动）必须 500——把故障说成「你没权限」会让人去核对数据源名
+		// 甚至找管理员重建，而真相只是数据库连不上。
+		if !isDatasourceMissing(err) {
+			log.Printf("query precheck: read datasource %d: %v", dsID, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+			return false
+		}
+		h.denyPrecheck(c, uid, username, dsID, database, schema, "datasource missing")
+		return false
+	}
+	if ds == nil {
+		h.denyPrecheck(c, uid, username, dsID, database, schema, "datasource missing")
+		return false
+	}
+	// PG 缺 schema：**在这里就回 400**，不能放行到工厂。
+	//
+	// 放行的话，零授权用户发一个不带 schema 的请求就能区分
+	// 「数据源未开放库 X」（白名单外，工厂 400）与「请先选择 schema」（白名单内，
+	// querysvc 400）——探测口子在这条路径上原样留着，而且还会真建一次连接。
+	// 文案与 querysvc 的 ErrNoSchema 分支逐字相同，两条路径说法一致。
+	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
+		// 先按「schema 段通配」判一次库级权限：无权限的人一律 409，
+		// 否则他发一个不带 schema 的请求就能靠 400 探出
+		// 「这个 id 存在、而且是 PostgreSQL」。
+		if !h.Enforcer.Enforce(SubjectOf(uid),
+			querysvc.SQLAuthzObject(ds.ID, ds.Type, database, "*", "*"), "read") {
+			h.denyPrecheck(c, uid, username, dsID, database, schema, "no grant")
+			return false
+		}
+		h.auditDenied(c, uid, username, dsID, database, schema, "no schema declared")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先选择 schema（schema 字段必填）"})
+		return false
+	}
+	obj := querysvc.SQLAuthzObject(ds.ID, ds.Type, database, schema, "*")
+	if !h.Enforcer.Enforce(SubjectOf(uid), obj, "read") {
+		h.denyPrecheck(c, uid, username, dsID, database, schema, "no grant")
+		return false
+	}
+	return true
+}
+
+// denyPrecheck 写一条 query.denied 并回 409。
+//
+// 审计不能省：querysvc 里的 query.denied 只在它自己拒绝时写，而预检在它**之前**
+// 就拦下了——不补这一条的话，被拦下的未授权查询尝试在审计里一条记录都没有，
+// 而那正是最需要留痕的一类请求。
+func (h *QueryHandler) denyPrecheck(c *gin.Context, uid int64, username string, dsID int64, database, schema, reason string) {
+	h.auditDenied(c, uid, username, dsID, database, schema, reason)
+	c.JSON(http.StatusConflict, gin.H{"error": "数据源不存在或无权限"})
+}
+
+func (h *QueryHandler) auditDenied(c *gin.Context, uid int64, username string, dsID int64, database, schema, reason string) {
+	auditEvent(c, uid, username, "query.denied", dsID, map[string]any{
+		"reason":   reason,
+		"database": database,
+		"schema":   schema,
+		"source":   "precheck",
+	})
 }
 
 type sqlQueryRequest struct {
@@ -69,8 +169,16 @@ func (h *QueryHandler) ExecuteSQL(c *gin.Context) {
 		return
 	}
 
-	// 连接在鉴权**之后**才建（querysvc 里判）：先连再判等于让未授权用户
-	// 也能触发一次目标库连接，还能借报错探测目标库是否存在。
+	// 连接必须在鉴权**之后**才建：先连再判等于让未授权用户也能触发一次目标库
+	// 连接，还能借报错探测目标库是否存在 / 某个库是否在白名单里。
+	//
+	// 鉴权分两段：这里的 precheckSQL 只为堵住「工厂先跑」造成的白名单探测
+	// （未授权用户对白名单内外的库会得到两种不同报错）；真正的判定仍在
+	// querysvc.ExecuteSQL 里，那里有审计、只读校验与完整的错误分档。
+	uid, username, _ := currentUser(c)
+	if !h.precheckSQL(c, uid, username, req.DatasourceID, req.Database, req.Schema) {
+		return
+	}
 	ad, ds, err := h.Factory(req.DatasourceID, req.Database)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -87,7 +195,6 @@ func (h *QueryHandler) ExecuteSQL(c *gin.Context) {
 	// 不关等于按请求数泄漏连接池。
 	defer func() { _ = ad.Close() }()
 
-	uid, username, _ := currentUser(c)
 	res, err := h.Service.ExecuteSQL(c.Request.Context(), querysvc.SQLRequest{
 		Subject:      SubjectOf(uid),
 		ActorID:      uid,

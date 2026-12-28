@@ -276,6 +276,10 @@ func main() {
 	queryHandler := &httpapi.QueryHandler{
 		Service: querySvc,
 		Factory: makeAdapterFactory(ctx, dsStore),
+		// 建连前的库级预检（堵白名单探测）：不装就退化成「工厂先跑」，
+		// 零授权用户能靠两种报错试出库名是否在白名单里。
+		Datasrc:  dsStore,
+		Enforcer: enforcer,
 	}
 	redisHandler := &httpapi.RedisHandler{
 		Enforcer: enforcer,
@@ -294,6 +298,9 @@ func main() {
 		Tickets: ticketStore,
 		Datasrc: dsStore,
 		Factory: makeAdapterFactory(ctx, dsStore),
+		// 回滚专用：不校验库白名单（白名单被收窄后，已执行的工单仍要能撤回）。
+		// 没装配时回滚回落 Factory（保持既有行为）。
+		RollbackFactory: makeTicketRollbackFactory(ctx, dsStore),
 		// Redis 不走 adapter.New：它的「连接」是缓存复用的客户端，
 		// 变更链路拿同一个客户端建写执行器（见 httpapi/change_backend.go）。
 		RedisFactory: makeRedisTargetFactory(ctx, dsStore, cfg),
@@ -662,6 +669,22 @@ func (c *redisClientCache) get(id int64, db int, ds *model.Datasource, password 
 // 回传数据源行不是顺手带的：querysvc 拼鉴权对象要知道数据源类型
 // （PG 五段、其它四段，见 querysvc.SQLAuthzObject），而这里本来就读过这一行。
 func makeAdapterFactory(ctx context.Context, dsStore *store.DatasourceStore) httpapi.AdapterFactory {
+	return newAdapterFactory(ctx, dsStore, true)
+}
+
+// makeTicketRollbackFactory 是**回滚专用**的工厂：不校验库白名单。
+//
+// 为什么回滚必须能绕过白名单：工单执行时白名单放行了 db `shop`，事后 DBA
+// 把白名单收窄成 `["orders"]`，此时点回滚会被闸门拦下——而回滚的目标库是
+// 工单里**已经记死**的既成事实，语句当初就是在那里执行的。拦住它等于让
+// 已经改进去的数据无法撤回，与 checkTicketPGDB「回滚刻意不拦」是同一条理由。
+//
+// **只有回滚能用**：执行路径必须继续过闸门，否则白名单形同虚设。
+func makeTicketRollbackFactory(ctx context.Context, dsStore *store.DatasourceStore) httpapi.AdapterFactory {
+	return newAdapterFactory(ctx, dsStore, false)
+}
+
+func newAdapterFactory(ctx context.Context, dsStore *store.DatasourceStore, enforceWhitelist bool) httpapi.AdapterFactory {
 	return func(datasourceID int64, database string) (adapter.Adapter, *model.Datasource, error) {
 		ds, err := dsStore.Get(ctx, datasourceID)
 		if err != nil {
@@ -687,12 +710,19 @@ func makeAdapterFactory(ctx context.Context, dsStore *store.DatasourceStore) htt
 			// 库白名单是 DBA 主动收窄的口子：配了之后，账号本身能连上的库
 			// 也不许用。这里是**所有** PG 连接的必经之路，闸门放在这里而不是
 			// 散进各个 handler——散落必漏，漏一处就是一个能连工资库的口子。
-			if !ds.AllowsDatabase(database) {
+			//
+			// enforceWhitelist=false 只出现在回滚路径（makeTicketRollbackFactory）：
+			// 回滚的目标库是工单里已经记死的既成事实，不该受**当前**白名单约束。
+			if enforceWhitelist && !ds.AllowsDatabase(database) {
 				return nil, nil, fmt.Errorf("数据源未开放库 %q", database)
 			}
 			dbName = database
 		}
 
+		// 契约：**成功时 ad 与 ds 都非 nil**（失败一律 error）。
+		// 调用方（metadata 的 6 处 / query / export / mcp）因此直接 defer ad.Close()
+		// 而不再判空——若将来有调用方违反这条，表现为 nil 接口 panic 而不是
+		// 一句 500，所以这里不能返回 (nil, ds, nil)。
 		ad, err := adapter.New(adapter.ConnConfig{
 			Type:       string(ds.Type),
 			Host:       ds.Host,
