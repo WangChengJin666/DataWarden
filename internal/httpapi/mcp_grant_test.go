@@ -699,13 +699,18 @@ func TestMCP_QuerySQL_PrecheckBeforeConnect(t *testing.T) {
 	}
 	id := devIdentity()
 
-	// 1) 白名单外的库 → 统一文案，且**不建连**
+	// 1) 白名单外的库（但库级授权通过）→ 明确的「未开放库」文案，且**不建连**。
+	//
+	//    白名单判定刻意排在库级授权**之后**：走到这里的调用方本来就能用
+	//    list_databases 看到白名单内的库，把白名单外的库说成「不存在或无权限」
+	//    没有防探测收益，只会让模型以为数据源没了而反复重试（网页同场景回 400
+	//    「数据源未开放库 X」）。
 	d, f := newDeps(allowAll{})
 	_, err := d.querySQL(context.Background(), id, appmcp.SQLQuery{
 		DatasourceID: 1, Database: "salary", Schema: "public", SQL: "SELECT 1",
 	})
-	if err == nil || err.Error() != "数据源不存在或无权限" {
-		t.Fatalf("白名单外的库应回统一文案，实际 %v", err)
+	if err == nil || !strings.Contains(err.Error(), "未开放库") {
+		t.Fatalf("白名单外的库应回「未开放库」文案，实际 %v", err)
 	}
 	if f.calls != 0 {
 		t.Errorf("白名单外的库不该建连，工厂被调用 %d 次", f.calls)
@@ -778,5 +783,89 @@ func TestMCP_QuerySQL_PrecheckBeforeConnect(t *testing.T) {
 	})
 	if f4.calls != 1 {
 		t.Errorf("有权限且在白名单内应放行到工厂，calls = %d", f4.calls)
+	}
+}
+
+// TestMCP_QuerySQL_PrecheckReadFailureIsInternal 守住「读失败 ≠ 不存在」。
+//
+// 平台库瞬断时说成「数据源不存在或无权限」会让模型去核对数据源名、
+// 甚至让用户找 DBA，而真相只是连不上。原文只进日志，不回给模型。
+func TestMCP_QuerySQL_PrecheckReadFailureIsInternal(t *testing.T) {
+	ds := &memDatasources{
+		items:  []model.Datasource{{ID: 1, Name: "pg", Type: model.TypePostgreSQL}},
+		getErr: map[int64]error{1: errors.New(`query failed: relation "datasource" does not exist`)},
+	}
+	f := &reviewCountingFactory{ad: &okAdapter{}, ds: &model.Datasource{ID: 1, Type: model.TypePostgreSQL}}
+	d := &MCPDeps{
+		Metadata: &MetadataHandler{
+			Store:    &grantStorer{memDatasources: ds, scopes: []string{"*:*"}},
+			Enforcer: allowAll{},
+		},
+		Query: &QueryHandler{Service: &querysvc.Service{Enforcer: allowAll{}}, Factory: f.make},
+	}
+	_, err := d.querySQL(context.Background(), devIdentity(), appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", Schema: "public", SQL: "SELECT 1",
+	})
+	if err == nil {
+		t.Fatal("应当报错")
+	}
+	if actionable(err) {
+		t.Errorf("读失败被当成了用户可解决的问题: %v", err)
+	}
+	if err.Error() != "读取数据源失败" {
+		t.Errorf("err = %v, want 固定的「读取数据源失败」", err)
+	}
+	if strings.Contains(err.Error(), "relation") {
+		t.Errorf("内部错误原文漏给模型: %v", err)
+	}
+	if f.calls != 0 {
+		t.Errorf("读失败时不该建连，工厂被调用 %d 次", f.calls)
+	}
+}
+
+// editFailStorer 只让 **GetForEdit** 失败，Get 照常成功。
+//
+// 为什么需要它：`querySQL` 先走 `ensureVisible`（datasourceForTool 用 `Get`），
+// 再走 `ensureLibraryVisible`（用 `GetForEdit`）。若替身让两者一起失败，
+// 第一道就在 `datasourceForTool` 返回了，`ensureLibraryVisible` 的读失败分支
+// **不可达**——把那段判定整个删掉，用例照样绿（实测过）。
+type editFailStorer struct {
+	*grantStorer
+	editErr error
+}
+
+func (e *editFailStorer) GetForEdit(_ context.Context, _ int64) (*model.Datasource, error) {
+	return nil, e.editErr
+}
+
+// TestMCP_QuerySQL_LibraryPrecheckReadFailureIsInternal 单独钉住
+// `ensureLibraryVisible` 的「读失败 ≠ 不存在」分档。
+func TestMCP_QuerySQL_LibraryPrecheckReadFailureIsInternal(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{{ID: 1, Name: "pg", Type: model.TypePostgreSQL}}}
+	f := &reviewCountingFactory{ad: &okAdapter{}, ds: &model.Datasource{ID: 1, Type: model.TypePostgreSQL}}
+	d := &MCPDeps{
+		Metadata: &MetadataHandler{
+			Store: &editFailStorer{
+				grantStorer: &grantStorer{memDatasources: ds, scopes: []string{"*:*"}},
+				editErr:     errors.New(`query failed: relation "datasource" does not exist`),
+			},
+			Enforcer: allowAll{},
+		},
+		Query: &QueryHandler{Service: &querysvc.Service{Enforcer: allowAll{}}, Factory: f.make},
+	}
+	_, err := d.querySQL(context.Background(), devIdentity(), appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", Schema: "public", SQL: "SELECT 1",
+	})
+	if err == nil {
+		t.Fatal("应当报错")
+	}
+	if actionable(err) {
+		t.Errorf("读失败被当成了用户可解决的问题: %v", err)
+	}
+	if err.Error() != "读取数据源失败" {
+		t.Errorf("err = %v, want 固定的「读取数据源失败」", err)
+	}
+	if f.calls != 0 {
+		t.Errorf("读失败时不该建连，工厂被调用 %d 次", f.calls)
 	}
 }

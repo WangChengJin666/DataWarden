@@ -163,6 +163,16 @@ func ProbeScriptInSchema(ctx context.Context, ad Adapter, db, schema string, stm
 	}
 	// 其余实现（PG）本来就复用 adapter 自带的池，逐条调用即可。
 	//
+	// 实现 SchemaBatchProber 且给了 schema 时**优先走批量**（PG）：
+	// 逐条走 SchemaSyntaxProber 的话，每条语句都要 ensureSchemaUsable +
+	// set_config + RESET 各一次往返，100 条 = 600 次；probeScriptBudget 只有 6s，
+	// RTT 稍高就耗尽 → ErrProbeTimeout → 整批降级为「没验成」而且**没有 error**，
+	// 前端显示「基础检查通过」放行提交——连库校验静默消失（fail-open）。
+	//
+	// 批量实现把「建连 + 校验 schema + 设 search_path」各做一次，只循环 PREPARE。
+	if sbp, ok := ad.(SchemaBatchProber); ok && schema != "" {
+		return sbp.ProbeScriptInSchema(ctx, schema, stmts)
+	}
 	// 实现 SchemaSyntaxProber 且给了 schema 时走它：PG 需要先把 search_path
 	// 切到目标 schema，否则裸表名会在 public 上解析并被误判成语句错。
 	ssp, _ := ad.(SchemaSyntaxProber)
@@ -184,6 +194,17 @@ func ProbeScriptInSchema(ctx context.Context, ad Adapter, db, schema string, stm
 		}
 	}
 	return -1, nil
+}
+
+// SchemaBatchProber 是「一次连接、一次设置、循环探测」的可选能力（只有 PostgreSQL 实现）。
+//
+// 单条路径（SchemaSyntaxProber）每条语句都要重新建连 + 校验 schema + 设 search_path
+// + RESET，100 条语句就是 600 次往返，会把 probeScriptBudget 耗尽并让整批连库校验
+// 静默降级（fail-open）。批量实现把固定开销摊成一次。
+type SchemaBatchProber interface {
+	// ProbeScriptInSchema 在指定 schema 上逐条探测，返回第一条失败语句的下标
+	//（-1 表示全部通过）；语义与 ProbeScriptInSchema 的返回值一致。
+	ProbeScriptInSchema(ctx context.Context, schema string, stmts []string) (int, error)
 }
 
 // SchemaSyntaxProber 是「能在指定 schema 上解析语句」的可选能力，只有 PostgreSQL 实现。
@@ -438,9 +459,11 @@ func (a *pgAdapter) ProbeSyntaxInSchema(ctx context.Context, schema, sqlText str
 func ensureSchemaUsable(ctx context.Context, conn *sql.Conn, schema string) error {
 	var usable bool
 	err := conn.QueryRowContext(ctx,
+		// 用 oid 重载而不是 (name, text)：语义相同，但避免将来 PG 增加重载时的解析歧义。
+		// EXISTS 包裹让「schema 不存在」不报错（子查询无行 → 右侧不求值）。
 		`SELECT EXISTS (
 		   SELECT 1 FROM pg_namespace
-		   WHERE nspname = $1 AND has_schema_privilege(nspname, 'USAGE')
+		   WHERE nspname = $1 AND has_schema_privilege(oid, 'USAGE')
 		 )`, schema).Scan(&usable)
 	if err != nil {
 		// 查询本身失败（连接断、权限模型不可用）：同样按「没验成」处理。
@@ -456,6 +479,53 @@ func ensureSchemaUsable(ctx context.Context, conn *sql.Conn, schema string) erro
 //
 // 只用于「善后」：复位失败本来就不影响结论，但不能因此把连接占住不放。
 const resetSearchPathTimeout = 2 * time.Second
+
+// ProbeScriptInSchema 是批量版本：一次连接、一次 schema 校验、一次 set_config，
+// 只循环 PREPARE/DEALLOCATE，结束时 RESET 一次。
+//
+// 返回值语义与 ProbeScriptInSchema 相同：第一条失败语句的下标，-1 表示全部通过。
+func (a *pgAdapter) ProbeScriptInSchema(ctx context.Context, schema string, stmts []string) (int, error) {
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return -1, probeFailure(ctx, err)
+	}
+	defer conn.Close()
+
+	if err := ensureSchemaUsable(ctx, conn, schema); err != nil {
+		return -1, err
+	}
+	if _, err := conn.ExecContext(ctx,
+		"SELECT set_config('search_path', $1, false)", quotePGIdent(schema)+", public"); err != nil {
+		return -1, probeFailure(ctx, err)
+	}
+	defer func() {
+		rctx, rcancel := context.WithTimeout(context.Background(), resetSearchPathTimeout)
+		defer rcancel()
+		_, _ = conn.ExecContext(rctx, "RESET search_path")
+	}()
+
+	for i, stmt := range stmts {
+		if err := ctx.Err(); err != nil {
+			return -1, fmt.Errorf("%w: 一次校验的探测时间用尽（已检查前 %d 条）", ErrProbeTimeout, i)
+		}
+		if !pgPrepareable(stmt) {
+			continue
+		}
+		body := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(stmt), ";"))
+		if body == "" {
+			continue
+		}
+		// 固定名字 + 先 DEALLOCATE：连接归还池后会被复用，上一次如果 DEALLOCATE
+		// 失败（比如被 ctx 取消），残留的 prepared statement 会让这一次的 PREPARE
+		// 直接报 42P05，把用户一条正确的语句判成错。
+		_, _ = conn.ExecContext(ctx, "DEALLOCATE "+probeStmtName)
+		if _, err := conn.ExecContext(ctx, "PREPARE "+probeStmtName+" AS "+body); err != nil {
+			return i, probeFailure(ctx, err)
+		}
+		_, _ = conn.ExecContext(ctx, "DEALLOCATE "+probeStmtName)
+	}
+	return -1, nil
+}
 
 // probeStmtName 是连库校验用的 prepared statement 名字。
 // 连接是专用的，固定名字不会与用户语句冲突。

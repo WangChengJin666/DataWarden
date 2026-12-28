@@ -10,12 +10,13 @@
  * 调用方据 false 走「低权限」分支，是 fail-closed 的方向；
  * 如果哪天有人把它改成「不是管理角色就拒绝」，这些用例会提醒他代价。
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { AxiosError } from 'axios'
 import {
   dingTalkSyncRequestConfig,
   httpClient,
   isPrivilegedRole,
+  listSchemas,
   parseJsonBigintSafe,
   syncDingTalkNow,
   toBusinessError,
@@ -337,6 +338,45 @@ describe('手动同步的请求接线', () => {
     } finally {
       defaults.adapter = prevAdapter
       g.localStorage = prevStorage
+    }
+  })
+})
+
+/**
+ * listSchemas 的 skipAuthRedirect 接线。
+ *
+ * 这条是本轮 Critical 的红线：后端对「没有该库权限」回 403，而全局拦截器对
+ * 任何未标 skipAuthRedirect 的 403 都 clearSession() + 跳登录——提交工单页的
+ * 申请人往往还没有授权，查询页的库名又允许手填。不豁免的话选完数据源一打字
+ * 就被踢下线，表单内容全丢。
+ *
+ * 用 axios adapter 观察真正发出的 config：只断言「函数返回了数据」是抓不到
+ * 「标记没写进 config」这种回归的。
+ */
+describe('listSchemas', () => {
+  it('把 skipAuthRedirect 与 db 参数写进 axios config', async () => {
+    const spy = vi
+      .spyOn(httpClient, 'get')
+      .mockResolvedValue({ data: { items: ['public'] } } as never)
+    try {
+      const items = await listSchemas(1, 'shop', { skipAuthRedirect: true })
+      expect(items).toEqual(['public'])
+      const cfg = spy.mock.calls[0][1] as { params?: unknown; skipAuthRedirect?: boolean }
+      expect(cfg.skipAuthRedirect).toBe(true)
+      expect(cfg.params).toEqual({ db: 'shop' })
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('不传 opts 时**不带**该标记（默认仍走全局拦截器）', async () => {
+    const spy = vi.spyOn(httpClient, 'get').mockResolvedValue({ data: { items: [] } } as never)
+    try {
+      await listSchemas(1, 'shop')
+      const cfg = spy.mock.calls[0][1] as { skipAuthRedirect?: boolean }
+      expect(cfg.skipAuthRedirect).toBeUndefined()
+    } finally {
+      spy.mockRestore()
     }
   })
 })

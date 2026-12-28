@@ -168,8 +168,18 @@ func TestQuery_PrecheckBlocksWhitelistOracle(t *testing.T) {
 		t.Fatalf("预检拒绝应当逐条留审计（无权限 / 白名单外 / 不存在 / 缺 schema），实际 %d 条", len(denied))
 	}
 	for _, ev := range denied {
-		if ev.Detail["source"] != "precheck" {
-			t.Errorf("审计 detail.source = %v, want precheck", ev.Detail["source"])
+		// 必须是独立的 stage 键：**不能**用 source——querysvc 恒写
+		// source = "web"|"mcp"（入口维度），预检若也写 source，
+		// 按 source 过滤（「只看 AI 调用的」/「只看网页的」）会静默漏掉全部预检拒绝。
+		if ev.Detail["stage"] != "precheck" {
+			t.Errorf("审计 detail.stage = %v, want precheck", ev.Detail["stage"])
+		}
+		if _, dup := ev.Detail["source"]; dup {
+			t.Errorf("预检审计不该占用 source 键（querysvc 用它表示入口）：%v", ev.Detail["source"])
+		}
+		// 补齐 querysvc 恒写的字段，否则审计页 SQL 列对预检拒绝是空的
+		if _, ok := ev.Detail["datasource_id"]; !ok {
+			t.Errorf("预检审计缺 datasource_id：%v", ev.Detail)
 		}
 	}
 }
@@ -289,3 +299,32 @@ var (
 	_ json.Marshaler    = json.RawMessage(nil)
 	_                   = context.Background
 )
+
+// TestQuery_ErrForbiddenIs409 守住 querysvc 拒绝时的状态码。
+//
+// 预检已用同一套判定拦下绝大多数，剩下的是策略重建窗口（SyncGrants 先清后加）
+// 里的漏网之鱼——用 403 会让前端 clearSession() 跳登录，把一次权限抖动变成
+// 「被踢下线」。业务性拒绝一律 409。
+func TestQuery_ErrForbiddenIs409(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	f := &reviewCountingFactory{ad: &okAdapter{}, ds: &model.Datasource{ID: 1, Type: model.TypeMySQL}}
+	// 不装配预检（Datasrc/Enforcer 为 nil）→ 走 querysvc 自己的鉴权
+	h := &QueryHandler{
+		Service: &querysvc.Service{Enforcer: denyAll{}},
+		Factory: f.make,
+	}
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxUserID, int64(7))
+		c.Set(ctxUsername, "alice")
+		c.Set(ctxRole, string(model.RoleDeveloper))
+		c.Next()
+	})
+	r.POST("/query/sql", h.ExecuteSQL)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/query/sql",
+		strings.NewReader(`{"datasource_id":1,"database":"shop","sql":"SELECT 1"}`)))
+	if w.Code != http.StatusConflict {
+		t.Errorf("status = %d, want 409（403 会让前端清会话跳登录）, body=%s", w.Code, w.Body.String())
+	}
+}

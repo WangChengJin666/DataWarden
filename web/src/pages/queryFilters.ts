@@ -32,3 +32,17 @@ export function matchRedisDbOption(
   if (q === '' || q === currentDb.trim()) return true
   return String(optionValue ?? '').startsWith(q)
 }
+
+/**
+ * PostgreSQL 选完库之后默认落在哪个 schema。
+ *
+ * 优先 public（绝大多数库的业务表都在那儿）；没有 public 时**只在唯一候选**
+ * 时自动选中——自动猜一个错的 schema 比让用户自己选更糟（猜错的表现是
+ * 「查到了表，但不是我想查的那批」，而界面上看不出来）。
+ *
+ * 空列表返回空串：调用方据此不发任何元数据请求。
+ */
+export function pickDefaultSchema(list: string[]): string {
+  if (list.includes('public')) return 'public'
+  return list.length === 1 ? list[0] : ''
+}

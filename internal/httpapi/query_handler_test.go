@@ -113,8 +113,12 @@ func TestExecuteSQL_MissingDatabaseRejected(t *testing.T) {
 	}
 }
 
-// 无库授权时 403。表清单里写了什么都不影响——鉴权只看库。
-func TestExecuteSQL_NoDatabaseGrantIsForbidden(t *testing.T) {
+// 无库授权时 **409**（不是 403）。表清单里写了什么都不影响——鉴权只看库。
+//
+// 状态码是硬规则：前端拦截器对任何 403 都 clearSession() 跳登录，
+// 业务性拒绝用 403 会把「这个库没授权」变成「登录 → 403 → 再登录」的死循环。
+// 变异哨兵：把 query_handler.go 里 ErrForbidden 分支改回 StatusForbidden → 这条红。
+func TestExecuteSQL_NoDatabaseGrantIsConflict(t *testing.T) {
 	enf := &countingEnforcer{allowed: false}
 	engine := buildSQLRouter(t, "developer", enf)
 	tok := loginAndGetToken(t, engine, "alice", "pw")
@@ -127,8 +131,8 @@ func TestExecuteSQL_NoDatabaseGrantIsForbidden(t *testing.T) {
 		"sql":    "SELECT 1",
 	})
 
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403, body = %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409（403 会让前端清会话跳登录）, body = %s", w.Code, w.Body.String())
 	}
 	if len(enf.objects) != 1 || enf.objects[0] != "ds:3:shop:*" {
 		t.Errorf("auth objects = %v, want a single database-level check", enf.objects)

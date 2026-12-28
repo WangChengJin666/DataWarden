@@ -231,11 +231,16 @@ func (d *MCPDeps) ensureLibraryVisible(ctx context.Context, uid, datasourceID in
 	}
 	// GetForEdit：只需要类型与白名单，与密码无关（工厂仍用严格的 Get）。
 	ds, err := d.Metadata.Store.GetForEdit(ctx, datasourceID)
-	if err != nil || ds == nil {
+	if err != nil {
+		// 读失败 ≠ 不存在：平台库瞬断时说成「不存在或无权限」会让模型去核对
+		// 数据源名、甚至让用户找 DBA，而真相只是连不上。原文只进日志。
+		if !isDatasourceMissing(err) {
+			log.Printf("mcp query precheck: read datasource %d: %v", datasourceID, err)
+			return errors.New("读取数据源失败")
+		}
 		return &toolInputError{"数据源不存在或无权限"}
 	}
-	// 白名单：整源授权的调用方也受它约束（配了白名单之后，账号能连上的库也不许用）。
-	if !ds.AllowsDatabase(database) {
+	if ds == nil {
 		return &toolInputError{"数据源不存在或无权限"}
 	}
 	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
@@ -247,6 +252,15 @@ func (d *MCPDeps) ensureLibraryVisible(ctx context.Context, uid, datasourceID in
 	}
 	if !d.Metadata.allowed(uid, ds, database, schema, "*") {
 		return &toolInputError{"数据源不存在或无权限"}
+	}
+	// 白名单判定放在**库级授权之后**：
+	//
+	// 走到这里的调用方已经通过库级授权（整源授权或该库授权），他本来就能用
+	// list_databases 看到白名单内的库；此时再把白名单外的库说成「不存在或无权限」
+	// 没有防探测收益，只会让模型以为数据源没了而反复重试（网页同场景回的是
+	// 400「数据源未开放库 X」）。
+	if !ds.AllowsDatabase(database) {
+		return &toolInputError{"该数据源未开放库 " + database + "（不在库白名单内）"}
 	}
 	return nil
 }

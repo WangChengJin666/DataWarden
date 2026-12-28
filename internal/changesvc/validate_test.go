@@ -260,3 +260,64 @@ func TestValidateStatements_UsesSchemaProber(t *testing.T) {
 		t.Errorf("无 schema 时应走普通探测：schemas=%v stmts=%v", st2.gotSchemas, st2.gotStmts)
 	}
 }
+
+// batchSchemaStub 同时实现 SchemaBatchProber 与 SchemaSyntaxProber：
+// 断言给了 schema 时**优先走批量**。
+//
+// 逐条走单条路径的话，每条语句都要 ensureSchemaUsable + set_config + RESET
+// 各一次往返，100 条 = 600 次；probeScriptBudget 只有 6s，RTT 稍高就耗尽 →
+// 整批降级为「没验成」且没有 error，前端显示「基础检查通过」放行提交
+// ——连库校验静默消失（fail-open）。
+type batchSchemaStub struct {
+	probeAdapter
+	batchCalls  int
+	singleCalls int
+}
+
+func (b *batchSchemaStub) ProbeSyntax(_ context.Context, _, _ string) error {
+	b.singleCalls++
+	return nil
+}
+
+func (b *batchSchemaStub) ProbeSyntaxInSchema(_ context.Context, _, _ string) error {
+	b.singleCalls++
+	return nil
+}
+
+func (b *batchSchemaStub) ProbeScriptInSchema(_ context.Context, _ string, stmts []string) (int, error) {
+	b.batchCalls++
+	return -1, nil
+}
+
+func TestValidateStatements_PrefersBatchProber(t *testing.T) {
+	st := &batchSchemaStub{}
+	stmts := []string{"SELECT 1", "SELECT 2", "SELECT 3"}
+	res := ValidateStatements(context.Background(), st, "shop", ValidateOptions{
+		Statements: stmts,
+		Kind:       model.TypePostgreSQL,
+		Dialect:    DialectGeneric,
+		Mode:       ValidateQuery,
+		Schema:     "audit",
+	})
+	if res.HasError() {
+		t.Fatalf("不应报错：%+v", res)
+	}
+	if st.batchCalls != 1 {
+		t.Errorf("应当走一次批量探测，batchCalls = %d", st.batchCalls)
+	}
+	if st.singleCalls != 0 {
+		t.Errorf("给了 schema 时不该逐条走单条路径，singleCalls = %d", st.singleCalls)
+	}
+
+	// 没给 schema 时回落单条路径（保持既有行为）
+	st2 := &batchSchemaStub{}
+	ValidateStatements(context.Background(), st2, "shop", ValidateOptions{
+		Statements: stmts,
+		Kind:       model.TypePostgreSQL,
+		Dialect:    DialectGeneric,
+		Mode:       ValidateQuery,
+	})
+	if st2.batchCalls != 0 || st2.singleCalls != len(stmts) {
+		t.Errorf("无 schema 时应逐条探测：batch=%d single=%d", st2.batchCalls, st2.singleCalls)
+	}
+}

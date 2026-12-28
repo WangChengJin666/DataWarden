@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -845,6 +846,13 @@ type scopeLister interface {
 func (h *MetadataHandler) datasourceForTool(ctx context.Context, uid, datasourceID int64) (*model.Datasource, error) {
 	ds, err := h.Store.Get(ctx, datasourceID)
 	if err != nil {
+		// 读失败 ≠ 不存在：平台库瞬断 / 密码解不开都说成「不存在或无权限」，
+		// 会让模型去核对数据源名、让用户找 DBA，而真相只是连不上。
+		// 原文只进日志（store 错误常带表名与 SQLSTATE）。
+		if !isDatasourceMissing(err) {
+			log.Printf("mcp datasourceForTool: read datasource %d: %v", datasourceID, err)
+			return nil, errors.New("读取数据源失败")
+		}
 		return nil, &toolInputError{"数据源不存在或无权限"}
 	}
 	// 管理角色对所有数据源免授权（内置策略 ds:*:*:*），与 grants/mine 口径一致。

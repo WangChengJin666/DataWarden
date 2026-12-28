@@ -83,6 +83,8 @@ export default function SubmitTab({ onSubmitted, initial }: SubmitProps) {
   useEffect(
     () => () => {
       window.clearTimeout(pgSchemaTimer.current)
+      // 序号也要推进：定时器清了，但在飞的响应回来时仍会 setState（卸载后无效开销）
+      pgSchemaReqSeq.current += 1
     },
     [],
   )

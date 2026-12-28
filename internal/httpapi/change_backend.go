@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 
@@ -57,6 +58,9 @@ func (f *ChangeBackend) Open(ds *model.Datasource, database, dbName string, roll
 	sqlFactory := f.SQL
 	if rollback && f.SQLRollback != nil {
 		sqlFactory = f.SQLRollback
+	}
+	if rollback {
+		logLegacyPGRollback(ds, dbName)
 	}
 	switch ds.Type {
 	case model.TypeRedis:
@@ -182,6 +186,20 @@ func checkTicketPGDB(ds *model.Datasource, dsErr error, rollback bool, dbName st
 			"语句没有发出去。请重新提交工单并选择目标库")
 	}
 	return nil
+}
+
+// logLegacyPGRollback 在回滚一张存量 PG 工单（db_name 为空）时留一行日志。
+//
+// 回滚刻意不拦（见 checkTicketPGDB），此时工厂会用数据源**当前**配置的引导库；
+// 若 DBA 后来把引导库清空了，adapter 会回落到 postgres，回滚语句大概率 42P01。
+// 这不是能在拦截层解决的问题（拦住等于让已改数据无法撤回），但必须留痕，
+// 否则「回滚失败」查不出与引导库被改过有关。
+func logLegacyPGRollback(ds *model.Datasource, dbName string) {
+	if ds == nil || ds.Type != model.TypePostgreSQL || strings.TrimSpace(dbName) != "" {
+		return
+	}
+	log.Printf("change ticket rollback: 存量 PG 工单没有 db_name，回滚落在数据源当前引导库 %q 上"+
+		"（若它已被清空，会回落到 postgres）", ds.Database)
 }
 
 // ChangedTypes 是支持数据变更工单的数据源类型。

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { matchNameOption, matchRedisDbOption } from './queryFilters'
+import { matchNameOption, matchRedisDbOption, pickDefaultSchema } from './queryFilters'
 
 describe('matchNameOption', () => {
   it('空串与全空格时全量放行', () => {
@@ -43,5 +43,22 @@ describe('matchRedisDbOption', () => {
 
   it('optionValue 为 undefined 时不抛错、不误命中', () => {
     expect(matchRedisDbOption('1', undefined, '0')).toBe(false)
+  })
+})
+
+describe('pickDefaultSchema', () => {
+  it('有 public 就选 public', () => {
+    expect(pickDefaultSchema(['audit', 'public'])).toBe('public')
+  })
+  it('没有 public 且只有一个候选时自动选中', () => {
+    expect(pickDefaultSchema(['audit'])).toBe('audit')
+  })
+  it('没有 public 且多个候选时**不猜**', () => {
+    // 自动猜一个错的 schema 比让用户自己选更糟：猜错的表现是
+    // 「查到了表，但不是我想查的那批」，界面上看不出来。
+    expect(pickDefaultSchema(['audit', 'billing'])).toBe('')
+  })
+  it('空列表返回空串（调用方据此不发元数据请求）', () => {
+    expect(pickDefaultSchema([])).toBe('')
   })
 })

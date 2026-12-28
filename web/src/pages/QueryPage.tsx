@@ -46,7 +46,7 @@ import {
   listTables,
   saveBlob,
 } from '@/api/client'
-import { matchNameOption, matchRedisDbOption } from './queryFilters'
+import { matchNameOption, matchRedisDbOption, pickDefaultSchema } from './queryFilters'
 import type {
   DatasourceBrief,
   QueryResult,
@@ -555,6 +555,8 @@ export default function QueryPage() {
   const schemaReqSeq = useRef(0)
   // PG schema 列表请求序号：快速切库时旧库的 schema 列表可能后到
   const pgSchemaReqSeq = useRef(0)
+  // 失焦兜底补拉的上一次目标（去重用）：值没变就不重复发请求
+  const lastBlurKey = useRef('')
 
   // 编辑器实例与「随状态变化需要重新配置」的 compartment。
   // 补全要用到最新的 schema，而 EditorView 是长期的——用 Compartment 热替换，
@@ -853,6 +855,13 @@ export default function QueryPage() {
     tableReqSeq.current += 1
     schemaReqSeq.current += 1
     setTableLoading(false)
+    // **必须**同时作废 schema 列表请求：选库后 /schemas 还在飞时用户手填了
+    // schema，响应回来会把 `setPgSchema(picked)` 覆盖掉用户明确选定的值，
+    // 随后点执行就落在别的 schema 上——与本轮加序号要防的是同一类竞态，
+    // 只是漏了「schema 侧输入」这一个入口。
+    pgSchemaReqSeq.current += 1
+    setSchemaLoading(false)
+    setSchemaError('')
   }
 
   /**
@@ -864,15 +873,21 @@ export default function QueryPage() {
    * 失焦是一次明确的「我填完了」，在这里补一次请求最自然。
    */
   const onTargetBlur = () => {
-    if (!datasourceId || !database.trim()) return
-    if (isPG) {
-      if (!pgSchema.trim()) return
-      void loadTables(datasourceId, database, pgSchema)
-      void loadSchema(datasourceId, database, pgSchema)
-      return
-    }
-    void loadTables(datasourceId, database)
-    void loadSchema(datasourceId, database)
+    if (!datasourceId) return
+    // 与执行 / 导出 / 校验同一口径 trim：这里传未 trim 的值会让「补全用的」
+    // 与「实际执行的」不是同一个库名（后端 metadata 现在会 TrimSpace 兜住，
+    // 但那不是前端可以依赖的契约）。
+    const db = database.trim()
+    if (!db) return
+    const schema = isPG ? pgSchema.trim() : ''
+    if (isPG && !schema) return
+    // 去重：值没变就不重发（点一下 Reload 图标、点进编辑器都会触发 blur，
+    // 每次多发两个请求纯属浪费）。
+    const key = `${datasourceId}:${db}:${schema}`
+    if (key === lastBlurKey.current) return
+    lastBlurKey.current = key
+    void loadTables(datasourceId, db, isPG ? schema : undefined)
+    void loadSchema(datasourceId, db, isPG ? schema : undefined)
   }
 
   // 库变了就重拉表清单与表结构
@@ -948,7 +963,7 @@ export default function QueryPage() {
       if (seq !== pgSchemaReqSeq.current) return
       setSchemaOptions(list)
       setSchemaError('')
-      const picked = list.includes('public') ? 'public' : list.length === 1 ? list[0] : ''
+      const picked = pickDefaultSchema(list)
       setPgSchema(picked)
       if (picked) {
         void loadTables(id, db, picked)

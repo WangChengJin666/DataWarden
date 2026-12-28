@@ -64,7 +64,7 @@ type QueryHandler struct {
 //
 // 但**读失败必须单独 500**：平台库瞬断不是「你没权限」，把它说成 409 会让
 // 用户去核对数据源名甚至找管理员重建，而真相只是数据库连不上。
-func (h *QueryHandler) precheckSQL(c *gin.Context, uid int64, username string, dsID int64, database, schema string) bool {
+func (h *QueryHandler) precheckSQL(c *gin.Context, uid int64, username string, dsID int64, database, schema, sqlText string, tables []string) bool {
 	if h.Datasrc == nil || h.Enforcer == nil {
 		return true
 	}
@@ -81,11 +81,11 @@ func (h *QueryHandler) precheckSQL(c *gin.Context, uid int64, username string, d
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 			return false
 		}
-		h.denyPrecheck(c, uid, username, dsID, database, schema, "datasource missing")
+		h.denyPrecheck(c, uid, username, dsID, database, schema, sqlText, tables, "datasource missing")
 		return false
 	}
 	if ds == nil {
-		h.denyPrecheck(c, uid, username, dsID, database, schema, "datasource missing")
+		h.denyPrecheck(c, uid, username, dsID, database, schema, sqlText, tables, "datasource missing")
 		return false
 	}
 	// PG 缺 schema：**在这里就回 400**，不能放行到工厂。
@@ -100,16 +100,16 @@ func (h *QueryHandler) precheckSQL(c *gin.Context, uid int64, username string, d
 		// 「这个 id 存在、而且是 PostgreSQL」。
 		if !h.Enforcer.Enforce(SubjectOf(uid),
 			querysvc.SQLAuthzObject(ds.ID, ds.Type, database, "*", "*"), "read") {
-			h.denyPrecheck(c, uid, username, dsID, database, schema, "no grant")
+			h.denyPrecheck(c, uid, username, dsID, database, schema, sqlText, tables, "no grant")
 			return false
 		}
-		h.auditDenied(c, uid, username, dsID, database, schema, "no schema declared")
+		h.auditDenied(c, uid, username, dsID, database, schema, sqlText, tables, "no schema declared")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请先选择 schema（schema 字段必填）"})
 		return false
 	}
 	obj := querysvc.SQLAuthzObject(ds.ID, ds.Type, database, schema, "*")
 	if !h.Enforcer.Enforce(SubjectOf(uid), obj, "read") {
-		h.denyPrecheck(c, uid, username, dsID, database, schema, "no grant")
+		h.denyPrecheck(c, uid, username, dsID, database, schema, sqlText, tables, "no grant")
 		return false
 	}
 	return true
@@ -120,18 +120,33 @@ func (h *QueryHandler) precheckSQL(c *gin.Context, uid int64, username string, d
 // 审计不能省：querysvc 里的 query.denied 只在它自己拒绝时写，而预检在它**之前**
 // 就拦下了——不补这一条的话，被拦下的未授权查询尝试在审计里一条记录都没有，
 // 而那正是最需要留痕的一类请求。
-func (h *QueryHandler) denyPrecheck(c *gin.Context, uid int64, username string, dsID int64, database, schema, reason string) {
-	h.auditDenied(c, uid, username, dsID, database, schema, reason)
+func (h *QueryHandler) denyPrecheck(c *gin.Context, uid int64, username string, dsID int64, database, schema, sqlText string, tables []string, reason string) {
+	h.auditDenied(c, uid, username, dsID, database, schema, sqlText, tables, reason)
 	c.JSON(http.StatusConflict, gin.H{"error": "数据源不存在或无权限"})
 }
 
-func (h *QueryHandler) auditDenied(c *gin.Context, uid int64, username string, dsID int64, database, schema, reason string) {
-	auditEvent(c, uid, username, "query.denied", dsID, map[string]any{
-		"reason":   reason,
-		"database": database,
-		"schema":   schema,
-		"source":   "precheck",
-	})
+// auditDenied 写一条与 querysvc 同口径的 query.denied。
+//
+// **detail.source 不能用**：querysvc 恒写 `source = "web"|"mcp"`（入口维度），
+// 预检若也写 source=precheck，按 source 过滤（「只看 AI 调用的」/「只看网页的」）
+// 会静默漏掉全部预检拒绝——而那正是最需要留痕的一类。改用独立的 stage 键。
+//
+// 同时补齐 querysvc 恒写的几个字段，否则审计页的 SQL 列对预检拒绝是空的。
+func (h *QueryHandler) auditDenied(c *gin.Context, uid int64, username string, dsID int64, database, schema, sqlText string, tables []string, reason string) {
+	detail := map[string]any{
+		"reason":        reason,
+		"database":      database,
+		"schema":        schema,
+		"datasource_id": dsID,
+		"stage":         "precheck",
+	}
+	if sqlText != "" {
+		detail["sql"] = sqlText
+	}
+	if len(tables) > 0 {
+		detail["tables"] = tables
+	}
+	auditEvent(c, uid, username, "query.denied", dsID, detail)
 }
 
 type sqlQueryRequest struct {
@@ -176,7 +191,7 @@ func (h *QueryHandler) ExecuteSQL(c *gin.Context) {
 	// （未授权用户对白名单内外的库会得到两种不同报错）；真正的判定仍在
 	// querysvc.ExecuteSQL 里，那里有审计、只读校验与完整的错误分档。
 	uid, username, _ := currentUser(c)
-	if !h.precheckSQL(c, uid, username, req.DatasourceID, req.Database, req.Schema) {
+	if !h.precheckSQL(c, uid, username, req.DatasourceID, req.Database, req.Schema, req.SQL, req.Tables) {
 		return
 	}
 	ad, ds, err := h.Factory(req.DatasourceID, req.Database)
@@ -214,9 +229,13 @@ func (h *QueryHandler) ExecuteSQL(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, querysvc.ErrForbidden):
+			// 状态码用 409 而不是 403：全局拦截器对任何 403 都 clearSession() +
+			// 跳登录（那个分支的本意是「你的身份过期了」）。预检已经用同一套
+			// 判定拦下绝大多数，这里只剩策略重建窗口（SyncGrants 先清后加）里
+			// 的漏网之鱼——用 403 会把一次权限抖动变成「被踢下线」。
 			// 不提示具体缺什么权限：库级的拒绝已经足够明确，
 			// 再说细就等于告诉用户「这个数据源上有哪些库」
-			c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this database"})
+			c.JSON(http.StatusConflict, gin.H{"error": "no permission on this database"})
 		case errors.Is(err, querysvc.ErrNoDatabase):
 			// 前端有「先选库」的前置校验，正常流程走不到这里；
 			// 出现说明是直接调接口，提示要能指导对方补什么参数。
