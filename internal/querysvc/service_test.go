@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/opensourceprj/datawarden/internal/adapter"
+	"github.com/opensourceprj/datawarden/internal/model"
 )
 
 // stubAdapter 返回固定结果，用于隔离数据库依赖。
@@ -392,4 +393,73 @@ type failingAuditor struct{}
 
 func (failingAuditor) Record(ctx context.Context, e AuditEvent) error {
 	return errors.New("audit db down")
+}
+
+// TestSQLAuthzObject_Shape 钉住两种形状：PG 五段、其它四段。
+//
+// 形状不是风格问题：casbin 的 keyMatch 取**策略侧**第一个 `*` 之前的部分作前缀，
+// 整源授权 ds:<id>:*:* 的前缀是 "ds:<id>:"，五段与四段请求都能命中它；
+// 而四段**策略**对五段请求不匹配（fail-closed）。所以形状一旦写错，
+// 要么存量授权全失效，要么少拼一段让判定在错误语义下成功。
+func TestSQLAuthzObject_Shape(t *testing.T) {
+	if got := SQLAuthzObject(7, model.TypePostgreSQL, "shop", "public", "orders"); got != "ds:7:shop:public:orders" {
+		t.Errorf("PG = %q, want ds:7:shop:public:orders", got)
+	}
+	if got := SQLAuthzObject(7, model.TypeMySQL, "shop", "public", "orders"); got != "ds:7:shop:orders" {
+		t.Errorf("MySQL = %q, want ds:7:shop:orders（schema 不参与，PG 之外没有这一层）", got)
+	}
+	if got := SQLAuthzObject(7, model.TypeMongoDB, "shop", "", "users"); got != "ds:7:shop:users" {
+		t.Errorf("Mongo = %q, want ds:7:shop:users", got)
+	}
+}
+
+// TestExecuteSQL_PGMissingSchemaIsRejected 守住「PG 缺 schema 一律拒」。
+//
+// 少拼一段不会让判定失败，只会让它**在错误的语义下成功**（例如落到别的
+// schema 上执行），比拒绝危险得多。所以必须在鉴权之前就拒，并且**不能**
+// 已经问过 Enforcer——那会把一次错误的判定留在审计里。
+func TestExecuteSQL_PGMissingSchemaIsRejected(t *testing.T) {
+	enforcer := &recordingEnforcer{allowed: true}
+	svc := &Service{Enforcer: enforcer, Auditor: &recordingAuditor{}}
+	stub := &stubAdapter{result: &adapter.QueryResult{}}
+
+	_, err := svc.ExecuteSQL(context.Background(), SQLRequest{
+		Subject:        "u:1",
+		DatasourceID:   7,
+		DatasourceType: model.TypePostgreSQL,
+		Database:       "shop",
+		Schema:         "  ", // 纯空格按缺处理
+		SQL:            "SELECT 1",
+	}, stub)
+
+	if !errors.Is(err, ErrNoSchema) {
+		t.Fatalf("err = %v, want ErrNoSchema", err)
+	}
+	if enforcer.lastObj != "" {
+		t.Errorf("缺 schema 时不该问 Enforcer（实际对象 %q）", enforcer.lastObj)
+	}
+	if stub.called {
+		t.Error("缺 schema 时不该执行语句")
+	}
+}
+
+// TestExecuteSQL_NonPGDoesNotRequireSchema：只有 PG 有 schema 这一层，
+// MySQL / Mongo 不传 schema 必须照常放行（否则会把非 PG 的路全堵死）。
+func TestExecuteSQL_NonPGDoesNotRequireSchema(t *testing.T) {
+	enforcer := &recordingEnforcer{allowed: true}
+	svc := &Service{Enforcer: enforcer, Auditor: &recordingAuditor{}}
+	stub := &stubAdapter{result: &adapter.QueryResult{}}
+
+	if _, err := svc.ExecuteSQL(context.Background(), SQLRequest{
+		Subject:        "u:1",
+		DatasourceID:   7,
+		DatasourceType: model.TypeMySQL,
+		Database:       "shop",
+		SQL:            "SELECT 1",
+	}, stub); err != nil {
+		t.Fatalf("MySQL 不该要求 schema: %v", err)
+	}
+	if enforcer.lastObj != "ds:7:shop:*" {
+		t.Errorf("鉴权对象 = %q, want ds:7:shop:*", enforcer.lastObj)
+	}
 }

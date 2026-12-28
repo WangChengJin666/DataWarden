@@ -176,3 +176,40 @@ func TestUserStatus_Assignable(t *testing.T) {
 		t.Error("deleted 不应可指派")
 	}
 }
+
+// TestAllowsDatabase 钉住 PostgreSQL 库白名单的判定。
+//
+// 这是白名单的**唯一**判定点（工厂 / 元数据 / 建单共用），语义错一条就会
+// 变成「配了白名单却还能查全部库」或「留空却什么都查不了」。
+func TestAllowsDatabase(t *testing.T) {
+	cases := []struct {
+		name string
+		typ  DatasourceType
+		list []string
+		db   string
+		want bool
+	}{
+		{"PG 留空 = 自动发现", TypePostgreSQL, nil, "shop", true},
+		{"PG 留空（空切片）= 自动发现", TypePostgreSQL, []string{}, "shop", true},
+		{"PG 白名单命中", TypePostgreSQL, []string{"shop", "crm"}, "crm", true},
+		{"PG 白名单未命中", TypePostgreSQL, []string{"shop"}, "crm", false},
+		// 空库名不能被当成「命中」：它不是任何真实库的名字，
+		// 放行等于让「没选库」的请求绕过白名单。
+		{"PG 空库名不匹配", TypePostgreSQL, []string{"shop"}, "", false},
+		// 精确匹配：PG 的库名区分大小写，通配符也在 handler 层被拒，
+		// 这里若改成前缀 / 忽略大小写匹配，等于悄悄放宽了白名单。
+		{"PG 大小写敏感", TypePostgreSQL, []string{"Shop"}, "shop", false},
+		{"PG 通配符不生效", TypePostgreSQL, []string{"*"}, "shop", false},
+		{"非 PG 忽略白名单", TypeMySQL, []string{"shop"}, "crm", true},
+		{"Redis 忽略白名单", TypeRedis, []string{"0"}, "3", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := &Datasource{Type: c.typ, Databases: c.list}
+			if got := d.AllowsDatabase(c.db); got != c.want {
+				t.Errorf("AllowsDatabase(%q) = %v, want %v（list=%v type=%s）",
+					c.db, got, c.want, c.list, c.typ)
+			}
+		})
+	}
+}
