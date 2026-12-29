@@ -237,6 +237,11 @@ func (d *MCPDeps) listTables(ctx context.Context, id appmcp.Identity, dsID int64
 	if !granted {
 		// 零授权：与网页侧 /tables 同口径记 denied（响应仍是空清单）。
 		// 不记的话 MCP 侧的表枚举探查在审计「结果」维度会被归成成功。
+		//
+		// ⚠ 这里的 error 刻意**硬编码**成与网页侧同一个英文串，而不是走
+		// mcpMetaResult：那条路径按 mcpDeniedTexts 匹配中文拒绝文案，这条分支
+		// 没有 err 可喂。别为了「统一」改成走 mcpMetaResult——那会静默降级成
+		// failed（该英文串不在 mcpDeniedTexts 里）。
 		d.auditTool(ctx, id, "datasource.tables", dsID, map[string]any{
 			"database": database,
 			"schema":   schema,

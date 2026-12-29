@@ -943,7 +943,11 @@ func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, u
 		granted := false
 		for _, sc := range scopes {
 			sdb, tables := splitScope(sc)
-			if sdb != db {
+			// 整源授权（scope = "*"）对**任何**库都成立：审批落库的 scope 固定是
+			// authz.ScopeAllDatabases，所以这才是唯一在产形态，`shop:*` 反而是
+			// 历史数据。不放行 `*` 的话，策略刷新窗口内整源授权用户会被记成
+			// denied 假阳性（DBA「只看被拒绝的」会看到一串越权告警）。
+			if sdb != db && sdb != "*" {
 				continue
 			}
 			// splitScope 把 `shop:*` / `shop:` 的 `*` 与空表清单都吃掉 → tables 为空。
@@ -1233,8 +1237,14 @@ func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID i
 		return nil, false, err
 	}
 	// Redis 没有表：给空列表而不是报错，模型据此知道该改用 query_redis。
-	// granted=true：Redis 分支不连库、无暴露面，不该被记成 denied。
+	//
+	// 但**零授权必须 granted=false**（与网页侧 ListTables 的 Redis 早退同口径）：
+	// 完全零授权已被 datasourceForTool 拦下，这里补的是「有源授权、无该 db 授权」
+	// ——不判的话网页记 denied、MCP 记成功，分叉仍在。
 	if ds.Type == model.TypeRedis {
+		if !h.allowed(uid, ds, database, "*", "*") {
+			return []string{}, false, nil
+		}
 		return []string{}, true, nil
 	}
 	// database 必须校验。缺了它，审计里会落下 `database: ""`，而摘要模板的

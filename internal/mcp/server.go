@@ -54,8 +54,9 @@ func New(deps Deps, maxRows int) *Server {
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{
 		Name: "list_schemas",
 		Description: "列出 PostgreSQL 某个 database 下的 schema。" +
-			"PostgreSQL 是 database → schema → table 三层，query_sql / list_tables / describe_table 都要带 schema；" +
-			"其它类型没有这一层，返回空列表；没有该库授权时会被拒绝（与网页侧同口径）。",
+			"PostgreSQL 是 database → schema → table 三层，query_sql / list_tables / describe_table 都要带 schema。" +
+			"没有该库授权时会被拒绝（对所有类型都适用，与网页侧同口径）。" +
+			"其它类型没有 schema 这一层，有授权时返回空列表。",
 	}, s.listSchemas)
 
 	sdkmcp.AddTool(sdk, &sdkmcp.Tool{

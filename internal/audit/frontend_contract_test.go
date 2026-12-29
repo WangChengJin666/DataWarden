@@ -254,7 +254,8 @@ func TestContractActions_CoverAllShared(t *testing.T) {
 //
 // ⚠ 这是**形状锁**不是语义守卫：正则要求单行、`return denied ? '…' : '…'`、
 // 精确单空格、单引号内不含 `'`。等价改写（prettier 折行的多行三元、
-// `return (denied) ? …`、把两档先赋给变量再 return、模板里出现撇号）都会
+// `return (denied) ? …`、把两档先赋给变量再 return、模板里出现撇号、
+// 行尾加注释或分号）都会
 // **响亮变红**（found=false → t.Errorf），不会静默绿。改形状时同步本用例。
 //
 // 返回的是**位置绑定**的两档（denied 档 / failed 档），不是「表达式里包含哪些串」：
@@ -374,16 +375,18 @@ func TestVariants_MatchFrontend(t *testing.T) {
 		t.Error("前端找不到 summaryVariantOf 函数（改名了？请同步本用例）")
 	} else if !strings.Contains(body, "if (errorRenderable(detail.error))") {
 		t.Error("summaryVariantOf 的元数据失败分支必须用 errorRenderable(detail.error) 判定（与后端 failureErrorText 同口径）")
-	} else if m := regexp.MustCompile(`const denied = ([^\n]*)`).FindStringSubmatch(body); m == nil ||
-		strings.TrimSpace(m[1]) != "detail.result === 'denied'" {
+	} else if ms := regexp.MustCompile(`const denied = ([^\n]*)`).FindAllStringSubmatch(body, -1); len(ms) != 1 ||
+		strings.TrimSpace(ms[0][1]) != "detail.result === 'denied'" {
 		// 只钉 errorRenderable 不够：把 denied 的推导改成 `=== 'failed'` 或
 		// `!== 'failed'`，前端重算的两档会整体互换，而两档位置比对照样通过。
 		//
 		// 精确比对而不是 Contains：后者挡不住 `=== 'denied' || detail.force`
 		// 这种「追加放行条件」的改写。
+		// 要求**恰好 1 处**：FindStringSubmatch 取的是第一处，在真实语句之前加一行
+		// 含该字面量的注释（或引入第二个声明）就会假绿。
 		got := ""
-		if m != nil {
-			got = strings.TrimSpace(m[1])
+		if len(ms) > 0 {
+			got = strings.TrimSpace(ms[0][1])
 		}
 		t.Errorf("summaryVariantOf 必须用 `const denied = detail.result === 'denied'` 推导分档"+
 			"（与后端 metadataFailedVariant 的 `r == \"denied\"` 同一口径），实际 = %q", got)

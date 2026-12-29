@@ -151,8 +151,11 @@ func assertFailureRecord(t *testing.T, e querysvc.AuditEvent, want string) {
 	// 成功（audit_store 的 success 判据是 COALESCE(detail->>'result','')
 	// NOT IN ('denied','failed')，而这批 action 都没有 _denied / _failed 后缀）。
 	//
-	// 放在这里而不是逐个子用例调 assertResult：502 / 503 分支有 7 处左右，
+	// 放在这里而不是逐个子用例调 assertResult：502 / 503 分支有 9 处，
 	// 逐个加断言会漏，删掉任一处的 `"result": "failed"` 都不该绿。
+	//
+	// ⚠ 这条只挡「缺失」不挡「写错值」：把某处 `"failed"` 改成 `"denied"`
+	// （故障误报成越权）本断言不红。502 / 503 分支用 assertFailedRecord 钉死值。
 	if r, ok := e.Detail["result"].(string); !ok || (r != "failed" && r != "denied") {
 		t.Errorf("detail.result = %#v, want \"failed\" 或 \"denied\"", e.Detail["result"])
 	}
@@ -207,7 +210,7 @@ func TestMetadata_ListDatabases_Audits(t *testing.T) {
 			t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.databases")
-		assertFailureRecord(t, e, "connection refused")
+		assertFailedRecord(t, e, "connection refused")
 	})
 }
 
@@ -236,7 +239,7 @@ func TestMetadata_ListSchemas_Audits(t *testing.T) {
 			t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.schemas")
-		assertFailureRecord(t, e, "permission denied")
+		assertFailedRecord(t, e, "permission denied")
 	})
 
 	t.Run("库级无权限也留痕且不连库", func(t *testing.T) {
@@ -255,6 +258,7 @@ func TestMetadata_ListSchemas_Audits(t *testing.T) {
 		}
 		e := assertWebAudit(t, audit, "datasource.schemas")
 		assertFailureRecord(t, e, "no permission on this database")
+		assertResult(t, e, "denied")
 		if e.Detail["database"] != "shop" {
 			t.Errorf("detail.database = %v, want shop", e.Detail["database"])
 		}
@@ -298,7 +302,7 @@ func TestMetadata_ListTables_Audits(t *testing.T) {
 			t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.tables")
-		assertFailureRecord(t, e, "timeout")
+		assertFailedRecord(t, e, "timeout")
 	})
 
 	// 回归保护（不是变异哨兵）：Redis 没有表的概念，返回空清单即没有暴露面，
@@ -359,7 +363,7 @@ func TestMetadata_Columns_Audits(t *testing.T) {
 			t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.columns")
-		assertFailureRecord(t, e, "timeout")
+		assertFailedRecord(t, e, "timeout")
 	})
 
 	t.Run("表级无权限也留痕且不连库", func(t *testing.T) {
@@ -468,7 +472,7 @@ func TestMetadata_Schema_Audits(t *testing.T) {
 			t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.schema")
-		assertFailureRecord(t, e, "GrantScopes")
+		assertFailedRecord(t, e, "GrantScopes")
 	})
 
 	t.Run("建连失败 502 留痕", func(t *testing.T) {
@@ -484,7 +488,7 @@ func TestMetadata_Schema_Audits(t *testing.T) {
 			t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.schema")
-		assertFailureRecord(t, e, "bad tls config")
+		assertFailedRecord(t, e, "bad tls config")
 	})
 
 	t.Run("读取失败 502 留痕", func(t *testing.T) {
@@ -499,7 +503,7 @@ func TestMetadata_Schema_Audits(t *testing.T) {
 			t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.schema")
-		assertFailureRecord(t, e, "connection reset")
+		assertFailedRecord(t, e, "connection reset")
 	})
 
 	// 回归保护（不是变异哨兵）：不支持批量能力的适配器返回空清单，没有暴露面。
@@ -628,7 +632,7 @@ func TestMetadata_ListDatabases_RedisAudits(t *testing.T) {
 			t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.databases")
-		assertFailureRecord(t, e, "LOADING")
+		assertFailedRecord(t, e, "LOADING")
 	})
 
 	t.Run("装配缺失 503 也留痕", func(t *testing.T) {
@@ -639,7 +643,7 @@ func TestMetadata_ListDatabases_RedisAudits(t *testing.T) {
 			t.Fatalf("status = %d, want 503, body=%s", w.Code, w.Body.String())
 		}
 		e := assertWebAudit(t, audit, "datasource.databases")
-		assertFailureRecord(t, e, "redis metadata not configured")
+		assertFailedRecord(t, e, "redis metadata not configured")
 	})
 }
 
@@ -667,6 +671,7 @@ func TestMetadata_ListSchemas_NonPGGate(t *testing.T) {
 		}
 		e := assertWebAudit(t, audit, "datasource.schemas")
 		assertFailureRecord(t, e, "no permission on this database")
+		assertResult(t, e, "denied")
 		if called {
 			t.Error("被拒时不应建连")
 		}
@@ -830,10 +835,10 @@ func TestMetadata_AllAuditSitesUseDetachedContext(t *testing.T) {
 	}
 	// 按**调用形态** `auditMetaEvent(c,` 计数而不是裸名字：注释里写一句
 	// `auditMetaEvent(` 就会抬高裸计数，掩盖「删掉一个真实调用点」。
-	// 当前 22 处（21 处原有 + ListTables 零授权分支）。新增审计点不必改本用例，
-	// 但删掉任意一处会掉到 21 → 红。
-	if n := strings.Count(src, "auditMetaEvent(c,"); n < 22 {
-		t.Errorf("auditMetaEvent(c, 调用点 = %d，want >= 22", n)
+	// 当前 23 处（21 处原有 + ListTables 零授权分支 + Redis 零授权分支）。
+	// 新增审计点不必改本用例，但删掉任意一处会掉到 22 → 红。
+	if n := strings.Count(src, "auditMetaEvent(c,"); n < 23 {
+		t.Errorf("auditMetaEvent(c, 调用点 = %d, want >= 23", n)
 	}
 }
 
@@ -975,5 +980,32 @@ func TestMetadata_ListTables_WholeDBScopeIsNotDenied(t *testing.T) {
 	}
 	if _, has := e.Detail["error"]; has {
 		t.Errorf("整库 scope 不该带 error，实际 %v", e.Detail["error"])
+	}
+}
+
+// assertFailedRecord = assertFailureRecord + 钉死 result 为 "failed"。
+func assertFailedRecord(t *testing.T, e querysvc.AuditEvent, want string) {
+	t.Helper()
+	assertFailureRecord(t, e, want)
+	assertResult(t, e, "failed")
+}
+
+// TestMetadata_ListTables_WholeSourceScopeIsNotDenied 守住整源授权 scope `*` 不被记成 denied。
+func TestMetadata_ListTables_WholeSourceScopeIsNotDenied(t *testing.T) {
+	h := &MetadataHandler{
+		Store: &grantStorer{memDatasources: seedDS(), scopes: []string{"*"}},
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+			t.Error("策略未生效时走 GrantScopes 分支，不应连库")
+			return &okAdapter{}, nil
+		}),
+		Enforcer: partialAuthz{allowObj: "ds:1:other:public:x"},
+	}
+	r, audit := newAuditedMetadata(t, h)
+	if w := getMetadata(t, r, "/datasources/1/tables?db=shop&schema=public"); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	e := assertWebAudit(t, audit, "datasource.tables")
+	if got := e.Detail["result"]; got != nil {
+		t.Errorf("整源授权 scope `*`（策略延迟）不该记成 denied/失败，实际 result=%v", got)
 	}
 }

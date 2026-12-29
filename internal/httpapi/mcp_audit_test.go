@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1032,5 +1034,93 @@ func TestMCPSchemas_NonPGGateMatchesWeb(t *testing.T) {
 	}
 	if e.Detail["source"] != "mcp" {
 		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+}
+
+// mcpNonDeniedTexts 是**明确不是拒绝**的 toolInputError 文案（参数问题 / 装配缺失 /
+// 读失败）。与 mcpDeniedTexts 一起构成 toolInputError 文案的完整分类。
+//
+// 新增一条 toolInputError 文案时必须归到这两张表之一，否则
+// TestMCPToolInputErrorTexts_AreClassified 会红——这条守卫的价值就是逼人显式
+// 判断「它是拒绝还是故障」，而不是让它默认落进 failed。
+var mcpNonDeniedTexts = []string{
+	"元数据服务未配置",
+	"无法确认数据源权限，请稍后重试",
+	"请指定 database（库名）",
+	"请指定 database（PostgreSQL 的库名）",
+	"请指定 table（表名）",
+	"PostgreSQL 需要指定 schema（先用 list_schemas 查看）",
+}
+
+// TestMCPToolInputErrorTexts_AreClassified 是 TestMCPDeniedTexts_ExistInForToolSources
+// 的**反向**守卫：metadata_handler.go 里每个 toolInputError 文案都必须显式归类。
+//
+// 单向守卫（清单每条都出现在源码里）挡不住两种漂移：
+//   - 新增一条拒绝文案却没进 mcpDeniedTexts → 它会被记成 failed（越权被当成故障）；
+//   - 清单某条在源码里有**多处**（"数据源不存在或无权限" 在读失败与 len(scopes)==0
+//     两处），只改其中一处的文案，另一处仍匹配 → 守卫假绿。
+//
+// 变异：给某个 *ForTool 新增一条拒绝文案而不登记 → 红；把清单某条从源码里删掉 → 红。
+func TestMCPToolInputErrorTexts_AreClassified(t *testing.T) {
+	b, err := os.ReadFile("metadata_handler.go")
+	if err != nil {
+		t.Fatalf("读取 metadata_handler.go 失败（文件改名了？请同步本用例）: %v", err)
+	}
+	src := string(b)
+	found := map[string]int{}
+	for _, m := range regexp.MustCompile(`&toolInputError\{"([^"]*)"\}`).FindAllStringSubmatch(src, -1) {
+		found[m[1]]++
+	}
+	if len(found) == 0 {
+		t.Fatal("在 metadata_handler.go 里没扫到任何 toolInputError 文案（正则或构造形式变了？请同步本用例）")
+	}
+	for text, n := range found {
+		if slices.Contains(mcpDeniedTexts, text) || slices.Contains(mcpNonDeniedTexts, text) {
+			continue
+		}
+		t.Errorf("toolInputError 文案 %q（出现 %d 次）既不在 mcpDeniedTexts 也不在 mcpNonDeniedTexts："+
+			"新增文案必须显式归类，否则拒绝会被静默记成 failed", text, n)
+	}
+	for _, text := range mcpDeniedTexts {
+		if found[text] == 0 {
+			t.Errorf("mcpDeniedTexts 的 %q 在 metadata_handler.go 里已经不存在："+
+				"清单与源码漂移，会让真正的拒绝被记成 failed", text)
+		}
+	}
+}
+
+// TestMCPListTables_RedisZeroGrantAuditsDenied 守住 MCP 侧 Redis list_tables 零授权记 denied。
+//
+// 网页侧本轮已为 Redis 零授权补了 denied；MCP 侧若 tablesForTool 的 Redis 早退恒返回
+// granted=true，`if !granted` 永不触发，同一件事 web denied / MCP success 的分叉仍在。
+// 漏口仅限「有源授权、无该 db 授权」（完全零授权已被 datasourceForTool 拦下）。
+//
+// 变异：把 tablesForTool Redis 早退的 `if !h.allowed(...)` 去掉 → 本用例红。
+func TestMCPListTables_RedisZeroGrantAuditsDenied(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{
+		{ID: 2, Name: "redis", Type: model.TypeRedis},
+	}}
+	d := &MCPDeps{
+		Metadata: &MetadataHandler{
+			Store:    &grantStorer{memDatasources: ds, scopes: []string{"ds:2:1:*"}},
+			Factory:  legacyFactory(func(int64) (adapter.Adapter, error) { t.Error("Redis 不应建连"); return &okAdapter{}, nil }),
+			Enforcer: partialAuthz{allowObj: "ds:2:1:*"},
+		},
+	}
+	spy := withMCPAuditor(t, d)
+
+	names, err := d.listTables(context.Background(), mcpIdentity(), 2, "0", "")
+	if err != nil {
+		t.Fatalf("零授权仍应回空清单而不是报错: %v", err)
+	}
+	if len(names) != 0 {
+		t.Errorf("names = %v, want 空", names)
+	}
+	e := spy.find("datasource.tables")
+	if e == nil {
+		t.Fatalf("没有 datasource.tables 审计，events = %+v", spy.events)
+	}
+	if e.Detail["result"] != "denied" {
+		t.Errorf("detail.result = %v, want denied", e.Detail["result"])
 	}
 }
