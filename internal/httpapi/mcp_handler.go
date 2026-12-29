@@ -180,18 +180,24 @@ func (d *MCPDeps) listDatasources(ctx context.Context, id appmcp.Identity) ([]mo
 // 元数据四件套的审计与网页侧同口径（metadata_handler.go 的 datasource.databases /
 // datasource.schemas）：成功记条数，失败记 error。
 //
-// ⚠ 已知缺口（不是忘了）：这里的失败分支**没有**写 detail.result，网页侧本轮已补。
-// 原因：datasourceForTool / *ForTool 为了防探测，对「不存在」与「无权限」给的是
-// 同一句文案，err 里分不出 denied 与 failed，硬判就得把 reason 从 *ForTool 一路
-// 透出来（改动面远超本轮）。后果：MCP 侧这 4 条 action 的失败记录在审计页「结果」
-// 维度仍会被归成「成功」。要修就得先让 *ForTool 回传 reason。
+// 失败分支写 detail.result（mcpMetaResult）：网页侧本轮已补齐，MCP 侧不补的话
+// 这 4 条 action 的失败记录在审计页「结果」维度会被归成「成功」，
+// DBA「只看被拒绝的」排查越权会得到空结果。
+//
+// 早先这里写的是「*ForTool 合并了文案，改动面远超本轮」——那是错的：
+// 只有 datasourceForTool 合并（防枚举），schemasForTool / columnsForTool 的
+// 拒绝文案本来就是可区分的固定串。真正做不到的是「靠 error 文案之外的东西判」
+// （驱动错误文案会变），所以 mcpMetaResult 只匹配**本包自己写死的拒绝文案**。
 //
 // 补它的理由：AI 客户端「看了哪个库的哪张表结构」是数据探查的完整链条，
 // 此前只有一条不含库名/表名的 mcp.call——事后答不出它枚举了什么。
 func (d *MCPDeps) listDatabases(ctx context.Context, id appmcp.Identity, dsID int64) (appmcp.DatabasesResult, error) {
 	names, nonEmpty, scanMaxKeys, isRedis, err := d.Metadata.databasesForTool(ctx, id.UserID, dsID)
 	if err != nil {
-		d.auditTool(ctx, id, "datasource.databases", dsID, map[string]any{"error": err.Error()})
+		d.auditTool(ctx, id, "datasource.databases", dsID, map[string]any{
+			"error":  err.Error(),
+			"result": mcpMetaResult(err),
+		})
 		return appmcp.DatabasesResult{}, err
 	}
 	d.auditTool(ctx, id, "datasource.databases", dsID, map[string]any{"count": len(names)})
@@ -206,6 +212,7 @@ func (d *MCPDeps) listSchemas(ctx context.Context, id appmcp.Identity, dsID int6
 		d.auditTool(ctx, id, "datasource.schemas", dsID, map[string]any{
 			"database": database,
 			"error":    err.Error(),
+			"result":   mcpMetaResult(err),
 		})
 		return nil, err
 	}
@@ -223,6 +230,7 @@ func (d *MCPDeps) listTables(ctx context.Context, id appmcp.Identity, dsID int64
 			"database": database,
 			"schema":   schema,
 			"error":    err.Error(),
+			"result":   mcpMetaResult(err),
 		})
 		return nil, err
 	}
@@ -242,6 +250,7 @@ func (d *MCPDeps) listColumns(ctx context.Context, id appmcp.Identity, dsID int6
 			"schema":   schema,
 			"table":    table,
 			"error":    err.Error(),
+			"result":   mcpMetaResult(err),
 		})
 		return nil, err
 	}
@@ -252,6 +261,33 @@ func (d *MCPDeps) listColumns(ctx context.Context, id appmcp.Identity, dsID int6
 		"count":    len(names),
 	})
 	return names, nil
+}
+
+// mcpDeniedTexts 是**本包自己写死的拒绝文案**（toolInputError 的固定串）。
+//
+// 刻意不匹配驱动错误文案：它们随驱动版本变化，拿来判会让分档静默漂移。
+// 代价是这里的清单必须与各 *ForTool 的文案同步——由 TestMCPMetaResult 钉住。
+var mcpDeniedTexts = []string{
+	"数据源不存在或无权限", // datasourceForTool：防枚举，与「不存在」合并
+	"你对该库没有查询授权", // schemasForTool
+	"你对这张表没有查询授权", // columnsForTool
+}
+
+// mcpMetaResult 给 MCP 元数据工具的失败审计分结果维度：denied / failed。
+//
+// 未知一律 failed：猜成 denied 会制造假阳性越权告警，猜成 failed 至少不冤枉人
+// （与后端 metadataFailedVariant 缺 result 键时的同一取向）。
+func mcpMetaResult(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	for _, t := range mcpDeniedTexts {
+		if strings.Contains(msg, t) {
+			return "denied"
+		}
+	}
+	return "failed"
 }
 
 // auditTool 给 MCP 工具写一条业务审计（不是 mcp.call 那条流水）。

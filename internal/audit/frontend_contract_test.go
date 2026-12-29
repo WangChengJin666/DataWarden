@@ -251,20 +251,31 @@ func TestContractActions_CoverAllShared(t *testing.T) {
 // 所以这里取**整条表达式**（而不是某一条模板），再要求后端生成的两条模板
 // 都出现在里面。锚定 action key 的理由与 frontendSummary 相同：全文子串匹配
 // 挡不住「把两个 action 的变体对调」——两个串都还在文件里，两条断言都会命中。
-func frontendVariantExpr(t *testing.T, fe, action string) (string, bool) {
+//
+// 返回的是**位置绑定**的两档（denied 档 / failed 档），不是「表达式里包含哪些串」：
+// 只查 Contains 的话，把三元的两个分支对调（`return denied ? '拉取失败' : '无权限'`）
+// 两条断言照样命中——而那恰恰是最可能的变异，因为这个三元是唯一把「越权信号」
+// 与「故障信号」分开的地方。
+func frontendVariantPair(t *testing.T, fe, action string) (denied, failed string, ok bool) {
 	t.Helper()
-	re := regexp.MustCompile(`case '` + regexp.QuoteMeta(action) + `':(?:\s*case '[^']*':)*\s*return ([^\n]*)`)
+	re := regexp.MustCompile(`case '` + regexp.QuoteMeta(action) +
+		`':(?:\s*case '[^']*':)*\s*return denied \? '([^']*)' : '([^']*)'`)
 	m := re.FindStringSubmatch(fe)
 	if m == nil {
-		return "", false
+		return "", "", false
 	}
-	return m[1], true
+	return m[1], m[2], true
 }
 
 // tsFunctionBody 取一个顶层 `function <name>(...) {...}` 的函数体。
 //
 // 括号配对而不是「找到下一个 \n}」：函数体里有嵌套的 if / switch / 对象字面量，
 // 按行找第一个闭合括号会在半路截断，断言就打在了半个函数上。
+//
+// ⚠ 前提：函数体里不能有**不配对**的花括号（字符串 / 模板字面量 / 正则 / 注释里的
+// `'}'`）。当前 summaryVariantOf / errorRenderable 里的花括号都成对（占位符
+// `{database}`），所以能工作；一旦出现不配对的花括号，本函数会截断或吃过头，
+// 而且**返回 true 不报错**——断言会静默打在半个函数上。
 func tsFunctionBody(t *testing.T, fe, name string) (string, bool) {
 	t.Helper()
 	i := strings.Index(fe, "function "+name+"(")
@@ -325,18 +336,17 @@ func TestVariants_MatchFrontend(t *testing.T) {
 		if !hit {
 			t.Fatalf("%s 的后端变体对 result=denied 的 detail 没有命中", action)
 		}
-		expr, found := frontendVariantExpr(t, fe, action)
+		gotDenied, gotFailed, found := frontendVariantPair(t, fe, action)
 		if !found {
-			t.Errorf("前端 summaryVariantOf 里找不到 %s 的失败变体（case 键名变了？请同步本用例）", action)
+			t.Errorf("前端 summaryVariantOf 里找不到 %s 的 `return denied ? '…' : '…'`（case 键名或形状变了？请同步本用例）", action)
 			continue
 		}
-		// 两条模板都必须在**该 action 自己的** return 表达式里：只查一条的话，
-		// 把另一档文案改掉（或者把两个 action 的某一档对调）不会红。
-		if !strings.Contains(expr, wantFailed) {
-			t.Errorf("%s 失败档两端不一致：\n  后端 = %q\n  前端表达式 = %q", action, wantFailed, expr)
+		// 位置绑定：denied 档必须挂在三元的**真分支**上。两档互换会红。
+		if gotDenied != wantDenied {
+			t.Errorf("%s 拒绝档两端不一致：\n  后端 = %q\n  前端 = %q", action, wantDenied, gotDenied)
 		}
-		if !strings.Contains(expr, wantDenied) {
-			t.Errorf("%s 拒绝档两端不一致：\n  后端 = %q\n  前端表达式 = %q", action, wantDenied, expr)
+		if gotFailed != wantFailed {
+			t.Errorf("%s 失败档两端不一致：\n  后端 = %q\n  前端 = %q", action, wantFailed, gotFailed)
 		}
 		if wantFailed == wantDenied {
 			t.Errorf("%s 的两档模板相同（%q），分档守卫失去区分力", action, wantFailed)
@@ -359,6 +369,11 @@ func TestVariants_MatchFrontend(t *testing.T) {
 		t.Error("前端找不到 summaryVariantOf 函数（改名了？请同步本用例）")
 	} else if !strings.Contains(body, "if (errorRenderable(detail.error))") {
 		t.Error("summaryVariantOf 的元数据失败分支必须用 errorRenderable(detail.error) 判定（与后端 failureErrorText 同口径）")
+	} else if !strings.Contains(body, "const denied = detail.result === 'denied'") {
+		// 只钉 errorRenderable 不够：把 denied 的推导改成 `=== 'failed'` 或
+		// `!== 'failed'`，前端重算的两档会整体互换，而两档位置比对照样通过。
+		t.Error("summaryVariantOf 必须用 `const denied = detail.result === 'denied'` 推导分档" +
+			"（与后端 metadataFailedVariant 的 `r == \"denied\"` 同一口径）")
 	}
 
 	// change.promote 的三条变体：前端是 if 链而不是 switch，形状对不上正则，
@@ -366,6 +381,10 @@ func TestVariants_MatchFrontend(t *testing.T) {
 	// 但能挡住任何一端的文案漂移——那才是这条用例要防的主要漂移）。
 	// 三条都要守：早先只列了两条，漏了 promotion_recorded=false（后端与前端
 	// 都有第三条「流转记录未写入」），任一端改它的文案 go test 全绿。
+	promoteBody, ok := tsFunctionBody(t, fe, "summaryVariantOf")
+	if !ok {
+		t.Fatal("前端找不到 summaryVariantOf 函数（改名了？请同步本用例）")
+	}
 	for _, d := range []map[string]any{
 		{"duplicate_of_promotion": true, "ticket_id": 1, "target_ticket_id": 2},
 		{"promotion_recorded": false, "ticket_id": 1, "target_ticket_id": 2},
@@ -375,8 +394,9 @@ func TestVariants_MatchFrontend(t *testing.T) {
 		if !hit {
 			t.Fatalf("change.promote 的后端变体对 %v 没有命中", d)
 		}
-		if !strings.Contains(fe, tpl) {
-			t.Errorf("前端源码里找不到 change.promote 的变体模板：%q", tpl)
+		// 查**函数体**而不是整个文件：查全文的话，模板被挪进注释或别的函数也算命中。
+		if !strings.Contains(promoteBody, tpl) {
+			t.Errorf("summaryVariantOf 函数体里找不到 change.promote 的变体模板：%q", tpl)
 		}
 	}
 }

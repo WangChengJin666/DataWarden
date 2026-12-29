@@ -75,6 +75,12 @@ type AuditFilter struct {
 	//
 	// 缺失该键时**回落旧规则**（只看后缀）：历史记录没有这个键，必须行为不变。
 	//
+	// ⚠ 两条判据是 **OR**：一条记录若同时满足「action 带 _denied 后缀」与
+	// 「detail.result = failed」，会同时出现在 denied 与 failed 两个维度里，
+	// 于是「三档之和 > 记录数」。当前没有任何写入点同时写后缀与 detail.result
+	// （detail.result 只在 metadata_handler 那 5 个无后缀 action 上写），
+	// 所以不可达；但新增写入点时别把两者都写上。
+	//
 	// 放在后端而不是让前端在下拉里逐个挑 *.failed：动作名是新增最频繁的东西，
 	// 每加一个动作前端就要多一条前缀逻辑，而「只看失败的」这个诉求是稳定的。
 	Result string

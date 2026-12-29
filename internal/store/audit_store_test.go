@@ -424,6 +424,9 @@ func TestAuditStore_ResultFromDetail(t *testing.T) {
 		`{"source":"web","database":"shop"}`,
 		`{"source":"web","error":"boom","result":"failed"}`,
 		`{"source":"web","error":"no permission","result":"denied"}`,
+		// 未知取值：按 success 归（NOT IN 语义）。把判据改成 `= ''`（只认
+		// 「无 result 键」为成功）会让这一行掉出 success → 本用例红。
+		`{"source":"web","result":"weird"}`,
 	} {
 		if _, err := pool.Exec(ctx, ins, actor, uniq, detail); err != nil {
 			t.Fatalf("insert: %v", err)
@@ -436,6 +439,13 @@ func TestAuditStore_ResultFromDetail(t *testing.T) {
 	if _, err := pool.Exec(ctx, ins, actor, uniq+"_denied",
 		`{"source":"web","error":"boom","result":"failed"}`); err != nil {
 		t.Fatalf("insert suffix row: %v", err)
+	}
+	// 纯后缀行（不带 detail.result）：没有它的话，把 failed 分支的
+	// `a.action LIKE '%\_failed'` 删掉，本用例仍绿（其余两行都靠 detail.result 命中），
+	// 「两条判据缺一不可」就成了假声明。
+	if _, err := pool.Exec(ctx, ins, actor, uniq+"_failed",
+		`{"source":"web","error":"boom"}`); err != nil {
+		t.Fatalf("insert suffix-failed row: %v", err)
 	}
 
 	byDenied, n, err := s.List(ctx, AuditFilter{Actor: actor, Result: "denied"})
@@ -451,17 +461,17 @@ func TestAuditStore_ResultFromDetail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list failed: %v", err)
 	}
-	if n != 2 || len(byFailed) != 2 {
-		t.Fatalf("result=failed: want 2（detail.result=failed 两条，含后缀 _denied 那条）, got total=%d: %+v", n, byFailed)
+	if n != 3 || len(byFailed) != 3 {
+		t.Fatalf("result=failed: want 3（detail.result=failed 两条 + 纯后缀 _failed 一条）, got total=%d: %+v", n, byFailed)
 	}
 
 	byOK, n, err := s.List(ctx, AuditFilter{Actor: actor, Result: "success"})
 	if err != nil {
 		t.Fatalf("list success: %v", err)
 	}
-	// 两条成功形态：有 result 键的缺席（当前成功不写）与历史形态。
-	// 少了任一条就说明 COALESCE 没兜住历史记录。
-	if n != 2 || len(byOK) != 2 {
-		t.Fatalf("result=success: want 2（当前成功 + 无 result 键的历史形态）, got total=%d: %+v", n, byOK)
+	// 三条成功形态：当前成功（不写 result）、无 result 键的历史形态、未知取值。
+	// 少了前两条说明 COALESCE 没兜住历史记录；少了第三条说明判据被改成了 `= ''`。
+	if n != 3 || len(byOK) != 3 {
+		t.Fatalf("result=success: want 3（当前成功 + 历史形态 + 未知取值）, got total=%d: %+v", n, byOK)
 	}
 }

@@ -369,6 +369,7 @@ func TestMetadata_Columns_Audits(t *testing.T) {
 		}
 		e := assertWebAudit(t, audit, "datasource.columns")
 		assertFailureRecord(t, e, "no permission on this table")
+		assertResult(t, e, "denied")
 		if e.Detail["table"] != "orders" {
 			t.Errorf("detail.table = %v, want orders（被拒也要记清是哪张表）", e.Detail["table"])
 		}
@@ -440,6 +441,7 @@ func TestMetadata_Schema_Audits(t *testing.T) {
 		}
 		e := assertWebAudit(t, audit, "datasource.schema")
 		assertFailureRecord(t, e, "no permission on this database")
+		assertResult(t, e, "denied")
 		if called {
 			t.Error("一张表都没授到时不应建连")
 		}
@@ -807,9 +809,79 @@ func TestMetadata_AllAuditSitesUseDetachedContext(t *testing.T) {
 		t.Error("metadata_handler.go 里出现了裸 auditEvent(...)：所有审计点必须走 " +
 			"auditMetaEvent（脱离请求 ctx + 3s 上界）")
 	}
-	// 21 个调用点 + 1 处函数定义 = 22。少了几处说明有分支被换回请求 ctx 或被删掉。
-	if n := strings.Count(src, "auditMetaEvent("); n < 22 {
-		t.Errorf("auditMetaEvent 出现次数 = %d，want >= 22（21 个调用点 + 1 处定义）", n)
+	// `auditEventCtx(` 不含 `auditEvent(` 这个子串（"auditEvent" 后面是 "C"），
+	// 只查上面那条的话，新增分支写 `auditEventCtx(c.Request.Context(), c, …)`
+	// 会静默通过——而那正是「把某个分支换回请求 ctx」的等价形态。
+	// 全文件只允许 auditMetaEvent 内部那一处调用它。
+	if n := strings.Count(src, "auditEventCtx("); n != 1 {
+		t.Errorf("auditEventCtx( 出现 %d 次，want 1（只允许 auditMetaEvent 内部那一处）", n)
+	}
+	if n := strings.Count(src, "auditActorEventCtx("); n != 0 {
+		t.Errorf("auditActorEventCtx( 出现 %d 次，want 0（必须走 auditMetaEvent）", n)
+	}
+	// 按**调用形态** `auditMetaEvent(c,` 计数而不是裸名字：注释里写一句
+	// `auditMetaEvent(` 就会抬高裸计数，掩盖「删掉一个真实调用点」。
+	// 当前 22 处（21 处原有 + ListTables 零授权分支）。新增审计点不必改本用例，
+	// 但删掉任意一处会掉到 21 → 红。
+	if n := strings.Count(src, "auditMetaEvent(c,"); n < 22 {
+		t.Errorf("auditMetaEvent(c, 调用点 = %d，want >= 22", n)
+	}
+}
+
+// TestMetadata_ListTables_ZeroGrantAuditsDenied 守住「零授权的表清单探查记成 denied」。
+//
+// tablesFor 在只授到别的库（或本库一张表都没授到）时返回空切片，与「库里真的
+// 没有表」在响应上完全同形。响应必须**保持 200 空清单**——listTables 的调用点
+// 没有标 skipAuthRedirect，回 403 会让前端 clearSession() 把用户踢进
+// 「登录 → 403 → 再登录」死循环；但审计必须记成 denied，否则这类探查在
+// 「结果」维度被归成成功，DBA「只看被拒绝的」筛不出来（/schemas /columns /schema
+// 同场景都是 denied）。
+//
+// 变异：把 ListTables 里的 `if !granted` 分支删掉 → 本用例红（result 变缺失）。
+func TestMetadata_ListTables_ZeroGrantAuditsDenied(t *testing.T) {
+	h := &MetadataHandler{
+		// 授权在别的库上 → tablesFor 对 shop 展开后为空。
+		Store: &grantStorer{memDatasources: seedDS(), scopes: []string{"other:payments"}},
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+			t.Error("零授权时不应建连")
+			return &okAdapter{}, nil
+		}),
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:public:orders"},
+	}
+	r, audit := newAuditedMetadata(t, h)
+	w := getMetadata(t, r, "/datasources/1/tables?db=shop&schema=public")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200（响应保持空清单）, body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"items":[]`) {
+		t.Errorf("响应应是空数组, body=%s", w.Body.String())
+	}
+	e := assertWebAudit(t, audit, "datasource.tables")
+	assertFailureRecord(t, e, "no permission on this database")
+	assertResult(t, e, "denied")
+}
+
+// TestMetadata_ListTables_EmptyLibraryStaysSuccess 是上一条的回归保护（不是变异哨兵）：
+// 库里真的没有表时 granted 为 true，审计必须仍是成功记录（count: 0、无 result）。
+func TestMetadata_ListTables_EmptyLibraryStaysSuccess(t *testing.T) {
+	h := &MetadataHandler{
+		Store: seedDS(),
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+			return &okAdapter{tables: nil}, nil
+		}),
+		// 整库授权 → 走 listAllTables，连库后真的返回空。
+		Enforcer: partialAuthz{allowObj: "ds:1:shop:public:*"},
+	}
+	r, audit := newAuditedMetadata(t, h)
+	if w := getMetadata(t, r, "/datasources/1/tables?db=shop&schema=public"); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	e := assertWebAudit(t, audit, "datasource.tables")
+	if _, has := e.Detail["result"]; has {
+		t.Errorf("真的 0 张表是成功记录，不应带 result，实际 %v", e.Detail["result"])
+	}
+	if _, has := e.Detail["error"]; has {
+		t.Errorf("真的 0 张表不应带 error，实际 %v", e.Detail["error"])
 	}
 }
 

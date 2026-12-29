@@ -245,8 +245,10 @@ func (h *MetadataHandler) ListSchemas(c *gin.Context) {
 	// 回 200 空清单只是漏判），本轮把口径拉齐——列 schema 清单本来就是库级能力，
 	// 只授到表的用户不该拿到。403 写的是「没有该库的库级权限」，对这类用户是
 	// 准确表述，不是假阳性越权告警。
-	// 那样零授权用户能靠「403 还是 200」区分数据源类型，再配合 404 与否探出
-	// 存在性——一个白送的类型 / 存在性探针。
+	//
+	// 为什么要扩：早先只有 PG 走闸门，非 PG 直接回 200 空清单——那样零授权用户
+	// 能靠「403 还是 200」区分数据源类型，再配合 404 与否探出存在性，
+	// 一个白送的类型 / 存在性探针。
 	//
 	// 前端两个调用点（查询页、提交工单页）都标了 skipAuthRedirect，403 只会
 	// 降级成「手填库名 / schema」，不会触发 clearSession 跳登录。
@@ -438,7 +440,7 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 	// 能走到这里说明 db 通配权限已经通过，ListTables 仍失败只可能是
 	// 故障（连接断了、账号被回收、库被删）。吞成空数组会让用户
 	// 以为「这个库没表」，而实际是连不上。
-	tables, err := h.tablesFor(ctx, ds, uid, db, schema)
+	tables, granted, err := h.tablesFor(ctx, ds, uid, db, schema)
 	if err != nil {
 		auditMetaEvent(c, uid, username, "datasource.tables", id, map[string]any{
 			"database": db,
@@ -448,6 +450,20 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 			"result":   "failed",
 		})
 		c.JSON(http.StatusBadGateway, gin.H{"error": "无法列出表：" + err.Error()})
+		return
+	}
+	if !granted {
+		// 零授权：响应**保持 200 空清单**（见 tablesFor 的注释：403 会把用户踢进
+		// 登录死循环），但审计必须记成 denied —— 与 /schemas /columns /schema
+		// 同场景的口径一致。
+		auditMetaEvent(c, uid, username, "datasource.tables", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"error":    "no permission on this database",
+			"source":   "web",
+			"result":   "denied",
+		})
+		c.JSON(http.StatusOK, gin.H{"items": []string{}})
 		return
 	}
 	// 表名清单是数据探查的完整链条：此前网页侧枚举表**零留痕**，
@@ -886,7 +902,14 @@ func metadataTableScope(t model.DatasourceType, db, schema string) string {
 // 直接走 listAllTables。曾在此处加过一条 isAllDatabasesScope 分支，
 // 但它永远不可达——不可达的「防护」只会让人误以为这里已经考虑过整源授权，
 // 反而掩盖真正的判定位置（Casbin 策略表）。
-func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, uid int64, db, schema string) ([]string, error) {
+// 第二个返回值 granted 回答「这个库用户到底有没有授到任何表」。
+//
+// 为什么必须单独回传：调用方要靠它区分「库里真的 0 张表」与「一张都没授到」。
+// 两者响应都是 200 空清单（不能回 403——listTables 的调用点没标 skipAuthRedirect，
+// 403 会让前端 clearSession() 把用户踢进登录死循环），但**审计必须记成 denied**：
+// 否则这类表清单探查在「结果」维度被归成成功，DBA 用「只看被拒绝的」筛不出来，
+// 而 /schemas /columns /schema 同场景都是 denied。
+func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, uid int64, db, schema string) ([]string, bool, error) {
 	// 整库通配授权（db:*）：可以直接列全部表
 	if !h.allowed(uid, ds, db, schema, "*") {
 		// 只授权了部分表：不能拿 ListTables（那会列出整个库的表名，
@@ -897,11 +920,11 @@ func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, u
 		// 看到空下拉，而排查方向会被引向权限配置本身。
 		lister, ok := h.Store.(scopeLister)
 		if !ok {
-			return nil, fmt.Errorf("metadata store 未实现 GrantScopes，无法按部分表授权列出表名")
+			return nil, false, fmt.Errorf("metadata store 未实现 GrantScopes，无法按部分表授权列出表名")
 		}
 		scopes, err := lister.GrantScopes(ctx, uid, ds.ID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out := []string{}
 		for _, sc := range scopes {
@@ -912,10 +935,13 @@ func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, u
 			out = append(out, tables...)
 		}
 		sort.Strings(out)
-		return out, nil
+		// 空切片 = 该库一张表都没授到（授的是别的库，或只授了本库的表但都不在
+		// 这个 schema 下）。这与「库里真的没有表」在响应上同形，靠 granted 区分。
+		return out, len(out) > 0, nil
 	}
 
-	return h.listAllTables(ctx, ds, db, schema)
+	out, err := h.listAllTables(ctx, ds, db, schema)
+	return out, true, err
 }
 
 // listAllTables 连库列出指定库（PG 是指定 database 下的指定 schema）下的全部表名。
@@ -1151,16 +1177,23 @@ func (h *MetadataHandler) schemasForTool(ctx context.Context, uid, datasourceID 
 	if err != nil {
 		return nil, err
 	}
+	// 库级闸门与 /schemas 一致，且必须**在类型判断之前**：
+	// 网页侧 ListSchemas 本轮把闸门扩到了所有类型（堵「403 还是 200」的类型探针），
+	// MCP 侧若仍「非 PG 直接回空清单」，同一件事就出现两种答复——web 403、
+	// MCP 200 空数组——那正是 mcp_handler「同一批工具对同一件事必须只有一种说法」
+	// 要防的分叉。
+	//
+	// 空 database 在这里拿到 `ds:<id>::*` 去判：整源授权（ds:<id>:*:*，模式串含 *
+	// 做前缀匹配）通过，库级授权（ds:<id>:<库>:*）不匹配 → 拒绝。
+	if !h.allowed(uid, ds, database, "*", "*") {
+		return nil, &toolInputError{"你对该库没有查询授权"}
+	}
 	// 非 PG 没有 schema 这一层：给空列表而不是报错，模型据此知道直接用库名。
 	if ds.Type != model.TypePostgreSQL {
 		return []string{}, nil
 	}
 	if strings.TrimSpace(database) == "" {
 		return nil, &toolInputError{"请指定 database（PostgreSQL 的库名）"}
-	}
-	// 库级闸门与 /schemas 一致：没这个库权限的人不需要知道它有哪些 schema。
-	if !h.allowed(uid, ds, database, "*", "*") {
-		return nil, &toolInputError{"你对该库没有查询授权"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
@@ -1195,7 +1228,11 @@ func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID i
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
-	return h.tablesFor(ctx, ds, uid, database, schema)
+	// granted 在 MCP 侧暂不用于分档：listTables 的成功/失败审计由 mcp_handler
+	// 按 mcpMetaResult 分，零授权在这里表现为「成功但空清单」，与网页侧不一致——
+	// 要拉齐得让 listTables 把 granted 带出来，属于下一轮的改动面。
+	out, _, err := h.tablesFor(ctx, ds, uid, database, schema)
+	return out, err
 }
 
 func (h *MetadataHandler) columnsForTool(ctx context.Context, uid, datasourceID int64, database, schema, table string) ([]string, error) {

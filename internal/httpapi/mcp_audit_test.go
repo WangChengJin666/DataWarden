@@ -508,6 +508,11 @@ func TestMCPMetadata_Audits(t *testing.T) {
 		if e.Detail["source"] != "mcp" {
 			t.Errorf("%s detail.source = %v, want mcp", action, e.Detail["source"])
 		}
+		// 结果维度：四个工具在这里都是「元数据服务未配置」（装配缺失）→ failed。
+		// 不写这个键的话，这些失败记录在审计页「结果」维度会被归成「成功」。
+		if e.Detail["result"] != "failed" {
+			t.Errorf("%s detail.result = %v, want failed", action, e.Detail["result"])
+		}
 		assertMCPActor(t, e)
 	}
 }
@@ -884,4 +889,79 @@ func TestMCPQuery_ReasonVariants(t *testing.T) {
 			t.Errorf("detail.reason = %v, want datasource read failed", e.Detail["reason"])
 		}
 	})
+}
+
+// TestMCPMetaResult 守住 MCP 元数据失败审计的分档口径。
+//
+// 分档只匹配**本包自己写死的拒绝文案**（mcpDeniedTexts），不匹配驱动错误文案：
+// 后者随驱动版本变化，拿来判会让分档静默漂移。代价是这份清单必须与各 *ForTool
+// 的文案同步——本用例就是那份同步清单。
+//
+// 变异：把 mcpDeniedTexts 里的任一条删掉 / 把 mcpMetaResult 改成恒返回 "failed"
+// → 对应子用例红。
+func TestMCPMetaResult(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, ""},
+		{"驱动错误", errors.New("connection reset by peer"), "failed"},
+		{"参数没填", &toolInputError{"请指定 database（库名）"}, "failed"},
+		{"装配缺失", &toolInputError{"元数据服务未配置"}, "failed"},
+		{"读数据源失败", errors.New("读取数据源失败"), "failed"},
+		{"数据源不存在或无权限", &toolInputError{"数据源不存在或无权限"}, "denied"},
+		{"库级无权限", &toolInputError{"你对该库没有查询授权"}, "denied"},
+		{"表级无权限", &toolInputError{"你对这张表没有查询授权"}, "denied"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := mcpMetaResult(c.err); got != c.want {
+				t.Errorf("mcpMetaResult(%v) = %q, want %q", c.err, got, c.want)
+			}
+		})
+	}
+
+	// 清单必须与 mcpDeniedTexts 逐条一致：少一条就是分档缺口，
+	// 多一条说明有拒绝文案没被覆盖（它会被误判成 denied）。
+	if len(mcpDeniedTexts) != 3 {
+		t.Errorf("mcpDeniedTexts = %d 条，want 3（数据源 / 库级 / 表级）", len(mcpDeniedTexts))
+	}
+}
+
+// TestMCPSchemas_NonPGGateMatchesWeb 守住 MCP list_schemas 的库级闸门对**非 PG**
+// 同样生效。
+//
+// 网页侧 ListSchemas 本轮把闸门扩到了所有类型（堵「403 还是 200」的类型探针）；
+// MCP 侧若仍「非 PG 直接回空清单」，同一件事就出现两种答复——web 403、MCP 200
+// 空数组——那正是 mcp_handler「同一批工具对同一件事必须只有一种说法」要防的分叉。
+//
+// 变异：把 schemasForTool 的闸门挪回类型判断之后 → 本用例红（err 变 nil）。
+func TestMCPSchemas_NonPGGateMatchesWeb(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{
+		{ID: 2, Name: "redis", Type: model.TypeRedis},
+	}}
+	d := &MCPDeps{
+		Metadata: &MetadataHandler{
+			// 有该数据源的授权（datasourceForTool 放行），但只授到 key 前缀级。
+			Store:    &grantStorer{memDatasources: ds, scopes: []string{"ds:2:0:*"}},
+			Factory:  legacyFactory(func(int64) (adapter.Adapter, error) { t.Error("被拒时不应建连"); return &okAdapter{}, nil }),
+			Enforcer: partialAuthz{allowObj: "ds:2:0:user:*"},
+		},
+	}
+	spy := withMCPAuditor(t, d)
+
+	if _, err := d.listSchemas(context.Background(), mcpIdentity(), 2, "0"); err == nil {
+		t.Fatal("非 PG 且无库级权限时 list_schemas 应当拒绝（与网页侧 403 同口径）")
+	}
+	e := spy.find("datasource.schemas")
+	if e == nil {
+		t.Fatalf("没有 datasource.schemas 审计，events = %+v", spy.events)
+	}
+	if e.Detail["result"] != "denied" {
+		t.Errorf("detail.result = %v, want denied", e.Detail["result"])
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
 }
