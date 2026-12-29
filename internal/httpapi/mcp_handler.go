@@ -177,26 +177,100 @@ func (d *MCPDeps) listDatasources(ctx context.Context, id appmcp.Identity) ([]mo
 	return d.Grants.MyDatasources(ctx, id.UserID)
 }
 
+// 元数据四件套的审计与网页侧同口径（metadata_handler.go 的 datasource.databases /
+// datasource.schemas）：成功记条数，失败记 error。
+//
+// 补它的理由：AI 客户端「看了哪个库的哪张表结构」是数据探查的完整链条，
+// 此前只有一条不含库名/表名的 mcp.call——事后答不出它枚举了什么。
 func (d *MCPDeps) listDatabases(ctx context.Context, id appmcp.Identity, dsID int64) (appmcp.DatabasesResult, error) {
 	names, nonEmpty, scanMaxKeys, isRedis, err := d.Metadata.databasesForTool(ctx, id.UserID, dsID)
 	if err != nil {
+		d.auditTool(ctx, id, "datasource.databases", dsID, map[string]any{"error": err.Error()})
 		return appmcp.DatabasesResult{}, err
 	}
+	d.auditTool(ctx, id, "datasource.databases", dsID, map[string]any{"count": len(names)})
 	return appmcp.DatabasesResult{
 		Items: names, NonEmpty: nonEmpty, ScanMaxKeys: scanMaxKeys, IsRedis: isRedis,
 	}, nil
 }
 
 func (d *MCPDeps) listSchemas(ctx context.Context, id appmcp.Identity, dsID int64, database string) ([]string, error) {
-	return d.Metadata.schemasForTool(ctx, id.UserID, dsID, database)
+	names, err := d.Metadata.schemasForTool(ctx, id.UserID, dsID, database)
+	if err != nil {
+		d.auditTool(ctx, id, "datasource.schemas", dsID, map[string]any{
+			"database": database,
+			"error":    err.Error(),
+		})
+		return nil, err
+	}
+	d.auditTool(ctx, id, "datasource.schemas", dsID, map[string]any{
+		"database": database,
+		"count":    len(names),
+	})
+	return names, nil
 }
 
 func (d *MCPDeps) listTables(ctx context.Context, id appmcp.Identity, dsID int64, database, schema string) ([]string, error) {
-	return d.Metadata.tablesForTool(ctx, id.UserID, dsID, database, schema)
+	names, err := d.Metadata.tablesForTool(ctx, id.UserID, dsID, database, schema)
+	if err != nil {
+		d.auditTool(ctx, id, "datasource.tables", dsID, map[string]any{
+			"database": database,
+			"schema":   schema,
+			"error":    err.Error(),
+		})
+		return nil, err
+	}
+	d.auditTool(ctx, id, "datasource.tables", dsID, map[string]any{
+		"database": database,
+		"schema":   schema,
+		"count":    len(names),
+	})
+	return names, nil
 }
 
 func (d *MCPDeps) listColumns(ctx context.Context, id appmcp.Identity, dsID int64, database, schema, table string) ([]string, error) {
-	return d.Metadata.columnsForTool(ctx, id.UserID, dsID, database, schema, table)
+	names, err := d.Metadata.columnsForTool(ctx, id.UserID, dsID, database, schema, table)
+	if err != nil {
+		d.auditTool(ctx, id, "datasource.columns", dsID, map[string]any{
+			"database": database,
+			"schema":   schema,
+			"table":    table,
+			"error":    err.Error(),
+		})
+		return nil, err
+	}
+	d.auditTool(ctx, id, "datasource.columns", dsID, map[string]any{
+		"database": database,
+		"schema":   schema,
+		"table":    table,
+		"count":    len(names),
+	})
+	return names, nil
+}
+
+// auditTool 给 MCP 工具写一条业务审计（不是 mcp.call 那条流水）。
+//
+// 为什么需要它：MCP 侧没有 gin 上下文，身份只能从 Identity 带下来；而且
+// **不能复用请求 ctx**——客户端断连 / 超时会让它取消，而审计失败是被吞掉的，
+// 表现为「它查过了、审计一条没落」。口径与 RedisHandler.auditTool 一致。
+//
+// source 固定写 "mcp"：审计页按来源入口筛选是 detail->>'source' 精确匹配，
+// 缺键会让这条记录在两个入口下都不命中。
+func (d *MCPDeps) auditTool(ctx context.Context, id appmcp.Identity, action string, dsID int64, detail map[string]any) {
+	merged := make(map[string]any, len(detail)+1)
+	for k, v := range detail {
+		merged[k] = v
+	}
+	merged["source"] = "mcp"
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpAuditTimeout)
+	defer cancel()
+	auditActorEventCtx(actx, auditActor{
+		ID:   id.UserID,
+		Name: id.Username,
+		Role: string(id.Role),
+		IP:   id.IP,
+		UA:   id.UA,
+	}, action, dsID, merged)
 }
 
 // ensureVisible 是**所有** MCP 工具统一的前置判定：这个身份到底能不能碰这个数据源。
@@ -284,15 +358,42 @@ func (d *MCPDeps) handlerFor(datasourceID int64, database string) (adapter.Adapt
 }
 
 func (d *MCPDeps) querySQL(ctx context.Context, id appmcp.Identity, in appmcp.SQLQuery) (*appmcp.QueryOutput, error) {
+	// 早退分支必须自己写审计：这些判定都发生在 querysvc 之前，而语句原文只在
+	// querysvc 里落库。网页侧同类预检拒绝写的是 query.denied + sql + stage=precheck
+	// （query_handler.go 的 auditDenied），MCP 侧不补的话「AI 试图执行但被拦下的
+	// 语句」在审计里只剩一条不含语句的 mcp.call——而那恰恰是最该留痕的一类。
 	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
+		d.auditTool(ctx, id, "query.denied", in.DatasourceID, map[string]any{
+			"datasource_id": in.DatasourceID,
+			"database":      in.Database,
+			"schema":        in.Schema,
+			"sql":           in.SQL,
+			"stage":         "precheck",
+			"reason":        "datasource not visible",
+		})
 		return nil, err
 	}
 	// 库级 + 白名单预检必须在建连之前（见 ensureLibraryVisible）。
 	if err := d.ensureLibraryVisible(ctx, id.UserID, in.DatasourceID, in.Database, in.Schema); err != nil {
+		d.auditTool(ctx, id, "query.denied", in.DatasourceID, map[string]any{
+			"datasource_id": in.DatasourceID,
+			"database":      in.Database,
+			"schema":        in.Schema,
+			"sql":           in.SQL,
+			"stage":         "precheck",
+			"reason":        "library not visible",
+		})
 		return nil, err
 	}
 	ad, ds, err := d.handlerFor(in.DatasourceID, in.Database)
 	if err != nil {
+		d.auditTool(ctx, id, "query.failed", in.DatasourceID, map[string]any{
+			"datasource_id": in.DatasourceID,
+			"database":      in.Database,
+			"schema":        in.Schema,
+			"sql":           in.SQL,
+			"reason":        "connect failed",
+		})
 		return nil, err
 	}
 	defer func() { _ = ad.Close() }()
@@ -318,7 +419,21 @@ func (d *MCPDeps) querySQL(ctx context.Context, id appmcp.Identity, in appmcp.SQ
 }
 
 func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.MongoQuery) (*appmcp.QueryOutput, error) {
+	// 早退分支补审计，理由同 querySQL。注意此时还没过 NormalizeMongoInput，
+	// args 只能记**原始入参**（命令行优先，与归一后的口径一致）。
+	rawArgs := in.Command
+	if rawArgs == "" {
+		rawArgs = in.Filter
+	}
 	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
+		d.auditTool(ctx, id, "mongo.denied", in.DatasourceID, map[string]any{
+			"datasource_id": in.DatasourceID,
+			"database":      in.Database,
+			"collection":    in.Collection,
+			"args":          rawArgs,
+			"stage":         "precheck",
+			"reason":        "datasource not visible",
+		})
 		return nil, err
 	}
 	// 第三个参数是原生命令（如 db.users.find({}).sort({"_id":-1}).limit(10)）。
@@ -326,11 +441,28 @@ func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.
 	// 排序/链式调用等只存在于命令里的能力就全被关掉了。
 	col, op, args, err := querysvc.NormalizeMongoInput(in.Collection, in.Filter, in.Command)
 	if err != nil {
+		d.auditTool(ctx, id, "mongo.denied", in.DatasourceID, map[string]any{
+			"datasource_id": in.DatasourceID,
+			"database":      in.Database,
+			"collection":    in.Collection,
+			"args":          rawArgs,
+			"stage":         "precheck",
+			"reason":        "invalid input",
+			"error":         err.Error(),
+		})
 		return nil, &toolInputError{err.Error()}
 	}
 	// MongoDB 的库随命令传，连接串里的默认库由数据源配置决定：传空串。
 	ad, _, err := d.handlerFor(in.DatasourceID, "")
 	if err != nil {
+		d.auditTool(ctx, id, "mongo.failed", in.DatasourceID, map[string]any{
+			"datasource_id": in.DatasourceID,
+			"database":      in.Database,
+			"collection":    col,
+			"op":            op,
+			"args":          args,
+			"reason":        "connect failed",
+		})
 		return nil, err
 	}
 	defer func() { _ = ad.Close() }()
@@ -357,7 +489,16 @@ func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.
 }
 
 func (d *MCPDeps) queryRedis(ctx context.Context, id appmcp.Identity, in appmcp.RedisQuery) (*appmcp.QueryOutput, error) {
+	// 早退分支补审计，理由同 querySQL：queryRedisForTool 的鉴权在它自己内部，
+	// 这里拦下的话它一条都不会写。
 	if err := d.ensureVisible(ctx, id.UserID, in.DatasourceID); err != nil {
+		d.auditTool(ctx, id, "redis.denied", in.DatasourceID, map[string]any{
+			"db":      in.DB,
+			"key":     in.Key,
+			"pattern": in.Pattern,
+			"stage":   "precheck",
+			"reason":  "datasource not visible",
+		})
 		return nil, err
 	}
 	// Redis 的查询逻辑写在 handler 上（要 key 级鉴权 + 连接工厂）。

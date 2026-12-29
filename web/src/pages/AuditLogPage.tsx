@@ -133,6 +133,9 @@ const actionMeta: Record<string, ActionMeta> = {
   'datasource.delete': { label: '删除数据源', color: 'red' },
   'datasource.test': { label: '测试数据源连接', color: 'cyan', summary: '主机 {host} · {ok}' },
   'datasource.databases': { label: '拉取库列表', color: 'default', summary: '共 {count}' },
+  'datasource.schemas': { label: '拉取 schema 列表', color: 'default', summary: '库 {database} · 共 {count}' },
+  'datasource.tables': { label: '拉取表列表', color: 'default', summary: '库 {database} · 共 {count}' },
+  'datasource.columns': { label: '查看表结构', color: 'default', summary: '库 {database} · 表 {table} · 共 {count}' },
 
   // ---- 账号与用户组 ----
   'user.create': { label: '新增用户', color: 'geekblue', summary: '用户 {username} · {role}' },

@@ -63,6 +63,7 @@ func frontendSummary(t *testing.T, fe, action string) (string, bool) {
 // 让这条用例长期红着而失去信号。把它们逐条对齐后再往这个列表里加。
 var contractActions = []string{
 	"auth.dingtalk_login",
+	"datasource.schemas", "datasource.tables", "datasource.columns",
 	"change.approve",
 	"change.approve_deferred",
 	"change.cancel",

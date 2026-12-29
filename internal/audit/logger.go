@@ -337,6 +337,11 @@ var summaryTemplates = map[string]string{
 	"datasource.update":    "「{name}」· {password_reset}",
 	"datasource.test":      "主机 {host} · {ok}",
 	"datasource.databases": "共 {count}",
+	// datasource.schemas 早就在写审计（metadata_handler.go / MCP），却一直没有
+	// 模板——查不到模板 BuildSummary 返回空串，列表这一行显示成「—」。
+	"datasource.schemas":   "库 {database} · 共 {count}",
+	"datasource.tables":    "库 {database} · 共 {count}",
+	"datasource.columns":   "库 {database} · 表 {table} · 共 {count}",
 	"datasource.delete":    "",
 	"user.create":          "用户 {username} · {role}",
 	"user.update":           "{user_id}",
