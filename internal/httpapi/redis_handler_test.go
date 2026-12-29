@@ -3,8 +3,9 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/auth"
+	"github.com/opensourceprj/datawarden/internal/model"
+	"github.com/opensourceprj/datawarden/internal/querysvc"
 	"github.com/opensourceprj/datawarden/internal/redisq"
 )
 
@@ -704,5 +707,194 @@ func TestRedisTool_FlattensKeyValue(t *testing.T) {
 	}
 	if s, _ := rows[2][2].(string); !strings.Contains(s, "3 个元素") {
 		t.Errorf("list summary = %v, want 含 3 个元素", rows[2][2])
+	}
+}
+
+// ---- MCP 侧 Redis 查询的审计（变异哨兵） ----
+//
+// 这里的每个用例都**单独**让某一条审计路径失效：只断言「成功那条写了」
+// 的话，删掉 denied / failed 分支的审计调用照样全绿——那正是这个 bug
+// 最初的样子（整个函数一条审计都没有，而测试只看返回的 rows）。
+//
+// 判据一律带方向：审计是「已经发生的事」，只看「有没有调用」不够，
+// 必须验 action 名与 detail 里的 key / pattern / source。
+
+// redisAuditSpy 收集 MCP Redis 路径写出的审计事件。
+type redisAuditSpy struct {
+	events []querysvc.AuditEvent
+}
+
+func (s *redisAuditSpy) Record(_ context.Context, e querysvc.AuditEvent) error {
+	s.events = append(s.events, e)
+	return nil
+}
+
+func (s *redisAuditSpy) find(action string) *querysvc.AuditEvent {
+	for i := range s.events {
+		if s.events[i].Action == action {
+			return &s.events[i]
+		}
+	}
+	return nil
+}
+
+// TestRedisTool_AuditsSuccessfulQuery 守住「MCP 查 Redis 必须留下 key」这条。
+//
+// 变异：删掉 queryRedisForTool 末尾的 auditTool("redis.execute") → 红。
+func TestRedisTool_AuditsSuccessfulQuery(t *testing.T) {
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{
+		Exact: true,
+		Items: []*redisq.KeyValue{{Key: "user:1:name", Type: "string", Value: "alice"}},
+	}}
+	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: stubRedisFactory(q)}
+	spy := &redisAuditSpy{}
+	SetAuditor(spy)
+	t.Cleanup(func() { SetAuditor(nil) })
+
+	if _, _, _, err := h.queryRedisForTool(context.Background(), RedisToolArgs{
+		UserID: 7, Role: model.RoleDeveloper, Username: "alice", IP: "10.0.0.9", UA: "mcp-client/1",
+		DatasourceID: 5, DB: 3, Key: "user:1:name", RowLimit: 10,
+	}); err != nil {
+		t.Fatalf("queryRedisForTool: %v", err)
+	}
+
+	e := spy.find("redis.execute")
+	if e == nil {
+		t.Fatalf("MCP Redis 查询成功却没有 redis.execute 审计，events = %+v", spy.events)
+	}
+	// 身份三件套：MCP 侧没有 gin 上下文，全靠调用方带下来。
+	// 缺了 Username 就答不出「谁查的」，缺了 IP 就答不出「从哪查的」。
+	if e.ActorID != 7 || e.ActorName != "alice" || e.ActorRole != string(model.RoleDeveloper) {
+		t.Errorf("actor = (%d,%q,%q), want (7,alice,developer)", e.ActorID, e.ActorName, e.ActorRole)
+	}
+	if e.IP != "10.0.0.9" || e.UserAgent != "mcp-client/1" {
+		t.Errorf("ip/ua = (%q,%q), want (10.0.0.9,mcp-client/1)", e.IP, e.UserAgent)
+	}
+	// 对象必须是数据源：按数据源筛审计时要能捞到这条。
+	if e.ObjectType != "datasource" || e.ObjectID != 5 {
+		t.Errorf("object = %s/%d, want datasource/5", e.ObjectType, e.ObjectID)
+	}
+	// 关键：查的是哪个 key。没有它，审计只知道「有人查过 Redis」。
+	if e.Detail["key"] != "user:1:name" {
+		t.Errorf("detail.key = %v, want user:1:name", e.Detail["key"])
+	}
+	// db 号必须落库：同一个 key 在不同 db 下是两回事。
+	if got, ok := e.Detail["db"].(int); !ok || got != 3 {
+		t.Errorf("detail.db = %#v, want int 3", e.Detail["db"])
+	}
+	// source 必须是 mcp：审计页按来源入口筛选要能把 AI 客户端的行为单独捞出来。
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+	if got, ok := e.Detail["row_count"].(int); !ok || got != 1 {
+		t.Errorf("detail.row_count = %#v, want int 1", e.Detail["row_count"])
+	}
+}
+
+// TestRedisTool_AuditsDeniedQuery 守住拒绝分支也要留痕。
+//
+// 变异：删掉鉴权失败处的 auditTool("redis.denied") → 红。
+// 「谁在试图查自己没有权限的 key」是审计最该回答的问题之一，
+// 只有成功记录的话，越权尝试在审计里等于没发生过。
+func TestRedisTool_AuditsDeniedQuery(t *testing.T) {
+	q := &stubRedisQueryer{}
+	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: false}, Factory: stubRedisFactory(q)}
+	spy := &redisAuditSpy{}
+	SetAuditor(spy)
+	t.Cleanup(func() { SetAuditor(nil) })
+
+	_, _, _, err := h.queryRedisForTool(context.Background(), RedisToolArgs{
+		UserID: 7, Role: model.RoleDeveloper, Username: "alice",
+		DatasourceID: 5, DB: 0, Pattern: "user:*", RowLimit: 10,
+	})
+	if err == nil {
+		t.Fatal("无权限时应当报错")
+	}
+	// 拒绝发生在建连之前：Queryer 一次都不能被调用。
+	// 这条同时守住「先鉴权后建连」的顺序——反过来的话任何登录用户
+	// 都能让服务端对任意数据源、任意 db 发起连接。
+	if q.called {
+		t.Error("鉴权失败后不应执行查询")
+	}
+	e := spy.find("redis.denied")
+	if e == nil {
+		t.Fatalf("MCP Redis 查询被拒却没有 redis.denied 审计，events = %+v", spy.events)
+	}
+	if e.Detail["pattern"] != "user:*" {
+		t.Errorf("detail.pattern = %v, want user:*", e.Detail["pattern"])
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+	// 拒绝不能同时写一条成功记录：两条并存会让「按结果维度筛选」把
+	// 越权尝试算进成功里。
+	if spy.find("redis.execute") != nil {
+		t.Error("被拒的查询不应产生 redis.execute")
+	}
+}
+
+// TestRedisTool_AuditsFailedQuery 守住执行失败也要留痕。
+//
+// 变异：删掉 Query 报错处的 auditTool("redis.failed") → 红。
+// 用户报「AI 客户端查 Redis 报错了」时，审计里必须能找到这一次，
+// 否则只能靠猜是根本没发起还是发起后失败。
+func TestRedisTool_AuditsFailedQuery(t *testing.T) {
+	q := &stubRedisQueryer{err: errors.New("connection reset")}
+	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: stubRedisFactory(q)}
+	spy := &redisAuditSpy{}
+	SetAuditor(spy)
+	t.Cleanup(func() { SetAuditor(nil) })
+
+	if _, _, _, err := h.queryRedisForTool(context.Background(), RedisToolArgs{
+		UserID: 7, Role: model.RoleDeveloper, Username: "alice",
+		DatasourceID: 5, DB: 0, Key: "user:1:name", RowLimit: 10,
+	}); err == nil {
+		t.Fatal("Queryer 报错时应当返回错误")
+	}
+	e := spy.find("redis.failed")
+	if e == nil {
+		t.Fatalf("MCP Redis 查询失败却没有 redis.failed 审计，events = %+v", spy.events)
+	}
+	if e.Detail["key"] != "user:1:name" {
+		t.Errorf("detail.key = %v, want user:1:name", e.Detail["key"])
+	}
+	// 错误原文要带上：否则只知道「失败了」，不知道为什么失败。
+	if msg, _ := e.Detail["error"].(string); !strings.Contains(msg, "connection reset") {
+		t.Errorf("detail.error = %v, want 含 connection reset", e.Detail["error"])
+	}
+	if spy.find("redis.execute") != nil {
+		t.Error("失败的查询不应产生 redis.execute")
+	}
+}
+
+// TestRedisQuery_WebAuditMarksSource 守住网页侧写 source=web。
+//
+// 与 MCP 侧那条配对：审计页的「来源入口」筛选是取 detail->>'source'
+// 精确匹配的，两边都缺这个键的话，按来源筛选会把 Redis 记录整批漏掉。
+// 变异：删掉网页侧 Query 里 redis.execute 的 "source": "web" → 红。
+func TestRedisQuery_WebAuditMarksSource(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{
+		Exact: true,
+		Items: []*redisq.KeyValue{{Key: "user:1:name", Type: "string", Value: "alice"}},
+	}}
+	r := redisRouter(t, true, q)
+	spy := &redisAuditSpy{}
+	SetAuditor(spy)
+	t.Cleanup(func() { SetAuditor(nil) })
+
+	tok := loginAndGetToken(t, r, "alice", "pw")
+	w := postRedis(t, r, tok, map[string]any{
+		"datasource_id": 5, "db": 2, "key": "user:1:name",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	e := spy.find("redis.execute")
+	if e == nil {
+		t.Fatalf("网页 Redis 查询没有 redis.execute 审计，events = %+v", spy.events)
+	}
+	if e.Detail["source"] != "web" {
+		t.Errorf("detail.source = %v, want web", e.Detail["source"])
 	}
 }

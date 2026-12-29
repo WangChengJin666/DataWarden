@@ -774,6 +774,48 @@ function detailRows(detail: Record<string, unknown>): DetailRow[] {
 }
 
 /**
+ * 一行记录里「到底查了什么 / 导出了什么」的原文。
+ *
+ * **为什么单独一列而不并进摘要**：后端 summaryTemplates 的 query.execute 是
+ * 「库 {database} · 返回 {row_count} · 耗时 {elapsed_ms}」，压根没有语句占位符，
+ * 所以列表上只看得到「查了哪个库、返回几行」，看不出查的是什么条件——而这恰恰
+ * 是审计最常被问的一句话。语句原文一直完整落在 detail 里（querysvc 写 sql /
+ * args，导出写 query，工单写 sql_list），只是没有露出来。
+ *
+ * 取值顺序按「哪个键更可能是完整语句」排：
+ *   sql       —— SQL 查询（querysvc 统一写入，成功 / 失败 / 被拒都有）
+ *   sql_list  —— 工单的语句清单（数组，join 成多行）
+ *   args      —— Mongo 的 filter 或原生命令
+ *   query     —— 导出的语句原文（exportQueryText 归一后的）
+ *   key / pattern —— Redis 没有语句，条件就是 key 或匹配模式
+ *
+ * 多个键同时存在时取第一个非空的：导出记录里 query 与（SQL 场景下）sql 可能
+ * 重复出现，优先取 sql 不会漏掉任何一方的信息——两者同源。
+ */
+function statementText(detail: Record<string, unknown>): string {
+  const pick = (v: unknown): string => {
+    if (typeof v === 'string') return v.trim()
+    if (Array.isArray(v)) {
+      return v
+        .map((x) => (typeof x === 'string' ? x.trim() : JSON.stringify(x)))
+        .filter(Boolean)
+        .join('\n')
+    }
+    return ''
+  }
+  for (const k of ['sql', 'sql_list', 'args', 'query']) {
+    const t = pick(detail[k])
+    if (t) return t
+  }
+  // Redis：key 与 pattern 二选一（handler 保证），都空则这条记录没有条件可显示。
+  const key = pick(detail.key)
+  if (key) return key
+  const pattern = pick(detail.pattern)
+  if (pattern) return pattern
+  return ''
+}
+
+/**
  * 一行的「做了什么事」文本。
  *
  * 三层回退：后端落的 summary → 按内容换的变体/actionMeta 模板 → detail 前两项。
@@ -1067,6 +1109,36 @@ export default function AuditLogPage() {
             <Tooltip title={text}>
               <Paragraph style={{ margin: 0 }} ellipsis={{ rows: 1 }}>
                 <Text>{text}</Text>
+              </Paragraph>
+            </Tooltip>
+          )
+        },
+      },
+      {
+        title: '语句 / 条件',
+        key: 'statement',
+        width: 280,
+        // 原文在 detail 里完整存着（见 statementText），这里只做「露出来」：
+        // 单行省略 + tooltip 全文，完整原文仍在展开行的等宽块里。
+        //
+        // 为什么不给它 ellipsis 之外的截断：SQL 可能有几百字符，
+        // 但「他查了 WHERE phone = ?」这种关键信息往往在句子后半段，
+        // 提前截断等于把最要紧的部分藏起来。省略号只影响列宽，不丢内容。
+        render: (_v: unknown, r) => {
+          const text = statementText(r.detail ?? {})
+          if (!text) return <Text type="secondary">—</Text>
+          return (
+            <Tooltip
+              title={
+                <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontSize: 12 }}>
+                  {text}
+                </pre>
+              }
+            >
+              <Paragraph style={{ margin: 0 }} ellipsis={{ rows: 1 }}>
+                <Text code style={{ fontSize: 12 }}>
+                  {text}
+                </Text>
               </Paragraph>
             </Tooltip>
           )

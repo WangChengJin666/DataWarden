@@ -93,6 +93,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 			"db":      req.DB,
 			"key":     req.Key,
 			"pattern": req.Pattern,
+			"source":  "web",
 		})
 		c.JSON(http.StatusForbidden, gin.H{"error": "no permission for this redis key or pattern"})
 		return
@@ -121,6 +122,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 			"key":     req.Key,
 			"pattern": req.Pattern,
 			"error":   err.Error(),
+			"source":  "web",
 		})
 		code := http.StatusInternalServerError
 		if errors.Is(err, redisq.ErrPatternTooBroad) {
@@ -145,6 +147,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 		"pattern":   req.Pattern,
 		"row_count": len(res.Items),
 		"truncated": res.Truncated,
+		"source":    "web",
 	})
 	c.JSON(http.StatusOK, res)
 }
@@ -154,8 +157,14 @@ func (h *RedisHandler) Query(c *gin.Context) {
 // 用独立结构而不是复用 redisQueryReq：那个是 HTTP 绑定用的（带 json tag
 // 与 binding），直接传给工具层会让「参数从哪来」变得含糊。
 type RedisToolArgs struct {
-	UserID       int64
-	Role         model.Role
+	UserID int64
+	Role   model.Role
+	// Username / IP / UA 只用于审计。MCP 侧没有 gin 上下文，这三样必须由
+	// 调用方从 Identity 里带下来，否则写出去的审计记录会缺操作人与来源 IP
+	// ——「谁查了这个 key」就答不出来了。
+	Username     string
+	IP           string
+	UA           string
 	DatasourceID int64
 	DB           int
 	Key          string
@@ -170,6 +179,12 @@ type RedisToolArgs struct {
 // 为什么不复用 Query：它的入参出参都是 gin/HTTP 形状（绑定、auditEvent）。
 // 但鉴权与执行必须完全一致，所以这里调的是同样两个下层能力
 // （EnforceKey 与 target.Query.Query），不重写判定。
+//
+// **审计必须与 Query 一样写**：这里早先一条都不写，于是 AI 客户端查 Redis
+// 的行为在审计里只剩一条不含 key 的 mcp.call，事后无法回答「它查了哪个 key」。
+// MCP 的 SQL / Mongo 走 querysvc（审计在 service 内部写），只有 Redis 因为
+// 鉴权在 handler 上而漏了。三个分支（拒绝 / 失败 / 成功）都要写，缺一个就
+// 等于「这种情况没发生过」。
 func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) ([][]any, []string, bool, error) {
 	if h.Factory == nil || h.Enforcer == nil {
 		return nil, nil, false, &toolInputError{"Redis 查询未配置"}
@@ -183,14 +198,32 @@ func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) (
 	}
 	// 先鉴权、后建连接，与 Query 同序同因。
 	if !h.EnforceKey(SubjectOf(a.UserID), a.DatasourceID, a.DB, subject) {
+		h.auditTool(ctx, a, "redis.denied", map[string]any{
+			"db":      a.DB,
+			"key":     a.Key,
+			"pattern": a.Pattern,
+		})
 		return nil, nil, false, &toolInputError{"你对这个 key（或匹配模式）没有权限"}
 	}
 	target, err := h.Factory(ctx, a.DatasourceID, a.DB)
 	if err != nil {
+		// 与 Query 一致：建连失败也留一条，否则「用户说报错」在审计里查不到。
+		h.auditTool(ctx, a, "redis.failed", map[string]any{
+			"db":      a.DB,
+			"key":     a.Key,
+			"pattern": a.Pattern,
+			"error":   err.Error(),
+		})
 		return nil, nil, false, &toolInputError{"无法连接该数据源"}
 	}
 	// 鉴权按 a.DB 判，真正连上的必须也是它；不一致宁可报错也不能继续读别的库。
 	if target.Database != a.DB {
+		h.auditTool(ctx, a, "redis.failed", map[string]any{
+			"db":      target.Database,
+			"key":     a.Key,
+			"pattern": a.Pattern,
+			"error":   "redis target db mismatch",
+		})
 		return nil, nil, false, fmt.Errorf("redis target db mismatch")
 	}
 	res, err := target.Query.Query(ctx, redisq.QueryRequest{
@@ -199,12 +232,24 @@ func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) (
 		RowLimit: a.RowLimit,
 	})
 	if err != nil {
+		h.auditTool(ctx, a, "redis.failed", map[string]any{
+			"db":      target.Database,
+			"key":     a.Key,
+			"pattern": a.Pattern,
+			"error":   err.Error(),
+		})
 		if errors.Is(err, redisq.ErrPatternTooBroad) {
 			return nil, nil, false, &toolInputError{err.Error()}
 		}
 		return nil, nil, false, err
 	}
 	if res == nil {
+		h.auditTool(ctx, a, "redis.failed", map[string]any{
+			"db":      target.Database,
+			"key":     a.Key,
+			"pattern": a.Pattern,
+			"error":   "queryer returned nil result",
+		})
 		return nil, nil, false, fmt.Errorf("redis query returned no result")
 	}
 	// res.Items 是 []*KeyValue，**不是** key 字符串列表：直接塞进 rows 会把整个
@@ -219,7 +264,36 @@ func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) (
 		}
 		rows = append(rows, []any{kv.Key, kv.Type, redisValueSummary(kv)})
 	}
+	h.auditTool(ctx, a, "redis.execute", map[string]any{
+		"db":        target.Database,
+		"key":       a.Key,
+		"pattern":   a.Pattern,
+		"row_count": len(res.Items),
+		"truncated": res.Truncated,
+	})
 	return rows, cols, res.Truncated, nil
+}
+
+// auditTool 给 MCP 侧的 Redis 查询写审计。
+//
+// 走 auditActorEventCtx 而不是 auditEvent：这里没有 gin 上下文，
+// 身份只能从 RedisToolArgs 带下来。**不要**为此伪造一个 gin.Context——
+// 那会让 c.ClientIP() 悄悄返回空，把「审计里的来源 IP 恒为空」变成常态。
+//
+// source 固定写 "mcp"：审计页按来源入口筛选时，MCP 的 Redis 查询要能被
+// 单独捞出来（网页侧那条写的是 "web"）。
+func (h *RedisHandler) auditTool(ctx context.Context, a RedisToolArgs, action string, detail map[string]any) {
+	if detail == nil {
+		detail = map[string]any{}
+	}
+	detail["source"] = "mcp"
+	auditActorEventCtx(ctx, auditActor{
+		ID:   a.UserID,
+		Name: a.Username,
+		Role: string(a.Role),
+		IP:   a.IP,
+		UA:   a.UA,
+	}, action, a.DatasourceID, detail)
 }
 
 // redisValueSummary 把一条 Redis 值压成一行可读摘要。

@@ -364,9 +364,14 @@ func (d *MCPDeps) queryRedis(ctx context.Context, id appmcp.Identity, in appmcp.
 	if d.Redis == nil {
 		return nil, fmt.Errorf("redis query not configured")
 	}
+	// Username / IP / UA 必须带下去：queryRedisForTool 现在要写审计，
+	// 而 MCP 侧没有 gin 上下文，缺了这三样审计里的操作人与来源 IP 就是空的。
 	rows, cols, truncated, err := d.Redis.queryRedisForTool(ctx, RedisToolArgs{
 		UserID:       id.UserID,
 		Role:         id.Role,
+		Username:     id.Username,
+		IP:           id.IP,
+		UA:           id.UA,
 		DatasourceID: in.DatasourceID,
 		DB:           in.DB,
 		Key:          in.Key,

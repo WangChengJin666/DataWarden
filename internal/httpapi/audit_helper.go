@@ -34,6 +34,55 @@ func auditEvent(c *gin.Context, actorID int64, actorName, action string, datasou
 	auditEventCtx(c.Request.Context(), c, actorID, actorName, action, datasourceID, detail)
 }
 
+// auditActor 是一次审计的操作人身份。
+//
+// 抽成结构是因为有两条上报路径：HTTP 侧从 gin 上下文里取 role / IP / UA，
+// MCP 侧只有 Identity（没有 gin 上下文）。两条路径的差别只在「身份从哪来」，
+// 落库与吞错的逻辑必须只有一份。
+type auditActor struct {
+	ID   int64
+	Name string
+	Role string
+	IP   string
+	UA   string
+}
+
+// auditActorEventCtx 是**唯一**的审计上报实现，两条入口都收敛到这里。
+//
+// 行为约定（改这里等于改全站审计的失败语义）：
+//   - 审计失败 / panic 一律吞掉，只留一行日志。调用点无一例外是「业务已生效」
+//     之后才写审计的，回 500 会让操作人重试——对回滚类工单重试是让语句再跑一遍。
+//   - 写失败必须留日志：`_ =` 会把它彻底吞掉，表现为「动作生效了、审计一条没落」，
+//     而事后没有任何线索能解释为什么少了这条记录。
+func auditActorEventCtx(ctx context.Context, a auditActor, action string, datasourceID int64, detail map[string]any) {
+	if auditDeps == nil {
+		return
+	}
+	if detail == nil {
+		detail = map[string]any{}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("audit %s: recovered panic (ignored): %v", action, r)
+		}
+	}()
+	object, objectType, objectID := auditObjectFor(datasourceID, detail)
+	if err := auditDeps.Record(ctx, querysvc.AuditEvent{
+		ActorID:    a.ID,
+		ActorName:  a.Name,
+		ActorRole:  a.Role,
+		Action:     action,
+		Object:     object,
+		ObjectType: objectType,
+		ObjectID:   objectID,
+		Detail:     detail,
+		IP:         a.IP,
+		UserAgent:  a.UA,
+	}); err != nil {
+		log.Printf("audit %s: record failed (ignored): %v", action, err)
+	}
+}
+
 // auditEventCtx 是 auditEvent 的带 ctx 版本。
 //
 // 用在「操作已经脱离请求生命周期」的地方：工单的执行 / 回滚用的是独立 ctx
@@ -41,51 +90,22 @@ func auditEvent(c *gin.Context, actorID int64, actorName, action string, datasou
 // 否则客户端一超时，语句照常执行完、状态也落了库，唯独审计因请求 ctx 已取消
 // 而丢掉，而且越是耗时长、越需要留痕的语句越容易丢。
 func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName, action string, datasourceID int64, detail map[string]any) {
-	if auditDeps == nil {
-		return
-	}
-	if detail == nil {
-		detail = map[string]any{}
-	}
-	// 审计实现 panic 不能冒泡：这条函数被审批 / 执行 / 回滚路径大量调用，
-	// 而它们无一例外是「已经生效」之后才写审计的。回 500 会让操作人重试，
-	// 重试才是真正的风险（对回滚尤其如此，语句会再跑一遍）。
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("audit %s: recovered panic (ignored): %v", action, r)
-		}
-	}()
-	object, objectType, objectID := auditObjectFor(datasourceID, detail)
 	// c 允许为 nil：MCP 入口（令牌调用方）没有 gin 上下文，只有
 	// context 里的 Identity。此处**必须显式判空**——早先这里直接
-	// c.ClientIP()/roleOf(c)，nil 时会 panic，而 panic 被上面的 recover
+	// c.ClientIP()/roleOf(c)，nil 时会 panic，而 panic 被 recover
 	// 吞成一行日志，表现为「MCP 提的单子通知发了，但 notify.send 审计
 	// 一条都没落」。用 recover 兜 nil 不是边界，是掩盖。
-	role, ip, ua := "", "", ""
+	//
 	// 连 c.Request 一起判：gin 的正常路径里它恒非 nil，
 	// 但手工 CreateTestContext 或极早期中间件里可能是 nil，而这里 panic
 	// 的代价是「审计静默丢失」，宁可多一个判断。
+	a := auditActor{ID: actorID, Name: actorName}
 	if c != nil && c.Request != nil {
-		role = roleOf(c)
-		ip = c.ClientIP()
-		ua = c.Request.UserAgent()
+		a.Role = roleOf(c)
+		a.IP = c.ClientIP()
+		a.UA = c.Request.UserAgent()
 	}
-	// 写失败必须留一行日志：`_ =` 会把它彻底吞掉，表现为「动作生效了、
-	// 审计一条没落」，而事后没有任何线索能解释为什么少了这条记录。
-	if err := auditDeps.Record(ctx, querysvc.AuditEvent{
-		ActorID:    actorID,
-		ActorName:  actorName,
-		ActorRole:  role,
-		Action:     action,
-		Object:     object,
-		ObjectType: objectType,
-		ObjectID:   objectID,
-		Detail:     detail,
-		IP:         ip,
-		UserAgent:  ua,
-	}); err != nil {
-		log.Printf("audit %s: record failed (ignored): %v", action, err)
-	}
+	auditActorEventCtx(ctx, a, action, datasourceID, detail)
 }
 
 // auditObjectFor 推导一条审计的 object / object_type / object_id。

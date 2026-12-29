@@ -520,6 +520,10 @@ func writeExport(c *gin.Context, req exportRequest, columns []string, rows [][]a
 		"row_limit": rowLimit,
 		"query":     exportQueryText(req),
 		"bytes":     len(book),
+		// 导出只有网页入口，但 source 必须写：审计页按来源筛选是取
+		// detail->>'source' 精确匹配的，缺了这个键会让导出记录在
+		// 「来源入口 = 网页」下整批消失。
+		"source": "web",
 	}
 	for k, v := range extra {
 		detail[k] = v
