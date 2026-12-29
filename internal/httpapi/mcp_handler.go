@@ -180,6 +180,12 @@ func (d *MCPDeps) listDatasources(ctx context.Context, id appmcp.Identity) ([]mo
 // 元数据四件套的审计与网页侧同口径（metadata_handler.go 的 datasource.databases /
 // datasource.schemas）：成功记条数，失败记 error。
 //
+// ⚠ 已知缺口（不是忘了）：这里的失败分支**没有**写 detail.result，网页侧本轮已补。
+// 原因：datasourceForTool / *ForTool 为了防探测，对「不存在」与「无权限」给的是
+// 同一句文案，err 里分不出 denied 与 failed，硬判就得把 reason 从 *ForTool 一路
+// 透出来（改动面远超本轮）。后果：MCP 侧这 4 条 action 的失败记录在审计页「结果」
+// 维度仍会被归成「成功」。要修就得先让 *ForTool 回传 reason。
+//
 // 补它的理由：AI 客户端「看了哪个库的哪张表结构」是数据探查的完整链条，
 // 此前只有一条不含库名/表名的 mcp.call——事后答不出它枚举了什么。
 func (d *MCPDeps) listDatabases(ctx context.Context, id appmcp.Identity, dsID int64) (appmcp.DatabasesResult, error) {
@@ -257,6 +263,19 @@ func (d *MCPDeps) listColumns(ctx context.Context, id appmcp.Identity, dsID int6
 // source 固定写 "mcp"：审计页按来源入口筛选是 detail->>'source' 精确匹配，
 // 缺键会让这条记录在两个入口下都不命中。
 func (d *MCPDeps) auditTool(ctx context.Context, id appmcp.Identity, action string, dsID int64, detail map[string]any) {
+	// 写入器必须走显式注入的 d.Audit，**不能**走包级 auditDeps：后者是
+	// NewRouter 时才赋值的，而 MCPDeps 在 main 里更早构造、测试里也常绕开
+	// NewRouter 直接拼。走包级会让「只装 MCPDeps.Audit」的装配下本函数新增的
+	// 全部审计点静默全丢——而 writeTicketAudit / writeGrantCancelAudit 用的是
+	// d.Audit，两条路径会行为不一致（那正是 MCPDeps.Audit 注释警告的坑）。
+	if d.Audit == nil {
+		// 与 writeTicketAudit 同口径：装配漏了必须喊一声。静默返回的话，
+		// 「动作生效了、审计一条没落」事后没有任何线索能解释为什么少了这条记录。
+		log.Printf("mcp %s: Audit not configured, no audit record (datasource %d)", action, dsID)
+		return
+	}
+	// 拷贝一份再写 source：**不能**直接改调用方传进来的 map。
+	// 调用点若复用同一个 map（或之后还要读它），直写会把它污染成带 source 的形态。
 	merged := make(map[string]any, len(detail)+1)
 	for k, v := range detail {
 		merged[k] = v
@@ -264,7 +283,7 @@ func (d *MCPDeps) auditTool(ctx context.Context, id appmcp.Identity, action stri
 	merged["source"] = "mcp"
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpAuditTimeout)
 	defer cancel()
-	auditActorEventCtx(actx, auditActor{
+	auditActorEventWith(actx, d.Audit, auditActor{
 		ID:   id.UserID,
 		Name: id.Username,
 		Role: string(id.Role),
@@ -299,9 +318,19 @@ func (d *MCPDeps) ensureVisible(ctx context.Context, uid, datasourceID int64) er
 // （数据源级），这里判「这个库你能不能碰」（库级 + 白名单）。
 //
 // 文案刻意统一成一句：分档就是探测机。
-func (d *MCPDeps) ensureLibraryVisible(ctx context.Context, uid, datasourceID int64, database, schema string) error {
+//
+// 第二个返回值是**审计用的 reason**。前三个取值与网页侧 precheckSQL 逐字对齐
+// （"datasource missing" / "no grant" / "no schema declared"）；后两个是 MCP 独有：
+// "datasource read failed"（网页侧读失败回 500 且不写审计）与 "not in whitelist"
+// （网页侧由工厂拦下，同样不写审计）。别把注释写成「全部逐字对齐」——
+// 后人会以为网页侧也有这两档，去网页侧找不到时以为代码坏了。
+//
+// 为什么必须单独返回：给模型的错误文案刻意合并成一句（防探测），但审计是给
+// DBA 看的——合并之后事后就分不清「真无权限」与「参数没填 schema」，
+// 而两者的处置完全不同（前者该申请授权，后者改参数重试即可）。
+func (d *MCPDeps) ensureLibraryVisible(ctx context.Context, uid, datasourceID int64, database, schema string) (error, string) {
 	if d.Metadata == nil || d.Metadata.Store == nil || d.Metadata.Enforcer == nil {
-		return nil
+		return nil, ""
 	}
 	// GetForEdit：只需要类型与白名单，与密码无关（工厂仍用严格的 Get）。
 	ds, err := d.Metadata.Store.GetForEdit(ctx, datasourceID)
@@ -310,22 +339,22 @@ func (d *MCPDeps) ensureLibraryVisible(ctx context.Context, uid, datasourceID in
 		// 数据源名、甚至让用户找 DBA，而真相只是连不上。原文只进日志。
 		if !isDatasourceMissing(err) {
 			log.Printf("mcp query precheck: read datasource %d: %v", datasourceID, err)
-			return errors.New("读取数据源失败")
+			return errors.New("读取数据源失败"), "datasource read failed"
 		}
-		return &toolInputError{"数据源不存在或无权限"}
+		return &toolInputError{"数据源不存在或无权限"}, "datasource missing"
 	}
 	if ds == nil {
-		return &toolInputError{"数据源不存在或无权限"}
+		return &toolInputError{"数据源不存在或无权限"}, "datasource missing"
 	}
 	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
 		// 缺 schema 先按「schema 段通配」判权限，避免靠不同文案探出类型与存在性
 		if !d.Metadata.allowed(uid, ds, database, "*", "*") {
-			return &toolInputError{"数据源不存在或无权限"}
+			return &toolInputError{"数据源不存在或无权限"}, "no grant"
 		}
-		return &toolInputError{"PostgreSQL 需要指定 schema。请先用 list_schemas 查看该库下的 schema。"}
+		return &toolInputError{"PostgreSQL 需要指定 schema。请先用 list_schemas 查看该库下的 schema。"}, "no schema declared"
 	}
 	if !d.Metadata.allowed(uid, ds, database, schema, "*") {
-		return &toolInputError{"数据源不存在或无权限"}
+		return &toolInputError{"数据源不存在或无权限"}, "no grant"
 	}
 	// 白名单判定放在**库级授权之后**：
 	//
@@ -334,17 +363,24 @@ func (d *MCPDeps) ensureLibraryVisible(ctx context.Context, uid, datasourceID in
 	// 没有防探测收益，只会让模型以为数据源没了而反复重试（网页同场景回的是
 	// 400「数据源未开放库 X」）。
 	if !ds.AllowsDatabase(database) {
-		return &toolInputError{"该数据源未开放库 " + database + "（不在库白名单内）"}
+		return &toolInputError{"该数据源未开放库 " + database + "（不在库白名单内）"}, "not in whitelist"
 	}
-	return nil
+	return nil, ""
 }
+
+// errQueryNotConfigured 表示查询侧依赖没装配齐（d.Query / Service / Factory 缺一）。
+//
+// 单独成哨兵是为了让**审计**能区分「部署缺陷」与「目标库连不上」：两者对 DBA 的
+// 处置完全不同（改部署 vs 查网络 / 账号），而 handlerFor 给模型的是同一句
+// 「无法连接该数据源」（刻意合并，防探测）。与 queryRedis 的 "not configured" 同口径。
+var errQueryNotConfigured = errors.New("query service not configured")
 
 // handlerFor 取一个连到目标 database 的连接，并回传数据源行。
 //
 // 回传数据源行是必须的：querysvc 拼鉴权对象要知道类型（PG 五段、其它四段）。
 func (d *MCPDeps) handlerFor(datasourceID int64, database string) (adapter.Adapter, *model.Datasource, error) {
 	if d.Query == nil || d.Query.Service == nil || d.Query.Factory == nil {
-		return nil, nil, fmt.Errorf("query service not configured")
+		return nil, nil, errQueryNotConfigured
 	}
 	ad, ds, err := d.Query.Factory(datasourceID, database)
 	if err != nil {
@@ -374,25 +410,31 @@ func (d *MCPDeps) querySQL(ctx context.Context, id appmcp.Identity, in appmcp.SQ
 		return nil, err
 	}
 	// 库级 + 白名单预检必须在建连之前（见 ensureLibraryVisible）。
-	if err := d.ensureLibraryVisible(ctx, id.UserID, in.DatasourceID, in.Database, in.Schema); err != nil {
+	if err, reason := d.ensureLibraryVisible(ctx, id.UserID, in.DatasourceID, in.Database, in.Schema); err != nil {
 		d.auditTool(ctx, id, "query.denied", in.DatasourceID, map[string]any{
 			"datasource_id": in.DatasourceID,
 			"database":      in.Database,
 			"schema":        in.Schema,
 			"sql":           in.SQL,
 			"stage":         "precheck",
-			"reason":        "library not visible",
+			"reason":        reason,
 		})
 		return nil, err
 	}
 	ad, ds, err := d.handlerFor(in.DatasourceID, in.Database)
 	if err != nil {
+		// reason 分档：装配缺失（部署缺陷）与目标库连不上是两回事，
+		// 合并成 "connect failed" 会把 DBA 引去查网络 / 账号，而真相是没装配。
+		reason := "connect failed"
+		if errors.Is(err, errQueryNotConfigured) {
+			reason = "not configured"
+		}
 		d.auditTool(ctx, id, "query.failed", in.DatasourceID, map[string]any{
 			"datasource_id": in.DatasourceID,
 			"database":      in.Database,
 			"schema":        in.Schema,
 			"sql":           in.SQL,
-			"reason":        "connect failed",
+			"reason":        reason,
 		})
 		return nil, err
 	}
@@ -455,13 +497,18 @@ func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.
 	// MongoDB 的库随命令传，连接串里的默认库由数据源配置决定：传空串。
 	ad, _, err := d.handlerFor(in.DatasourceID, "")
 	if err != nil {
+		// reason 分档同 querySQL：装配缺失与连不上必须能分开查。
+		reason := "connect failed"
+		if errors.Is(err, errQueryNotConfigured) {
+			reason = "not configured"
+		}
 		d.auditTool(ctx, id, "mongo.failed", in.DatasourceID, map[string]any{
 			"datasource_id": in.DatasourceID,
 			"database":      in.Database,
 			"collection":    col,
 			"op":            op,
 			"args":          args,
-			"reason":        "connect failed",
+			"reason":        reason,
 		})
 		return nil, err
 	}
@@ -505,6 +552,15 @@ func (d *MCPDeps) queryRedis(ctx context.Context, id appmcp.Identity, in appmcp.
 	// 这里直接调它的共享实现，不重写一份——理由同 Mongo：
 	// 两条入口的判定必须同源。
 	if d.Redis == nil {
+		// 装配缺失也要留痕：与建连失败同口径（redis.failed）。不补的话
+		// 「AI 试图查但服务没配好」在审计里一条都没有，而它是部署缺陷，
+		// 恰恰最需要事后能查到。
+		d.auditTool(ctx, id, "redis.failed", in.DatasourceID, map[string]any{
+			"db":      in.DB,
+			"key":     in.Key,
+			"pattern": in.Pattern,
+			"reason":  "not configured",
+		})
 		return nil, fmt.Errorf("redis query not configured")
 	}
 	// Username / IP / UA 必须带下去：queryRedisForTool 现在要写审计，

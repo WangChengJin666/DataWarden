@@ -168,14 +168,23 @@ func TestQuery_PrecheckBlocksWhitelistOracle(t *testing.T) {
 		t.Fatalf("预检拒绝应当逐条留审计（无权限 / 白名单外 / 不存在 / 缺 schema），实际 %d 条", len(denied))
 	}
 	for _, ev := range denied {
-		// 必须是独立的 stage 键：**不能**用 source——querysvc 恒写
-		// source = "web"|"mcp"（入口维度），预检若也写 source，
+		// 阶段必须是独立的 stage 键：**不能**把阶段写进 source——source 是入口维度，
+		// querysvc 恒写 "web"|"mcp"，预检若写第三个取值（source=precheck），
 		// 按 source 过滤（「只看 AI 调用的」/「只看网页的」）会静默漏掉全部预检拒绝。
 		if ev.Detail["stage"] != "precheck" {
 			t.Errorf("审计 detail.stage = %v, want precheck", ev.Detail["stage"])
 		}
-		if _, dup := ev.Detail["source"]; dup {
-			t.Errorf("预检审计不该占用 source 键（querysvc 用它表示入口）：%v", ev.Detail["source"])
+		// source 必须写 "web"（与 querysvc 同口径）。
+		//
+		// 早先这里断言的是「预检审计**不该**占用 source 键」，把一个 bug 钉成了期望行为：
+		// 那条担心只对 source=precheck 成立，而**不写** source 的后果更糟——这条记录
+		// 在「只看网页」与「只看 AI 调用」两个入口下**都不命中**（筛选是
+		// detail->>'source' 精确匹配）。同一个 query.denied action 里 querysvc 写的行
+		// 有 source、预检写的行没有，「只看网页」会静默漏掉全部网页预检拒绝——
+		// 恰恰是最该留痕的一类。
+		if ev.Detail["source"] != "web" {
+			t.Errorf("预检审计 detail.source = %v, want web（不写会让它在两个来源筛选下都不命中）",
+				ev.Detail["source"])
 		}
 		// 补齐 querysvc 恒写的字段，否则审计页 SQL 列对预检拒绝是空的
 		if _, ok := ev.Detail["datasource_id"]; !ok {

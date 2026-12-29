@@ -34,10 +34,75 @@ func mcpAuditFixture() *MCPDeps {
 	}
 }
 
+// withMCPAuditor 把 spy 装进**显式注入的 MCPDeps.Audit**，并把包级 auditDeps 清空。
+//
+// 为什么必须是这一条、而不是 withRedisAuditor（装包级）：
+// `auditTool` 早先经 auditActorEventCtx 读**包级** auditDeps，而包级是 NewRouter
+// 时才赋值的、MCPDeps 在 main 里更早构造、测试里也常绕开 NewRouter 直接拼。
+// 「只装 MCPDeps.Audit、不走 NewRouter」的装配下，MCP 侧审计会静默全丢——
+// 而 writeTicketAudit / writeGrantCancelAudit 用的是 d.Audit，两条路径行为不一致。
+//
+// 这里显式把包级清空：auditTool 若改回读包级，本文件所有用例立刻变红。
+// （实测：修之前这批用例全部用 withRedisAuditor 装包级，那条回归完全测不出来。）
+func withMCPAuditor(t *testing.T, d *MCPDeps) *redisAuditSpy {
+	t.Helper()
+	spy := &redisAuditSpy{}
+	d.Audit = spy
+	prev := auditDeps
+	SetAuditor(nil)
+	t.Cleanup(func() {
+		SetAuditor(prev)
+		// 重复写守卫：spy.find 只返回第一条，同一个 action 被写两次时所有断言
+		// 照样绿——而重复写会让「按动作统计」把一次尝试算成两次。
+		//
+		// 按**动作族**计数而不是按 action：query.denied 早退漏掉 return 会继续
+		// 往下再写一条 query.failed，那是**两个 action**，按 action 计数全绿
+		// （上一版就是这样写的，实测挡不住）。一次调用只该留一条，所以三个查询族
+		// 各设上限 1。
+		//
+		// datasource.* 刻意不设上限：元数据四件套在同一个 spy 里合法地会有多条
+		// （TestMCPMetadata_Audits 一次调四个工具）。
+		families := map[string]int{}
+		for _, e := range spy.events {
+			if i := strings.IndexByte(e.Action, '.'); i > 0 {
+				families[e.Action[:i]]++
+			}
+		}
+		for fam, n := range families {
+			if fam == "datasource" {
+				continue
+			}
+			if n > 1 {
+				t.Errorf("%s.* 写了 %d 条审计，want 1（一次调用只该留一条；"+
+					"跨 action 的重复写会让按动作统计翻倍）", fam, n)
+			}
+		}
+	})
+	return spy
+}
+
 func mcpIdentity() appmcp.Identity {
 	return appmcp.Identity{
 		UserID: 7, Username: "alice", Role: model.RoleDeveloper,
 		IP: "10.0.0.9", UA: "mcp-client/1",
+	}
+}
+
+// assertMCPActor 断言审计带全了 MCP 侧的身份五件套。
+//
+// 单独抽出来是因为**每一处**都可能漏：MCP 侧没有 gin 上下文，身份全靠 Identity
+// 带下来。早期版本只断言了 ActorID / ActorName / IP——UA 与 Role 没有任何用例守，
+// 变异「auditTool 漏传 UA」不会让任何用例红（实测）。
+func assertMCPActor(t *testing.T, e *querysvc.AuditEvent) {
+	t.Helper()
+	if e.ActorID != 7 || e.ActorName != "alice" {
+		t.Errorf("actor = (%d,%q), want (7,alice)", e.ActorID, e.ActorName)
+	}
+	if e.ActorRole != string(model.RoleDeveloper) {
+		t.Errorf("actor_role = %q, want developer", e.ActorRole)
+	}
+	if e.IP != "10.0.0.9" || e.UserAgent != "mcp-client/1" {
+		t.Errorf("ip/ua = (%q,%q), want (10.0.0.9,mcp-client/1)", e.IP, e.UserAgent)
 	}
 }
 
@@ -106,7 +171,7 @@ func TestMCPQuery_EarlyReturnAuditsStatement(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			d := mcpAuditFixture()
-			spy := withRedisAuditor(t)
+			spy := withMCPAuditor(t, d)
 			id := mcpIdentity()
 
 			if err := c.call(d, context.Background(), id); err == nil {
@@ -127,13 +192,15 @@ func TestMCPQuery_EarlyReturnAuditsStatement(t *testing.T) {
 			if e.Detail["stage"] != "precheck" {
 				t.Errorf("detail.stage = %v, want precheck", e.Detail["stage"])
 			}
-			// 身份必须带下来：MCP 侧没有 gin 上下文。
-			if e.ActorID != 7 || e.ActorName != "alice" || e.IP != "10.0.0.9" {
-				t.Errorf("actor = (%d,%q,%q), want (7,alice,10.0.0.9)", e.ActorID, e.ActorName, e.IP)
-			}
+			assertMCPActor(t, e)
 			// 早退不能同时产生成功记录：两条并存会让「按结果维度筛选」
 			// 把被拦下的尝试算进成功里。
-			for _, ok := range []string{"query.execute", "mongo.execute", "redis.execute"} {
+			for _, ok := range []string{
+				"query.execute", "mongo.execute", "redis.execute",
+				// 早退漏掉 return 会继续往下写出 *.failed：与 denied 是**两个 action**，
+				// 重复写守卫看不见它们，必须在这里显式排除。
+				"query.failed", "mongo.failed", "redis.failed",
+			} {
 				if spy.find(ok) != nil {
 					t.Errorf("早退不应产生 %s", ok)
 				}
@@ -164,7 +231,7 @@ func TestMCPQuery_ConnectFailureAuditsStatement(t *testing.T) {
 			return nil, nil, errors.New("boom")
 		},
 	}
-	spy := withRedisAuditor(t)
+	spy := withMCPAuditor(t, d)
 
 	if _, err := d.querySQL(context.Background(), mcpIdentity(), appmcp.SQLQuery{
 		DatasourceID: 1, Database: "shop", SQL: "SELECT 1",
@@ -185,166 +252,100 @@ func TestMCPQuery_ConnectFailureAuditsStatement(t *testing.T) {
 	if e.Detail["stage"] != nil {
 		t.Errorf("建连失败不应带 stage=precheck，实际 %v", e.Detail["stage"])
 	}
-}
-
-// TestMCPMetadata_Audits 守住元数据四件套也写审计。
-//
-// 「AI 看了哪个库的哪张表结构」是数据探查的完整链条；此前只有一条不含库名/表名的
-// mcp.call，事后答不出它枚举了什么。网页侧同名动作有 datasource.databases /
-// datasource.schemas 审计。
-//
-// 变异：删掉任一 listXxx 里的 d.auditTool(...) → 对应子用例红。
-func TestMCPMetadata_Audits(t *testing.T) {
-	t.Run("失败记 error", func(t *testing.T) {
-		d := mcpAuditFixture() // Factory 为 nil → 「元数据服务未配置」
-		spy := withRedisAuditor(t)
-		id := mcpIdentity()
-		ctx := context.Background()
-
-		if _, err := d.listDatabases(ctx, id, 1); err == nil {
-			t.Fatal("未配置元数据服务时应当报错")
-		}
-		if _, err := d.listSchemas(ctx, id, 1, "shop"); err == nil {
-			t.Fatal("未配置元数据服务时应当报错")
-		}
-		if _, err := d.listTables(ctx, id, 1, "shop", ""); err == nil {
-			t.Fatal("未配置元数据服务时应当报错")
-		}
-		if _, err := d.listColumns(ctx, id, 1, "shop", "", "orders"); err == nil {
-			t.Fatal("未配置元数据服务时应当报错")
-		}
-		for _, action := range []string{
-			"datasource.databases", "datasource.schemas", "datasource.tables", "datasource.columns",
-		} {
-			e := spy.find(action)
-			if e == nil {
-				t.Errorf("没有 %s 审计，events = %+v", action, spy.events)
-				continue
-			}
-			if e.Detail["error"] == nil {
-				t.Errorf("%s 失败时应记 error", action)
-			}
-			if e.Detail["source"] != "mcp" {
-				t.Errorf("%s detail.source = %v, want mcp", action, e.Detail["source"])
-			}
-		}
-	})
-
-	t.Run("成功记条数与库表名", func(t *testing.T) {
-		d := mcpAuditFixture()
-		// Enforcer 必须放行：零授权会在 datasourceForTool 就被拦下，
-		// 那样走不到成功分支（这条子用例专门守「成功也要记」）。
-		d.Metadata.Enforcer = &recordingEnforcer{allowed: true}
-		// MySQL 没有 schema 这一层：schemasForTool 直接给空列表，不碰 adapter。
-		// Factory 只需非 nil（装配检查），不会被调用。
-		d.Metadata.Factory = func(int64, string) (adapter.Adapter, *model.Datasource, error) {
-			t.Error("MySQL 的 listSchemas 不该建连")
-			return nil, nil, nil
-		}
-		spy := withRedisAuditor(t)
-
-		names, err := d.listSchemas(context.Background(), mcpIdentity(), 1, "shop")
-		if err != nil {
-			t.Fatalf("listSchemas: %v", err)
-		}
-		e := spy.find("datasource.schemas")
-		if e == nil {
-			t.Fatalf("没有 datasource.schemas 审计，events = %+v", spy.events)
-		}
-		if e.Detail["database"] != "shop" {
-			t.Errorf("detail.database = %v, want shop", e.Detail["database"])
-		}
-		if got, ok := e.Detail["count"].(int); !ok || got != len(names) {
-			t.Errorf("detail.count = %#v, want int %d", e.Detail["count"], len(names))
-		}
-		// 成功分支不能同时记 error：两条并存会让「按结果维度筛选」把成功算成失败。
-		if e.Detail["error"] != nil {
-			t.Errorf("成功分支不应记 error，实际 %v", e.Detail["error"])
-		}
-	})
-}
-
-// TestMCPMetadata_AuditsSuccess 守住元数据**成功**分支也写审计。
-//
-// 为什么单独一个函数：失败分支与成功分支是两处独立的 auditTool 调用，
-// 只守失败那处的话，删掉成功那处照样全绿（实测变异 #1 / #5 / #7 全绿）。
-// 而「AI 成功枚举了哪些库 / 表 / 列」比失败更该留痕——失败往往只是参数写错。
-func TestMCPMetadata_AuditsSuccess(t *testing.T) {
-	newDeps := func() *MCPDeps {
-		d := mcpAuditFixture()
-		// 放行：零授权会在 datasourceForTool 就被拦下，走不到成功分支。
-		d.Metadata.Enforcer = &recordingEnforcer{allowed: true}
-		d.Metadata.Factory = func(int64, string) (adapter.Adapter, *model.Datasource, error) {
-			return &okAdapter{databases: []string{"shop", "pay"}, tables: []string{"orders", "users"}}, nil, nil
-		}
-		return d
+	// reason 必须与「装配缺失」分得开：两者对 DBA 的处置完全不同（查网络/账号 vs 改部署），
+	// 而给模型的是同一句「无法连接该数据源」（刻意合并，防探测）。
+	if e.Detail["reason"] != "connect failed" {
+		t.Errorf("detail.reason = %v, want connect failed", e.Detail["reason"])
 	}
+	assertMCPActor(t, e)
+}
 
-	t.Run("databases 记条数", func(t *testing.T) {
-		d := newDeps()
-		spy := withRedisAuditor(t)
-		res, err := d.listDatabases(context.Background(), mcpIdentity(), 1)
-		if err != nil {
-			t.Fatalf("listDatabases: %v", err)
-		}
-		e := spy.find("datasource.databases")
-		if e == nil {
-			t.Fatalf("没有 datasource.databases 审计，events = %+v", spy.events)
-		}
-		// 条数必须等于实际返回的库数：记成 0 就答不出「它看到了几个库」。
-		if got, ok := e.Detail["count"].(int); !ok || got != len(res.Items) || got == 0 {
-			t.Errorf("detail.count = %#v, want int %d（非 0）", e.Detail["count"], len(res.Items))
-		}
-		if e.Detail["error"] != nil {
-			t.Errorf("成功分支不应记 error，实际 %v", e.Detail["error"])
-		}
-	})
+// TestMCPQuery_RedisNotConfiguredAudits 守住「Redis 装配缺失也留痕」。
+//
+// `d.Redis == nil` 是部署缺陷：AI 试图查但服务没配好。补之前这条路径
+// 直接 return，审计里什么都没有——而它恰恰最需要事后能查到。
+//
+// 变异：删掉 mcp_handler.go 里 d.Redis == nil 分支的 d.auditTool(...) → 红。
+func TestMCPQuery_RedisNotConfiguredAudits(t *testing.T) {
+	d := mcpAuditFixture()
+	// 放行 ensureVisible，让它走到 d.Redis == nil 那一行。
+	d.Metadata.Enforcer = &recordingEnforcer{allowed: true}
+	d.Redis = nil
+	spy := withMCPAuditor(t, d)
 
-	t.Run("tables 记库名与条数", func(t *testing.T) {
-		d := newDeps()
-		spy := withRedisAuditor(t)
-		names, err := d.listTables(context.Background(), mcpIdentity(), 1, "shop", "")
-		if err != nil {
-			t.Fatalf("listTables: %v", err)
-		}
-		e := spy.find("datasource.tables")
-		if e == nil {
-			t.Fatalf("没有 datasource.tables 审计，events = %+v", spy.events)
-		}
-		if e.Detail["database"] != "shop" {
-			t.Errorf("detail.database = %v, want shop", e.Detail["database"])
-		}
-		if got, ok := e.Detail["count"].(int); !ok || got != len(names) || got == 0 {
-			t.Errorf("detail.count = %#v, want int %d（非 0）", e.Detail["count"], len(names))
-		}
-		if e.Detail["error"] != nil {
-			t.Errorf("成功分支不应记 error，实际 %v", e.Detail["error"])
-		}
-	})
+	if _, err := d.queryRedis(context.Background(), mcpIdentity(), appmcp.RedisQuery{
+		DatasourceID: 1, DB: 2, Key: "user:1:name",
+	}); err == nil {
+		t.Fatal("Redis 未装配应当返回错误")
+	}
+	e := spy.find("redis.failed")
+	if e == nil {
+		t.Fatalf("Redis 装配缺失没有 redis.failed 审计，events = %+v", spy.events)
+	}
+	if e.Detail["reason"] != "not configured" {
+		t.Errorf("detail.reason = %v, want not configured", e.Detail["reason"])
+	}
+	if e.Detail["key"] != "user:1:name" {
+		t.Errorf("detail.key = %v, want user:1:name", e.Detail["key"])
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+}
 
-	t.Run("columns 记库表名", func(t *testing.T) {
-		d := newDeps()
-		spy := withRedisAuditor(t)
-		// okAdapter 的 QueryWithArgs 返回空结果：列名为空是允许的，
-		// 这条子用例守的是「审计里必须带库名 / 表名」，不是列数。
-		if _, err := d.listColumns(context.Background(), mcpIdentity(), 1, "shop", "", "orders"); err != nil {
-			t.Fatalf("listColumns: %v", err)
-		}
-		e := spy.find("datasource.columns")
-		if e == nil {
-			t.Fatalf("没有 datasource.columns 审计，events = %+v", spy.events)
-		}
-		// 表名是这条记录的关键：少了它只知道「看了某个库的某张表」。
-		if e.Detail["table"] != "orders" {
-			t.Errorf("detail.table = %v, want orders", e.Detail["table"])
-		}
-		if e.Detail["database"] != "shop" {
-			t.Errorf("detail.database = %v, want shop", e.Detail["database"])
-		}
-		if e.Detail["error"] != nil {
-			t.Errorf("成功分支不应记 error，实际 %v", e.Detail["error"])
-		}
+// TestMCPQuery_AuditFailureDoesNotFailTool 守住「审计写失败不得让工具报错」。
+//
+// 审计是跨切面调用：业务判定已经做完，此时让工具返回错误会让模型以为没成功
+// 而重试。auditActorEventWith 吞掉 Record 的错误只留日志——这条用例钉住它。
+//
+// 变异：把 auditActorEventWith 里的 `if err := rec.Record(...); err != nil { log }`
+// 改成把 err 返回 / panic → 红。
+func TestMCPQuery_AuditFailureDoesNotFailTool(t *testing.T) {
+	d := mcpAuditFixture()
+	d.Audit = &failingAuditRecorder{}
+
+	_, err := d.querySQL(context.Background(), mcpIdentity(), appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", SQL: "SELECT 1",
 	})
+	if err == nil {
+		t.Fatal("零授权仍应返回业务错误")
+	}
+	// 业务错误是「数据源不存在或无权限」，不能被审计的错误顶替。
+	if strings.Contains(err.Error(), "audit table is down") {
+		t.Errorf("审计写失败冒泡成了工具错误：%v", err)
+	}
+	if err.Error() != "数据源不存在或无权限" {
+		t.Errorf("err = %v, want 原本的业务错误", err)
+	}
+}
+
+// TestAuditTool_DoesNotMutateCallerMap 守住「auditTool 不污染调用方传入的 map」。
+//
+// auditTool 要往 detail 里加 source。直接写 `detail["source"] = "mcp"` 会把
+// 调用方的 map 污染成带 source 的形态——调用点若复用同一个 map（或之后还要读它）
+// 就会拿到意外的值。实现是拷贝一份再写。
+//
+// 变异：把 merged 拷贝去掉、改成直接写 detail["source"] → 红。
+func TestAuditTool_DoesNotMutateCallerMap(t *testing.T) {
+	d := mcpAuditFixture()
+	spy := withMCPAuditor(t, d)
+
+	detail := map[string]any{"sql": "SELECT 1"}
+	d.auditTool(context.Background(), mcpIdentity(), "query.denied", 1, detail)
+
+	if _, polluted := detail["source"]; polluted {
+		t.Errorf("auditTool 污染了调用方传入的 map：%v", detail)
+	}
+	if len(detail) != 1 || detail["sql"] != "SELECT 1" {
+		t.Errorf("调用方的 map 被改动：%v", detail)
+	}
+	e := spy.find("query.denied")
+	if e == nil {
+		t.Fatalf("auditTool 没有写出事件，events = %+v", spy.events)
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("落库的 detail.source = %v, want mcp", e.Detail["source"])
+	}
 }
 
 // TestMCPQuery_LibraryDeniedAuditsStatement 守住**库级**预检拒绝也留语句。
@@ -366,7 +367,7 @@ func TestMCPQuery_LibraryDeniedAuditsStatement(t *testing.T) {
 		},
 		Query: &QueryHandler{},
 	}
-	spy := withRedisAuditor(t)
+	spy := withMCPAuditor(t, d)
 
 	if _, err := d.querySQL(context.Background(), mcpIdentity(), appmcp.SQLQuery{
 		DatasourceID: 1, Database: "shop", SQL: "SELECT * FROM salary",
@@ -380,41 +381,16 @@ func TestMCPQuery_LibraryDeniedAuditsStatement(t *testing.T) {
 	if e.Detail["sql"] != "SELECT * FROM salary" {
 		t.Errorf("detail.sql = %v, want SELECT * FROM salary", e.Detail["sql"])
 	}
-	if e.Detail["reason"] != "library not visible" {
-		t.Errorf("detail.reason = %v, want library not visible", e.Detail["reason"])
+	// reason 必须与网页侧 precheckSQL 的取值对齐（这里是 "no grant"）：
+	// 早先写死成 "library not visible"，把「真无权限」与「参数没填 schema」
+	// 压成同一句——事后分不清两者，而处置完全不同。
+	if e.Detail["reason"] != "no grant" {
+		t.Errorf("detail.reason = %v, want no grant", e.Detail["reason"])
 	}
 	if e.Detail["source"] != "mcp" {
 		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
 	}
-}
-
-// TestMCPQuery_AuditSurvivesRequestCancel 守住「客户端断连后审计仍要落」。
-//
-// MCP 的调用方是 AI 客户端：超时、断连、用户按停止都很常见。审计写入若复用
-// 请求 ctx，一次断连就会让「它查过了、审计一条没落」——而且越是耗时长、越需要
-// 留痕的那一次越容易丢。
-//
-// spy 拒绝已取消的 ctx（守 pgx 语义），所以去掉 context.WithoutCancel 本用例会红
-// （实测：去掉后全绿，是补这条用例之前的真实状态）。
-func TestMCPQuery_AuditSurvivesRequestCancel(t *testing.T) {
-	d := mcpAuditFixture()
-	spy := withRedisAuditor(t)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // 客户端已断连
-
-	if _, err := d.querySQL(ctx, mcpIdentity(), appmcp.SQLQuery{
-		DatasourceID: 1, Database: "shop", SQL: "SELECT 1",
-	}); err == nil {
-		t.Fatal("应当报错")
-	}
-	e := spy.find("query.denied")
-	if e == nil {
-		t.Fatalf("ctx 已取消时审计丢失，events = %+v", spy.events)
-	}
-	if e.Detail["sql"] != "SELECT 1" {
-		t.Errorf("detail.sql = %v, want SELECT 1", e.Detail["sql"])
-	}
+	assertMCPActor(t, e)
 }
 
 // TestMCPQuery_MongoConnectFailureAuditsStatement 守住 Mongo 建连失败也留语句。
@@ -437,7 +413,7 @@ func TestMCPQuery_MongoConnectFailureAuditsStatement(t *testing.T) {
 			return nil, nil, errors.New("boom")
 		},
 	}
-	spy := withRedisAuditor(t)
+	spy := withMCPAuditor(t, d)
 
 	if _, err := d.queryMongo(context.Background(), mcpIdentity(), appmcp.MongoQuery{
 		DatasourceID: 1, Database: "shop", Collection: "users", Filter: `{"status":"active"}`,
@@ -458,4 +434,454 @@ func TestMCPQuery_MongoConnectFailureAuditsStatement(t *testing.T) {
 	if e.Detail["source"] != "mcp" {
 		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
 	}
+	// 与 SQL 侧同口径：建连失败与装配缺失必须能分开查。
+	if e.Detail["reason"] != "connect failed" {
+		t.Errorf("detail.reason = %v, want connect failed", e.Detail["reason"])
+	}
+}
+
+// TestMCPQuery_AuditSurvivesRequestCancel 守住「客户端断连后审计仍要落」。
+//
+// MCP 的调用方是 AI 客户端：超时、断连、用户按停止都很常见。审计写入若复用
+// 请求 ctx，一次断连就会让「它查过了、审计一条没落」——而且越是耗时长、越需要
+// 留痕的那一次越容易丢。
+//
+// spy 拒绝已取消的 ctx（守 pgx 语义），所以去掉 context.WithoutCancel 本用例会红。
+func TestMCPQuery_AuditSurvivesRequestCancel(t *testing.T) {
+	d := mcpAuditFixture()
+	spy := withMCPAuditor(t, d)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 客户端已断连
+
+	if _, err := d.querySQL(ctx, mcpIdentity(), appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", SQL: "SELECT 1",
+	}); err == nil {
+		t.Fatal("应当报错")
+	}
+	e := spy.find("query.denied")
+	if e == nil {
+		t.Fatalf("ctx 已取消时审计丢失，events = %+v", spy.events)
+	}
+	if e.Detail["sql"] != "SELECT 1" {
+		t.Errorf("detail.sql = %v, want SELECT 1", e.Detail["sql"])
+	}
+}
+
+// TestMCPMetadata_Audits 守住元数据四件套的**失败**分支也写审计。
+//
+// 「AI 看了哪个库的哪张表结构」是数据探查的完整链条；此前只有一条不含库名/表名的
+// mcp.call，事后答不出它枚举了什么。
+//
+// 变异：删掉任一 listXxx 失败分支的 d.auditTool(...) → 对应断言红。
+func TestMCPMetadata_Audits(t *testing.T) {
+	d := mcpAuditFixture() // Factory 为 nil → 「元数据服务未配置」
+	spy := withMCPAuditor(t, d)
+	id := mcpIdentity()
+	ctx := context.Background()
+
+	if _, err := d.listDatabases(ctx, id, 1); err == nil {
+		t.Fatal("未配置元数据服务时应当报错")
+	}
+	if _, err := d.listSchemas(ctx, id, 1, "shop"); err == nil {
+		t.Fatal("未配置元数据服务时应当报错")
+	}
+	if _, err := d.listTables(ctx, id, 1, "shop", ""); err == nil {
+		t.Fatal("未配置元数据服务时应当报错")
+	}
+	if _, err := d.listColumns(ctx, id, 1, "shop", "", "orders"); err == nil {
+		t.Fatal("未配置元数据服务时应当报错")
+	}
+	for _, action := range []string{
+		"datasource.databases", "datasource.schemas", "datasource.tables", "datasource.columns",
+	} {
+		e := spy.find(action)
+		if e == nil {
+			t.Errorf("没有 %s 审计，events = %+v", action, spy.events)
+			continue
+		}
+		// 断言**文案**而不只是「error 键存在」：四个工具失败原因都是
+		// 「元数据服务未配置」，写错 / 写空串时只看键存在会照样绿。
+		if msg, _ := e.Detail["error"].(string); !strings.Contains(msg, "元数据服务未配置") {
+			t.Errorf("%s detail.error = %v, want 含「元数据服务未配置」", action, e.Detail["error"])
+		}
+		if e.Detail["source"] != "mcp" {
+			t.Errorf("%s detail.source = %v, want mcp", action, e.Detail["source"])
+		}
+		assertMCPActor(t, e)
+	}
+}
+
+// TestMCPMetadata_AuditsSuccess 守住元数据**成功**分支也写审计。
+//
+// 为什么单独一个函数：失败分支与成功分支是两处独立的 auditTool 调用，
+// 只守失败那处的话，删掉成功那处照样全绿（实测变异 #1 / #5 / #7 全绿）。
+// 而「AI 成功枚举了哪些库 / 表 / 列」比失败更该留痕——失败往往只是参数写错。
+func TestMCPMetadata_AuditsSuccess(t *testing.T) {
+	newDeps := func(ad adapter.Adapter) *MCPDeps {
+		d := mcpAuditFixture()
+		// 放行：零授权会在 datasourceForTool 就被拦下，走不到成功分支。
+		d.Metadata.Enforcer = &recordingEnforcer{allowed: true}
+		d.Metadata.Factory = func(int64, string) (adapter.Adapter, *model.Datasource, error) {
+			return ad, &model.Datasource{ID: 1, Type: model.TypeMySQL}, nil
+		}
+		return d
+	}
+
+	t.Run("databases 记非空条数", func(t *testing.T) {
+		d := newDeps(&okAdapter{databases: []string{"shop", "pay"}})
+		spy := withMCPAuditor(t, d)
+		res, err := d.listDatabases(context.Background(), mcpIdentity(), 1)
+		if err != nil {
+			t.Fatalf("listDatabases: %v", err)
+		}
+		e := spy.find("datasource.databases")
+		if e == nil {
+			t.Fatalf("没有 datasource.databases 审计，events = %+v", spy.events)
+		}
+		// 条数必须等于实际返回的库数，且**下界非 0**：只判「等于 len」的话
+		// 把实现改成硬编码 0 也能过（那时 len 恰好也是 0 就更测不出来了）。
+		if got, ok := e.Detail["count"].(int); !ok || got != len(res.Items) || got == 0 {
+			t.Errorf("detail.count = %#v, want int %d（非 0）", e.Detail["count"], len(res.Items))
+		}
+		if e.Detail["error"] != nil {
+			t.Errorf("成功分支不应记 error，实际 %v", e.Detail["error"])
+		}
+	})
+
+	t.Run("tables 记库名与非空条数", func(t *testing.T) {
+		d := newDeps(&okAdapter{tables: []string{"orders", "users"}})
+		spy := withMCPAuditor(t, d)
+		names, err := d.listTables(context.Background(), mcpIdentity(), 1, "shop", "")
+		if err != nil {
+			t.Fatalf("listTables: %v", err)
+		}
+		e := spy.find("datasource.tables")
+		if e == nil {
+			t.Fatalf("没有 datasource.tables 审计，events = %+v", spy.events)
+		}
+		if e.Detail["database"] != "shop" {
+			t.Errorf("detail.database = %v, want shop", e.Detail["database"])
+		}
+		if got, ok := e.Detail["count"].(int); !ok || got != len(names) || got == 0 {
+			t.Errorf("detail.count = %#v, want int %d（非 0）", e.Detail["count"], len(names))
+		}
+		if e.Detail["error"] != nil {
+			t.Errorf("成功分支不应记 error，实际 %v", e.Detail["error"])
+		}
+	})
+
+	t.Run("columns 记库表名与非空列数", func(t *testing.T) {
+		// argRows 必须注入：okAdapter 的 QueryWithArgs 默认返回空行，
+		// 列数恒为 0 时 count 断言会退化成「必须是 int 0」，失去区分力。
+		d := newDeps(&okAdapter{argRows: [][]any{{"id"}, {"name"}}})
+		spy := withMCPAuditor(t, d)
+		cols, err := d.listColumns(context.Background(), mcpIdentity(), 1, "shop", "", "orders")
+		if err != nil {
+			t.Fatalf("listColumns: %v", err)
+		}
+		e := spy.find("datasource.columns")
+		if e == nil {
+			t.Fatalf("没有 datasource.columns 审计，events = %+v", spy.events)
+		}
+		// 表名是这条记录的关键：少了它只知道「看了某个库的某张表」。
+		if e.Detail["table"] != "orders" {
+			t.Errorf("detail.table = %v, want orders", e.Detail["table"])
+		}
+		if e.Detail["database"] != "shop" {
+			t.Errorf("detail.database = %v, want shop", e.Detail["database"])
+		}
+		if got, ok := e.Detail["count"].(int); !ok || got != len(cols) || got == 0 {
+			t.Errorf("detail.count = %#v, want int %d（非 0）", e.Detail["count"], len(cols))
+		}
+		if e.Detail["error"] != nil {
+			t.Errorf("成功分支不应记 error，实际 %v", e.Detail["error"])
+		}
+	})
+
+	t.Run("PG schemas 记非空条数", func(t *testing.T) {
+		// 必须用 PG：MySQL 没有 schema 这一层，schemasForTool 直接返回空列表，
+		// count 恒为 0 —— 早先那条用例就是拿 MySQL 写的，断言退化成
+		// 「count 必须是 int 0」，把实现改成硬编码 0 也照样绿。
+		d := mcpAuditFixture()
+		d.Metadata.Enforcer = &recordingEnforcer{allowed: true}
+		d.Metadata.Store = &grantStorer{
+			memDatasources: &memDatasources{items: []model.Datasource{
+				{ID: 1, Name: "shop", Type: model.TypePostgreSQL, Database: "shop"},
+			}},
+			scopes: []string{"ds:1:shop:*"},
+		}
+		ad := &pgSchemaAdapter{okAdapter: &okAdapter{}, schemas: []string{"public", "pay"}}
+		d.Metadata.Factory = func(int64, string) (adapter.Adapter, *model.Datasource, error) {
+			return ad, &model.Datasource{ID: 1, Type: model.TypePostgreSQL}, nil
+		}
+		spy := withMCPAuditor(t, d)
+
+		names, err := d.listSchemas(context.Background(), mcpIdentity(), 1, "shop")
+		if err != nil {
+			t.Fatalf("listSchemas: %v", err)
+		}
+		e := spy.find("datasource.schemas")
+		if e == nil {
+			t.Fatalf("没有 datasource.schemas 审计，events = %+v", spy.events)
+		}
+		if e.Detail["database"] != "shop" {
+			t.Errorf("detail.database = %v, want shop", e.Detail["database"])
+		}
+		if got, ok := e.Detail["count"].(int); !ok || got != len(names) || got == 0 {
+			t.Errorf("detail.count = %#v, want int %d（非 0）", e.Detail["count"], len(names))
+		}
+		if e.Detail["error"] != nil {
+			t.Errorf("成功分支不应记 error，实际 %v", e.Detail["error"])
+		}
+	})
+
+	t.Run("MySQL 无 schema 层不该建连", func(t *testing.T) {
+		d := mcpAuditFixture()
+		d.Metadata.Enforcer = &recordingEnforcer{allowed: true}
+		d.Metadata.Factory = func(int64, string) (adapter.Adapter, *model.Datasource, error) {
+			t.Error("MySQL 的 listSchemas 不该建连")
+			return nil, nil, nil
+		}
+		spy := withMCPAuditor(t, d)
+
+		names, err := d.listSchemas(context.Background(), mcpIdentity(), 1, "shop")
+		if err != nil {
+			t.Fatalf("listSchemas: %v", err)
+		}
+		if len(names) != 0 {
+			t.Errorf("MySQL 应返回空 schema 列表，实际 %v", names)
+		}
+		e := spy.find("datasource.schemas")
+		if e == nil {
+			t.Fatalf("没有 datasource.schemas 审计，events = %+v", spy.events)
+		}
+		if e.Detail["database"] != "shop" {
+			t.Errorf("detail.database = %v, want shop", e.Detail["database"])
+		}
+	})
+}
+
+// TestMCPQuery_QueryNotConfiguredAudits 守住「查询依赖没装配齐」也留痕，
+// 且 reason 与「连不上目标库」分得开。
+//
+// handlerFor 对模型只给一句「无法连接该数据源」（刻意合并，防探测），但审计是给
+// DBA 看的：装配缺失是部署缺陷（改部署），连不上是目标库 / 网络问题（查账号、
+// 查网络）。合并成一个 reason 会把人引去查错方向。
+//
+// 变异：把 handlerFor 的哨兵改回 fmt.Errorf / 去掉 errors.Is 分档 → 红。
+func TestMCPQuery_QueryNotConfiguredAudits(t *testing.T) {
+	d := mcpAuditFixture()
+	d.Metadata.Enforcer = &recordingEnforcer{allowed: true}
+	d.Metadata.Store = &grantStorer{
+		memDatasources: &memDatasources{items: []model.Datasource{
+			{ID: 1, Name: "shop", Type: model.TypeMySQL, Database: "shop"},
+		}},
+		scopes: []string{"ds:1:shop:*"},
+	}
+	d.Query = nil // 装配缺失
+	spy := withMCPAuditor(t, d)
+
+	if _, err := d.querySQL(context.Background(), mcpIdentity(), appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", SQL: "SELECT 1",
+	}); err == nil {
+		t.Fatal("查询依赖未装配应当返回错误")
+	}
+	e := spy.find("query.failed")
+	if e == nil {
+		t.Fatalf("装配缺失没有 query.failed 审计，events = %+v", spy.events)
+	}
+	if e.Detail["reason"] != "not configured" {
+		t.Errorf("detail.reason = %v, want not configured", e.Detail["reason"])
+	}
+	if e.Detail["sql"] != "SELECT 1" {
+		t.Errorf("detail.sql = %v, want SELECT 1", e.Detail["sql"])
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+	assertMCPActor(t, e)
+}
+
+// TestMCPQuery_MongoNotConfiguredAudits 与 SQL 侧同口径。
+//
+// 单独一条而不是并进 SQL 那条：两处是各自独立的 reason 分支，
+// 只守一处的的话把另一处改回 "connect failed" 照样全绿。
+func TestMCPQuery_MongoNotConfiguredAudits(t *testing.T) {
+	d := mcpAuditFixture()
+	d.Metadata.Enforcer = &recordingEnforcer{allowed: true}
+	d.Metadata.Store = &grantStorer{
+		memDatasources: &memDatasources{items: []model.Datasource{
+			{ID: 1, Name: "shop", Type: model.TypeMongoDB, Database: "shop"},
+		}},
+		scopes: []string{"ds:1:shop:*"},
+	}
+	d.Query = nil // 装配缺失
+	spy := withMCPAuditor(t, d)
+
+	if _, err := d.queryMongo(context.Background(), mcpIdentity(), appmcp.MongoQuery{
+		DatasourceID: 1, Database: "shop", Collection: "users", Filter: `{"status":"active"}`,
+	}); err == nil {
+		t.Fatal("查询依赖未装配应当返回错误")
+	}
+	e := spy.find("mongo.failed")
+	if e == nil {
+		t.Fatalf("装配缺失没有 mongo.failed 审计，events = %+v", spy.events)
+	}
+	if e.Detail["reason"] != "not configured" {
+		t.Errorf("detail.reason = %v, want not configured", e.Detail["reason"])
+	}
+	if e.Detail["collection"] != "users" || e.Detail["op"] != "find" {
+		t.Errorf("detail.collection/op = %v/%v, want users/find", e.Detail["collection"], e.Detail["op"])
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+}
+
+// TestMCPQuery_MetadataNotConfiguredAudits 守住 ensureVisible 的装配缺失分支也留语句。
+//
+// d.Metadata == nil 是部署缺陷：AI 试图查但元数据服务没装配。ensureVisible 在
+// querysvc 之前就返回，语句原文只在这里落库——不写的话这条路径只剩一条不含
+// 语句的 mcp.call。
+//
+// 刻意**不钉 reason**：ensureVisible 把「不存在」与「无权限」合并成同一句是防枚举的
+// 有意设计，审计沿用同一个 reason（"datasource not visible"），不单独分档。
+func TestMCPQuery_MetadataNotConfiguredAudits(t *testing.T) {
+	d := mcpAuditFixture()
+	d.Metadata = nil // 装配缺失
+	spy := withMCPAuditor(t, d)
+
+	if _, err := d.querySQL(context.Background(), mcpIdentity(), appmcp.SQLQuery{
+		DatasourceID: 1, Database: "shop", SQL: "SELECT * FROM salary",
+	}); err == nil {
+		t.Fatal("元数据服务未装配应当返回错误")
+	}
+	e := spy.find("query.denied")
+	if e == nil {
+		t.Fatalf("元数据未装配没有 query.denied 审计，events = %+v", spy.events)
+	}
+	if e.Detail["sql"] != "SELECT * FROM salary" {
+		t.Errorf("detail.sql = %v, want SELECT * FROM salary", e.Detail["sql"])
+	}
+	if e.Detail["stage"] != "precheck" {
+		t.Errorf("detail.stage = %v, want precheck", e.Detail["stage"])
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+	assertMCPActor(t, e)
+}
+
+// getForEditErrStore：Get 正常、GetForEdit 失败。
+//
+// 生产里对应「ensureVisible（用 Get）与 ensureLibraryVisible（用 GetForEdit）两次
+// 查询之间平台库瞬断」——真实 store 的两个方法各查一次，替身必须能分开表达，
+// 否则 "datasource read failed" 这个 reason 永远测不到。
+type getForEditErrStore struct {
+	*grantStorer
+	err error
+}
+
+func (s *getForEditErrStore) GetForEdit(context.Context, int64) (*model.Datasource, error) {
+	return nil, s.err
+}
+
+// TestMCPQuery_ReasonVariants 守住 ensureLibraryVisible 的每一个 reason 取值。
+//
+// reason 是给 DBA 看的分档：「真无权限」与「参数没填 schema」与「库不在白名单」
+// 与「读数据源失败」的处置完全不同，而给模型的文案刻意合并成一句（防探测）。
+// 早先只有 "no grant" 有断言，其余取值改错 / 写成空串都没有用例会红。
+//
+// 变异：把 mcp_handler.go 里任一 return 的第二个返回值改掉 → 对应子用例红。
+func TestMCPQuery_ReasonVariants(t *testing.T) {
+	t.Run("PG 缺 schema → no schema declared", func(t *testing.T) {
+		ds := &memDatasources{items: []model.Datasource{
+			{ID: 1, Name: "shop", Type: model.TypePostgreSQL, Database: "shop"},
+		}}
+		d := &MCPDeps{
+			Metadata: &MetadataHandler{
+				Store: &grantStorer{memDatasources: ds, scopes: []string{"ds:1:shop:*"}},
+				// 库级放行（PG 五段 ds:<id>:<db>:<schema>:<表>），只缺 schema 参数。
+				Enforcer: partialAuthz{allowObj: "ds:1:shop:*:*"},
+			},
+			Query: &QueryHandler{},
+		}
+		spy := withMCPAuditor(t, d)
+
+		if _, err := d.querySQL(context.Background(), mcpIdentity(), appmcp.SQLQuery{
+			DatasourceID: 1, Database: "shop", Schema: "", SQL: "SELECT 1",
+		}); err == nil {
+			t.Fatal("PG 缺 schema 应当返回错误")
+		}
+		e := spy.find("query.denied")
+		if e == nil {
+			t.Fatalf("没有 query.denied 审计，events = %+v", spy.events)
+		}
+		if e.Detail["reason"] != "no schema declared" {
+			t.Errorf("detail.reason = %v, want no schema declared", e.Detail["reason"])
+		}
+		if e.Detail["sql"] != "SELECT 1" {
+			t.Errorf("detail.sql = %v, want SELECT 1", e.Detail["sql"])
+		}
+	})
+
+	t.Run("库不在白名单 → not in whitelist", func(t *testing.T) {
+		ds := &memDatasources{items: []model.Datasource{
+			// 白名单只开放 other；AllowsDatabase 只对 PG 生效。
+			{ID: 1, Name: "shop", Type: model.TypePostgreSQL, Database: "shop", Databases: []string{"other"}},
+		}}
+		d := &MCPDeps{
+			Metadata: &MetadataHandler{
+				Store:    &grantStorer{memDatasources: ds, scopes: []string{"ds:1:shop:*"}},
+				Enforcer: partialAuthz{allowObj: "ds:1:shop:public:*"},
+			},
+			Query: &QueryHandler{},
+		}
+		spy := withMCPAuditor(t, d)
+
+		if _, err := d.querySQL(context.Background(), mcpIdentity(), appmcp.SQLQuery{
+			DatasourceID: 1, Database: "shop", Schema: "public", SQL: "SELECT 1",
+		}); err == nil {
+			t.Fatal("白名单外的库应当返回错误")
+		}
+		e := spy.find("query.denied")
+		if e == nil {
+			t.Fatalf("没有 query.denied 审计，events = %+v", spy.events)
+		}
+		if e.Detail["reason"] != "not in whitelist" {
+			t.Errorf("detail.reason = %v, want not in whitelist", e.Detail["reason"])
+		}
+	})
+
+	t.Run("读数据源失败 → datasource read failed", func(t *testing.T) {
+		ds := &memDatasources{items: []model.Datasource{
+			{ID: 1, Name: "shop", Type: model.TypeMySQL, Database: "shop"},
+		}}
+		d := &MCPDeps{
+			Metadata: &MetadataHandler{
+				// ensureVisible 用 Get（正常），ensureLibraryVisible 用 GetForEdit（失败）。
+				Store: &getForEditErrStore{
+					grantStorer: &grantStorer{memDatasources: ds, scopes: []string{"ds:1:shop:*"}},
+					err:         errors.New("connection reset by peer"),
+				},
+				Enforcer: &recordingEnforcer{allowed: true},
+			},
+			Query: &QueryHandler{},
+		}
+		spy := withMCPAuditor(t, d)
+
+		if _, err := d.querySQL(context.Background(), mcpIdentity(), appmcp.SQLQuery{
+			DatasourceID: 1, Database: "shop", SQL: "SELECT 1",
+		}); err == nil {
+			t.Fatal("读数据源失败应当返回错误")
+		}
+		e := spy.find("query.denied")
+		if e == nil {
+			t.Fatalf("没有 query.denied 审计，events = %+v", spy.events)
+		}
+		if e.Detail["reason"] != "datasource read failed" {
+			t.Errorf("detail.reason = %v, want datasource read failed", e.Detail["reason"])
+		}
+	})
 }

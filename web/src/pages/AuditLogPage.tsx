@@ -136,6 +136,7 @@ const actionMeta: Record<string, ActionMeta> = {
   'datasource.schemas': { label: '拉取 schema 列表', color: 'default', summary: '库 {database} · 共 {count}' },
   'datasource.tables': { label: '拉取表列表', color: 'default', summary: '库 {database} · 共 {count}' },
   'datasource.columns': { label: '查看表结构', color: 'default', summary: '库 {database} · 表 {table} · 共 {count}' },
+  'datasource.schema': { label: '拉取整库表结构', color: 'default', summary: '库 {database} · 共 {count}' },
 
   // ---- 账号与用户组 ----
   'user.create': { label: '新增用户', color: 'geekblue', summary: '用户 {username} · {role}' },
@@ -207,6 +208,9 @@ const detailLabels: Record<string, string> = {
   target_datasource_id: '目标数据源',
   target_database: '目标库名',
   reason: '拒绝原因',
+  // 预检阶段被拦下的记录（query.denied / mongo.denied / redis.denied）带 stage=precheck，
+  // 用来与「执行到一半失败」区分。
+  stage: '拒绝阶段',
   warning: '告警',
   request_id: '申请单号',
   grant_id: '授权编号',
@@ -216,6 +220,10 @@ const detailLabels: Record<string, string> = {
   authz_database: '鉴权判定的库',
   collection: '集合',
   tables: '涉及表',
+  // 元数据接口（datasource.tables / columns / schema）、查询预检拒绝与导出都带 schema；
+  // table 只有「看某张表的列」那几条带。不登记的话详情面板会显示裸字段名。
+  schema: 'Schema 名',
+  table: '表名',
   op: '操作',
   args: '参数',
   sql: 'SQL 语句',
@@ -308,6 +316,12 @@ const valueLabels: Record<string, string> = {
   canceled: '已撤销',
   executing: '执行中',
   rolled_back: '已回滚',
+  // stage=precheck：没进到执行阶段就被拦下，与「执行到一半失败」处置不同。
+  precheck: '预检',
+  // detail.result 的取值（成功记录不写该键，见 audit_store 的 Result 过滤）。
+  denied: '被拒绝',
+  failed: '失败',
+  success: '成功',
   true: '是',
   false: '否',
 }
@@ -659,7 +673,7 @@ function renderSummary(
  */
 const detailOrder = [
   'ticket_id', 'target_ticket_id', 'source_ticket_id', 'request_id', 'grant_id', 'item_id', 'seq',
-  'database', 'authz_database', 'collection', 'tables', 'op', 'scope',
+  'database', 'authz_database', 'schema', 'collection', 'tables', 'table', 'op', 'scope',
   'from_env', 'to_env',
   'target_user', 'user_id', 'username', 'display_name', 'display_name_cleared', 'name', 'type', 'host', 'role', 'status',
   'days', 'can_export', 'password_reset', 'apply_enabled', 'max_apply_days',
@@ -678,10 +692,11 @@ const detailOrder = [
   'statements', 'sql', 'sql_list', 'args', 'query',
   'row_count', 'affected_rows', 'truncated', 'row_limit', 'elapsed_ms', 'bytes',
   'key', 'keys', 'pattern', 'db', 'count',
-  // 流转的「结果」段：已落记录 / 重复残留 属于结果，warning 属于告警，
-  // 与下面的 event/ok/result/error 一路收尾。不登记的话它们会被末尾兜底
-  // 追加到最末，读起来像「主体 → 内容 → 错误 → 结果」——顺序反了。
-  'promotion_recorded', 'duplicate_of_promotion', 'target_datasource_id', 'target_database', 'reason',
+  // 结果段：流转的已落记录 / 重复残留、预检拒绝的 stage、拒绝原因，与下面的
+  // event/ok/result/error 一路收尾。不登记的话它们会被末尾兜底追加到最末，
+  // 读起来像「主体 → 内容 → 错误 → 结果」——顺序反了。
+  // （stage 属于 query/mongo/redis 的预检拒绝，与流转无关，只是同属结果性质。）
+  'promotion_recorded', 'duplicate_of_promotion', 'target_datasource_id', 'target_database', 'stage', 'reason',
   'event', 'ok', 'result', 'warning', 'error',
 ]
 
@@ -864,19 +879,42 @@ function rowSummary(r: AuditLogEntry): string {
 }
 
 /**
- * 一个值能不能被渲染出来——与后端 `valueText` 同一口径。
+ * 一个值能不能被渲染出来。
  *
- * 后端按「能不能渲染」判，不按「键在不在」：JSON round-trip 之后 `null`
- * 与「键缺失」在 detail 里都读成 null，按 key 存在性判会让两边对同一条
- * 记录给出不同结论。这里必须跟着一样：`null` / `undefined` / 空串都算
- * 渲染不出，`0` 也算——`target_ticket_id: 0` 不是合法的工单号，
- * 渲染成「新单 #0」只会让人以为数据坏了。
+ * ⚠ **不是**后端 `valueText` 的逐字复刻，别当同一口径用。逐条核对的差异有四处：
+ *   1. 纯空白串：后端只判 `v == ""`（可渲染），这里 `trim() !== ''`（渲染不出）；
+ *   2. 数字：后端一律可渲染，这里要求 `> 0`；
+ *   3. 布尔 false：后端对 `password_reset` / `cleared` / `app_key_changed` /
+ *      `app_secret_changed` 返回渲染不出，这里 boolean 一律 true；
+ *   4. 对象 / 数组：后端渲染不出，这里一律 true。
+ * 差异是**有意的**——`target_ticket_id: 0` 不是合法的工单号，渲染成「新单 #0」
+ * 只会让人以为数据坏了。
+ *
+ * 后端按「能不能渲染」判、不按「键在不在」判（JSON round-trip 之后 `null`
+ * 与「键缺失」都读成 null）这一点两边一致：`null` / `undefined` / 空串都算渲染不出。
+ *
+ * 需要与后端**逐字同口径**的地方（元数据失败变体）用 `errorRenderable`。
  */
 function renderable(v: unknown): boolean {
   if (v === null || v === undefined) return false
   if (typeof v === 'string') return v.trim() !== ''
   if (typeof v === 'number') return v > 0
   return true
+}
+
+/**
+ * 元数据失败变体的判定：**必须**与后端 `failureErrorText` 逐字同口径——只认非空字符串。
+ *
+ * 为什么不用 `renderable`：它对数字要求 `> 0`、对对象一律 true，而后端
+ * `valueText` 对数字一律可渲染、对对象渲染不出——两边在 `error: 0` / `error: {}`
+ * 这类输入上结论相反。这个分支的注释曾声称「与后端同一口径」，实测三处不一致。
+ * 这些输入今天不可达（写入点全是 `err.Error()` 或固定非空串），但口径必须钉在
+ * 一处，不能靠「反正不会发生」。
+ *
+ * 空串不算：后端对空串判渲染不出，判成失败会让摘要退回主模板、整条记录读起来像成功。
+ */
+function errorRenderable(v: unknown): boolean {
+  return typeof v === 'string' && v !== ''
 }
 
 /**
@@ -907,7 +945,29 @@ function renderable(v: unknown): boolean {
  * 两个号一样，读者会以为库里数据坏了（第 16 轮复核 M2）。
  */
 function summaryVariantOf(action: string, detail: Record<string, unknown>): string | null {
-  if (action !== 'change.promote') return null
+  // 元数据四件套：成功与失败共用一个 action，失败 detail 只有 error 没有 count，
+  // 主模板的「共 {count}」段会被整段丢掉、摘要退化成「库 shop」——读起来像成功。
+  // 判定用 errorRenderable（与后端 failureErrorText 逐字同口径：只认非空字符串），
+  // **不能**用 renderable——它与后端 valueText 在数字 / 对象上结论相反。
+  // 正文必须与后端逐字一致（由 TestVariants_MatchFrontend 守住）。
+  if (errorRenderable(detail.error)) {
+    // 拒绝与故障共用 error 键，摘要必须靠 detail.result 分开（与后端
+    // metadataFailedVariant 同一规则）。缺 result 键（历史记录 / MCP 侧）按失败算：
+    // 猜成 denied 会制造假阳性越权告警。
+    const denied = detail.result === 'denied'
+    switch (action) {
+      case 'datasource.databases':
+        return denied ? '无权限' : '拉取失败'
+      case 'datasource.schemas':
+      case 'datasource.tables':
+        return denied ? '库 {database} · 无权限' : '库 {database} · 拉取失败'
+      case 'datasource.columns':
+        return denied ? '库 {database} · 表 {table} · 无权限' : '库 {database} · 表 {table} · 拉取失败'
+      case 'datasource.schema':
+        return denied ? '库 {database} · 无权限' : '库 {database} · 拉取失败'
+    }
+  }
+  if (action !== 'change.promote') return null;
   // 严格判 `=== true`：后端写的是 bool，而真值判断会把字符串 "false"
   // 也当成真（detail 是自由 JSON，翻旧记录或别的入口写进来时不是不可能）。
   // 后端那边是 `d["duplicate_of_promotion"].(bool)`，类型错了就当没写。

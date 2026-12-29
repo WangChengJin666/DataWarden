@@ -127,9 +127,15 @@ func (h *QueryHandler) denyPrecheck(c *gin.Context, uid int64, username string, 
 
 // auditDenied 写一条与 querysvc 同口径的 query.denied。
 //
-// **detail.source 不能用**：querysvc 恒写 `source = "web"|"mcp"`（入口维度），
-// 预检若也写 source=precheck，按 source 过滤（「只看 AI 调用的」/「只看网页的」）
-// 会静默漏掉全部预检拒绝——而那正是最需要留痕的一类。改用独立的 stage 键。
+// **source 写 "web"，不能写 "precheck"**：querysvc 恒写 `source = "web"|"mcp"`
+// （入口维度）。预检若写第三个取值 source=precheck，按 source 过滤（「只看 AI 调用的」/
+// 「只看网页的」）会静默漏掉全部预检拒绝——而那正是最需要留痕的一类。所以阶段用
+// 独立的 stage 键，source 仍按入口写。
+//
+// 早先这里**完全不写 source**，理由是上面那条担心写错了对象：不写 source 的后果是
+// 这条记录在「只看网页」与「只看 AI 调用」两个入口下**都不命中**——同一个
+// query.denied action 里，querysvc 写的行有 source、预检写的行没有，
+// 「只看网页」会静默漏掉全部网页预检拒绝。
 //
 // 同时补齐 querysvc 恒写的几个字段，否则审计页的 SQL 列对预检拒绝是空的。
 func (h *QueryHandler) auditDenied(c *gin.Context, uid int64, username string, dsID int64, database, schema, sqlText string, tables []string, reason string) {
@@ -139,6 +145,7 @@ func (h *QueryHandler) auditDenied(c *gin.Context, uid int64, username string, d
 		"schema":        schema,
 		"datasource_id": dsID,
 		"stage":         "precheck",
+		"source":        "web",
 	}
 	if sqlText != "" {
 		detail["sql"] = sqlText

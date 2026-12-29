@@ -56,6 +56,13 @@ func frontendSummary(t *testing.T, fe, action string) (string, bool) {
 	return m[1], true
 }
 
+// backendOnly 是**故意只有后端模板**的 action（前端不需要重算）。
+//
+// 当前为空：后端每条非空模板在前端 actionMeta 里都有对应键。
+// 保留这个显式名单是为了让「后端加了模板忘了加前端」必须有人 consciously 登记，
+// 而不是像早先那样被一句 `continue` 静默放过（历史记录那一行会显示成「—」）。
+var backendOnly = []string{}
+
 // contractActions 是**本次对齐过、必须两端逐字一致**的 action。
 //
 // 没有把 summaryTemplates 全量列进来：两端还有一批历史漂移（grant.* / change.* 的
@@ -63,7 +70,7 @@ func frontendSummary(t *testing.T, fe, action string) (string, bool) {
 // 让这条用例长期红着而失去信号。把它们逐条对齐后再往这个列表里加。
 var contractActions = []string{
 	"auth.dingtalk_login",
-	"datasource.schemas", "datasource.tables", "datasource.columns",
+	"datasource.schemas", "datasource.tables", "datasource.columns", "datasource.schema",
 	"change.approve",
 	"change.approve_deferred",
 	"change.cancel",
@@ -201,10 +208,16 @@ func TestUnits_MatchFrontend(t *testing.T) {
 // TestContractActions_CoverAllShared 守住「契约清单不能漏掉新模板」。
 //
 // 后端每加一条 summaryTemplates，契约清单里就该有它（或被显式列进
-// renderingEquivalent）。否则新模板会像 grant.approve 那样：前端引用了 detail 里
-// 不存在的键、整段被丢弃，而没有任何测试会红。
+// renderingEquivalent / backendOnly）。否则新模板会像 grant.approve 那样：
+// 前端引用了 detail 里不存在的键、整段被丢弃，而没有任何测试会红。
 //
-// 变异哨兵：往 summaryTemplates 加一条新 action 而不更新契约清单 → 红。
+// 早先这里对「前端没有这条模板」直接 `continue`，等于把「后端加了模板忘了加前端」
+// 静默放过（实测后端 71 条模板在前端 100% 有对应键，那个豁免是空的）。
+// 现在必须显式登记进 backendOnly 才放行。
+//
+// 变异哨兵：
+//   - 往 summaryTemplates 加一条新 action 而不更新任何清单 → 红；
+//   - 删掉前端某条 actionMeta.summary（后端仍有模板）且不登记 backendOnly → 红。
 func TestContractActions_CoverAllShared(t *testing.T) {
 	fe := readFrontendAuditPage(t)
 	for action, tpl := range summaryTemplates {
@@ -212,7 +225,9 @@ func TestContractActions_CoverAllShared(t *testing.T) {
 			continue
 		}
 		if _, ok := frontendSummary(t, fe, action); !ok {
-			// 前端没有这条模板（后端独有）——例如历史遗留，不强制。
+			if !slices.Contains(backendOnly, action) {
+				t.Errorf("%s 后端有模板但前端 actionMeta 里没有，且未登记在 backendOnly：新模板必须两端一起加，或显式声明后端独有（否则历史记录那一行会显示成「—」）", action)
+			}
 			continue
 		}
 		if renderingEquivalent[action] {
@@ -220,6 +235,179 @@ func TestContractActions_CoverAllShared(t *testing.T) {
 		}
 		if !slices.Contains(contractActions, action) {
 			t.Errorf("%s 两端都有模板，但既不在 contractActions 也不在 renderingEquivalent：新模板必须显式归类，否则漂移无人发现", action)
+		}
+	}
+}
+
+// frontendVariantExpr 从 summaryVariantOf 里取**该 action 自己**的 return 表达式。
+//
+// 前端的形状是 switch + 多个 case 共用一个 return，且因为拒绝与故障要分档，
+// return 是一条三元表达式：
+//
+//	case 'datasource.schemas':
+//	case 'datasource.tables':
+//	  return denied ? '库 {database} · 无权限' : '库 {database} · 拉取失败'
+//
+// 所以这里取**整条表达式**（而不是某一条模板），再要求后端生成的两条模板
+// 都出现在里面。锚定 action key 的理由与 frontendSummary 相同：全文子串匹配
+// 挡不住「把两个 action 的变体对调」——两个串都还在文件里，两条断言都会命中。
+func frontendVariantExpr(t *testing.T, fe, action string) (string, bool) {
+	t.Helper()
+	re := regexp.MustCompile(`case '` + regexp.QuoteMeta(action) + `':(?:\s*case '[^']*':)*\s*return ([^\n]*)`)
+	m := re.FindStringSubmatch(fe)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// tsFunctionBody 取一个顶层 `function <name>(...) {...}` 的函数体。
+//
+// 括号配对而不是「找到下一个 \n}」：函数体里有嵌套的 if / switch / 对象字面量，
+// 按行找第一个闭合括号会在半路截断，断言就打在了半个函数上。
+func tsFunctionBody(t *testing.T, fe, name string) (string, bool) {
+	t.Helper()
+	i := strings.Index(fe, "function "+name+"(")
+	if i < 0 {
+		return "", false
+	}
+	j := strings.Index(fe[i:], "{")
+	if j < 0 {
+		return "", false
+	}
+	depth := 0
+	for k := i + j; k < len(fe); k++ {
+		switch fe[k] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return fe[i : k+1], true
+			}
+		}
+	}
+	return "", false
+}
+
+// metadataVariantActions 是失败形态必须两端逐字一致的 action（本轮新增的 5 条）。
+var metadataVariantActions = []string{
+	"datasource.databases", "datasource.schemas", "datasource.tables",
+	"datasource.columns", "datasource.schema",
+}
+
+// TestVariants_MatchFrontend 守住**失败变体**的前后端逐字一致，以及判定口径一致。
+//
+// 为什么必须单独一条：TestTemplates_MatchFrontend 只读 actionMeta（主模板），
+// 变体写在后端 summaryVariant / 前端 summaryVariantOf 里，**两边都没有守卫**。
+// 任一端改一个字或调 prefix，同一条记录在「新记录（后端落库 summary）」与
+// 「历史记录（前端重算）」两条路径上就会读成两句话——而审计从不报错。
+//
+// 变异哨兵：
+//   - 把前端任一条变体文案改一个字 / 调换两条 action 的变体 → 红；
+//   - 把后端 metadataFailedVariant 的 prefix 改掉 → 红；
+//   - 把前端判定从 errorRenderable 换回 renderable → 红（口径断言）；
+//   - 把 errorRenderable 的实现改成 trim / 认数字 → 红。
+func TestVariants_MatchFrontend(t *testing.T) {
+	fe := readFrontendAuditPage(t)
+
+	for _, action := range metadataVariantActions {
+		f, ok := summaryVariant[action]
+		if !ok {
+			t.Errorf("%s 缺少后端失败变体", action)
+			continue
+		}
+		wantFailed, hit := f(map[string]any{"error": "boom"})
+		if !hit {
+			t.Fatalf("%s 的后端变体对带 error 的 detail 没有命中", action)
+		}
+		wantDenied, hit := f(map[string]any{"error": "boom", "result": "denied"})
+		if !hit {
+			t.Fatalf("%s 的后端变体对 result=denied 的 detail 没有命中", action)
+		}
+		expr, found := frontendVariantExpr(t, fe, action)
+		if !found {
+			t.Errorf("前端 summaryVariantOf 里找不到 %s 的失败变体（case 键名变了？请同步本用例）", action)
+			continue
+		}
+		// 两条模板都必须在**该 action 自己的** return 表达式里：只查一条的话，
+		// 把另一档文案改掉（或者把两个 action 的某一档对调）不会红。
+		if !strings.Contains(expr, wantFailed) {
+			t.Errorf("%s 失败档两端不一致：\n  后端 = %q\n  前端表达式 = %q", action, wantFailed, expr)
+		}
+		if !strings.Contains(expr, wantDenied) {
+			t.Errorf("%s 拒绝档两端不一致：\n  后端 = %q\n  前端表达式 = %q", action, wantDenied, expr)
+		}
+		if wantFailed == wantDenied {
+			t.Errorf("%s 的两档模板相同（%q），分档守卫失去区分力", action, wantFailed)
+		}
+	}
+
+	// 判定口径：前端失败分支必须用 errorRenderable（只认非空字符串），
+	// 不能用 renderable（数字要求 > 0、对象一律 true——与后端结论相反）。
+	//
+	// 断言打在**函数体**上而不是全文子串：全文 Contains 挡不住
+	// `return typeof v === 'string' && v !== '' || typeof v === 'number'`
+	// （子串照样命中），也挡不住把判定挪到另一个函数里。
+	if body, ok := tsFunctionBody(t, fe, "errorRenderable"); !ok {
+		t.Error("前端找不到 errorRenderable 函数（改名了？请同步本用例）")
+	} else if got := strings.ReplaceAll(strings.TrimSpace(body), "\r\n", "\n");
+		!strings.HasSuffix(got, "return typeof v === 'string' && v !== ''\n}") {
+		t.Errorf("errorRenderable 必须与后端 failureErrorText 逐字同口径（只认非空字符串，不 trim、不认数字），\n  实际函数体 = %q", got)
+	}
+	if body, ok := tsFunctionBody(t, fe, "summaryVariantOf"); !ok {
+		t.Error("前端找不到 summaryVariantOf 函数（改名了？请同步本用例）")
+	} else if !strings.Contains(body, "if (errorRenderable(detail.error))") {
+		t.Error("summaryVariantOf 的元数据失败分支必须用 errorRenderable(detail.error) 判定（与后端 failureErrorText 同口径）")
+	}
+
+	// change.promote 的三条变体：前端是 if 链而不是 switch，形状对不上正则，
+	// 退一步只要求**每条后端模板在前端源码里逐字存在**（挡不住两条对调，
+	// 但能挡住任何一端的文案漂移——那才是这条用例要防的主要漂移）。
+	// 三条都要守：早先只列了两条，漏了 promotion_recorded=false（后端与前端
+	// 都有第三条「流转记录未写入」），任一端改它的文案 go test 全绿。
+	for _, d := range []map[string]any{
+		{"duplicate_of_promotion": true, "ticket_id": 1, "target_ticket_id": 2},
+		{"promotion_recorded": false, "ticket_id": 1, "target_ticket_id": 2},
+		{"source_ticket_id": 1, "ticket_id": 2},
+	} {
+		tpl, hit := summaryVariant["change.promote"](d)
+		if !hit {
+			t.Fatalf("change.promote 的后端变体对 %v 没有命中", d)
+		}
+		if !strings.Contains(fe, tpl) {
+			t.Errorf("前端源码里找不到 change.promote 的变体模板：%q", tpl)
+		}
+	}
+}
+
+// backendOnlyVariant 是**故意只有后端变体**的 action。
+//
+// 当前为空：后端 summaryVariant 的每个键在前端 summaryVariantOf 里都有对应分支。
+var backendOnlyVariant = []string{}
+
+// TestVariantKeys_CoverFrontend 守住「后端加了变体、前端漏加」。
+//
+// TestVariants_MatchFrontend 只遍历硬编码的 metadataVariantActions（5 条），
+// 而 TestContractActions_CoverAllShared 只遍历 summaryTemplates——两者都看不见
+// summaryVariant 的**键集合**。给任一 action（如 datasource.test）新增失败变体
+// 而前端漏加，没有任何测试会红，而那正是本轮新建守卫要防的漂移类型。
+//
+// 变异：往 summaryVariant 加一个新键而不改前端 → 红。
+func TestVariantKeys_CoverFrontend(t *testing.T) {
+	fe := readFrontendAuditPage(t)
+	body, ok := tsFunctionBody(t, fe, "summaryVariantOf")
+	if !ok {
+		t.Fatal("前端找不到 summaryVariantOf 函数（改名了？请同步本用例）")
+	}
+	for action := range summaryVariant {
+		if slices.Contains(backendOnlyVariant, action) {
+			continue
+		}
+		if !strings.Contains(body, "'"+action+"'") {
+			t.Errorf("后端 summaryVariant 有 %s 的变体，但前端 summaryVariantOf 里没有它："+
+				"历史记录（后端没落 summary）那一行会用主模板重算，读起来像成功。"+
+				"要么两端一起加，要么显式登记进 backendOnlyVariant", action)
 		}
 	}
 }

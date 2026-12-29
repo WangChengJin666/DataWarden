@@ -40,6 +40,10 @@ func (e *errAdapter) Close() error { return nil }
 type okAdapter struct {
 	databases []string
 	tables    []string
+	// argRows 是 QueryWithArgs 的返回行。columnsFor 走它取列名——
+	// 不注入就恒为空，datasource.columns 的 count 断言会失去区分力
+	//（把实现改成硬编码 count: 0 也照样绿）。零值保持既有行为。
+	argRows [][]any
 }
 
 func (a *okAdapter) Ping(ctx context.Context) error                      { return nil }
@@ -51,7 +55,7 @@ func (a *okAdapter) Query(ctx context.Context, sql string, limit int) (*adapter.
 	return &adapter.QueryResult{}, nil
 }
 func (a *okAdapter) QueryWithArgs(ctx context.Context, sql string, args []any, limit int) (*adapter.QueryResult, error) {
-	return &adapter.QueryResult{}, nil
+	return &adapter.QueryResult{Rows: a.argRows}, nil
 }
 func (a *okAdapter) Close() error { return nil }
 

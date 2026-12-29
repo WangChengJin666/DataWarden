@@ -188,6 +188,18 @@ func BuildSummary(action string, d map[string]any) string {
 // 为什么不给每条记录存一个 action 别名：action 是审计检索的主键，
 // 换名等于让同一个动作出现在两个检索词下。模板按内容选，action 不变。
 var summaryVariant = map[string]func(map[string]any) (string, bool){
+	// 元数据四件套：成功与失败共用一个 action（action 是审计检索的主键，
+	// 换名等于让同一个动作出现在两个检索词下——与 change.promote 同一理由），
+	// 而失败分支的 detail 只有 error、没有 count。主模板的「共 {count}」段会被
+	// fillPart 整段丢掉，摘要退化成「库 shop」——**读起来像成功**。
+	//
+	// 这里给它一条自带失败痕迹的形态。注意**不带 error 原文**：
+	// 驱动错误里常有 host / 端口 / 库表名，摘要会进列表、会被截图转发。
+	"datasource.databases": metadataFailedVariant(""),
+	"datasource.schemas":   metadataFailedVariant("库 {database} · "),
+	"datasource.tables":    metadataFailedVariant("库 {database} · "),
+	"datasource.columns":   metadataFailedVariant("库 {database} · 表 {table} · "),
+	"datasource.schema":    metadataFailedVariant("库 {database} · "),
 	"change.promote": func(d map[string]any) (string, bool) {
 		// duplicate_of_promotion 为真 = 撞车残留（见 promote.go 的审计组装）。
 		if v, ok := d["duplicate_of_promotion"].(bool); ok && v {
@@ -218,6 +230,49 @@ var summaryVariant = map[string]func(map[string]any) (string, bool){
 		}
 		return "", false
 	},
+}
+
+// failureErrorText 判 detail.error 是不是「一条真的错误文本」。
+//
+// 口径刻意比 valueText **窄**：只认非空字符串。两条理由：
+//   - 前端 summaryVariantOf 必须逐字复刻同一口径。valueText 对数字 / 布尔 /
+//     对象各有分支（数字一律可渲染、对象渲染不出），在两处各维护一份完整语义
+//     迟早漂移——上一轮就实测出三处不一致（纯空白串、数字 0、对象）；
+//   - 所有写入点写的都是 err.Error() 或固定非空串，窄口径对现状零影响。
+//
+// 空串**不算**：与 valueText 对空串的处理一致（渲染不出）。判成失败会让摘要
+// 退回主模板，整条记录读起来像成功——那正是这个变体要防的退化。
+func failureErrorText(d map[string]any) (string, bool) {
+	s, ok := d["error"].(string)
+	if !ok || s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+// metadataFailedVariant 造一个「元数据拉取失败」的变体函数。
+//
+// prefix 是成功模板里除「共 {count}」之外的前缀（失败时 count 不存在）。
+// 判定走 failureErrorText（判**内容**而不是「键在不在」）：JSON round-trip 之后
+// null 与键缺失在 detail 里是两种形态，前端读到的是 null，按 key 存在性判会让
+// 两边对同一条记录给出不同结论。
+func metadataFailedVariant(prefix string) func(map[string]any) (string, bool) {
+	return func(d map[string]any) (string, bool) {
+		if _, ok := failureErrorText(d); !ok {
+			return "", false
+		}
+		// 拒绝与故障共用 error 键，但摘要必须能分开：「谁在越权探查」是这个
+		// 变体最该一眼看出的信号，而「平台/目标库故障」不是。区分靠 detail.result
+		// （写入点显式写的 denied / failed），**不能**靠 error 文案匹配——那会随
+		// 驱动错误文案变化而漂移。
+		//
+		// 缺 result 键（历史记录、或 MCP 侧尚未补齐的写入点）一律按「拉取失败」：
+		// 猜成 denied 会制造假阳性越权告警，猜成 failed 至少不冤枉人。
+		if r, _ := d["result"].(string); r == "denied" {
+			return prefix + "无权限", true
+		}
+		return prefix + "拉取失败", true
+	}
 }
 
 // pickTemplate 取该动作用的模板，优先看内容变体。
@@ -342,6 +397,8 @@ var summaryTemplates = map[string]string{
 	"datasource.schemas":   "库 {database} · 共 {count}",
 	"datasource.tables":    "库 {database} · 共 {count}",
 	"datasource.columns":   "库 {database} · 表 {table} · 共 {count}",
+	// 一次拉走整库的表与字段（元数据里最大的一口），与单表的 columns 刻意分开。
+	"datasource.schema":    "库 {database} · 共 {count}",
 	"datasource.delete":    "",
 	"user.create":          "用户 {username} · {role}",
 	"user.update":           "{user_id}",

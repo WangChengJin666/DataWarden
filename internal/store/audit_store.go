@@ -64,9 +64,16 @@ type AuditFilter struct {
 	// 里的 web 也算命中，而这里要的是「这个字段等于 web」。
 	Source string
 	// Result 按「结果维度」过滤，取值 success / failed / denied：
-	//   denied  → *_denied（鉴权拒绝）
-	//   failed  → *_failed（执行出错）
-	//   success → 其余全部（动作名不带这两种后缀的成功记录）
+	//   denied  → action 带 *_denied 后缀，**或** detail.result = "denied"
+	//   failed  → action 带 *_failed 后缀，**或** detail.result = "failed"
+	//   success → 其余全部
+	//
+	// 为什么要看 detail.result：有一批 action 成功与失败/拒绝**共用一个不带后缀的
+	// 动作名**（元数据四件套 datasource.*，以及 change.promote 的变体）。action 是
+	// 审计检索的主键，不能为了筛选维度改它——改名会让同一个动作出现在两个检索词下、
+	// 还会让历史记录分裂。于是失败/拒绝的写入点自己在 detail 里写 result。
+	//
+	// 缺失该键时**回落旧规则**（只看后缀）：历史记录没有这个键，必须行为不变。
 	//
 	// 放在后端而不是让前端在下拉里逐个挑 *.failed：动作名是新增最频繁的东西，
 	// 每加一个动作前端就要多一条前缀逻辑，而「只看失败的」这个诉求是稳定的。
@@ -181,13 +188,17 @@ func (s *AuditStore) List(ctx context.Context, f AuditFilter) ([]model.AuditLog,
 	}
 	switch strings.TrimSpace(f.Result) {
 	case auditResultDenied:
-		where = append(where, `a.action LIKE '%\_denied' ESCAPE '\'`)
+		where = append(where,
+			`(a.action LIKE '%\_denied' ESCAPE '\' OR a.detail->>'result' = 'denied')`)
 	case auditResultFailed:
-		where = append(where, `a.action LIKE '%\_failed' ESCAPE '\'`)
+		where = append(where,
+			`(a.action LIKE '%\_failed' ESCAPE '\' OR a.detail->>'result' = 'failed')`)
 	case auditResultSuccess:
 		// 「成功」= 既不是 denied 也不是 failed。用 NOT LIKE 而不是枚举动作名：
 		// 动作名会一直增加，而这两个后缀是全站统一的约定。
-		where = append(where, `a.action NOT LIKE '%\_denied' ESCAPE '\' AND a.action NOT LIKE '%\_failed' ESCAPE '\'`)
+		// COALESCE 兜住历史记录（没有 result 键）：它们必须继续按后缀判，
+		// 否则这条语句会把旧记录全部踢出「成功」。
+		where = append(where, `(a.action NOT LIKE '%\_denied' ESCAPE '\' AND a.action NOT LIKE '%\_failed' ESCAPE '\' AND COALESCE(a.detail->>'result', '') NOT IN ('denied', 'failed'))`)
 	}
 	if ip := strings.TrimSpace(f.IP); ip != "" {
 		args = append(args, escapeLike(ip)+"%")

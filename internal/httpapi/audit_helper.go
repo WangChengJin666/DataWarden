@@ -58,7 +58,19 @@ type auditActor struct {
 //   - 写失败必须留日志：`_ =` 会把它彻底吞掉，表现为「动作生效了、审计一条没落」，
 //     而事后没有任何线索能解释为什么少了这条记录。
 func auditActorEventCtx(ctx context.Context, a auditActor, action string, datasourceID int64, detail map[string]any) {
-	if auditDeps == nil {
+	auditActorEventWith(ctx, auditDeps, a, action, datasourceID, detail)
+}
+
+// auditActorEventWith 是显式指定写入器的版本。
+//
+// 为什么需要它：包级 auditDeps 是 NewRouter 时才赋值的，而 MCPDeps 在 main 里
+// 更早构造、测试里也常常绕开 NewRouter 直接拼（见 MCPDeps.Audit 的注释）。
+// MCP 侧走包级会让「只装 MCPDeps.Audit、不走 NewRouter」的装配下审计静默全丢。
+//
+// 落库与吞错的逻辑仍然只有这一份：auditActorEventCtx 委托到这里，
+// 差别只在「写入器从哪来」。
+func auditActorEventWith(ctx context.Context, rec EventRecorder, a auditActor, action string, datasourceID int64, detail map[string]any) {
+	if rec == nil {
 		return
 	}
 	if detail == nil {
@@ -70,7 +82,7 @@ func auditActorEventCtx(ctx context.Context, a auditActor, action string, dataso
 		}
 	}()
 	object, objectType, objectID := auditObjectFor(datasourceID, detail)
-	if err := auditDeps.Record(ctx, querysvc.AuditEvent{
+	if err := rec.Record(ctx, querysvc.AuditEvent{
 		ActorID:    a.ID,
 		ActorName:  a.Name,
 		ActorRole:  a.Role,

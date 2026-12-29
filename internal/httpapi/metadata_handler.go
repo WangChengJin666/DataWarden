@@ -56,6 +56,56 @@ type querysvcEnforcer interface {
 // catalogTimeout 限制元数据查询耗时：目标库不可达时不能把前端挂住。
 const catalogTimeout = 8 * time.Second
 
+// metaAuditTimeout 是写一条元数据审计的预算（与 mcpAuditTimeout 同量级）。
+const metaAuditTimeout = 3 * time.Second
+
+// auditMetaEvent 与 auditEvent 同口径，但用**脱离请求**的 ctx 写审计。
+//
+// 为什么不能直接用请求 ctx：元数据接口的审计写在最多 catalogTimeout（8s）的
+// 目标库往返**之后**。客户端断连或网关超时（nginx proxy_read_timeout）会取消
+// 请求 ctx，表现为「数据已经拉走、审计一条没落」——而越是大库、越容易超时的
+// 那一次越容易丢。口径与 MCP 侧 auditTool（WithoutCancel + 独立超时）一致。
+//
+// 403 / 404 这些不连库的分支也走它：全文件只有一条审计路径，免得将来有人给
+// 某个分支换回请求 ctx 时没人发现。
+//
+// 两条已知的代价，别当缺陷重提：
+//   - **不可取消**：客户端断连后 handler 仍会为审计阻塞至多 metaAuditTimeout。
+//     404 枚举路径任何登录用户都能无成本触发，审计库慢时 goroutine 与审计库
+//     连接会被放大占用（没有异步队列、没有并发上限）。取舍理由是「数据已经拉走
+//     而审计没落」比「多占一个 goroutine 3 秒」更糟；要改就是引入有界 worker。
+//   - **3s 上界不可省**：WithoutCancel 去掉父 ctx 的取消与 deadline 之后，
+//     WithTimeout 是唯一的保险丝，去掉它等于让审计写入既不可取消也无上界。
+//     由 TestMetadata_AuditTimeout 钉住。
+func auditMetaEvent(c *gin.Context, actorID int64, actorName, action string, datasourceID int64, detail map[string]any) {
+	// c.Request 必须判空：与 auditEventCtx 的契约一致（那边注释写明手工
+	// CreateTestContext 或极早期中间件里可能是 nil）。这里若直接解引用，panic
+	// 发生在 auditEventCtx 那个 recover **之前**，代价是整个请求 500，
+	// 而不是它刻意换来的「审计静默丢失」。
+	var base context.Context = context.Background()
+	if c != nil && c.Request != nil {
+		base = c.Request.Context()
+	}
+	actx, cancel := context.WithTimeout(context.WithoutCancel(base), metaAuditTimeout)
+	defer cancel()
+	auditEventCtx(actx, c, actorID, actorName, action, datasourceID, detail)
+}
+
+// datasourceReadError 给「数据源读不出来」的审计一个不泄漏内部结构的说法。
+//
+// 必须区分「不存在」与「读失败」：响应两种情况都是 404（既有行为，本轮不改），
+// 但审计要能分开——前者是有人在枚举数据源 id，后者是平台库瞬断，处置完全不同。
+// 原文（可能带 SQLSTATE / 表名）不进 detail。
+func datasourceReadError(err error) string {
+	if isDatasourceMissing(err) {
+		// 与查询侧 precheckSQL / MCP ensureLibraryVisible 的 reason 逐字对齐
+		// （"datasource missing"）：同一件事在两个 action 下两种写法，跨 action
+		// 检索会对不上。响应体文案另算，那句不必改（前端与既有行为绑定）。
+		return "datasource missing"
+	}
+	return "datasource read failed"
+}
+
 // ListDatabases 列出数据源上可见的库。
 //
 // 返回的是「用户有权访问的库」：对每个库判断 ds:<id>:<db>:* 是否放行。
@@ -70,6 +120,7 @@ const catalogTimeout = 8 * time.Second
 // **不按授权过滤**——理由见 redisDatabasesFor；响应多一个 non_empty。
 func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	if h.Factory == nil {
+		// 刻意不写审计：装配缺陷，此时连 id 都还没解析出来；NewRouter 的装配自检已覆盖。
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "metadata not configured"})
 		return
 	}
@@ -81,6 +132,13 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 
 	ds, err := h.Store.Get(c.Request.Context(), id)
 	if err != nil {
+		// 404 也要留痕：任何登录用户都能用任意整数 id 试「这个数据源存不存在」，
+		// 此前这条路径一条记录都不写——枚举完全无痕迹。
+		auditMetaEvent(c, uid, username, "datasource.databases", id, map[string]any{
+			"error":  datasourceReadError(err),
+			"source": "web",
+			"result": "failed",
+		})
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 		return
 	}
@@ -104,11 +162,21 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 	}
 	if err != nil {
 		if errors.Is(err, errRedisNotConfigured) {
+			// 装配缺失也要留痕：与 MCP 侧 redis.failed reason="not configured" 同口径。
+			// 不写的话「网页与 AI 都列不出 Redis 的 db」在审计里什么都没有，
+			// 而它恰恰是部署缺陷——最需要事后能查到的那一类。
+			auditMetaEvent(c, uid, username, "datasource.databases", id, map[string]any{
+				"error":  err.Error(),
+				"source": "web",
+				"result": "failed",
+			})
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 			return
 		}
-		auditEvent(c, uid, username, "datasource.databases", id, map[string]any{
-			"error": err.Error(),
+		auditMetaEvent(c, uid, username, "datasource.databases", id, map[string]any{
+			"error":  err.Error(),
+			"source": "web",
+			"result": "failed",
 		})
 		c.JSON(http.StatusBadGateway, gin.H{
 			"error": "无法列出库：" + err.Error(),
@@ -116,8 +184,9 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 		return
 	}
 
-	auditEvent(c, uid, username, "datasource.databases", id, map[string]any{
-		"count": len(names),
+	auditMetaEvent(c, uid, username, "datasource.databases", id, map[string]any{
+		"count":  len(names),
+		"source": "web",
 	})
 	body := gin.H{"items": names}
 	if ds.Type == model.TypeRedis {
@@ -137,6 +206,8 @@ func (h *MetadataHandler) ListDatabases(c *gin.Context) {
 //
 // 与 ListDatabases 一样按授权过滤：schema 名同样是内网信息
 // （pay / hr / billing 足以说明业务），没有该库权限的人不该看到。
+// 库级闸门对**所有类型**生效（不只是 PG）：否则零授权用户能靠「403 还是 200」
+// 区分数据源类型，配合 404 与否还能探出存在性。
 func (h *MetadataHandler) ListSchemas(c *gin.Context) {
 	if h.Factory == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "metadata not configured"})
@@ -151,20 +222,55 @@ func (h *MetadataHandler) ListSchemas(c *gin.Context) {
 		return
 	}
 
+	// 身份必须在读数据源**之前**取：404 分支也要留痕。
+	uid, username, _ := currentUser(c)
+
 	ds, err := h.Store.Get(c.Request.Context(), id)
 	if err != nil {
+		auditMetaEvent(c, uid, username, "datasource.schemas", id, map[string]any{
+			"database": db,
+			"error":    datasourceReadError(err),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 		return
 	}
-	if ds.Type != model.TypePostgreSQL {
-		c.JSON(http.StatusOK, gin.H{"items": []string{}})
+
+	// 库级闸门对**所有类型**一致（早先只有 PG 走它，非 PG 直接回 200 空清单）：
+	//
+	// ⚠ 代价：只授到**表级**（策略 ds:<id>:<库>:<表>）的用户会被 403，因为请求
+	// 对象是 ds:<id>:<库>:*，而 keyMatch 只在**模式串**含 * 时做前缀匹配，表级
+	// 策略里没有 *，要求精确相等。PG 的 ListSchemas 早就是这个行为（非 PG 之前
+	// 回 200 空清单只是漏判），本轮把口径拉齐——列 schema 清单本来就是库级能力，
+	// 只授到表的用户不该拿到。403 写的是「没有该库的库级权限」，对这类用户是
+	// 准确表述，不是假阳性越权告警。
+	// 那样零授权用户能靠「403 还是 200」区分数据源类型，再配合 404 与否探出
+	// 存在性——一个白送的类型 / 存在性探针。
+	//
+	// 前端两个调用点（查询页、提交工单页）都标了 skipAuthRedirect，403 只会
+	// 降级成「手填库名 / schema」，不会触发 clearSession 跳登录。
+	if !h.allowed(uid, ds, db, "*", "*") {
+		// 被拒也必须留痕：枚举「这个库有哪些 schema」本身就是探查行为，
+		// 而此前这条 403 一条记录都不写——事后答不出谁试过。
+		//
+		// 拒绝与故障**共用 error 键**（摘要读作「拉取失败」，具体原因在
+		// detail.error），刻意不另开 *_denied action：action 是审计检索的主键，
+		// 同一个动作出现在两个检索词下会让「按动作统计」失真。
+		auditMetaEvent(c, uid, username, "datasource.schemas", id, map[string]any{
+			"database": db,
+			"error":    "no permission on this database",
+			"source":   "web",
+			"result":   "denied",
+		})
+		c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this database"})
 		return
 	}
-
-	uid, username, _ := currentUser(c)
-	// 库级闸门先过：连 schema 清单都不该给没这个库权限的人。
-	if !h.allowed(uid, ds, db, "*", "*") {
-		c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this database"})
+	if ds.Type != model.TypePostgreSQL {
+		// 非 PG 没有 schema 这一层：给空数组而不是报错。刻意**不写审计**：
+		// 不连库、返回空清单，没有可留痕的暴露面；写一条 `count: 0` 会与
+		// 「真的列出了 0 个 schema」混在一起，让「按条数看谁拉走最多」失真。
+		c.JSON(http.StatusOK, gin.H{"items": []string{}})
 		return
 	}
 
@@ -173,18 +279,21 @@ func (h *MetadataHandler) ListSchemas(c *gin.Context) {
 
 	names, err := h.schemasFor(ctx, ds, uid, db)
 	if err != nil {
-		auditEvent(c, uid, username, "datasource.schemas", id, map[string]any{
+		auditMetaEvent(c, uid, username, "datasource.schemas", id, map[string]any{
 			"database": db,
 			"error":    err.Error(),
+			"source":   "web",
+			"result":   "failed",
 		})
 		// 与库列表同一口径：失败必须报错，不能降级成空列表——
 		// 「空且 200」必须能确定表达「确实一个 schema 都没有」。
 		c.JSON(http.StatusBadGateway, gin.H{"error": "无法列出 schema：" + err.Error()})
 		return
 	}
-	auditEvent(c, uid, username, "datasource.schemas", id, map[string]any{
+	auditMetaEvent(c, uid, username, "datasource.schemas", id, map[string]any{
 		"database": db,
 		"count":    len(names),
+		"source":   "web",
 	})
 	c.JSON(http.StatusOK, gin.H{"items": names})
 }
@@ -296,12 +405,25 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 	// schema 只有 PG 用（迁移 0042 的第二级）；其它类型传什么都忽略。
 	schema := strings.TrimSpace(c.Query("schema"))
 
+	// 身份必须在读数据源**之前**取：404 分支也要留痕。
+	uid, username, _ := currentUser(c)
+
 	ds, err := h.Store.Get(c.Request.Context(), id)
 	if err != nil {
+		auditMetaEvent(c, uid, username, "datasource.tables", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"error":    datasourceReadError(err),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 		return
 	}
 	if ds.Type == model.TypeRedis {
+		// 刻意**不写审计**：Redis 没有表的概念，这里不连库、返回空清单，没有
+		// 可留痕的暴露面；写一条 `count: 0` 会与「真的列出了 0 张表」混在一起。
+		// 也不构成类型探针：其它类型在无授权时同样回 200 空清单（见 tablesFor）。
 		c.JSON(http.StatusOK, gin.H{"items": []string{}})
 		return
 	}
@@ -309,7 +431,6 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 		return
 	}
 
-	uid, _, _ := currentUser(c)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), catalogTimeout)
 	defer cancel()
 
@@ -319,9 +440,24 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 	// 以为「这个库没表」，而实际是连不上。
 	tables, err := h.tablesFor(ctx, ds, uid, db, schema)
 	if err != nil {
+		auditMetaEvent(c, uid, username, "datasource.tables", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"error":    err.Error(),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusBadGateway, gin.H{"error": "无法列出表：" + err.Error()})
 		return
 	}
+	// 表名清单是数据探查的完整链条：此前网页侧枚举表**零留痕**，
+	// 只有 MCP 侧有审计。用户在页面上翻过哪些表事后完全查不到。
+	auditMetaEvent(c, uid, username, "datasource.tables", id, map[string]any{
+		"database": db,
+		"schema":   schema,
+		"count":    len(tables),
+		"source":   "web",
+	})
 	c.JSON(http.StatusOK, gin.H{"items": tables})
 }
 
@@ -350,8 +486,19 @@ func (h *MetadataHandler) Columns(c *gin.Context) {
 		return
 	}
 
+	// 身份必须在读数据源**之前**取：404 分支也要留痕。
+	uid, username, _ := currentUser(c)
+
 	ds, err := h.Store.Get(c.Request.Context(), id)
 	if err != nil {
+		auditMetaEvent(c, uid, username, "datasource.columns", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"table":    table,
+			"error":    datasourceReadError(err),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 		return
 	}
@@ -359,9 +506,18 @@ func (h *MetadataHandler) Columns(c *gin.Context) {
 		return
 	}
 
-	uid, _, _ := currentUser(c)
 	// 字段级也要鉴权：没读过这张表的人不需要知道它的列名
 	if !h.allowed(uid, ds, db, schema, table) {
+		// 同 ListSchemas 的 403：试图看一张没授权的表的列名，是最典型的越权
+		// 探查形态，被拒也必须留痕（此前这条 403 零记录）。
+		auditMetaEvent(c, uid, username, "datasource.columns", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"table":    table,
+			"error":    "no permission on this table",
+			"source":   "web",
+			"result":   "denied",
+		})
 		c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this table"})
 		return
 	}
@@ -371,9 +527,25 @@ func (h *MetadataHandler) Columns(c *gin.Context) {
 
 	cols, err := h.columnsFor(ctx, ds, db, schema, table)
 	if err != nil {
+		auditMetaEvent(c, uid, username, "datasource.columns", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"table":    table,
+			"error":    err.Error(),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
+	// 「谁看了哪张表的结构」此前网页侧零留痕（只有 MCP 侧有）。
+	auditMetaEvent(c, uid, username, "datasource.columns", id, map[string]any{
+		"database": db,
+		"schema":   schema,
+		"table":    table,
+		"count":    len(cols),
+		"source":   "web",
+	})
 	c.JSON(http.StatusOK, gin.H{"items": cols})
 }
 
@@ -412,8 +584,18 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 	}
 	schema := strings.TrimSpace(c.Query("schema"))
 
+	// 身份必须在读数据源**之前**取：404 分支也要留痕。
+	uid, username, _ := currentUser(c)
+
 	ds, err := h.Store.Get(c.Request.Context(), id)
 	if err != nil {
+		auditMetaEvent(c, uid, username, "datasource.schema", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"error":    datasourceReadError(err),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusNotFound, gin.H{"error": "datasource not found"})
 		return
 	}
@@ -421,7 +603,6 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		return
 	}
 
-	uid, _, _ := currentUser(c)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), catalogTimeout)
 	defer cancel()
 
@@ -432,10 +613,25 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 	if err != nil {
 		// 装配缺陷（Store 没实现 GrantScopes）：回 502 而不是静默给空结构，
 		// 空结构会让补全「看起来好好的、就是不提示」，无从排查。
+		auditMetaEvent(c, uid, username, "datasource.schema", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"error":    err.Error(),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusBadGateway, gin.H{"error": "无法确认表授权：" + err.Error()})
 		return
 	}
 	if !wholeDB && len(granted) == 0 {
+		// 「试图拉整库结构但一张表都没授到」必须留痕：这是最典型的越权探查形态。
+		auditMetaEvent(c, uid, username, "datasource.schema", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"error":    "no permission on this database",
+			"source":   "web",
+			"result":   "denied",
+		})
 		c.JSON(http.StatusForbidden, gin.H{"error": "no permission on this database"})
 		return
 	}
@@ -443,6 +639,15 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 	// PG 必须连到目标 database 才能读到它的表结构（schema 清单与表都是每库一份）。
 	ad, _, err := h.Factory(ds.ID, db)
 	if err != nil {
+		// 建连失败也要留痕：这一口是「整库表与字段」，与下面读取失败同口径。
+		// 只在成功时写审计的话，「谁试图把整库结构拉走但没连上」事后查不到。
+		auditMetaEvent(c, uid, username, "datasource.schema", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"error":    err.Error(),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusBadGateway, gin.H{"error": "无法读取表结构：" + err.Error()})
 		return
 	}
@@ -452,6 +657,9 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 	// 调用方（编辑器补全）本就不依赖它，报错只会让前端弹无意义的提示。
 	sr, ok := ad.(adapter.SchemaReader)
 	if !ok {
+		// 刻意**不写审计**：这条路径一个字节的元数据都没返回（空清单），
+		// 没有可留痕的暴露面。写一条 `count: 0` 反而会与「真的拉到了 0 张表」
+		// 混在一起，让「按条数看谁拉走最多」失真。
 		c.JSON(http.StatusOK, gin.H{"items": []adapter.TableColumns{}})
 		return
 	}
@@ -467,6 +675,13 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 	if err != nil {
 		// 与库 / 表列表同理：这是故障（连不上、账号被回收），不是「没有表」，
 		// 吞成空清单会让补全静默失效且无从排查。
+		auditMetaEvent(c, uid, username, "datasource.schema", id, map[string]any{
+			"database": db,
+			"schema":   schema,
+			"error":    err.Error(),
+			"source":   "web",
+			"result":   "failed",
+		})
 		c.JSON(http.StatusBadGateway, gin.H{"error": "无法读取表结构：" + err.Error()})
 		return
 	}
@@ -480,6 +695,16 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 			out = append(out, t)
 		}
 	}
+	// 这个接口一次拉走**整库**的表与字段，是所有元数据接口里最大的一口。
+	// 此前完全没有审计：谁在什么时候把哪个库的完整结构拉走了，事后无从查证。
+	// 与 datasource.columns（单表）刻意分成两个 action：两者代价与暴露面差一个量级，
+	// 混在一起会让「按动作统计」失真。
+	auditMetaEvent(c, uid, username, "datasource.schema", id, map[string]any{
+		"database": db,
+		"schema":   schema,
+		"count":    len(out),
+		"source":   "web",
+	})
 	c.JSON(http.StatusOK, gin.H{"items": out})
 }
 
@@ -954,6 +1179,17 @@ func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID i
 	if ds.Type == model.TypeRedis {
 		return []string{}, nil
 	}
+	// database 必须校验。缺了它，审计里会落下 `database: ""`，而摘要模板的
+	// 「库 {database}」段取不到值会被整段丢掉，记录退化成「共 12 个」——
+	// 恰好抹掉「它枚举了哪个库」这条最该留下的信息。
+	//
+	// 与 schemasForTool 的差别是**有意的**，别去「统一」：那边只有 PG 需要
+	// database（非 PG 没有 schema 这一层，database 不适用，传空也只是回空清单，
+	// 没有任何东西被枚举）；这里对所有非 Redis 类型都必须校验，因为表名
+	// 确实是按库取的。Redis 在上面提前返回空清单（它没有表的概念）。
+	if strings.TrimSpace(database) == "" {
+		return nil, &toolInputError{"请指定 database（库名）"}
+	}
 	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
 		return nil, &toolInputError{"PostgreSQL 需要指定 schema（先用 list_schemas 查看）"}
 	}
@@ -972,6 +1208,17 @@ func (h *MetadataHandler) columnsForTool(ctx context.Context, uid, datasourceID 
 	}
 	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
 		return nil, &toolInputError{"PostgreSQL 需要指定 schema（先用 list_schemas 查看）"}
+	}
+	// database / table 必须校验：同 tablesForTool 的理由——空值会让摘要模板的
+	// 「库 {database}」「表 {table}」整段被丢掉，审计退化成「共 0 个」，
+	// 恰好抹掉本次提交最想留下的「它看了哪张表」。Redis 没有列的概念，不校验。
+	if ds.Type != model.TypeRedis {
+		if strings.TrimSpace(database) == "" {
+			return nil, &toolInputError{"请指定 database（库名）"}
+		}
+		if strings.TrimSpace(table) == "" {
+			return nil, &toolInputError{"请指定 table（表名）"}
+		}
 	}
 	// 表级鉴权与 /columns 完全一致：没读过这张表的人不需要知道它的列名
 	if !h.allowed(uid, ds, database, schema, table) {

@@ -509,3 +509,171 @@ func TestBuildSummary_DingTalk(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildSummary_MetadataFailedVariant 钉住元数据四件套的失败变体。
+//
+// 元数据成功与失败共用一个 action（action 是审计检索的主键，换名等于让同一个
+// 动作出现在两个检索词下），而失败分支的 detail 只有 error、没有 count。
+// 主模板的「共 {count}」段会被 fillPart 整段丢掉，摘要退化成「库 shop」——
+// **读起来像成功**。变体必须自己带上失败痕迹。
+//
+// 与 web/src/pages/AuditLogPage.tsx 的 summaryVariantOf 逐字对应。
+//
+// 变异：把 metadataFailedVariant 里的 `return prefix + "拉取失败", true`
+// 改成 `return "", false` → 失败用例红（退化成主模板）。
+func TestBuildSummary_MetadataFailedVariant(t *testing.T) {
+	cases := []struct {
+		name   string
+		action string
+		detail map[string]any
+		want   string
+	}{
+		{
+			name: "databases 失败", action: "datasource.databases",
+			detail: map[string]any{"error": "connection refused"},
+			want:   "拉取失败",
+		},
+		{
+			name: "schemas 失败", action: "datasource.schemas",
+			detail: map[string]any{"database": "shop", "error": "connection refused"},
+			want:   "库 shop · 拉取失败",
+		},
+		{
+			name: "tables 失败", action: "datasource.tables",
+			detail: map[string]any{"database": "shop", "schema": "", "error": "connection refused"},
+			want:   "库 shop · 拉取失败",
+		},
+		{
+			name: "columns 失败", action: "datasource.columns",
+			detail: map[string]any{"database": "shop", "schema": "", "table": "orders", "error": "connection refused"},
+			want:   "库 shop · 表 orders · 拉取失败",
+		},
+		{
+			name: "schema 失败", action: "datasource.schema",
+			detail: map[string]any{"database": "shop", "error": "no permission on this database"},
+			want:   "库 shop · 拉取失败",
+		},
+	}
+	for _, c := range cases {
+		if got := BuildSummary(c.action, c.detail); got != c.want {
+			t.Errorf("%s: want %q, got %q", c.name, c.want, got)
+		}
+	}
+}
+
+// TestBuildSummary_MetadataSuccessUsesMainTemplate 守住成功记录仍走主模板。
+//
+// 与失败变体配对：没有这条的话，把 metadataFailedVariant 改成「无条件返回
+// 失败文案」，成功记录会跟着变成「拉取失败」，而失败用例照样绿。
+func TestBuildSummary_MetadataSuccessUsesMainTemplate(t *testing.T) {
+	cases := []struct {
+		action string
+		detail map[string]any
+		want   string
+	}{
+		{"datasource.databases", map[string]any{"count": 12}, "共 12 个"},
+		{"datasource.schemas", map[string]any{"database": "shop", "count": 3}, "库 shop · 共 3 个"},
+		{"datasource.tables", map[string]any{"database": "shop", "count": 8}, "库 shop · 共 8 个"},
+		{"datasource.columns", map[string]any{"database": "shop", "table": "orders", "count": 5},
+			"库 shop · 表 orders · 共 5 个"},
+		{"datasource.schema", map[string]any{"database": "shop", "count": 20}, "库 shop · 共 20 个"},
+	}
+	for _, c := range cases {
+		if got := BuildSummary(c.action, c.detail); got != c.want {
+			t.Errorf("%s: want %q, got %q", c.action, c.want, got)
+		}
+	}
+}
+
+// TestMetadataFailedVariant_IgnoresEmptyError 守住「error 不是一条真的错误文本就不算失败」。
+//
+// 口径与后端 failureErrorText 一致：**只认非空字符串**；前端 errorRenderable 逐字同口径。
+//
+// 为什么把数字 / 布尔 / 对象也钉住：早先后端用 valueText（数字一律可渲染、
+// 对象渲染不出），前端用 renderable（数字要求 > 0、对象一律 true），两边在
+// `error: 0` 与 `error: {}` 上结论**相反**——注释却写着「同一口径」。现在统一成
+// 「只认非空字符串」，这条用例是后端那一半的守卫（前端那一半由
+// TestVariants_MatchFrontend 的口径断言守）。
+//
+// 变异：把 failureErrorText 改回 valueText、或改成按 `d["error"] != nil` 判 → 红。
+func TestMetadataFailedVariant_IgnoresEmptyError(t *testing.T) {
+	for _, detail := range []map[string]any{
+		{"database": "shop", "count": 3},                            // 键缺失
+		{"database": "shop", "count": 3, "error": nil},              // null
+		{"database": "shop", "count": 3, "error": ""},               // 空串
+		{"database": "shop", "count": 3, "error": 0},                // 数字 0（valueText 会算可渲染）
+		{"database": "shop", "count": 3, "error": 123},              // 非零数字
+		{"database": "shop", "count": 3, "error": false},            // 布尔
+		{"database": "shop", "count": 3, "error": []any{}},          // 空数组
+		{"database": "shop", "count": 3, "error": map[string]any{"msg": "x"}}, // 对象
+	} {
+		got := BuildSummary("datasource.schemas", detail)
+		if strings.Contains(got, "拉取失败") {
+			t.Errorf("detail=%v 不该走失败变体，got %q", detail, got)
+		}
+	}
+
+	// 反面：非空字符串**必须**算失败——包括纯空白串（后端不 trim，
+	// 前端 errorRenderable 也不 trim，两边必须一致）。
+	for _, detail := range []map[string]any{
+		{"database": "shop", "error": "connection refused"},
+		{"database": "shop", "error": "  "},
+	} {
+		got := BuildSummary("datasource.schemas", detail)
+		if got != "库 shop · 拉取失败" {
+			t.Errorf("detail=%v 应走失败变体，got %q", detail, got)
+		}
+	}
+}
+
+// TestMetadataFailedVariant_ResultTiers 守住「拒绝」与「故障」在摘要层能分开。
+//
+// 两者共用 error 键（error 文案随驱动变化，不能拿来分档），靠 detail.result 区分。
+// 「谁在越权探查」是这个变体最该一眼看出的信号，抹平成一句「拉取失败」会让
+// DBA 在列表里看不出越权。
+//
+// 缺 result 键（历史记录 / MCP 侧尚未补齐）必须按**失败**算：猜成 denied 会
+// 制造假阳性越权告警，猜成 failed 至少不冤枉人。
+//
+// 变异：把 metadataFailedVariant 里的 `r == "denied"` 去掉 / 改成 `r != "failed"`
+// / 改成读 error 文案 → 对应子用例红。
+func TestMetadataFailedVariant_ResultTiers(t *testing.T) {
+	cases := []struct {
+		name   string
+		detail map[string]any
+		want   string
+	}{
+		{"无 result 键按失败", map[string]any{"database": "shop", "error": "boom"}, "库 shop · 拉取失败"},
+		{"result=failed", map[string]any{"database": "shop", "error": "boom", "result": "failed"}, "库 shop · 拉取失败"},
+		{"result=denied", map[string]any{"database": "shop", "error": "boom", "result": "denied"}, "库 shop · 无权限"},
+		// 未知取值 / 类型错都按失败：判成 denied 会制造假阳性越权告警。
+		{"result=success 仍按失败", map[string]any{"database": "shop", "error": "boom", "result": "success"}, "库 shop · 拉取失败"},
+		{"result 为数字", map[string]any{"database": "shop", "error": "boom", "result": 1}, "库 shop · 拉取失败"},
+		{"result 为布尔", map[string]any{"database": "shop", "error": "boom", "result": true}, "库 shop · 拉取失败"},
+		{"result 为空串", map[string]any{"database": "shop", "error": "boom", "result": ""}, "库 shop · 拉取失败"},
+		{"denied 但 error 不是文本", map[string]any{"database": "shop", "error": 0, "result": "denied"}, "库 shop"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := BuildSummary("datasource.schemas", c.detail)
+			if got != c.want {
+				t.Errorf("detail=%v\n  got  = %q\n  want = %q", c.detail, got, c.want)
+			}
+		})
+	}
+
+	// 前缀逐条都要带上「无权限」形态，不能只有 schemas 有。
+	for action, prefix := range map[string]string{
+		"datasource.databases": "",
+		"datasource.tables":    "库 {database} · ",
+		"datasource.columns":   "库 {database} · 表 {table} · ",
+		"datasource.schema":    "库 {database} · ",
+	} {
+		got := BuildSummary(action, map[string]any{
+			"database": "shop", "table": "orders", "error": "boom", "result": "denied",
+		})
+		if !strings.HasSuffix(got, "无权限") {
+			t.Errorf("%s 的 denied 变体应以「无权限」收尾，got %q（prefix=%q）", action, got, prefix)
+		}
+	}
+}

@@ -294,8 +294,9 @@ func TestAuditStore_ObjectByName(t *testing.T) {
 
 // TestAuditStore_SourceAndResult 覆盖来源入口与结果维度两个筛选。
 //
-// result 的判定是**动作名后缀**（_failed / _denied），不是查 detail：
-// 这是全站约定，且新增动作不需要维护一张白名单。三条断言分别守住
+// result 的判定是**动作名后缀**（_failed / _denied），外加 detail.result
+// （见 TestAuditStore_ResultFromDetail：有一批 action 成功与失败共用一个不带
+// 后缀的动作名，action 是检索主键不能改）。三条断言分别守住
 // 「成功不把失败算进来」「失败不把被拒算进来」「被拒只挑 denied」。
 func TestAuditStore_SourceAndResult(t *testing.T) {
 	pool := setupPool(t)
@@ -393,5 +394,74 @@ func TestAuditStore_IPPrefix(t *testing.T) {
 	}
 	if n != 1 || len(got) != 1 || got[0].IP != "10.0.0.5" {
 		t.Fatalf("ip prefix: want only 10.0.0.5, got total=%d %+v", n, got)
+	}
+}
+
+// TestAuditStore_ResultFromDetail 守住「不带后缀的 action 靠 detail.result 分档」。
+//
+// 为什么需要：元数据四件套（datasource.databases / schemas / tables / columns /
+// schema）成功与失败/拒绝**共用一个 action**，action 是审计检索的主键不能改。
+// 只按后缀判的话，审计页选「失败」/「被拒绝」筛不出它们的任何失败与越权拒绝，
+// 选「成功」反而把它们当成功返回——DBA 用「只看被拒绝的」排查越权会得到空结果。
+//
+// 历史记录没有 result 键，必须继续按后缀判（COALESCE 兜住），否则旧记录会被
+// 全部踢出「成功」。
+//
+// 变异：把 audit_store.go 里三处 detail->>'result' 判据去掉 / 去掉 COALESCE → 红。
+func TestAuditStore_ResultFromDetail(t *testing.T) {
+	pool := setupPool(t)
+	ctx := context.Background()
+	s := NewAuditStore(pool)
+
+	uniq := "test.detailres_" + time.Now().Format("150405.000000000")
+	actor := "audit-detailres-" + time.Now().Format("150405.000")
+
+	ins := `INSERT INTO audit_log (actor_id, actor_name, action, object, detail, ip, user_agent)
+	        VALUES (993, $1, $2, 'system', $3::jsonb, '', '')`
+	// 同一个 action 名，四种 detail：成功 / 历史形态成功 / failed / denied。
+	for _, detail := range []string{
+		`{"source":"web","count":3}`,
+		`{"source":"web","database":"shop"}`,
+		`{"source":"web","error":"boom","result":"failed"}`,
+		`{"source":"web","error":"no permission","result":"denied"}`,
+	} {
+		if _, err := pool.Exec(ctx, ins, actor, uniq, detail); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	// 后缀与 detail.result 是 **OR**：这条 action 带 _denied、detail.result 写 failed，
+	// 两侧都会命中——两条判据任一为真即归入该维度。把它放进夹具是为了让
+	// 「去掉任一条判据」都改变条数：去掉 detail 判据 → denied/failed 各少 1；
+	// 去掉后缀判据 → 同样各少 1。两条判据缺一不可。
+	if _, err := pool.Exec(ctx, ins, actor, uniq+"_denied",
+		`{"source":"web","error":"boom","result":"failed"}`); err != nil {
+		t.Fatalf("insert suffix row: %v", err)
+	}
+
+	byDenied, n, err := s.List(ctx, AuditFilter{Actor: actor, Result: "denied"})
+	if err != nil {
+		t.Fatalf("list denied: %v", err)
+	}
+	if n != 2 || len(byDenied) != 2 {
+		t.Fatalf("result=denied: want 2（detail.result=denied + action 后缀 _denied）, got total=%d len=%d: %+v",
+			n, len(byDenied), byDenied)
+	}
+
+	byFailed, n, err := s.List(ctx, AuditFilter{Actor: actor, Result: "failed"})
+	if err != nil {
+		t.Fatalf("list failed: %v", err)
+	}
+	if n != 2 || len(byFailed) != 2 {
+		t.Fatalf("result=failed: want 2（detail.result=failed 两条，含后缀 _denied 那条）, got total=%d: %+v", n, byFailed)
+	}
+
+	byOK, n, err := s.List(ctx, AuditFilter{Actor: actor, Result: "success"})
+	if err != nil {
+		t.Fatalf("list success: %v", err)
+	}
+	// 两条成功形态：有 result 键的缺席（当前成功不写）与历史形态。
+	// 少了任一条就说明 COALESCE 没兜住历史记录。
+	if n != 2 || len(byOK) != 2 {
+		t.Fatalf("result=success: want 2（当前成功 + 无 result 键的历史形态）, got total=%d: %+v", n, byOK)
 	}
 }

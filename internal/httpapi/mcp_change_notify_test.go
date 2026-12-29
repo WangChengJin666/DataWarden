@@ -42,8 +42,12 @@ func (m *memAuditRecorder) byAction(action string) []querysvc.AuditEvent {
 // 没落」是 bug，其实是断言看错了地方。
 func installAudit(t *testing.T, rec EventRecorder) {
 	t.Helper()
+	// 保存/恢复原值（与 withRedisAuditor / withMCPAuditor 同口径）：
+	// 包级 auditDeps 是全包共享的，直接置 nil 会让外层已经装了 auditor 的用例
+	// 在内层 cleanup 之后静默少写审计——当前没有嵌套，但语义必须一致。
+	prev := auditDeps
 	SetAuditor(rec)
-	t.Cleanup(func() { SetAuditor(nil) })
+	t.Cleanup(func() { SetAuditor(prev) })
 }
 
 // mcpChangeDeps 造一套「能走完建单链路」的 MCP 依赖。
