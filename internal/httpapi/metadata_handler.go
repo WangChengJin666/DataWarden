@@ -423,9 +423,22 @@ func (h *MetadataHandler) ListTables(c *gin.Context) {
 		return
 	}
 	if ds.Type == model.TypeRedis {
-		// 刻意**不写审计**：Redis 没有表的概念，这里不连库、返回空清单，没有
-		// 可留痕的暴露面；写一条 `count: 0` 会与「真的列出了 0 张表」混在一起。
-		// 也不构成类型探针：其它类型在无授权时同样回 200 空清单（见 tablesFor）。
+		// Redis 没有表的概念：这里不连库、返回空清单，没有可留痕的暴露面，
+		// 所以**有权限时刻意不写审计**（写一条 `count: 0` 会与「真的列出了
+		// 0 张表」混在一起）。
+		//
+		// 但**零授权必须留痕**：否则任意登录用户枚举 Redis 数据源的 /tables
+		// 是零痕迹的，比「记成成功」更差。响应仍是 200 空清单（不构成类型探针，
+		// 与其它类型在无授权时同形）。
+		if !h.allowed(uid, ds, db, "*", "*") {
+			auditMetaEvent(c, uid, username, "datasource.tables", id, map[string]any{
+				"database": db,
+				"schema":   schema,
+				"error":    "no permission on this database",
+				"source":   "web",
+				"result":   "denied",
+			})
+		}
 		c.JSON(http.StatusOK, gin.H{"items": []string{}})
 		return
 	}
@@ -927,17 +940,25 @@ func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, u
 			return nil, false, err
 		}
 		out := []string{}
+		granted := false
 		for _, sc := range scopes {
 			sdb, tables := splitScope(sc)
 			if sdb != db {
 				continue
 			}
+			// splitScope 把 `shop:*` / `shop:` 的 `*` 与空表清单都吃掉 → tables 为空。
+			// 这类 scope 是**整库授权**，只是 Casbin 策略还没生效（刷新窗口）才走到
+			// 这个分支。granted 仍必须置 true（append 空切片之后照样置位），
+			// 否则会把「持有整库授权、策略延迟」记成 denied 假阳性。
 			out = append(out, tables...)
+			granted = true
 		}
 		sort.Strings(out)
-		// 空切片 = 该库一张表都没授到（授的是别的库，或只授了本库的表但都不在
-		// 这个 schema 下）。这与「库里真的没有表」在响应上同形，靠 granted 区分。
-		return out, len(out) > 0, nil
+		// 空切片 + granted=false = 该库一张表都没授到（授的是别的库）。
+		// scope 只有 `db:tables` 两段、**不含 schema**，所以「授了本库但不在这个
+		// schema 下」这种情形在数据模型里不存在，别按那个语义读。
+		// 这与「库里真的没有表」在响应上同形，靠 granted 区分。
+		return out, granted, nil
 	}
 
 	out, err := h.listAllTables(ctx, ds, db, schema)
@@ -1200,17 +1221,21 @@ func (h *MetadataHandler) schemasForTool(ctx context.Context, uid, datasourceID 
 	return h.schemasFor(ctx, ds, uid, database)
 }
 
-func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID int64, database, schema string) ([]string, error) {
+// 第三个返回值 granted 与 tablesFor 同义：调用方靠它区分「库里真的没有表」
+// 与「一张都没授到」，后者必须记成 denied（否则 MCP 侧的表枚举探查在审计
+// 「结果」维度会被归成成功）。
+func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID int64, database, schema string) ([]string, bool, error) {
 	if h.Factory == nil {
-		return nil, &toolInputError{"元数据服务未配置"}
+		return nil, false, &toolInputError{"元数据服务未配置"}
 	}
 	ds, err := h.datasourceForTool(ctx, uid, datasourceID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	// Redis 没有表：给空列表而不是报错，模型据此知道该改用 query_redis
+	// Redis 没有表：给空列表而不是报错，模型据此知道该改用 query_redis。
+	// granted=true：Redis 分支不连库、无暴露面，不该被记成 denied。
 	if ds.Type == model.TypeRedis {
-		return []string{}, nil
+		return []string{}, true, nil
 	}
 	// database 必须校验。缺了它，审计里会落下 `database: ""`，而摘要模板的
 	// 「库 {database}」段取不到值会被整段丢掉，记录退化成「共 12 个」——
@@ -1221,18 +1246,14 @@ func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID i
 	// 没有任何东西被枚举）；这里对所有非 Redis 类型都必须校验，因为表名
 	// 确实是按库取的。Redis 在上面提前返回空清单（它没有表的概念）。
 	if strings.TrimSpace(database) == "" {
-		return nil, &toolInputError{"请指定 database（库名）"}
+		return nil, false, &toolInputError{"请指定 database（库名）"}
 	}
 	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
-		return nil, &toolInputError{"PostgreSQL 需要指定 schema（先用 list_schemas 查看）"}
+		return nil, false, &toolInputError{"PostgreSQL 需要指定 schema（先用 list_schemas 查看）"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
-	// granted 在 MCP 侧暂不用于分档：listTables 的成功/失败审计由 mcp_handler
-	// 按 mcpMetaResult 分，零授权在这里表现为「成功但空清单」，与网页侧不一致——
-	// 要拉齐得让 listTables 把 granted 带出来，属于下一轮的改动面。
-	out, _, err := h.tablesFor(ctx, ds, uid, database, schema)
-	return out, err
+	return h.tablesFor(ctx, ds, uid, database, schema)
 }
 
 func (h *MetadataHandler) columnsForTool(ctx context.Context, uid, datasourceID int64, database, schema, table string) ([]string, error) {

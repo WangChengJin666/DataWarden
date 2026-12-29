@@ -269,8 +269,8 @@ func metadataFailedVariant(prefix string) func(map[string]any) (string, bool) {
 		// 缺 result 键（历史记录）一律按「拉取失败」：猜成 denied 会制造假阳性
 		// 越权告警，猜成 failed 至少不冤枉人。
 		//
-		// ⚠ 跨层耦合：审计页的「结果」**筛选**只看 detail.result（audit_store.go），
-		// 而这里的**摘要**要求 error 先是非空字符串。两套判据可能对同一条记录给出
+		// ⚠ 跨层耦合：审计页的「结果」**筛选**判据是「action 后缀 **或** detail.result」
+		// （audit_store.go），而这里的**摘要**要求 error 先是非空字符串。两套判据可能对同一条记录给出
 		// 相反结论——只写 result 不写 error 的写入点，筛选归 denied、摘要却退回主模板
 		// 读作成功。当前所有 denied 写入点都同时写了 error，但新增写入点时必须成对写。
 		if r, _ := d["result"].(string); r == "denied" {

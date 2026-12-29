@@ -147,6 +147,15 @@ func assertFailureRecord(t *testing.T, e querysvc.AuditEvent, want string) {
 	if _, dup := e.Detail["count"]; dup {
 		t.Errorf("失败 / 被拒记录不应带 count，实际 %v", e.Detail["count"])
 	}
+	// 结果维度必须写：缺了它，这条失败/拒绝记录在审计页「结果」维度会被归成
+	// 成功（audit_store 的 success 判据是 COALESCE(detail->>'result','')
+	// NOT IN ('denied','failed')，而这批 action 都没有 _denied / _failed 后缀）。
+	//
+	// 放在这里而不是逐个子用例调 assertResult：502 / 503 分支有 7 处左右，
+	// 逐个加断言会漏，删掉任一处的 `"result": "failed"` 都不该绿。
+	if r, ok := e.Detail["result"].(string); !ok || (r != "failed" && r != "denied") {
+		t.Errorf("detail.result = %#v, want \"failed\" 或 \"denied\"", e.Detail["result"])
+	}
 }
 
 // assertResult 断言结果维度。
@@ -911,4 +920,60 @@ func TestMetadata_ListSchemas_TableLevelGrantIsDenied(t *testing.T) {
 	e := assertWebAudit(t, audit, "datasource.schemas")
 	assertFailureRecord(t, e, "no permission on this database")
 	assertResult(t, e, "denied")
+}
+
+// TestMetadata_ListTables_RedisZeroGrantAuditsDenied 守住 Redis 的 /tables 零授权也留痕。
+//
+// Redis 没有表的概念，早退分支「有权限时刻意不写审计」（无暴露面）。但零授权
+// 必须是例外：否则任意登录用户枚举 Redis 数据源的 /tables 是**零痕迹**的，
+// 比「记成成功」更差。响应仍是 200 空清单（不构成类型探针）。
+//
+// 变异：把 Redis 早退里那段 `if !h.allowed(...)` 的审计删掉 → 本用例红。
+func TestMetadata_ListTables_RedisZeroGrantAuditsDenied(t *testing.T) {
+	h := &MetadataHandler{
+		Store: seedDS(),
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+			t.Error("Redis 的 /tables 不应建连")
+			return &okAdapter{}, nil
+		}),
+		Enforcer: denyAll{},
+	}
+	r, audit := newAuditedMetadata(t, h)
+	if w := getMetadata(t, r, "/datasources/2/tables?db=0"); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	e := assertWebAudit(t, audit, "datasource.tables")
+	assertFailureRecord(t, e, "no permission on this database")
+	assertResult(t, e, "denied")
+}
+
+// TestMetadata_ListTables_WholeDBScopeIsNotDenied 守住「整库 scope 不被误判成零授权」。
+//
+// splitScope 把 `shop:*` / `shop:` 的 `*` 与空表清单都吃掉 → tables 为空。
+// 这类 scope 是整库授权，只是 Casbin 策略还没生效（刷新窗口）才走到
+// GrantScopes 分支。此时 granted 必须为 true，否则会把「持有整库授权、
+// 策略延迟」记成 denied 假阳性（DBA 会以为有人在越权）。
+//
+// 变异：把 tablesFor 里 `if len(tables) == 0 { granted = true; continue }` 去掉 → 红。
+func TestMetadata_ListTables_WholeDBScopeIsNotDenied(t *testing.T) {
+	h := &MetadataHandler{
+		Store: &grantStorer{memDatasources: seedDS(), scopes: []string{"shop:*"}},
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+			t.Error("策略未生效时走 GrantScopes 分支，不应连库")
+			return &okAdapter{}, nil
+		}),
+		// 策略层对 shop 无权限（模拟刷新窗口），只有 grant_record 里有整库 scope。
+		Enforcer: partialAuthz{allowObj: "ds:1:other:public:x"},
+	}
+	r, audit := newAuditedMetadata(t, h)
+	if w := getMetadata(t, r, "/datasources/1/tables?db=shop&schema=public"); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	e := assertWebAudit(t, audit, "datasource.tables")
+	if got := e.Detail["result"]; got != nil {
+		t.Errorf("整库 scope（策略延迟）不该记成 denied/失败，实际 result=%v", got)
+	}
+	if _, has := e.Detail["error"]; has {
+		t.Errorf("整库 scope 不该带 error，实际 %v", e.Detail["error"])
+	}
 }

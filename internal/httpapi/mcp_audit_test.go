@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -924,10 +925,78 @@ func TestMCPMetaResult(t *testing.T) {
 
 	// 清单必须与 mcpDeniedTexts 逐条一致：少一条就是分档缺口，
 	// 多一条说明有拒绝文案没被覆盖（它会被误判成 denied）。
+	// 条数断言是**有意的耦合**：新增一种拒绝文案必须同时改这里，避免清单悄悄
+	// 变长而没人核对。内容是否与 *ForTool 同步由 TestMCPDeniedTexts_ExistInForToolSources
+	// 守（只锁条数锁不住文案漂移）。
 	if len(mcpDeniedTexts) != 3 {
 		t.Errorf("mcpDeniedTexts = %d 条，want 3（数据源 / 库级 / 表级）", len(mcpDeniedTexts))
 	}
 }
+
+// TestMCPDeniedTexts_ExistInForToolSources 守住清单与 *ForTool 文案同步。
+//
+// TestMCPMetaResult 自己构造 `&toolInputError{"你对这张表没有查询授权"}` 喂进去，
+// 所以改 metadata_handler.go 里 columnsForTool / datasourceForTool 的文案不会让它红——
+// mcpMetaResult 会静默从 denied 降级成 failed，越权拒绝被记成故障，
+// DBA「只看被拒绝的」漏掉。
+//
+// 变异：把 columnsForTool 的文案改成「无权访问该表」→ 本用例红。
+func TestMCPDeniedTexts_ExistInForToolSources(t *testing.T) {
+	b, err := os.ReadFile("metadata_handler.go")
+	if err != nil {
+		t.Fatalf("读取 metadata_handler.go 失败（文件改名了？请同步本用例）: %v", err)
+	}
+	src := string(b)
+	for _, text := range mcpDeniedTexts {
+		if !strings.Contains(src, `"`+text+`"`) {
+			t.Errorf("mcpDeniedTexts 的 %q 在 metadata_handler.go 里找不到对应的 toolInputError 文案："+
+				"改文案会让 mcpMetaResult 静默从 denied 降级成 failed", text)
+		}
+	}
+}
+
+// TestMCPListTables_ZeroGrantAuditsDenied 守住 MCP list_tables 零授权记成 denied。
+//
+// 与网页侧 /tables 同口径：不记的话 MCP 侧的表枚举探查在审计「结果」维度会被
+// 归成成功。响应仍是空清单（模型不需要知道「被拒」与「库里没表」的区别）。
+//
+// 变异：把 mcp_handler.go 里 listTables 的 `if !granted` 分支删掉 → 本用例红。
+func TestMCPListTables_ZeroGrantAuditsDenied(t *testing.T) {
+	ds := &memDatasources{items: []model.Datasource{
+		{ID: 1, Name: "shop", Type: model.TypePostgreSQL, Database: "shop"},
+	}}
+	d := &MCPDeps{
+		Metadata: &MetadataHandler{
+			// 授权在别的库上 → tablesFor 对 shop 展开后为空 → granted=false。
+			Store: &grantStorer{memDatasources: ds, scopes: []string{"other:payments"}},
+			Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+				t.Error("零授权时不应建连")
+				return &okAdapter{}, nil
+			}),
+			Enforcer: partialAuthz{allowObj: "ds:1:shop:public:orders"},
+		},
+	}
+	spy := withMCPAuditor(t, d)
+
+	names, err := d.listTables(context.Background(), mcpIdentity(), 1, "shop", "public")
+	if err != nil {
+		t.Fatalf("零授权仍应回空清单而不是报错: %v", err)
+	}
+	if len(names) != 0 {
+		t.Errorf("names = %v, want 空", names)
+	}
+	e := spy.find("datasource.tables")
+	if e == nil {
+		t.Fatalf("没有 datasource.tables 审计，events = %+v", spy.events)
+	}
+	if e.Detail["result"] != "denied" {
+		t.Errorf("detail.result = %v, want denied", e.Detail["result"])
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+}
+
 
 // TestMCPSchemas_NonPGGateMatchesWeb 守住 MCP list_schemas 的库级闸门对**非 PG**
 // 同样生效。

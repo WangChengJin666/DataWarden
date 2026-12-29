@@ -224,7 +224,7 @@ func (d *MCPDeps) listSchemas(ctx context.Context, id appmcp.Identity, dsID int6
 }
 
 func (d *MCPDeps) listTables(ctx context.Context, id appmcp.Identity, dsID int64, database, schema string) ([]string, error) {
-	names, err := d.Metadata.tablesForTool(ctx, id.UserID, dsID, database, schema)
+	names, granted, err := d.Metadata.tablesForTool(ctx, id.UserID, dsID, database, schema)
 	if err != nil {
 		d.auditTool(ctx, id, "datasource.tables", dsID, map[string]any{
 			"database": database,
@@ -233,6 +233,17 @@ func (d *MCPDeps) listTables(ctx context.Context, id appmcp.Identity, dsID int64
 			"result":   mcpMetaResult(err),
 		})
 		return nil, err
+	}
+	if !granted {
+		// 零授权：与网页侧 /tables 同口径记 denied（响应仍是空清单）。
+		// 不记的话 MCP 侧的表枚举探查在审计「结果」维度会被归成成功。
+		d.auditTool(ctx, id, "datasource.tables", dsID, map[string]any{
+			"database": database,
+			"schema":   schema,
+			"error":    "no permission on this database",
+			"result":   "denied",
+		})
+		return names, nil
 	}
 	d.auditTool(ctx, id, "datasource.tables", dsID, map[string]any{
 		"database": database,
@@ -268,8 +279,8 @@ func (d *MCPDeps) listColumns(ctx context.Context, id appmcp.Identity, dsID int6
 // 刻意不匹配驱动错误文案：它们随驱动版本变化，拿来判会让分档静默漂移。
 // 代价是这里的清单必须与各 *ForTool 的文案同步——由 TestMCPMetaResult 钉住。
 var mcpDeniedTexts = []string{
-	"数据源不存在或无权限", // datasourceForTool：防枚举，与「不存在」合并
-	"你对该库没有查询授权", // schemasForTool
+	"数据源不存在或无权限",  // datasourceForTool：防枚举，与「不存在」合并
+	"你对该库没有查询授权",  // schemasForTool
 	"你对这张表没有查询授权", // columnsForTool
 }
 
