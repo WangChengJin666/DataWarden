@@ -463,7 +463,15 @@ type AuditLog struct {
 	Subject string `json:"subject"`
 	// Summary 是写入时生成的一句话描述。为空表示是迁移前的历史记录。
 	Summary   string    `json:"summary"`
-	Detail    []byte    `json:"detail"` // JSON
+	// Detail 必须是 json.RawMessage，**不能**是 []byte。
+	//
+	// Go 的 encoding/json 会把 []byte 序列化成 **base64 字符串**，前端拿到的
+	// 是 "eyJzcWwiOiJzZWxlY3QgMSJ9" 而不是对象——于是 `detail.sql` 之类全部
+	// 取不到值，审计页的「语句 / 条件」列、摘要回退与详情面板会一起静默失效
+	// （表现为整列显示「—」、展开行说「这条记录没有附加详情」）。
+	//
+	// RawMessage 原样输出 JSON，pgx 扫 jsonb 同样可用。
+	Detail    json.RawMessage `json:"detail"`
 	IP        string    `json:"ip"`
 	UserAgent string    `json:"user_agent"`
 	CreatedAt time.Time `json:"created_at"`

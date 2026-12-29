@@ -347,6 +347,8 @@ func (d *MCPDeps) queryMongo(ctx context.Context, id appmcp.Identity, in appmcp.
 		RowLimit:     in.RowLimit,
 		IP:           id.IP,
 		UserAgent:    id.UA,
+		// 与 querySQL 同口径：MCP 入口的查询必须能被来源筛选单独捞出来。
+		Source: "mcp",
 	}, ad)
 	if err != nil {
 		return nil, mcpQueryError(err)

@@ -30,6 +30,16 @@ type MongoRequest struct {
 	RowLimit   int
 	IP         string
 	UserAgent  string
+	// Source 标注这次查询来自哪条入口："web"（网页）或 "mcp"（AI 客户端）。
+	//
+	// 与 SQLRequest.Source 同口径：它**只进审计**，不参与任何鉴权判定，
+	// 两条入口的权限判决必须完全相同。空值按 "web" 处理——存量调用方不必改。
+	//
+	// 为什么必须补：审计页的「来源入口」筛选是 detail->>'source' 精确匹配
+	// （store/audit_store.go），缺这个键的记录在**两个**入口下都不命中。
+	// Mongo 是同时有网页与 MCP 两个入口的查询通道，漏了它比 Redis 更彻底——
+	// mongo.execute / mongo.denied / mongo.failed 三条会整批消失。
+	Source string
 }
 
 // ExecuteMongo 执行受控 MongoDB 查询。
@@ -150,6 +160,13 @@ func (s *Service) auditMongo(ctx context.Context, req MongoRequest, action strin
 	detail["collection"] = req.Collection
 	detail["op"] = req.Op
 	detail["args"] = req.Args
+	// 来源只用于事后区分「人点的」与「AI 调的」，不参与任何判定。
+	// 与 service.go 的 SQL 版 audit 逐字同口径（含空值回落 web）。
+	source := req.Source
+	if source == "" {
+		source = "web"
+	}
+	detail["source"] = source
 
 	err := s.Auditor.Record(ctx, AuditEvent{
 		ActorID:    req.ActorID,

@@ -445,6 +445,9 @@ func (h *UserHandler) Update(c *gin.Context) {
 	if displayName == "" {
 		detail["display_name_cleared"] = true
 	}
+	// user_id 必须进 detail：摘要模板靠它渲染「用户 #N」，缺了这个键整段会被
+	// fillPart 丢掉、摘要落成空串，列表这一行会显示成「—」（看起来像记录坏了）。
+	detail["user_id"] = id
 	auditAccountEvent(c, uid, actor, "user.update", "user:"+itoaInt64(id), detail)
 	// 角色变了，Casbin 的 g 段必须重建，否则新角色要到 60 秒后才生效。
 	h.refresh(c.Request.Context())
@@ -492,7 +495,8 @@ func (h *UserHandler) SetStatus(c *gin.Context) {
 		return
 	}
 	auditAccountEvent(c, uid, actor, "user.status", "user:"+itoaInt64(id), map[string]any{
-		"status": string(status),
+		"user_id": id,
+		"status":  string(status),
 	})
 	// 停用后必须立刻重建策略：否则他手里的授权还会继续放行到下次定时刷新。
 	h.refresh(c.Request.Context())
@@ -526,7 +530,9 @@ func (h *UserHandler) ResetPassword(c *gin.Context) {
 		return
 	}
 	// 审计只记「重置了谁的密码」，不记密码本身。
-	auditAccountEvent(c, uid, actor, "user.reset_password", "user:"+itoaInt64(id), nil)
+	auditAccountEvent(c, uid, actor, "user.reset_password", "user:"+itoaInt64(id), map[string]any{
+		"user_id": id,
+	})
 	c.JSON(http.StatusOK, gin.H{"password": plain})
 }
 
@@ -555,7 +561,9 @@ func (h *UserHandler) Delete(c *gin.Context) {
 		writeStoreError(c, err)
 		return
 	}
-	auditAccountEvent(c, uid, actor, "user.delete", "user:"+itoaInt64(id), nil)
+	auditAccountEvent(c, uid, actor, "user.delete", "user:"+itoaInt64(id), map[string]any{
+		"user_id": id,
+	})
 	h.refresh(c.Request.Context())
 	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
 }

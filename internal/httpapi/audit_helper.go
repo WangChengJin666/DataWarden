@@ -47,7 +47,10 @@ type auditActor struct {
 	UA   string
 }
 
-// auditActorEventCtx 是**唯一**的审计上报实现，两条入口都收敛到这里。
+// auditActorEventCtx 是**数据源类动作**的唯一审计上报实现，两条入口都收敛到这里。
+//
+// （账号类动作走 auditAccountEventCtx，它有自己的一份实现——不要把这里
+// 读成「全站唯一」，那会让后人以为账号类也已收敛。）
 //
 // 行为约定（改这里等于改全站审计的失败语义）：
 //   - 审计失败 / panic 一律吞掉，只留一行日志。调用点无一例外是「业务已生效」
@@ -90,6 +93,23 @@ func auditActorEventCtx(ctx context.Context, a auditActor, action string, dataso
 // 否则客户端一超时，语句照常执行完、状态也落了库，唯独审计因请求 ctx 已取消
 // 而丢掉，而且越是耗时长、越需要留痕的语句越容易丢。
 func auditEventCtx(ctx context.Context, c *gin.Context, actorID int64, actorName, action string, datasourceID int64, detail map[string]any) {
+	// 身份提取自己也必须被 recover 包住。
+	//
+	// 这三行（roleOf / ClientIP / UserAgent）在重构前位于本函数自身的
+	// defer recover 之内；把落库逻辑抽到 auditActorEventCtx 之后，它们
+	// 落到了那个 recover 的**保护范围之外**——一旦 panic 会冒泡到业务
+	// handler（工单审批 / 执行 / 回滚 / 流转都调这里），而这些调用点无一
+	// 例外是「业务已生效」之后才写审计的，回 500 会让操作人重试，对回滚
+	// 类工单重试是让语句再跑一遍。
+	//
+	// 当前 gin 的 ClientIP()/UserAgent()/roleOf 都不会 panic，所以这是
+	// 契约回归而非可复现缺陷——但注释与「落库与吞错逻辑只有一份」的声明
+	// 不能与实际保护范围不符。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("audit %s: recovered panic while reading actor (ignored): %v", action, r)
+		}
+	}()
 	// c 允许为 nil：MCP 入口（令牌调用方）没有 gin 上下文，只有
 	// context 里的 Identity。此处**必须显式判空**——早先这里直接
 	// c.ClientIP()/roleOf(c)，nil 时会 panic，而 panic 被 recover

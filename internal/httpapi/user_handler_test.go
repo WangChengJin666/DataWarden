@@ -647,3 +647,44 @@ func TestBindErrorDoesNotLeakInternals(t *testing.T) {
 		t.Fatalf("响应体泄露了 JSON 解析细节: %s", w2.Body.String())
 	}
 }
+
+// TestUserAudit_CarriesUserID 守住账号类审计的 detail 必须带 user_id。
+//
+// 这四条模板（user.update / user.status / user.delete / user.reset_password）
+// 靠 {user_id} 渲染「用户 #N」；detail 里缺这个键，fillPart 会把整段丢掉、
+// 摘要落成空串，列表这一行显示成「—」——看起来像记录坏了，而实际什么都查不到。
+//
+// 变异：删掉任一调用点补 user_id 的那行 → 对应子用例红。
+func TestUserAudit_CarriesUserID(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		body   any
+		action string
+	}{
+		{"改状态", http.MethodPost, "/api/v1/users/2/status", map[string]string{"status": "disabled"}, "user.status"},
+		{"重置密码", http.MethodPost, "/api/v1/users/2/reset-password", nil, "user.reset_password"},
+		{"删除", http.MethodDelete, "/api/v1/users/2", nil, "user.delete"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			us := &fakeUserStore{}
+			r := buildAccountRouter(t, "superadmin", us, nil)
+			// 必须建完路由再装 spy：NewRouter 会 SetAuditor 覆盖包级 auditor。
+			spy := withRedisAuditor(t)
+
+			w := callAsSuperAdmin(t, r, c.method, c.path, c.body)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+			}
+			e := spy.find(c.action)
+			if e == nil {
+				t.Fatalf("没有 %s 审计，events = %+v", c.action, spy.events)
+			}
+			if got, ok := e.Detail["user_id"].(int64); !ok || got != 2 {
+				t.Errorf("detail.user_id = %#v, want int64 2", e.Detail["user_id"])
+			}
+		})
+	}
+}

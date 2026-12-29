@@ -710,21 +710,28 @@ func TestRedisTool_FlattensKeyValue(t *testing.T) {
 	}
 }
 
-// ---- MCP 侧 Redis 查询的审计（变异哨兵） ----
+// ---- Redis 查询的审计（变异哨兵） ----
 //
-// 这里的每个用例都**单独**让某一条审计路径失效：只断言「成功那条写了」
-// 的话，删掉 denied / failed 分支的审计调用照样全绿——那正是这个 bug
-// 最初的样子（整个函数一条审计都没有，而测试只看返回的 rows）。
+// 每个用例都**单独**让某一条审计路径失效：只断言「成功那条写了」的话，
+// 删掉 denied / failed 分支的审计调用照样全绿——那正是这个 bug 最初的样子
+// （MCP 侧整个函数一条审计都没有，而测试只看返回的 rows）。
 //
 // 判据一律带方向：审计是「已经发生的事」，只看「有没有调用」不够，
-// 必须验 action 名与 detail 里的 key / pattern / source。
+// 必须验 action 名与 detail 里的 key / pattern / db / source / error。
 
-// redisAuditSpy 收集 MCP Redis 路径写出的审计事件。
+// redisAuditSpy 收集 Redis 路径写出的审计事件。
+//
+// **拒绝已取消的 ctx**：真实 pgx 在 ctx 取消时会返回 context canceled，
+// 审计随之被吞掉。替身必须守这个语义，否则「客户端断连后审计仍要落」
+// 这条永远测不出来（见 TestRedisTool_AuditsAfterClientDisconnect）。
 type redisAuditSpy struct {
 	events []querysvc.AuditEvent
 }
 
-func (s *redisAuditSpy) Record(_ context.Context, e querysvc.AuditEvent) error {
+func (s *redisAuditSpy) Record(ctx context.Context, e querysvc.AuditEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.events = append(s.events, e)
 	return nil
 }
@@ -738,6 +745,32 @@ func (s *redisAuditSpy) find(action string) *querysvc.AuditEvent {
 	return nil
 }
 
+// withRedisAuditor 装上 spy 并在用例结束后恢复原值。
+//
+// **必须保存/恢复而不是直接置 nil**：包级 auditDeps 是全包共享的，
+// 置 nil 会让后面没装 auditor 的用例静默少写审计。
+//
+// **必须写在建路由之后**：NewRouter 会 SetAuditor(d.Auditor)（router.go），
+// 先装 spy 再建路由会被静默覆盖成 router 自己那份，用例只会报
+// 「没有 redis.execute 审计」，很难定位。
+func withRedisAuditor(t *testing.T) *redisAuditSpy {
+	t.Helper()
+	spy := &redisAuditSpy{}
+	prev := auditDeps
+	SetAuditor(spy)
+	t.Cleanup(func() { SetAuditor(prev) })
+	return spy
+}
+
+// mcpRedisArgs 造一份 MCP 侧入参，减少各用例的重复。
+func mcpRedisArgs() RedisToolArgs {
+	return RedisToolArgs{
+		UserID: 7, Role: model.RoleDeveloper, Username: "alice",
+		IP: "10.0.0.9", UA: "mcp-client/1",
+		DatasourceID: 5, DB: 3, Key: "user:1:name", RowLimit: 10,
+	}
+}
+
 // TestRedisTool_AuditsSuccessfulQuery 守住「MCP 查 Redis 必须留下 key」这条。
 //
 // 变异：删掉 queryRedisForTool 末尾的 auditTool("redis.execute") → 红。
@@ -747,14 +780,9 @@ func TestRedisTool_AuditsSuccessfulQuery(t *testing.T) {
 		Items: []*redisq.KeyValue{{Key: "user:1:name", Type: "string", Value: "alice"}},
 	}}
 	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: stubRedisFactory(q)}
-	spy := &redisAuditSpy{}
-	SetAuditor(spy)
-	t.Cleanup(func() { SetAuditor(nil) })
+	spy := withRedisAuditor(t)
 
-	if _, _, _, err := h.queryRedisForTool(context.Background(), RedisToolArgs{
-		UserID: 7, Role: model.RoleDeveloper, Username: "alice", IP: "10.0.0.9", UA: "mcp-client/1",
-		DatasourceID: 5, DB: 3, Key: "user:1:name", RowLimit: 10,
-	}); err != nil {
+	if _, _, _, err := h.queryRedisForTool(context.Background(), mcpRedisArgs()); err != nil {
 		t.Fatalf("queryRedisForTool: %v", err)
 	}
 
@@ -791,28 +819,34 @@ func TestRedisTool_AuditsSuccessfulQuery(t *testing.T) {
 	}
 }
 
-// TestRedisTool_AuditsDeniedQuery 守住拒绝分支也要留痕。
+// TestRedisTool_AuditsDeniedQuery 守住拒绝分支也要留痕，且先鉴权后建连。
 //
 // 变异：删掉鉴权失败处的 auditTool("redis.denied") → 红。
 // 「谁在试图查自己没有权限的 key」是审计最该回答的问题之一，
 // 只有成功记录的话，越权尝试在审计里等于没发生过。
 func TestRedisTool_AuditsDeniedQuery(t *testing.T) {
 	q := &stubRedisQueryer{}
-	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: false}, Factory: stubRedisFactory(q)}
-	spy := &redisAuditSpy{}
-	SetAuditor(spy)
-	t.Cleanup(func() { SetAuditor(nil) })
+	// 工厂被调过就置位：q.called 只能证明「Queryer 没被调」，区分不了
+	// 「工厂没被调」与「工厂被调但没执行查询」——顺序反了也照样绿。
+	factoryCalled := false
+	factory := func(_ context.Context, _ int64, db int) (*RedisTarget, error) {
+		factoryCalled = true
+		return &RedisTarget{Query: q, Database: db}, nil
+	}
+	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: false}, Factory: factory}
+	spy := withRedisAuditor(t)
 
-	_, _, _, err := h.queryRedisForTool(context.Background(), RedisToolArgs{
-		UserID: 7, Role: model.RoleDeveloper, Username: "alice",
-		DatasourceID: 5, DB: 0, Pattern: "user:*", RowLimit: 10,
-	})
+	a := mcpRedisArgs()
+	a.Key, a.Pattern, a.DB = "", "user:*", 0
+	_, _, _, err := h.queryRedisForTool(context.Background(), a)
 	if err == nil {
 		t.Fatal("无权限时应当报错")
 	}
-	// 拒绝发生在建连之前：Queryer 一次都不能被调用。
-	// 这条同时守住「先鉴权后建连」的顺序——反过来的话任何登录用户
-	// 都能让服务端对任意数据源、任意 db 发起连接。
+	// 先鉴权、后建连：反过来的话任何登录用户都能让服务端对任意数据源、
+	// 任意 db 发起连接。
+	if factoryCalled {
+		t.Error("鉴权失败后不应建立连接")
+	}
 	if q.called {
 		t.Error("鉴权失败后不应执行查询")
 	}
@@ -822,6 +856,10 @@ func TestRedisTool_AuditsDeniedQuery(t *testing.T) {
 	}
 	if e.Detail["pattern"] != "user:*" {
 		t.Errorf("detail.pattern = %v, want user:*", e.Detail["pattern"])
+	}
+	// 越权尝试落在哪个 db 也是审计要回答的。
+	if got, ok := e.Detail["db"].(int); !ok || got != 0 {
+		t.Errorf("detail.db = %#v, want int 0", e.Detail["db"])
 	}
 	if e.Detail["source"] != "mcp" {
 		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
@@ -833,22 +871,17 @@ func TestRedisTool_AuditsDeniedQuery(t *testing.T) {
 	}
 }
 
-// TestRedisTool_AuditsFailedQuery 守住执行失败也要留痕。
+// TestRedisTool_AuditsQueryFailure 守住「执行失败」这条。
 //
 // 变异：删掉 Query 报错处的 auditTool("redis.failed") → 红。
 // 用户报「AI 客户端查 Redis 报错了」时，审计里必须能找到这一次，
 // 否则只能靠猜是根本没发起还是发起后失败。
-func TestRedisTool_AuditsFailedQuery(t *testing.T) {
+func TestRedisTool_AuditsQueryFailure(t *testing.T) {
 	q := &stubRedisQueryer{err: errors.New("connection reset")}
 	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: stubRedisFactory(q)}
-	spy := &redisAuditSpy{}
-	SetAuditor(spy)
-	t.Cleanup(func() { SetAuditor(nil) })
+	spy := withRedisAuditor(t)
 
-	if _, _, _, err := h.queryRedisForTool(context.Background(), RedisToolArgs{
-		UserID: 7, Role: model.RoleDeveloper, Username: "alice",
-		DatasourceID: 5, DB: 0, Key: "user:1:name", RowLimit: 10,
-	}); err == nil {
+	if _, _, _, err := h.queryRedisForTool(context.Background(), mcpRedisArgs()); err == nil {
 		t.Fatal("Queryer 报错时应当返回错误")
 	}
 	e := spy.find("redis.failed")
@@ -867,6 +900,119 @@ func TestRedisTool_AuditsFailedQuery(t *testing.T) {
 	}
 }
 
+// TestRedisTool_AuditsFactoryFailure 守住「建连失败」这条。
+//
+// 变异：删掉工厂报错处的 auditTool("redis.failed") → 红。
+// 数据源配错在生产里很常见，缺了这条就只剩一句「无法连接该数据源」，
+// 事后无从追溯是哪一次、哪个 db。
+func TestRedisTool_AuditsFactoryFailure(t *testing.T) {
+	h := &RedisHandler{
+		Enforcer: &recordingEnforcer{allowed: true},
+		Factory: func(context.Context, int64, int) (*RedisTarget, error) {
+			return nil, errors.New("dial tcp 10.0.0.1:6379: connect: connection refused")
+		},
+	}
+	spy := withRedisAuditor(t)
+
+	if _, _, _, err := h.queryRedisForTool(context.Background(), mcpRedisArgs()); err == nil {
+		t.Fatal("建连失败时应当返回错误")
+	}
+	e := spy.find("redis.failed")
+	if e == nil {
+		t.Fatalf("建连失败却没有 redis.failed 审计，events = %+v", spy.events)
+	}
+	if msg, _ := e.Detail["error"].(string); !strings.Contains(msg, "connection refused") {
+		t.Errorf("detail.error = %v, want 含 connection refused", e.Detail["error"])
+	}
+	if e.Detail["source"] != "mcp" {
+		t.Errorf("detail.source = %v, want mcp", e.Detail["source"])
+	}
+	if spy.find("redis.execute") != nil {
+		t.Error("建连失败不应产生 redis.execute")
+	}
+}
+
+// TestRedisTool_AuditsDbMismatch 守住「鉴权按 db A 判、实际连上 db B」这条。
+//
+// 变异：删掉 mismatch 处的 auditTool("redis.failed") → 红；
+// 或把 detail["db"] 写成 target.Database（未被授权的那个）→ 断言红。
+//
+// db 必须记**鉴权依据** a.DB，target_db 记工厂实际连上的库：这一分支没有
+// 执行任何查询，写 target.Database 会让摘要读起来像「db N 被查了」，
+// 而 N 恰恰是未被授权的那个库。
+func TestRedisTool_AuditsDbMismatch(t *testing.T) {
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{}}
+	h := &RedisHandler{
+		Enforcer: &recordingEnforcer{allowed: true},
+		Factory: func(context.Context, int64, int) (*RedisTarget, error) {
+			return &RedisTarget{Query: q, Database: 9}, nil // 请求的是 db 3
+		},
+	}
+	spy := withRedisAuditor(t)
+
+	if _, _, _, err := h.queryRedisForTool(context.Background(), mcpRedisArgs()); err == nil {
+		t.Fatal("db 不匹配时应当返回错误")
+	}
+	if q.called {
+		t.Error("db 不匹配时不应执行查询")
+	}
+	e := spy.find("redis.failed")
+	if e == nil {
+		t.Fatalf("db 不匹配却没有 redis.failed 审计，events = %+v", spy.events)
+	}
+	if got, ok := e.Detail["db"].(int); !ok || got != 3 {
+		t.Errorf("detail.db = %#v, want int 3（鉴权依据）", e.Detail["db"])
+	}
+	if got, ok := e.Detail["target_db"].(int); !ok || got != 9 {
+		t.Errorf("detail.target_db = %#v, want int 9（工厂实际连上的库）", e.Detail["target_db"])
+	}
+}
+
+// TestRedisTool_AuditsNilResult 守住「Queryer 返回 (nil, nil)」这条。
+//
+// 变异：删掉 res == nil 处的 auditTool("redis.failed") → 红。
+func TestRedisTool_AuditsNilResult(t *testing.T) {
+	q := &stubRedisQueryer{} // res 与 err 都是 nil
+	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: stubRedisFactory(q)}
+	spy := withRedisAuditor(t)
+
+	if _, _, _, err := h.queryRedisForTool(context.Background(), mcpRedisArgs()); err == nil {
+		t.Fatal("Queryer 返回 nil 结果时应当返回错误")
+	}
+	e := spy.find("redis.failed")
+	if e == nil {
+		t.Fatalf("nil 结果却没有 redis.failed 审计，events = %+v", spy.events)
+	}
+	if e.Detail["key"] != "user:1:name" {
+		t.Errorf("detail.key = %v, want user:1:name", e.Detail["key"])
+	}
+}
+
+// TestRedisTool_AuditsAfterClientDisconnect 守住「MCP 客户端断连后审计仍要落」。
+//
+// 审计失败是被吞掉的，所以 ctx 取消的表现是「查过了、审计一条没落」，
+// 而且越容易断连的场景（客户端等不及就关连接）越容易丢——redis.denied
+// 恰恰是最该留痕的那类。替身拒绝已取消的 ctx（与 pgx 同语义）。
+//
+// 变异：把 auditTool 里的 context.WithoutCancel(ctx) 改回直接用 ctx → 红。
+func TestRedisTool_AuditsAfterClientDisconnect(t *testing.T) {
+	q := &stubRedisQueryer{}
+	h := &RedisHandler{Enforcer: &recordingEnforcer{allowed: false}, Factory: stubRedisFactory(q)}
+	spy := withRedisAuditor(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 客户端已断连
+
+	a := mcpRedisArgs()
+	a.Key, a.Pattern = "", "user:*"
+	if _, _, _, err := h.queryRedisForTool(ctx, a); err == nil {
+		t.Fatal("无权限时应当报错")
+	}
+	if spy.find("redis.denied") == nil {
+		t.Fatalf("客户端断连后 redis.denied 审计丢失，events = %+v", spy.events)
+	}
+}
+
 // TestRedisQuery_WebAuditMarksSource 守住网页侧写 source=web。
 //
 // 与 MCP 侧那条配对：审计页的「来源入口」筛选是取 detail->>'source'
@@ -879,9 +1025,8 @@ func TestRedisQuery_WebAuditMarksSource(t *testing.T) {
 		Items: []*redisq.KeyValue{{Key: "user:1:name", Type: "string", Value: "alice"}},
 	}}
 	r := redisRouter(t, true, q)
-	spy := &redisAuditSpy{}
-	SetAuditor(spy)
-	t.Cleanup(func() { SetAuditor(nil) })
+	// 必须建完路由再装 spy：NewRouter 会 SetAuditor 覆盖包级 auditor。
+	spy := withRedisAuditor(t)
 
 	tok := loginAndGetToken(t, r, "alice", "pw")
 	w := postRedis(t, r, tok, map[string]any{
@@ -896,5 +1041,263 @@ func TestRedisQuery_WebAuditMarksSource(t *testing.T) {
 	}
 	if e.Detail["source"] != "web" {
 		t.Errorf("detail.source = %v, want web", e.Detail["source"])
+	}
+}
+
+// TestRedisQuery_WebAuditsFailureBranches 守住网页侧三个失败分支也写审计。
+//
+// 与 MCP 侧同款三分支对齐：同一故障，AI 客户端查得到审计、网页用户查不到
+// 是不可接受的——用户报「网页查 Redis 报错」时无从追溯。
+//
+// 变异：删掉任一分支的 auditEvent(..., "redis.failed", ...) → 对应子用例红。
+func TestRedisQuery_WebAuditsFailureBranches(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newRouter := func(factory RedisTargetFactory) *gin.Engine {
+		issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+		return NewRouter(Deps{
+			Issuer:      issuer,
+			AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}}, Issuer: issuer},
+			Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+			Query:       &QueryHandler{},
+			Redis:       &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: factory},
+		})
+	}
+
+	t.Run("建连失败", func(t *testing.T) {
+		r := newRouter(func(context.Context, int64, int) (*RedisTarget, error) {
+			return nil, errors.New("dial tcp 10.0.0.1:6379: connect: connection refused")
+		})
+		spy := withRedisAuditor(t)
+		tok := loginAndGetToken(t, r, "alice", "pw")
+		w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 2, "key": "user:1:name"})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400, body=%s", w.Code, w.Body.String())
+		}
+		e := spy.find("redis.failed")
+		if e == nil {
+			t.Fatalf("建连失败没有 redis.failed 审计，events = %+v", spy.events)
+		}
+		if e.Detail["source"] != "web" {
+			t.Errorf("detail.source = %v, want web", e.Detail["source"])
+		}
+		if msg, _ := e.Detail["error"].(string); !strings.Contains(msg, "connection refused") {
+			t.Errorf("detail.error = %v, want 含 connection refused", e.Detail["error"])
+		}
+	})
+
+	t.Run("db 不匹配", func(t *testing.T) {
+		q := &stubRedisQueryer{res: &redisq.QueryResponse{}}
+		r := newRouter(func(context.Context, int64, int) (*RedisTarget, error) {
+			return &RedisTarget{Query: q, Database: 9}, nil // 请求的是 db 2
+		})
+		spy := withRedisAuditor(t)
+		tok := loginAndGetToken(t, r, "alice", "pw")
+		w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 2, "key": "user:1:name"})
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
+		}
+		if q.called {
+			t.Error("db 不匹配时不应执行查询")
+		}
+		e := spy.find("redis.failed")
+		if e == nil {
+			t.Fatalf("db 不匹配没有 redis.failed 审计，events = %+v", spy.events)
+		}
+		if got, ok := e.Detail["db"].(int); !ok || got != 2 {
+			t.Errorf("detail.db = %#v, want int 2（鉴权依据）", e.Detail["db"])
+		}
+		if got, ok := e.Detail["target_db"].(int); !ok || got != 9 {
+			t.Errorf("detail.target_db = %#v, want int 9", e.Detail["target_db"])
+		}
+	})
+
+	t.Run("Query 报错", func(t *testing.T) {
+		q := &stubRedisQueryer{err: errors.New("connection reset")}
+		r := newRouter(stubRedisFactory(q))
+		spy := withRedisAuditor(t)
+		tok := loginAndGetToken(t, r, "alice", "pw")
+		w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 2, "key": "user:1:name"})
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
+		}
+		e := spy.find("redis.failed")
+		if e == nil {
+			t.Fatalf("Query 报错没有 redis.failed 审计，events = %+v", spy.events)
+		}
+		if msg, _ := e.Detail["error"].(string); !strings.Contains(msg, "connection reset") {
+			t.Errorf("detail.error = %v, want 含 connection reset", e.Detail["error"])
+		}
+		if e.Detail["source"] != "web" {
+			t.Errorf("detail.source = %v, want web", e.Detail["source"])
+		}
+	})
+
+	t.Run("pattern 过宽", func(t *testing.T) {
+		// ErrPatternTooBroad 走 400 而不是 500，但审计口径必须一致。
+		q := &stubRedisQueryer{err: redisq.ErrPatternTooBroad}
+		r := newRouter(stubRedisFactory(q))
+		spy := withRedisAuditor(t)
+		tok := loginAndGetToken(t, r, "alice", "pw")
+		w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 2, "pattern": "user:*"})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400, body=%s", w.Code, w.Body.String())
+		}
+		e := spy.find("redis.failed")
+		if e == nil {
+			t.Fatalf("pattern 过宽没有 redis.failed 审计，events = %+v", spy.events)
+		}
+		if e.Detail["pattern"] != "user:*" {
+			t.Errorf("detail.pattern = %v, want user:*", e.Detail["pattern"])
+		}
+	})
+
+	t.Run("结果为 nil", func(t *testing.T) {
+		r := newRouter(stubRedisFactory(&stubRedisQueryer{})) // res 与 err 都 nil
+		spy := withRedisAuditor(t)
+		tok := loginAndGetToken(t, r, "alice", "pw")
+		w := postRedis(t, r, tok, map[string]any{"datasource_id": 5, "db": 2, "key": "user:1:name"})
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500, body=%s", w.Code, w.Body.String())
+		}
+		e := spy.find("redis.failed")
+		if e == nil {
+			t.Fatalf("nil 结果没有 redis.failed 审计，events = %+v", spy.events)
+		}
+		if e.Detail["key"] != "user:1:name" {
+			t.Errorf("detail.key = %v, want user:1:name", e.Detail["key"])
+		}
+	})
+}
+
+// TestAuditEventCtx_RecoversActorPanic 守住「身份提取 panic 不得冒泡」。
+//
+// 这条守的是本次重构最容易悄悄丢掉的东西：把落库逻辑抽到 auditActorEventCtx
+// 之后，roleOf / ClientIP / UserAgent 三行落到了那个 recover 的**保护范围之外**——
+// 一旦 panic 会冒泡到业务 handler（工单审批 / 执行 / 回滚 / 流转都调这里），
+// 而这些调用点无一例外是「业务已生效」之后才写审计的，回 500 会让操作人重试，
+// 对回滚类工单重试是让语句再跑一遍。
+//
+// 构造方式：手工 &gin.Context{} 的 engine 为 nil，而 gin 的 ClientIP() 第一行就
+// 读 c.engine.TrustedPlatform → nil 指针 panic。
+//
+// 变异：删掉 auditEventCtx 顶部那段 defer recover → 红（panic 逃出）。
+func TestAuditEventCtx_RecoversActorPanic(t *testing.T) {
+	spy := withRedisAuditor(t)
+
+	c := &gin.Context{Request: httptest.NewRequest(http.MethodPost, "/api/v1/query/redis", nil)}
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("身份提取 panic 冒泡到了调用方：%v", r)
+			}
+		}()
+		auditEventCtx(context.Background(), c, 7, "alice", "redis.execute", 5, map[string]any{"key": "user:1"})
+	}()
+
+	// 这条路径上事件确实丢了（panic 发生在写库之前），但**不能**让业务 500。
+	// 这里只断言不冒泡；「丢一条审计」与「让操作人重试一条回滚」之间的取舍
+	// 就是当初把 recover 放在这一层的原因。
+	_ = spy
+}
+
+// TestRedisPreview_AuditMarksSource 守住工单界面取值的三类审计也写 source。
+//
+// 与 Query 同类：审计页「来源入口」是 detail->>'source' 精确匹配，缺键 = 两个
+// 入口下都不命中。这三条恰恰是「有人在工单界面读了哪个 key」的直接留痕。
+//
+// 变异：删掉任一处 preview 审计的 "source": "web" → 对应子用例红。
+func TestRedisPreview_AuditMarksSource(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	newRouter := func(q redisq.Queryer) *gin.Engine {
+		return NewRouter(Deps{
+			Issuer:      issuer,
+			AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}}, Issuer: issuer},
+			Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+			Query:       &QueryHandler{},
+			Redis:       &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: stubRedisFactory(q)},
+		})
+	}
+
+	t.Run("取值成功", func(t *testing.T) {
+		r := newRouter(&stubRedisQueryer{})
+		spy := withRedisAuditor(t)
+		tok := loginAndGetToken(t, r, "alice", "pw")
+		w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 5, "db": 2, "key": "user:1:name"})
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+		}
+		e := spy.find("redis.change_preview")
+		if e == nil {
+			t.Fatalf("没有 redis.change_preview 审计，events = %+v", spy.events)
+		}
+		if e.Detail["source"] != "web" {
+			t.Errorf("detail.source = %v, want web", e.Detail["source"])
+		}
+	})
+
+	t.Run("无权限", func(t *testing.T) {
+		r := NewRouter(Deps{
+			Issuer:      issuer,
+			AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}}, Issuer: issuer},
+			Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+			Query:       &QueryHandler{},
+			Redis:       &RedisHandler{Enforcer: &recordingEnforcer{allowed: false}, Factory: stubRedisFactory(&stubRedisQueryer{})},
+		})
+		spy := withRedisAuditor(t)
+		tok := loginAndGetToken(t, r, "alice", "pw")
+		w := postRedisPreview(t, r, tok, map[string]any{"datasource_id": 5, "db": 2, "key": "user:1:name"})
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403, body=%s", w.Code, w.Body.String())
+		}
+		e := spy.find("redis.change_preview_denied")
+		if e == nil {
+			t.Fatalf("没有 redis.change_preview_denied 审计，events = %+v", spy.events)
+		}
+		if e.Detail["source"] != "web" {
+			t.Errorf("detail.source = %v, want web", e.Detail["source"])
+		}
+	})
+}
+
+// TestRedisQuery_WebAuditSurvivesRequestCancel 守住「网页客户端断连后审计仍要落」。
+//
+// 与 MCP 侧的 TestRedisTool_AuditsAfterClientDisconnect 同口径：审计失败是被吞掉的，
+// 所以请求 ctx 取消的表现是「查过了、审计一条没落」——同一故障不能因为入口不同
+// 就一个留痕一个丢。替身拒绝已取消的 ctx（与 pgx 同语义）。
+//
+// 变异：把 auditWeb 里的 context.WithoutCancel 去掉 → 红。
+func TestRedisQuery_WebAuditSurvivesRequestCancel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{
+		Exact: true,
+		Items: []*redisq.KeyValue{{Key: "user:1:name", Type: "string", Value: "alice"}},
+	}}
+	issuer := auth.NewTokenIssuer("test-secret", time.Hour)
+	r := NewRouter(Deps{
+		Issuer:      issuer,
+		AuthHandler: &AuthHandler{Users: &memUsers{passwords: map[string]string{"alice": "pw"}}, Issuer: issuer},
+		Datasource:  &DatasourceHandler{Store: &memDatasources{}},
+		Query:       &QueryHandler{},
+		Redis:       &RedisHandler{Enforcer: &recordingEnforcer{allowed: true}, Factory: stubRedisFactory(q)},
+	})
+	spy := withRedisAuditor(t)
+	tok := loginAndGetToken(t, r, "alice", "pw")
+
+	// 请求一进来 ctx 就已取消（客户端断连 / 网关超时）。
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	body, _ := json.Marshal(map[string]any{"datasource_id": 5, "db": 2, "key": "user:1:name"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/query/redis", bytes.NewReader(body)).
+		WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if spy.find("redis.execute") == nil {
+		t.Fatalf("客户端断连后 redis.execute 审计丢失，events = %+v", spy.events)
 	}
 }

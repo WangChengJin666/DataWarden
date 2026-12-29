@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -255,10 +256,56 @@ func TestBuildSummary(t *testing.T) {
 			"库 shop · 导出 12000 行 · 2.2 MB",
 		},
 		{
-			// Redis 的 row_count 是「key 个数」，模板里明说，不能再补「行」
+			// Redis 的 row_count 是「key 个数」，单位必须与前端 REVERSED_UNITS
+			// 逐字一致——两端漂移会让同一条记录在「新记录（后端落 summary）」
+			// 与「历史记录（前端重算）」两条路径上读成两句话。
+			//
+			// key / pattern 是带字面量的非独占段：独占段会查 partLabels（后端）
+			// 与 summaryPrefix→detailLabels（前端）两张不同的表，必然漂移。
 			"redis.execute",
 			map[string]any{"db": int64(2), "key": "user:1", "row_count": int64(1)},
-			"db 2 · user:1 · 返回 1 个",
+			"db 2 · key user:1 · 返回 1 个 key",
+		},
+		{
+			// pattern-only：key 为空串，那一段必须整段消失，**不能**留下
+			// 「key  · 」这种残渣，也不能把 pattern 一起丢掉。
+			// 变异：把模板里 {pattern} 那段删掉 → 红。
+			"redis.execute",
+			map[string]any{"db": int64(2), "pattern": "user:*", "row_count": int64(5)},
+			"db 2 · pattern user:* · 返回 5 个 key",
+		},
+		{
+			// 失败 / 被拒两条模板此前**没有任何用例**：把 {db} 误改成 {database}
+			// 只有 execute 会红，另两条静默失效。
+			"redis.failed",
+			map[string]any{"db": int64(2), "key": "user:1", "error": "connection reset"},
+			"db 2 · key user:1",
+		},
+		{
+			"redis.failed",
+			map[string]any{"db": int64(2), "pattern": "user:*", "error": "pattern too broad"},
+			"db 2 · pattern user:*",
+		},
+		{
+			// db 错配：鉴权按 db 2 判、工厂实际连上 db 9。这一分支**没有执行
+			// 任何查询**，摘要必须能看出「实际连上了哪个未授权的库」，
+			// 否则读起来像「db 2 被查了」。
+			// 变异：把模板里的 `· 实际连上 {target_db}` 段删掉 → 红。
+			"redis.failed",
+			map[string]any{"db": int64(2), "target_db": int64(9), "key": "user:1", "error": "redis target db mismatch"},
+			"db 2 · key user:1 · 实际连上 9",
+		},
+		{
+			"redis.denied",
+			map[string]any{"db": int64(2), "key": "user:1"},
+			"db 2 · key user:1 · 无权限",
+		},
+		{
+			// 越权尝试最该留痕的就是「他试图查哪个模式」，pattern-only 的
+			// denied 摘要在补 pattern 之前只剩「db 2 · 无权限」。
+			"redis.denied",
+			map[string]any{"db": int64(2), "pattern": "user:*"},
+			"db 2 · pattern user:* · 无权限",
 		},
 		{
 			// password_reset 为 false 表示「这次没动密码」，是噪音不是信息
@@ -364,6 +411,75 @@ func TestDingTalkTemplates_HaveNoSoloSegment(t *testing.T) {
 			if key, solo := singlePlaceholder(part); solo {
 				t.Fatalf("%s 的模板段 %q 是 solo 占位符（key=%s），前后端补前缀的表不同，必然漂移", action, part, key)
 			}
+		}
+	}
+}
+
+// TestRedisTemplates_HaveNoSoloSegment 守住 redis 查询三条模板里没有 solo 段。
+//
+// 与 TestDingTalkTemplates_HaveNoSoloSegment 同一个道理：solo 段（整段就是一个
+// {key}）在两边的渲染路径不同——后端查 partLabels（没有 key / pattern → 裸值），
+// 前端查 summaryPrefix（也没有）再回落 detailLabels（有 key:'键名' /
+// pattern:'匹配模式'）→ 带字段名前缀。同一条记录在「新记录」与「历史记录」两条
+// 路径上会读成两句话，而审计从不报错。
+//
+// 变异哨兵：把任一条改回 `· {key}` 或 `· {pattern}` 形态，这条会红。
+func TestRedisTemplates_HaveNoSoloSegment(t *testing.T) {
+	for _, action := range []string{
+		"redis.execute", "redis.failed", "redis.denied",
+		// change_preview 三条没有 pattern 形态，但 {key} 同样不能是独占段。
+		"redis.change_preview", "redis.change_preview_denied", "redis.change_preview_failed",
+	} {
+		tpl, ok := summaryTemplates[action]
+		if !ok {
+			t.Fatalf("%s 缺少模板：BuildSummary 查不到会返回空串，列表里这一行会显示成「—」", action)
+		}
+		for _, part := range summarySep.Split(tpl, -1) {
+			if key, solo := singlePlaceholder(part); solo {
+				t.Fatalf("%s 的模板段 %q 是 solo 占位符（key=%s），前后端补前缀的表不同，必然漂移", action, part, key)
+			}
+		}
+	}
+}
+
+// TestRedisTemplates_CoverPattern 守住三条模板都带 {pattern} 段。
+//
+// pattern 是 Redis 查询唯一的条件表达式（Redis 没有语句，条件就是 key 或匹配
+// 模式）。模板只认 {key} 时，pattern-only 记录的摘要会把「查了什么」整段丢掉，
+// 与「审计列表看不出查了什么条件」是同一个病。补这一条是因为 AI 客户端查 Redis
+// 绝大多数走 SCAN pattern 而不是精确 key。
+//
+// 变异哨兵：把任一条模板里的 `· pattern {pattern}` 段删掉，这条会红。
+func TestRedisTemplates_CoverPattern(t *testing.T) {
+	for _, action := range []string{"redis.execute", "redis.failed", "redis.denied"} {
+		tpl := summaryTemplates[action]
+		if !strings.Contains(tpl, "{pattern}") {
+			t.Errorf("%s 的模板 %q 不含 {pattern}：pattern-only 的记录会丢掉查询条件", action, tpl)
+		}
+		if !strings.Contains(tpl, "{key}") {
+			t.Errorf("%s 的模板 %q 不含 {key}", action, tpl)
+		}
+		// key 与 pattern 必须**各占一段**：塞进同一段（`{key}{pattern}`）会让
+		// 任一方为空时整段连同另一个一起被 fillPart 丢弃——key 查询与
+		// pattern 查询都会整段消失。**必须按段断言**，只查整串里有没有
+		// 占位符发现不了这种写法。
+		var keySeg, patternSeg bool
+		for _, part := range summarySep.Split(tpl, -1) {
+			switch {
+			case strings.Contains(part, "{key}"):
+				keySeg = true
+				if strings.Contains(part, "{pattern}") {
+					t.Errorf("%s 的模板段 %q 把 {key} 与 {pattern} 放在同一段：任一方为空时整段一起被丢弃", action, part)
+				}
+			case strings.Contains(part, "{pattern}"):
+				patternSeg = true
+			}
+		}
+		if !keySeg {
+			t.Errorf("%s 的模板 %q 里 {key} 不在独立的一段中", action, tpl)
+		}
+		if !patternSeg {
+			t.Errorf("%s 的模板 %q 里 {pattern} 不在独立的一段中", action, tpl)
 		}
 	}
 }

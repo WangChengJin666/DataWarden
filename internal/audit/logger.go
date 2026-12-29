@@ -243,7 +243,10 @@ var summaryUnits = map[string]map[string]string{
 	"export.sql":    {"row_count": " 行"},
 	"mongo.execute": {"row_count": " 条"},
 	"export.mongo":  {"row_count": " 条"},
-	"redis.execute": {"row_count": " 个"},
+	// 「个 key」而不是「个」：前端 REVERSED_UNITS 一直是「个 key」，
+	// 两端不一致会让同一条记录在「新记录（后端落 summary）」与
+	// 「历史记录（前端重算）」两条路径上读成两句话。
+	"redis.execute": {"row_count": " 个 key"},
 	// MCP 的一次工具调用耗时是毫秒级，不写单位会让人以为是秒
 	"mcp.call": {"elapsed_ms": " ms"},
 }
@@ -257,11 +260,21 @@ var summaryTemplates = map[string]string{
 	"mongo.execute":               "{op} {collection} · 返回 {row_count} · 耗时 {elapsed_ms}",
 	"mongo.failed":                "{op} {collection}",
 	"mongo.denied":                "{collection} · 无权限",
-	"redis.execute":               "db {db} · {key} · 返回 {row_count}",
-	"redis.failed":                "db {db} · {key}",
-	"redis.denied":                "db {db} · {key} · 无权限",
-	"redis.change_preview":        "db {db} · {key}",
-	"redis.change_preview_denied": "db {db} · {key}",
+	// key / pattern **必须写成带字面量的非独占段**（`key {key}` 而不是 `{key}`）：
+	// 独占段会查 partLabels / 前端 summaryPrefix，而 key 与 pattern 在两端的前缀表
+	// 里状态不同（后端 partLabels 没有这两个键 → 渲染裸值；前端回落 detailLabels →
+	// 渲染「键名 user:1」），同一条记录新旧两种渲染会读成两句话。带字面量的段两边
+	// 都不查前缀表，天然一致。
+	//
+	// 两段各占一格：fillPart 对取不到值的占位符是**整段丢弃**，所以 key-only 与
+	// pattern-only 都能各自渲染出一段，缺的那段自动消失。不能把两个占位符塞进
+	// 同一段——那会让任一方为空时整段（含另一个）一起消失。
+	"redis.execute":               "db {db} · key {key} · pattern {pattern} · 返回 {row_count}",
+	"redis.failed":                "db {db} · key {key} · pattern {pattern} · 实际连上 {target_db}",
+	"redis.denied":                "db {db} · key {key} · pattern {pattern} · 无权限",
+	"redis.change_preview":        "db {db} · key {key}",
+	"redis.change_preview_denied": "db {db} · key {key}",
+	"redis.change_preview_failed": "db {db} · key {key}",
 	"export.sql":                  "库 {database} · 导出 {row_count} · {bytes}",
 	"export.mongo":                "{collection} · 导出 {row_count} · {bytes}",
 	"export.redis":                "db {db} · {keys} · {bytes}",
@@ -326,10 +339,10 @@ var summaryTemplates = map[string]string{
 	"datasource.databases": "共 {count}",
 	"datasource.delete":    "",
 	"user.create":          "用户 {username} · {role}",
-	"user.update":          "{user_id}",
-	"user.status":          "{user_id} · {status}",
-	"user.delete":          "{user_id}",
-	"user.reset_password":  "{user_id}",
+	"user.update":           "{user_id}",
+	"user.status":           "{user_id} · {status}",
+	"user.delete":           "{user_id}",
+	"user.reset_password":   "{user_id}",
 	"group.create":         "「{name}」",
 	"group.update":         "「{name}」",
 	"group.delete":         "「{name}」",

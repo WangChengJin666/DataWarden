@@ -57,12 +57,17 @@ const actionMeta: Record<string, ActionMeta> = {
   'mongo.execute': { label: '执行 Mongo 查询', color: 'blue', summary: '{op} {collection} · 返回 {row_count} 条 · 耗时 {elapsed_ms}' },
   'mongo.failed': { label: 'Mongo 查询失败', color: 'volcano', summary: '{op} {collection}' },
   'mongo.denied': { label: 'Mongo 查询被拒', color: 'red', summary: '{collection} · 无权限' },
-  'redis.execute': { label: '执行 Redis 查询', color: 'blue', summary: 'db {db} · {key} · 返回 {row_count}' },
-  'redis.failed': { label: 'Redis 查询失败', color: 'volcano', summary: 'db {db} · {key}' },
-  'redis.denied': { label: 'Redis 查询被拒', color: 'red', summary: 'db {db} · {key} · 无权限' },
-  'redis.change_preview': { label: '读取工单界面值', color: 'cyan', summary: 'db {db} · {key}' },
-  'redis.change_preview_denied': { label: '读取工单界面值被拒', color: 'red', summary: 'db {db} · {key}' },
-  'redis.change_preview_failed': { label: '读取工单界面值失败', color: 'volcano', summary: 'db {db} · {key}' },
+  // 与后端 summaryTemplates 逐字对齐（logger.go 要求两端同步，前端这份还负责
+  // 历史记录重算）。key / pattern 写成**带字面量的非独占段**：独占段会查
+  // summaryPrefix，key / pattern 在那里没有显式配置，会回落到 detailLabels
+  // 渲染成「键名 user:1」，与后端算出的裸值不一致。
+  'redis.execute': { label: '执行 Redis 查询', color: 'blue', summary: 'db {db} · key {key} · pattern {pattern} · 返回 {row_count}' },
+  'redis.failed': { label: 'Redis 查询失败', color: 'volcano', summary: 'db {db} · key {key} · pattern {pattern} · 实际连上 {target_db}' },
+  'redis.denied': { label: 'Redis 查询被拒', color: 'red', summary: 'db {db} · key {key} · pattern {pattern} · 无权限' },
+  // 这三条没有 pattern 形态（Key 是必填），但 {key} 同样不能写成独占段。
+  'redis.change_preview': { label: '读取工单界面值', color: 'cyan', summary: 'db {db} · key {key}' },
+  'redis.change_preview_denied': { label: '读取工单界面值被拒', color: 'red', summary: 'db {db} · key {key}' },
+  'redis.change_preview_failed': { label: '读取工单界面值失败', color: 'volcano', summary: 'db {db} · key {key}' },
 
   // ---- 导出（数据外带，单独一档颜色） ----
   'export.sql': { label: '导出查询结果', color: 'geekblue', summary: '库 {database} · 导出 {row_count} 行 · {bytes}' },
@@ -74,14 +79,16 @@ const actionMeta: Record<string, ActionMeta> = {
   // （notify.send + event=grant.submit）。这个条目用于前端把通知记录
   // 也翻译成「提交授权申请」，所以模板只引用确实存在于 detail 里的字段。
   'grant.submit': { label: '提交授权申请', color: 'gold', summary: '{request_id} · {datasource_id}' },
-  'grant.approve': { label: '审批通过授权', color: 'green', summary: '{request_id} · 批给 {target_user} · {days} · {can_export}' },
-  'grant.reject': { label: '驳回授权申请', color: 'orange', summary: '申请单 {request_id}' },
-  'grant.cancel': { label: '撤回授权申请', color: 'default', summary: '申请单 {request_id}' },
+  // detail 里只有 user_id（grant_request_handler.go），没有 target_user——
+  // 写成 {target_user} 会取不到值、整段（含「批给」）被 renderSummary 丢弃。
+  'grant.approve': { label: '审批通过授权', color: 'green', summary: '申请单 #{request_id} · 批给 {user_id} · {days} · {can_export}' },
+  'grant.reject': { label: '驳回授权申请', color: 'orange', summary: '申请单 #{request_id}' },
+  'grant.cancel': { label: '撤回授权申请', color: 'default', summary: '申请单 #{request_id}' },
   'grant.revoke': { label: '收回授权', color: 'red', summary: '{grant_id} · 对象 {target_user} · {scope}' },
-  'grant.set_export': { label: '调整导出权限', color: 'orange', summary: '授权 {grant_id} · {target_user} · {can_export}' },
+  'grant.set_export': { label: '调整导出权限', color: 'orange', summary: '授权 #{grant_id} · 对象 {target_user} · {can_export}' },
 
   // ---- 数据变更工单 ----
-  'change.submit': { label: '提交变更工单', color: 'gold', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
+  'change.submit': { label: '提交变更工单', color: 'gold', summary: '工单 #{ticket_id} · 库 {database} · {statements}' },
   // 流转：一张单被复制到另一个同类型数据源上。审计里 object 仍是**源单**
   // （auditObjectFor 取 ticket_id），所以摘要以源单号打头，再点出目标单号——
   // 只看 {ticket_id} 的话，人会把这张新单当成原单的又一次提交。
@@ -101,14 +108,14 @@ const actionMeta: Record<string, ActionMeta> = {
   // 被拒的流转尝试与成功的流转分开成两个动作：混在一起会让
   // 「按动作统计流转次数」失真。摘要只给主题，理由在详情里。
   'change.promote_denied': { label: '流转被拒', color: 'orange', summary: '工单 #{ticket_id} · {reason}' },
-  'change.approve': { label: '审批通过工单', color: 'green', summary: '工单 {ticket_id} · 库 {database} · {statements}' },
-  'change.approve_deferred': { label: '审批通过（待执行）', color: 'green', summary: '工单 {ticket_id}' },
-  'change.reject': { label: '驳回工单', color: 'orange', summary: '工单 {ticket_id}' },
-  'change.cancel': { label: '取消工单', color: 'default', summary: '工单 {ticket_id}' },
+  'change.approve': { label: '审批通过工单', color: 'green', summary: '工单 #{ticket_id} · 库 {database} · {statements}' },
+  'change.approve_deferred': { label: '审批通过（待执行）', color: 'green', summary: '工单 #{ticket_id}' },
+  'change.reject': { label: '驳回工单', color: 'orange', summary: '工单 #{ticket_id}' },
+  'change.cancel': { label: '取消工单', color: 'default', summary: '工单 #{ticket_id}' },
   'change.execute': { label: '执行变更', color: 'purple', summary: '{ticket_id} · 库 {database} · {seq} · 影响 {affected_rows} · 耗时 {elapsed_ms}' },
   'change.executed': { label: '变更执行完成', color: 'green', summary: '{ticket_id} · {seq} · 影响 {affected_rows}' },
   'change.failed': { label: '变更执行失败', color: 'red', summary: '{ticket_id} · 库 {database} · {seq}' },
-  'change.partial_failed': { label: '变更部分失败', color: 'volcano', summary: '工单 {ticket_id}' },
+  'change.partial_failed': { label: '变更部分失败', color: 'volcano', summary: '工单 #{ticket_id}' },
   'change.rollback': { label: '回滚变更', color: 'magenta', summary: '{ticket_id} · 库 {database} · {seq} · 影响 {affected_rows}' },
   'change.rolled_back': { label: '回滚完成', color: 'green', summary: '{ticket_id} · {seq} · 影响 {affected_rows}' },
   'change.rollback_failed': { label: '回滚失败', color: 'red', summary: '{ticket_id} · {seq}' },
@@ -124,36 +131,36 @@ const actionMeta: Record<string, ActionMeta> = {
   'datasource.create': { label: '新增数据源', color: 'geekblue', summary: '「{name}」· {type} · {host}' },
   'datasource.update': { label: '修改数据源', color: 'gold', summary: '「{name}」· {password_reset}' },
   'datasource.delete': { label: '删除数据源', color: 'red' },
-  'datasource.test': { label: '测试数据源连接', color: 'cyan', summary: '{host} · {ok}' },
+  'datasource.test': { label: '测试数据源连接', color: 'cyan', summary: '主机 {host} · {ok}' },
   'datasource.databases': { label: '拉取库列表', color: 'default', summary: '共 {count}' },
 
   // ---- 账号与用户组 ----
-  'user.create': { label: '新增用户', color: 'geekblue', summary: '{username} · {role}' },
-  'user.update': { label: '修改用户', color: 'gold', summary: '{username}' },
-  'user.delete': { label: '删除用户', color: 'red', summary: '{username}' },
-  'user.status': { label: '启用/停用用户', color: 'orange', summary: '{username} · {status}' },
-  'user.reset_password': { label: '重置用户密码', color: 'volcano', summary: '{username}' },
+  'user.create': { label: '新增用户', color: 'geekblue', summary: '用户 {username} · {role}' },
+  'user.update': { label: '修改用户', color: 'gold', summary: '{user_id}' },
+  'user.delete': { label: '删除用户', color: 'red', summary: '{user_id}' },
+  'user.status': { label: '启用/停用用户', color: 'orange', summary: '{user_id} · {status}' },
+  'user.reset_password': { label: '重置用户密码', color: 'volcano', summary: '{user_id}' },
   'user.change_password': { label: '修改自己的密码', color: 'default' },
-  'group.create': { label: '新增用户组', color: 'geekblue', summary: '{name}' },
-  'group.update': { label: '修改用户组', color: 'gold', summary: '{name}' },
-  'group.delete': { label: '删除用户组', color: 'red', summary: '{name}' },
+  'group.create': { label: '新增用户组', color: 'geekblue', summary: '「{name}」' },
+  'group.update': { label: '修改用户组', color: 'gold', summary: '「{name}」' },
+  'group.delete': { label: '删除用户组', color: 'red', summary: '「{name}」' },
 
   // ---- 通知 ----
-  'notify.config': { label: '修改通知配置', color: 'purple', summary: '{enabled}{has_webhook}' },
+  'notify.config': { label: '修改通知配置', color: 'purple', summary: '{enabled} · {has_webhook}' },
   'notify.test': { label: '发送测试通知', color: 'default', summary: '{ok}' },
   // 通知记录：把 event 翻成人话（grant.submit → 提交授权申请），
   // 然后附上这次通知有没有发出去。
-  'notify.send': { label: '发送通知', color: 'default', summary: '{event} · {ok}' },
+  'notify.send': { label: '发送通知', color: 'default', summary: '事件 {event} · {ok}' },
 
   // ---- AI 客户端（MCP）与访问令牌 ----
-  'token.create': { label: '创建访问令牌', color: 'geekblue', summary: '{name} · {prefix} · {ttl_days}' },
-  'token.delete': { label: '删除访问令牌', color: 'red', summary: '{name} · {prefix}' },
-  'token.disable': { label: '禁用访问令牌', color: 'volcano', summary: '{name} · {prefix}' },
-  'token.enable': { label: '启用访问令牌', color: 'cyan', summary: '{name} · {prefix}' },
+  'token.create': { label: '创建访问令牌', color: 'geekblue', summary: '「{name}」· {prefix} · {ttl_days}' },
+  'token.delete': { label: '删除访问令牌', color: 'red', summary: '「{name}」· {prefix}' },
+  'token.disable': { label: '禁用访问令牌', color: 'volcano', summary: '「{name}」· {prefix}' },
+  'token.enable': { label: '启用访问令牌', color: 'cyan', summary: '「{name}」· {prefix}' },
   // 旧版本只有「撤销」，存量审计记录仍是这个动作名，保留一条映射让历史可读。
   'token.revoke': { label: '撤销访问令牌（旧）', color: 'default', summary: '令牌 {token_id}' },
   // mcp.call 的 tool 字段是英文工具名，直接显示原值（翻译成中文反而认不出是哪个工具）
-  'mcp.call': { label: 'AI 客户端调用', color: 'purple', summary: '{tool} · {ok} · {elapsed_ms}' },
+  'mcp.call': { label: 'AI 客户端调用', color: 'purple', summary: '{tool} · {ok} · 耗时 {elapsed_ms}' },
 
   // ---- 钉钉扫码登录 ----
   // summary 必须与后端 internal/audit/logger.go 的 summaryTemplates 逐字一致：
@@ -311,6 +318,9 @@ const valueLabels: Record<string, string> = {
  */
 const badgePrefix: Record<string, string> = {
   target_user: '用户 #',
+  // user_id 在行内出现时（grant.approve 的「批给 {user_id}」）也要补前缀：
+  // 后端 valueText 对 user_id 自带「用户 #」，前端不加就渲染成「批给 5」。
+  user_id: '用户 #',
   datasource_id: '数据源 #',
 }
 
@@ -472,7 +482,10 @@ function friendlyValue(key: string, raw: unknown, extraUnits?: Record<string, st
     // seq 是数值，必须在数值分支里处理：放到下面 String(raw) 那段够不着，
     // 结果是摘要里出现一个孤零零的「1」——读者不知道那是「第 1 条语句」。
     if (key === 'seq') return `第 ${raw} 条`
-    const n = Number.isInteger(raw) ? raw.toLocaleString('zh-CN') : String(raw)
+    // **不加千分位**：后端 summary 用 strconv.Itoa（"12345"），前端重算的历史
+    // 记录若用 toLocaleString 会渲染成 "12,345"——同一条记录在新旧两条渲染
+    // 路径上写法不同。
+    const n = String(raw)
     return n + (extraUnits?.[key] ?? unitOf[key] ?? '')
   }
   const s = String(raw)
@@ -676,8 +689,11 @@ const detailOrder = [
  * 同一个字段名在不同数据源上根本不是一回事，照搬「行」会直接误导人。
  */
 const REVERSED_UNITS: Record<string, Record<string, string>> = {
+  // 与后端 summaryUnits 逐字一致（后端原先是「 个」，两端漂移会让同一条记录
+  // 在「新记录」与「历史记录」两条路径上读成两句话）。
   'redis.execute': { row_count: ' 个 key' },
-  'export.redis': { row_count: ' 个 key' },
+  // export.redis **不在这里**：它的模板用的是 {keys}（单位在 unitOf 里），
+  // 配 row_count 永远不会生效，是死配置。
   // mongo 的模板已经自带「条」，这里不能再补单位（会变成「12 条 条」）
 }
 
@@ -789,21 +805,27 @@ function detailRows(detail: Record<string, unknown>): DetailRow[] {
  *   query     —— 导出的语句原文（exportQueryText 归一后的）
  *   key / pattern —— Redis 没有语句，条件就是 key 或匹配模式
  *
- * 多个键同时存在时取第一个非空的：导出记录里 query 与（SQL 场景下）sql 可能
- * 重复出现，优先取 sql 不会漏掉任何一方的信息——两者同源。
+ * **sql_list 必须排在 sql 前面**：工单提交（change.submit）同时写这两个键，
+ * 其中 `sql` 只是**首条**语句、`sql_list` 才是全部（change_ticket_handler.go
+ * 的注释明确要求「每条语句都记下来」）。反过来取会让 2..N 条语句在首屏
+ * 没有任何入口能看到——tooltip 是同一段文本，展开行也只显示这一列的内容。
+ *
+ * 其余场景两者不会同时出现（导出写 query、查询写 sql），顺序不影响。
  */
 function statementText(detail: Record<string, unknown>): string {
   const pick = (v: unknown): string => {
     if (typeof v === 'string') return v.trim()
     if (Array.isArray(v)) {
       return v
-        .map((x) => (typeof x === 'string' ? x.trim() : JSON.stringify(x)))
+        // null / undefined 不能走 JSON.stringify——那会变成字符串 "null"，
+        // 而 filter(Boolean) 滤不掉它（"null" 是真值）。
+        .map((x) => (typeof x === 'string' ? x.trim() : x == null ? '' : JSON.stringify(x)))
         .filter(Boolean)
         .join('\n')
     }
     return ''
   }
-  for (const k of ['sql', 'sql_list', 'args', 'query']) {
+  for (const k of ['sql_list', 'sql', 'args', 'query']) {
     const t = pick(detail[k])
     if (t) return t
   }
@@ -1095,6 +1117,9 @@ export default function AuditLogPage() {
       {
         title: '做了什么事',
         dataIndex: 'summary',
+        // 必须给显式宽度：定宽列（时间/操作人/动作/对象/语句/来源 IP）合计已
+        // 接近 1000px，不给宽度这一列会被压成零宽，表现出来就是「全是空的」。
+        width: 320,
         // 三层回退，顺序不能反：
         //  1. 入库的 summary（迁移 0021 起写入时就算好，最准也最快）
         //  2. 前端按 action 模板现算（迁移前的历史记录没有 summary）
@@ -1285,6 +1310,9 @@ export default function AuditLogPage() {
         size="small"
         loading={loading}
         columns={columns}
+        // 定宽列合计已超过一屏：必须给 scroll.x，否则「做了什么事」会被压成
+        // 零宽、后面的列被挤出视口。fixed: 'left' 在没有 scroll.x 时是 no-op。
+        scroll={{ x: 1400 }}
         dataSource={items}
         locale={{ emptyText: <Empty description={hasFilter ? '没有符合条件的记录' : '还没有审计记录'} /> }}
         expandable={{

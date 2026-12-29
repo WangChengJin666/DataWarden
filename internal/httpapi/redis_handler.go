@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/opensourceprj/datawarden/internal/model"
@@ -89,7 +90,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 	// 并从驱动报错里推断出实例的 db 数量。
 	user := SubjectOf(uid)
 	if !h.EnforceKey(user, req.DatasourceID, req.DB, subject) {
-		auditEvent(c, uid, username, "redis.denied", req.DatasourceID, map[string]any{
+		h.auditWeb(c, uid, username, "redis.denied", req.DatasourceID, map[string]any{
 			"db":      req.DB,
 			"key":     req.Key,
 			"pattern": req.Pattern,
@@ -101,12 +102,30 @@ func (h *RedisHandler) Query(c *gin.Context) {
 
 	target, err := h.Factory(c.Request.Context(), req.DatasourceID, req.DB)
 	if err != nil {
+		h.auditWeb(c, uid, username, "redis.failed", req.DatasourceID, map[string]any{
+			"db":      req.DB,
+			"key":     req.Key,
+			"pattern": req.Pattern,
+			"error":   err.Error(),
+			"source":  "web",
+		})
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	// 鉴权是按 req.DB 判的，真正连上的必须也是它。工厂若返回了别的 db，
 	// 等于拿着 db A 的授权去读 db B，宁可 500 也不能继续。
 	if target.Database != req.DB {
+		h.auditWeb(c, uid, username, "redis.failed", req.DatasourceID, map[string]any{
+			// db 记鉴权依据（req.DB），target_db 记工厂实际连上的那个：
+			// 这一分支没有执行任何查询，写 target.Database 会让摘要
+			// 「db N · key」读起来像「db N 被查了」，而 N 恰恰是未被授权的库。
+			"db":        req.DB,
+			"target_db": target.Database,
+			"key":       req.Key,
+			"pattern":   req.Pattern,
+			"error":     "redis target db mismatch",
+			"source":    "web",
+		})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis target db mismatch"})
 		return
 	}
@@ -117,7 +136,7 @@ func (h *RedisHandler) Query(c *gin.Context) {
 		RowLimit: req.RowLimit,
 	})
 	if err != nil {
-		auditEvent(c, uid, username, "redis.failed", req.DatasourceID, map[string]any{
+		h.auditWeb(c, uid, username, "redis.failed", req.DatasourceID, map[string]any{
 			"db":      target.Database,
 			"key":     req.Key,
 			"pattern": req.Pattern,
@@ -137,11 +156,18 @@ func (h *RedisHandler) Query(c *gin.Context) {
 	// res 判空：Queryer 是可替换的接口，替身返回 (nil, nil) 时下面取字段会 panic。
 	if res == nil {
 		log.Printf("redis query ds=%d db=%d: queryer returned nil result", req.DatasourceID, target.Database)
+		h.auditWeb(c, uid, username, "redis.failed", req.DatasourceID, map[string]any{
+			"db":      target.Database,
+			"key":     req.Key,
+			"pattern": req.Pattern,
+			"error":   "queryer returned nil result",
+			"source":  "web",
+		})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis query returned no result"})
 		return
 	}
 	res.DB = target.Database
-	auditEvent(c, uid, username, "redis.execute", req.DatasourceID, map[string]any{
+	h.auditWeb(c, uid, username, "redis.execute", req.DatasourceID, map[string]any{
 		"db":        target.Database,
 		"key":       req.Key,
 		"pattern":   req.Pattern,
@@ -219,10 +245,12 @@ func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) (
 	// 鉴权按 a.DB 判，真正连上的必须也是它；不一致宁可报错也不能继续读别的库。
 	if target.Database != a.DB {
 		h.auditTool(ctx, a, "redis.failed", map[string]any{
-			"db":      target.Database,
-			"key":     a.Key,
-			"pattern": a.Pattern,
-			"error":   "redis target db mismatch",
+			// 与网页侧同口径：db 记鉴权依据，target_db 记工厂实际连上的。
+			"db":        a.DB,
+			"target_db": target.Database,
+			"key":       a.Key,
+			"pattern":   a.Pattern,
+			"error":     "redis target db mismatch",
 		})
 		return nil, nil, false, fmt.Errorf("redis target db mismatch")
 	}
@@ -283,18 +311,45 @@ func (h *RedisHandler) queryRedisForTool(ctx context.Context, a RedisToolArgs) (
 // source 固定写 "mcp"：审计页按来源入口筛选时，MCP 的 Redis 查询要能被
 // 单独捞出来（网页侧那条写的是 "web"）。
 func (h *RedisHandler) auditTool(ctx context.Context, a RedisToolArgs, action string, detail map[string]any) {
-	if detail == nil {
-		detail = map[string]any{}
+	// **不复用请求 ctx**：MCP 客户端断连 / 超时会让它取消，而审计失败是被
+	// 吞掉的——表现为「查过了、审计一条没落」，且越容易断连的场景（客户端
+	// 等不及就关连接）越容易丢。redis.denied 恰恰是最该留痕的那类。
+	// 口径同 change_ticket_handler 的 changeAuditTimeout。
+	actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), redisAuditTimeout)
+	defer acancel()
+	// 拷贝一份再写 source：直接改调用方传进来的 map 是「函数悄悄改入参」，
+	// 将来若有人把同一个 map 复用于两条 action 会互相污染。
+	merged := make(map[string]any, len(detail)+1)
+	for k, v := range detail {
+		merged[k] = v
 	}
-	detail["source"] = "mcp"
-	auditActorEventCtx(ctx, auditActor{
+	merged["source"] = "mcp"
+	auditActorEventCtx(actx, auditActor{
 		ID:   a.UserID,
 		Name: a.Username,
 		Role: string(a.Role),
 		IP:   a.IP,
 		UA:   a.UA,
-	}, action, a.DatasourceID, detail)
+	}, action, a.DatasourceID, merged)
 }
+
+// auditWeb 是网页侧 Redis 审计入口，与 MCP 侧的 auditTool 同口径：
+//
+//  1. **不复用请求 ctx**：客户端断连 / 网关超时会取消它，而审计失败是被吞掉的
+//     ——表现为「查过了、审计一条没落」。同一故障不能因为入口不同就一个留痕
+//     一个丢（MCP 侧已经是独立 ctx）。
+//  2. 3 秒上限：审计只影响可观测性，不能反过来拖住请求。
+func (h *RedisHandler) auditWeb(c *gin.Context, uid int64, username, action string, dsID int64, detail map[string]any) {
+	actx, acancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), redisAuditTimeout)
+	defer acancel()
+	auditEventCtx(actx, c, uid, username, action, dsID, detail)
+}
+
+// redisAuditTimeout 是 MCP Redis 审计的写入上限。
+//
+// 取 3 秒，与 notifyAuditTimeout 同口径：审计只影响可观测性，不能反过来
+// 拖住 MCP 工具调用。
+const redisAuditTimeout = 3 * time.Second
 
 // redisValueSummary 把一条 Redis 值压成一行可读摘要。
 //
@@ -386,9 +441,10 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 	uid, username, _ := currentUser(c)
 	user := SubjectOf(uid)
 	if !h.EnforceKey(user, req.DatasourceID, req.DB, req.Key) {
-		auditEvent(c, uid, username, "redis.change_preview_denied", req.DatasourceID, map[string]any{
-			"db":  req.DB,
-			"key": req.Key,
+		h.auditWeb(c, uid, username, "redis.change_preview_denied", req.DatasourceID, map[string]any{
+			"db":     req.DB,
+			"key":    req.Key,
+			"source": "web",
 		})
 		c.JSON(http.StatusForbidden, gin.H{"error": "你对这个 key 没有读授权，无法在界面上编辑它"})
 		return
@@ -415,19 +471,21 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 			// 类型拿不到是故障，不是「产品限制」：不能回 200 + unsupported_type，
 			// 否则前端会把 exists 判成 false 切到「新建」模式，
 			// 用户在那里写值就等于用 SET 覆盖掉一个 stream/geo —— 恰好是界面想避免的事。
-			auditEvent(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
+			h.auditWeb(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
 				"db":     target.Database,
 				"key":    req.Key,
 				"reason": "unknown_type",
+				"source": "web",
 			})
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "无法识别该 key 的类型，请稍后重试或改用「高级：直接写命令」"})
 			return
 		}
 		// 产品限制，不是故障：回 200 并把类型告出去，前端据 READONLY_HINT 给出原因。
-		auditEvent(c, uid, username, "redis.change_preview", req.DatasourceID, map[string]any{
+		h.auditWeb(c, uid, username, "redis.change_preview", req.DatasourceID, map[string]any{
 			"db":     target.Database,
 			"key":    req.Key,
 			"reason": "unsupported_type",
+			"source": "web",
 		})
 		c.JSON(http.StatusOK, redisPreviewResp{
 			DB:     target.Database,
@@ -444,10 +502,11 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		auditEvent(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
-			"db":    target.Database,
-			"key":   req.Key,
-			"error": err.Error(),
+		h.auditWeb(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
+			"db":     target.Database,
+			"key":    req.Key,
+			"error":  err.Error(),
+			"source": "web",
 		})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -455,19 +514,21 @@ func (h *RedisHandler) Preview(c *gin.Context) {
 	if kv == nil {
 		// err == nil 但结果为空：同样是「没拿到该拿的值」的一次故障，
 		// 必须留审计——否则排查时只看到「用户说报错」却查不到任何记录。
-		auditEvent(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
+		h.auditWeb(c, uid, username, "redis.change_preview_failed", req.DatasourceID, map[string]any{
 			"db":     target.Database,
 			"key":    req.Key,
 			"reason": "empty_result",
+			"source": "web",
 		})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "redis preview returned no result"})
 		return
 	}
 
-	auditEvent(c, uid, username, "redis.change_preview", req.DatasourceID, map[string]any{
-		"db":   target.Database,
-		"key":  req.Key,
-		"type": kv.Type,
+	h.auditWeb(c, uid, username, "redis.change_preview", req.DatasourceID, map[string]any{
+		"db":     target.Database,
+		"key":    req.Key,
+		"type":   kv.Type,
+		"source": "web",
 	})
 	// exists 与 ttl_ms 必须自洽：Fetch 的 TYPE 与 PTTL 是两条命令，中间 key 可能被删。
 	// PTTL 返回 -2 就是「取的时候已经不在了」，这时不能一边说 exists 一边给 -2——

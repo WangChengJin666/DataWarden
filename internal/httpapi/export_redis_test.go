@@ -447,3 +447,36 @@ func TestRedisExportRows_Empty(t *testing.T) {
 		t.Errorf("nil 元素应被跳过，实际 %d 行", len(rows))
 	}
 }
+
+// TestExportRedis_AuditMarksSource 守住导出审计必须写 detail.source。
+//
+// 导出只有网页入口，但审计页的「来源入口」筛选是 detail->>'source' 精确匹配
+// （store/audit_store.go），缺了这个键会让导出记录在「来源入口 = 网页」下
+// 整批消失——用户会以为「没人导出过数据」。
+//
+// 变异：删掉 writeExport 里的 detail["source"] = "web" → 红。
+func TestExportRedis_AuditMarksSource(t *testing.T) {
+	grants := &fakeExportGrants{allowed: map[string]bool{}}
+	q := &stubRedisQueryer{res: &redisq.QueryResponse{Exact: true, Items: []*redisq.KeyValue{
+		{Key: "user:1", Type: "string", Value: "alice"},
+	}}}
+	h := redisExportHandler(grants, fakeEnforcer{allow: true}, q)
+	// 导出审计走包级 auditDeps（writeExport 里的 auditEvent），不是 Service.Auditor。
+	spy := withRedisAuditor(t)
+
+	w := doExportRedis(t, h, string(model.RoleDBA), map[string]any{"key": "user:1", "row_limit": 300})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	}
+	e := spy.find("export.redis")
+	if e == nil {
+		t.Fatalf("导出没有 export.redis 审计，events = %+v", spy.events)
+	}
+	if e.Detail["source"] != "web" {
+		t.Errorf("detail.source = %v, want web", e.Detail["source"])
+	}
+	// 顺带钉住 query：审计要能回答「他到底导走了什么」。
+	if e.Detail["query"] != "user:1" {
+		t.Errorf("detail.query = %v, want user:1", e.Detail["query"])
+	}
+}

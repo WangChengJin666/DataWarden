@@ -200,6 +200,32 @@ func TestNotify_FailureStillAudited(t *testing.T) {
 	}
 }
 
+// TestNotify_SendAuditMarksSource 守住网页触发的 notify.send 必须写 detail.source。
+//
+// 审计页的「来源入口」筛选是 detail->>'source' 精确匹配（store/audit_store.go），
+// 缺这个键的记录在两个入口下都不命中。MCP 路径的调用点显式写了 source:"mcp"，
+// 网页调用点（工单 / 授权 / 流转）一个都没写——按「来源 = 网页」筛时网页触发的
+// 通知会整批消失，让人误以为通知全是 AI 触发的。
+//
+// 变异：删掉 notifyEventAs 里补 source 的那两行 → 红。
+func TestNotify_SendAuditMarksSource(t *testing.T) {
+	f := newChangeFixture(t, "developer", false)
+	cap := &captureNotifier{}
+	installNotifier(t, cap, "https://dw.example.com")
+	spy := withRedisAuditor(t)
+
+	if id := seed(f, t, "UPDATE a SET x = 1"); id == 0 {
+		t.Fatal("seed 应返回工单 id")
+	}
+	e := spy.find("notify.send")
+	if e == nil {
+		t.Fatalf("没有 notify.send 审计，收到 %+v", spy.events)
+	}
+	if e.Detail["source"] != "web" {
+		t.Errorf("detail.source = %v, want web", e.Detail["source"])
+	}
+}
+
 // 没配渠道（nil）时一条通知都不发，也不能 panic。
 func TestNotify_DisabledByDefault(t *testing.T) {
 	SetNotifier(nil, "")

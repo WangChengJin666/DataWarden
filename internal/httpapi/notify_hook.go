@@ -240,6 +240,14 @@ func notifyEventAs(c *gin.Context, actorID int64, actorName string,
 	for k, v := range detail {
 		rec[k] = v
 	}
+	// 来源入口必须补齐：审计页的「来源入口」筛选是 detail->>'source' 精确
+	// 匹配（store/audit_store.go），缺键 = 两个入口下都不命中。MCP 路径的
+	// 调用点显式写了 source:"mcp"，网页调用点（工单 / 授权 / 流转）一个都
+	// 没写——按「来源 = 网页」筛时网页触发的通知会整批消失，让人误以为通知
+	// 全是 AI 触发的。调用方显式写了就不覆盖。
+	if _, ok := rec["source"]; !ok {
+		rec["source"] = "web"
+	}
 	if err != nil {
 		rec["error"] = err.Error()
 		log.Printf("notify %s: %v", typ, err)
