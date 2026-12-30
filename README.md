@@ -520,8 +520,10 @@ once).
 
 Thirteen tools are exposed:
 
-- Metadata: `list_datasources`, `list_databases`, `list_schemas` (PostgreSQL only),
-  `list_tables`, `describe_table`
+- Metadata: `list_datasources`, `list_databases`, `list_schemas` (PostgreSQL only;
+  other types have no schema layer and return an empty list **when you are
+  authorized for that database** — without that authorization the call is rejected,
+  same as the web UI), `list_tables`, `describe_table`
 - Query: `query_sql`, `query_mongo`, `query_redis`
 - Change: `submit_change_ticket`
 - Grant requests: `list_applyable_datasources`, `request_grant`, `list_grant_requests`,
