@@ -254,8 +254,7 @@ func TestContractActions_CoverAllShared(t *testing.T) {
 //
 // ⚠ 这是**形状锁**不是语义守卫：正则要求单行、`return denied ? '…' : '…'`、
 // 精确单空格、单引号内不含 `'`。等价改写（prettier 折行的多行三元、
-// `return (denied) ? …`、把两档先赋给变量再 return、模板里出现撇号、
-// 行尾加注释或分号）都会
+// `return (denied) ? …`、把两档先赋给变量再 return、模板里出现撇号）都会
 // **响亮变红**（found=false → t.Errorf），不会静默绿。改形状时同步本用例。
 //
 // 返回的是**位置绑定**的两档（denied 档 / failed 档），不是「表达式里包含哪些串」：

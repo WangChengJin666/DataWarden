@@ -959,7 +959,7 @@ func TestMetadata_ListTables_RedisZeroGrantAuditsDenied(t *testing.T) {
 // GrantScopes 分支。此时 granted 必须为 true，否则会把「持有整库授权、
 // 策略延迟」记成 denied 假阳性（DBA 会以为有人在越权）。
 //
-// 变异：把 tablesFor 里 `if len(tables) == 0 { granted = true; continue }` 去掉 → 红。
+// 变异：把 tablesFor 里 `granted = true`（append 之后那行）删掉 → 红。
 func TestMetadata_ListTables_WholeDBScopeIsNotDenied(t *testing.T) {
 	h := &MetadataHandler{
 		Store: &grantStorer{memDatasources: seedDS(), scopes: []string{"shop:*"}},
@@ -1007,5 +1007,64 @@ func TestMetadata_ListTables_WholeSourceScopeIsNotDenied(t *testing.T) {
 	e := assertWebAudit(t, audit, "datasource.tables")
 	if got := e.Detail["result"]; got != nil {
 		t.Errorf("整源授权 scope `*`（策略延迟）不该记成 denied/失败，实际 result=%v", got)
+	}
+}
+
+// TestMetadata_ListTables_DirtyWildcardScopeStaysDenied 守住脏通配 scope 不被放行。
+//
+// 整源授权只认**整串** `*`。`*:*` / `*:shop` 是 NormalizeScope 拒绝、SyncGrants
+// 不生成任何策略的脏数据（grant_store 注释确认是「显示得对、实际不生效」的存量）。
+// 若按「splitScope 首段是 `*`」放行，零有效授权的枚举会从 denied 降级成 success，
+// `*:shop` 还会把 "shop" 当成本库可见表名回出去。
+//
+// 变异：把 `sc == authz.ScopeAllDatabases` 放宽成 `sdb == "*"` → 本用例红。
+func TestMetadata_ListTables_DirtyWildcardScopeStaysDenied(t *testing.T) {
+	for _, sc := range []string{"*:*", "*:shop"} {
+		t.Run(sc, func(t *testing.T) {
+			h := &MetadataHandler{
+				Store: &grantStorer{memDatasources: seedDS(), scopes: []string{sc}},
+				Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+					t.Error("零有效授权时不应连库")
+					return &okAdapter{}, nil
+				}),
+				Enforcer: partialAuthz{allowObj: "ds:1:other:public:x"},
+			}
+			r, audit := newAuditedMetadata(t, h)
+			if w := getMetadata(t, r, "/datasources/1/tables?db=shop&schema=public"); w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+			}
+			e := assertWebAudit(t, audit, "datasource.tables")
+			assertFailureRecord(t, e, "no permission on this database")
+			assertResult(t, e, "denied")
+		})
+	}
+}
+
+// TestMetadata_Schema_WholeSourceScopeNotDenied 守住 /schema 的整源授权不被假拒绝。
+//
+// 与 /tables 同一个 bug 的第二个实例，后果更严重：/tables 只是审计假阳性（响应仍是
+// 200 空清单），/schema 是**用户可见的 403 假拒绝** —— Casbin 策略刷新窗口内整源
+// 授权用户 wholeDB=false、grantedTables 返回空，回 403 + denied。
+//
+// 变异：把 Schema 里那段 `hasWholeSourceScope` 复查删掉 → 本用例红。
+func TestMetadata_Schema_WholeSourceScopeNotDenied(t *testing.T) {
+	h := &MetadataHandler{
+		Store: &grantStorer{memDatasources: seedDS(), scopes: []string{"*"}},
+		Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+			return &schemaReaderAdapter{
+				okAdapter:    &okAdapter{},
+				schemaTables: []adapter.TableColumns{{Table: "orders", Columns: []string{"id"}}},
+			}, nil
+		}),
+		// 策略层对 shop 无权限（模拟刷新窗口），只有 grant_record 里有整源 scope。
+		Enforcer: partialAuthz{allowObj: "ds:1:other:public:x"},
+	}
+	r, audit := newAuditedMetadata(t, h)
+	if w := getMetadata(t, r, "/datasources/1/schema?db=shop&schema=public"); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200（整源授权不该被假拒绝）, body=%s", w.Code, w.Body.String())
+	}
+	e := assertWebAudit(t, audit, "datasource.schema")
+	if got := e.Detail["result"]; got != nil {
+		t.Errorf("整源授权（策略延迟）不该记成 denied/失败，实际 result=%v", got)
 	}
 }

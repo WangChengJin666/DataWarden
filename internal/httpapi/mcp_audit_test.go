@@ -1087,6 +1087,26 @@ func TestMCPToolInputErrorTexts_AreClassified(t *testing.T) {
 				"清单与源码漂移，会让真正的拒绝被记成 failed", text)
 		}
 	}
+	// 条数守恒：正则只认**字面量**构造，把某条文案改成常量/变量
+	// （`&toolInputError{deniedNoGrantMsg}`）会让它从 found 里消失，上面两条循环
+	// 都看不见。found 的不同文案数必须等于两张表的条数之和。
+	if len(found) != len(mcpDeniedTexts)+len(mcpNonDeniedTexts) {
+		t.Errorf("源码里扫到 %d 个不同文案，两张表合计 %d 条："+
+			"有文案改成了非字面量构造（常量 / 变量 / 多行），守卫会漏掉它",
+			len(found), len(mcpDeniedTexts)+len(mcpNonDeniedTexts))
+	}
+	// 两表必须互斥：同一文案既算拒绝又算非拒绝，等于没分类。
+	for _, text := range mcpDeniedTexts {
+		if slices.Contains(mcpNonDeniedTexts, text) {
+			t.Errorf("文案 %q 同时出现在 mcpDeniedTexts 与 mcpNonDeniedTexts：分类自相矛盾", text)
+		}
+	}
+	// mcpNonDeniedTexts 也要有反向存在性校验（否则僵尸条目不会红）。
+	for _, text := range mcpNonDeniedTexts {
+		if found[text] == 0 {
+			t.Errorf("mcpNonDeniedTexts 的 %q 在 metadata_handler.go 里已经不存在（僵尸条目）", text)
+		}
+	}
 }
 
 // TestMCPListTables_RedisZeroGrantAuditsDenied 守住 MCP 侧 Redis list_tables 零授权记 denied。

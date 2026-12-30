@@ -638,6 +638,17 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 	// wholeDB：整库（含整数据源）授权。为 false 只可能是「只授了部分表」，
 	// 此时不连库、不列全库表名——那等于泄露用户无权看到的表存在性。
 	wholeDB := h.allowed(uid, ds, db, schema, "*")
+	// 整源授权（grant_record 里 scope 整串 `*`）在 Casbin 策略刷新窗口内 wholeDB
+	// 会是 false：那时 grantedTables 返回空、下面回 403 + denied —— 那是**用户可见
+	// 的假拒绝**（比 /tables 只是审计假阳性更严重）。这里按原始 scope 复查一次。
+	//
+	// 同样只认整串 `*`：`*:*` / `*:shop` 是 NormalizeScope 拒绝、SyncGrants 不生成
+	// 策略的脏数据，放行等于把零有效授权当成整源授权。
+	if !wholeDB {
+		if whole, werr := h.hasWholeSourceScope(ctx, uid, ds.ID); werr == nil && whole {
+			wholeDB = true
+		}
+	}
 	granted, err := h.grantedTables(ctx, uid, ds.ID, db, wholeDB)
 	if err != nil {
 		// 装配缺陷（Store 没实现 GrantScopes）：回 502 而不是静默给空结构，
@@ -735,6 +746,28 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 		"source":   "web",
 	})
 	c.JSON(http.StatusOK, gin.H{"items": out})
+}
+
+// hasWholeSourceScope 判断 grant_record 里是否有**整串** `*` 的整源授权。
+//
+// 与策略层判定互补：策略层在刷新窗口内会暂时为 false，而 grant_record 是真相。
+// 读失败（werr != nil）时返回 false —— 让调用方按既有「策略层说不」的口径走，
+// 不因为一次读失败就放行整库。
+func (h *MetadataHandler) hasWholeSourceScope(ctx context.Context, uid, dsID int64) (bool, error) {
+	lister, ok := h.Store.(scopeLister)
+	if !ok {
+		return false, nil
+	}
+	scopes, err := lister.GrantScopes(ctx, uid, dsID)
+	if err != nil {
+		return false, err
+	}
+	for _, sc := range scopes {
+		if sc == authz.ScopeAllDatabases {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // grantedTables 返回用户在指定库上被明确授予的表名（按名字排序）。
@@ -943,17 +976,23 @@ func (h *MetadataHandler) tablesFor(ctx context.Context, ds *model.Datasource, u
 		granted := false
 		for _, sc := range scopes {
 			sdb, tables := splitScope(sc)
-			// 整源授权（scope = "*"）对**任何**库都成立：审批落库的 scope 固定是
-			// authz.ScopeAllDatabases，所以这才是唯一在产形态，`shop:*` 反而是
-			// 历史数据。不放行 `*` 的话，策略刷新窗口内整源授权用户会被记成
-			// denied 假阳性（DBA「只看被拒绝的」会看到一串越权告警）。
-			if sdb != db && sdb != "*" {
+			// 整源授权只认**整串** `*`（authz.ScopeAllDatabases）：审批落库的 scope
+			// 固定是它，所以新数据只有这一种形态。
+			//
+			// 不能放宽成「splitScope 的首段是 `*`」：那会把 `*:*` / `*:shop` 这类脏
+			// 数据一起放行 —— NormalizeScope 拒绝一切以 `*` 开头或含 `*:` 的写法、
+			// SyncGrants 对它们 skipped 不生成任何策略（grant_store 注释确认 `*:*`
+			// 是「显示得对、实际不生效」的存量）。放行它们会把零有效授权的枚举从
+			// denied 降级成 success，`*:shop` 还会把 "shop" 当成本库可见表名回出去。
+			if sc == authz.ScopeAllDatabases {
+				granted = true
 				continue
 			}
-			// splitScope 把 `shop:*` / `shop:` 的 `*` 与空表清单都吃掉 → tables 为空。
-			// 这类 scope 是**整库授权**，只是 Casbin 策略还没生效（刷新窗口）才走到
-			// 这个分支。granted 仍必须置 true（append 空切片之后照样置位），
-			// 否则会把「持有整库授权、策略延迟」记成 denied 假阳性。
+			if sdb != db {
+				continue
+			}
+			// splitScope 把 `shop:*` / `shop:` 的 `*` 与空表清单都吃掉 → tables 为空，
+			// 但那仍是整库授权（只是策略还没生效）。append 空切片之后照样置 granted。
 			out = append(out, tables...)
 			granted = true
 		}
@@ -1241,12 +1280,6 @@ func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID i
 	// 但**零授权必须 granted=false**（与网页侧 ListTables 的 Redis 早退同口径）：
 	// 完全零授权已被 datasourceForTool 拦下，这里补的是「有源授权、无该 db 授权」
 	// ——不判的话网页记 denied、MCP 记成功，分叉仍在。
-	if ds.Type == model.TypeRedis {
-		if !h.allowed(uid, ds, database, "*", "*") {
-			return []string{}, false, nil
-		}
-		return []string{}, true, nil
-	}
 	// database 必须校验。缺了它，审计里会落下 `database: ""`，而摘要模板的
 	// 「库 {database}」段取不到值会被整段丢掉，记录退化成「共 12 个」——
 	// 恰好抹掉「它枚举了哪个库」这条最该留下的信息。
@@ -1257,6 +1290,21 @@ func (h *MetadataHandler) tablesForTool(ctx context.Context, uid, datasourceID i
 	// 确实是按库取的。Redis 在上面提前返回空清单（它没有表的概念）。
 	if strings.TrimSpace(database) == "" {
 		return nil, false, &toolInputError{"请指定 database（库名）"}
+	}
+	// Redis 没有表：给空列表而不是报错，模型据此知道该改用 query_redis。
+	//
+	// 放在 database 校验**之后**（与网页侧 ListTables 的 requireConcreteDB 同序）：
+	// 放前面的话空 database 会让鉴权对象变成 `ds:<id>::*`，库级策略不命中 →
+	// 库级授权用户被记成 denied，而网页侧同场景是 400 且不写 denied；附带审计
+	// detail 落 `database: ""` 会让摘要丢掉「库 {database}」段。
+	//
+	// 零授权必须 granted=false（与网页侧 Redis 早退同口径）：完全零授权已被
+	// datasourceForTool 拦下，这里补的是「有源授权、无该 db 授权」。
+	if ds.Type == model.TypeRedis {
+		if !h.allowed(uid, ds, database, "*", "*") {
+			return []string{}, false, nil
+		}
+		return []string{}, true, nil
 	}
 	if ds.Type == model.TypePostgreSQL && strings.TrimSpace(schema) == "" {
 		return nil, false, &toolInputError{"PostgreSQL 需要指定 schema（先用 list_schemas 查看）"}
