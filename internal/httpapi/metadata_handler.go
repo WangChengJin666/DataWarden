@@ -753,6 +753,17 @@ func (h *MetadataHandler) Schema(c *gin.Context) {
 // 与策略层判定互补：策略层在刷新窗口内会暂时为 false，而 grant_record 是真相。
 // 读失败（werr != nil）时返回 false —— 让调用方按既有「策略层说不」的口径走，
 // 不因为一次读失败就放行整库。
+//
+// ⚠ 这是**方向性的 fail-open**，只有 /schema 一处这样做，是有意的取舍：
+//   - 它不比策略层更宽：GrantScopes 与策略层数据源 ActiveGrants 的过滤条件完全
+//     一致（revoked / expired / status<>'deleted'，都不排除 disabled），授权记录
+//     派生的 p 段策略对停用账号本来就生效。
+//   - 它换掉的是「整源授权用户在策略刷新窗口（≤AUTHZ_REFRESH_SEC）内被 403
+//     假拒绝」——用户可见的功能性缺陷，而窗口是自愈的瞬时状态。
+//   - **没有**推广到 ListSchemas / Columns / schemasForTool / columnsForTool：
+//     再复制 4 处会把 fail-open 面扩大，而那四处的假拒绝同样只在窗口内出现。
+//     要推广需先定口径。
+//   - 双向用例钉住：整源 + 策略窗口 → 200；脏 `*:*` / `*:shop` → 仍 403。
 func (h *MetadataHandler) hasWholeSourceScope(ctx context.Context, uid, dsID int64) (bool, error) {
 	lister, ok := h.Store.(scopeLister)
 	if !ok {

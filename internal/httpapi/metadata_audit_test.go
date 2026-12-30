@@ -1068,3 +1068,34 @@ func TestMetadata_Schema_WholeSourceScopeNotDenied(t *testing.T) {
 		t.Errorf("整源授权（策略延迟）不该记成 denied/失败，实际 result=%v", got)
 	}
 }
+
+// TestMetadata_Schema_DirtyWildcardScopeStaysDenied 是 /schema 兜底的另一半：
+// 脏通配 scope（`*:*` / `*:shop`，SyncGrants skipped、策略上完全不生效）必须仍回
+// 403 + denied。hasWholeSourceScope 只认整串 `*`，所以这两个形态进不来。
+//
+// 与 TestMetadata_Schema_WholeSourceScopeNotDenied 构成双向：整源 + 策略窗口 → 200，
+// 脏 scope → 403。少了任一半，「放宽」与「收紧」两个方向都无哨兵。
+//
+// 变异：把 hasWholeSourceScope 的 `sc == authz.ScopeAllDatabases` 放宽成
+// `strings.HasPrefix(sc, "*")` → 本用例红。
+func TestMetadata_Schema_DirtyWildcardScopeStaysDenied(t *testing.T) {
+	for _, sc := range []string{"*:*", "*:shop"} {
+		t.Run(sc, func(t *testing.T) {
+			h := &MetadataHandler{
+				Store: &grantStorer{memDatasources: seedDS(), scopes: []string{sc}},
+				Factory: legacyFactory(func(int64) (adapter.Adapter, error) {
+					t.Error("零有效授权时不应连库")
+					return &schemaReaderAdapter{okAdapter: &okAdapter{}}, nil
+				}),
+				Enforcer: partialAuthz{allowObj: "ds:1:other:public:x"},
+			}
+			r, audit := newAuditedMetadata(t, h)
+			if w := getMetadata(t, r, "/datasources/1/schema?db=shop&schema=public"); w.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403（脏通配 scope 不该被当成整源授权）, body=%s", w.Code, w.Body.String())
+			}
+			e := assertWebAudit(t, audit, "datasource.schema")
+			assertFailureRecord(t, e, "no permission on this database")
+			assertResult(t, e, "denied")
+		})
+	}
+}
